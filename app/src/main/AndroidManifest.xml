@@ -1,0 +1,182 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-feature android:name="android.hardware.camera.any" />
+
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission
+        android:name="android.permission.QUERY_ALL_PACKAGES"
+        tools:ignore="QueryAllPackagesPermission" />
+
+    <application
+        android:name=".MyApplication"
+        android:allowBackup="true"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.XiVPN"
+        tools:targetApi="31">
+        <activity
+            android:name=".ui.QRScanActivity"
+            android:exported="false" />
+        <activity
+            android:name=".ui.BackupActivity"
+            android:configChanges="orientation|screenLayout|screenSize"
+            android:exported="false" />
+        <activity
+            android:name=".ui.DNSServerActivity"
+            android:exported="false" />
+        <activity
+            android:name=".ui.DNSServersActivity"
+            android:exported="false" />
+        <activity
+            android:name=".ui.DNSActivity"
+            android:exported="false" />
+        <activity
+            android:name=".ui.DNSToolboxActivity"
+            android:exported="false" />
+        <activity
+            android:name=".ui.CrashLogActivity"
+            android:exported="false" />
+        <activity
+            android:name=".ui.SplitTunnelActivity"
+            android:exported="false" />
+        <activity
+            android:name=".ui.SubscriptionsActivity"
+            android:exported="false" />
+        <activity
+            android:name=".ui.RulesActivity"
+            android:exported="false" />
+        <activity
+            android:name=".ui.AppSelectActivity"
+            android:exported="false" />
+        <activity
+            android:name=".ui.ProxySelectActivity"
+            android:exported="false" />
+        <activity
+            android:name=".ui.proxy.ProxyChainActivity"
+            android:exported="false" />
+        <activity
+            android:name=".ui.GeoAssetsActivity"
+            android:exported="false" />
+        <activity
+            android:name=".ui.RuleActivity"
+            android:exported="false" />
+        <activity
+            android:name=".ui.LicensesActivity"
+            android:exported="false" />
+        <activity
+            android:name=".ui.proxy.ProxyGroupActivity"
+            android:exported="false" />
+        <activity
+            android:name=".ui.PreferenceActivity"
+            android:exported="false" />
+        <activity
+            android:name=".ui.CrashActivity"
+            android:exported="false" />
+        <activity
+            android:name=".ui.proxy.HttpActivity"
+            android:configChanges="orientation|screenLayout|screenSize"
+            android:exported="false" />
+        <activity
+            android:name=".ui.proxy.Socks5Activity"
+            android:configChanges="orientation|screenLayout|screenSize"
+            android:exported="false" />
+        <activity
+            android:name=".ui.proxy.ShadowsocksActivity"
+            android:configChanges="orientation|screenLayout|screenSize"
+            android:exported="false" />
+        <activity
+            android:name=".ui.proxy.VmessActivity"
+            android:configChanges="orientation|screenLayout|screenSize"
+            android:exported="false" />
+        <activity
+            android:name=".ui.proxy.VlessActivity"
+            android:configChanges="orientation|screenLayout|screenSize"
+            android:exported="false" />
+        <activity
+            android:name=".ui.proxy.TrojanActivity"
+            android:configChanges="orientation|screenLayout|screenSize"
+            android:exported="false" />
+        <activity
+            android:name=".ui.proxy.WireguardActivity"
+            android:configChanges="orientation|screenLayout|screenSize"
+            android:exported="false" />
+        <activity
+            android:name=".ui.proxy.HysteriaActivity"
+            android:configChanges="orientation|screenLayout|screenSize"
+            android:exported="false" />
+        <activity
+            android:name=".ui.proxy.XHttpStreamActivity"
+            android:configChanges="orientation|screenLayout|screenSize"
+            android:exported="false" />
+
+        <provider
+            android:name=".service.FilesProvider"
+            android:authorities="io.github.exclude0122.xivpn.files"
+            android:exported="true"
+            android:grantUriPermissions="true"
+            android:permission="android.permission.MANAGE_DOCUMENTS">
+            <intent-filter>
+                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
+            </intent-filter>
+        </provider>
+
+        <service
+            android:name=".service.XiVPNService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="specialUse"
+            android:permission="android.permission.BIND_VPN_SERVICE"
+            tools:ignore="ForegroundServicePermission">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+        </service>
+        <service
+            android:name="androidx.work.impl.foreground.SystemForegroundService"
+            android:foregroundServiceType="shortService"
+            tools:node="merge" />
+        <service
+            android:name=".service.XiVPNTileService"
+            android:exported="true"
+            android:icon="@drawable/tile_icon"
+            android:label="@string/tile_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+
+            <meta-data
+                android:name="android.service.quicksettings.TOGGLEABLE_TILE"
+                android:value="true" />
+        </service>
+
+        <activity
+            android:name=".ui.home.MainActivity"
+            android:exported="true"
+            android:launchMode="singleTask">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES" />
+
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <activity
+            android:name=".ui.LatencyActivity"
+            android:exported="false"
+            android:label="@string/title_activity_latency"
+            android:theme="@style/Theme.XiVPN"
+            android:windowSoftInputMode="adjustResize" />
+    </application>
+
+</manifest>

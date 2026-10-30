@@ -1,0 +1,6 @@
+{
+  "name": "Vortex VPN",
+  "description": "High-performance VPN with custom payload injection, TLS tunneling, and Xray core.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string-array name="log_levels">
+        <item>error</item>
+        <item>warning</item>
+        <item>info</item>
+        <item>debug</item>
+    </string-array>
+    <string-array name="split_tunnel_modes">
+        <item>Whitelist</item>
+        <item>Blacklist</item>
+    </string-array>
+    <string-array name="leak_protection_modes">
+        <item>Disabled: Apps are free to send traffic through the VPN interface</item>
+        <item>Block: Connections bound to the VPN interface are rejected</item>
+        <item>Direct: Connections bound to the VPN interface bypass XiVPN</item>
+    </string-array>
+    <string-array name="leak_protection_modes_value">
+        <item>Disabled</item>
+        <item>Block</item>
+        <item>Direct</item>
+    </string-array>
+    <string-array name="qtype">
+        <item>A</item>
+        <item>AAAA</item>
+    </string-array>
+    <string-array name="geoip">
+        <item>v2fly/geoip</item>
+        <item>v2fly/geoip CN</item>
+        <item>Exclude0122/geoip</item>
+        <item>Exclude0122/geoip CN</item>
+        <item>Exclude0122/geoip RU</item>
+        <item>Exclude0122/geoip IR</item>
+        <item>Exclude0122/geoip KP</item>
+        <item>runetfreedom/russia-v2ray-rules-dat</item>
+    </string-array>
+    <string-array name="geosite">
+        <item>v2fly/domain-list-community</item>
+        <item>Loyalsoldier/v2ray-rules-dat</item>
+        <item>chocolate4u/Iran-v2ray-rules</item>
+        <item>chocolate4u/Iran-v2ray-rules geosite-lite</item>
+        <item>runetfreedom/russia-v2ray-rules-dat</item>
+    </string-array>
+    <string-array name="donation">
+        <item>Tron / USDT TRC20</item>
+        <item>Ethereum</item>
+        <item>Solana</item>
+        <item>Monero XMR</item>
+        <item>Github Sponsor</item>
+    </string-array>
+    <string-array name="subscription_types">
+        <item>v2rayng compatible</item>
+        <item>xray-json</item>
+    </string-array>
+</resources>
