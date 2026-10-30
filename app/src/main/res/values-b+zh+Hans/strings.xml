@@ -57,7 +57,7 @@
     <string name="proxy_chain">链式代理</string>
     <string name="select_proxy">选择代理</string>
     <string name="proxy_chain_empty">链式代理不能为空</string>
-    <string name="proxy_chain_not_found">链式代理 %s: 代理 %s 不存在</string>
+    <string name="proxy_chain_not_found" formatted="false">链式代理 %s: 代理 %s 不存在</string>
     <string name="proxy_chain_nesting_error">链式代理 %s: 不支持嵌套链式代理</string>
     <string name="import_form_clipboard">从剪切板导入</string>
     <string name="copy_share_link">复制分享连接</string>
@@ -108,7 +108,7 @@
     <string name="proxy_group_help">您可以将服务器分组，并在配置中使用这些组。</string>
     <string name="proxy_group_cycle">代理组中出现回环：</string>
     <string name="proxy_group_empty">代理组不能为空：</string>
-    <string name="proxy_group_not_found">代理组 \"%s\": 代理 \"%s\" 不存在</string>
+    <string name="proxy_group_not_found" formatted="false">代理组 \"%s\": 代理 \"%s\" 不存在</string>
     <string name="backup">备份</string>
     <string name="app">应用</string>
     <string name="backup_or_restore">备份 / 还原</string>
