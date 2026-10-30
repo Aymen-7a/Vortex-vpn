@@ -79,6 +79,10 @@ import cn.gov.xivpn2.database.Proxy;
 import cn.gov.xivpn2.database.Rules;
 import cn.gov.xivpn2.database.Subscription;
 import cn.gov.xivpn2.tunnel.LocalTunnelEngine;
+import cn.gov.xivpn2.tunnel.OpenVpnTunnelEngine;
+import cn.gov.xivpn2.tunnel.OvpnParser;
+import cn.gov.xivpn2.tunnel.SshTunnelEngine;
+import cn.gov.xivpn2.tunnel.VortexLogManager;
 import cn.gov.xivpn2.ui.CrashLogActivity;
 import cn.gov.xivpn2.ui.home.MainActivity;
 import cn.gov.xivpn2.xrayconfig.Config;
@@ -88,6 +92,7 @@ import cn.gov.xivpn2.xrayconfig.HysteriaSettings;
 import cn.gov.xivpn2.xrayconfig.Inbound;
 import cn.gov.xivpn2.xrayconfig.LabelSubscription;
 import cn.gov.xivpn2.xrayconfig.MuxSettings;
+import cn.gov.xivpn2.xrayconfig.OpenVpnSettings;
 import cn.gov.xivpn2.xrayconfig.Outbound;
 import cn.gov.xivpn2.xrayconfig.Policy;
 import cn.gov.xivpn2.xrayconfig.ProxyChainSettings;
@@ -98,6 +103,7 @@ import cn.gov.xivpn2.xrayconfig.ShadowsocksSettings;
 import cn.gov.xivpn2.xrayconfig.Sniffing;
 import cn.gov.xivpn2.xrayconfig.Sockopt;
 import cn.gov.xivpn2.xrayconfig.Socks5Settings;
+import cn.gov.xivpn2.xrayconfig.SshSettings;
 import cn.gov.xivpn2.xrayconfig.StreamSettings;
 import cn.gov.xivpn2.xrayconfig.SystemPolicy;
 import cn.gov.xivpn2.xrayconfig.TrojanSettings;
@@ -135,8 +141,10 @@ public class XiVPNService extends VpnService implements SocketProtect {
     private OutputStream ipcWriter = null;
     private final Object ipcWriteLock = new Object();
 
-    // Local tunnel engines for custom payloads / TLS wrapping / remote proxy
+    // Local tunnel engines for custom payloads / TLS wrapping / remote proxy / SSH / OpenVPN
     private final List<LocalTunnelEngine> activeTunnelEngines = Collections.synchronizedList(new ArrayList<>());
+    private final List<SshTunnelEngine> activeSshEngines = Collections.synchronizedList(new ArrayList<>());
+    private final List<OpenVpnTunnelEngine> activeOpenVpnEngines = Collections.synchronizedList(new ArrayList<>());
 
     // notification
     private Toast toast;
@@ -168,6 +176,7 @@ public class XiVPNService extends VpnService implements SocketProtect {
 
     private void setStateRaw(VPNState newState) {
         Log.w(TAG, "state: " + newState.name());
+        VortexLogManager.log("VPN", "State changed: " + newState.name());
 
         new Handler(Looper.getMainLooper()).post(() -> {
             synchronized (listeners) {
@@ -243,6 +252,26 @@ public class XiVPNService extends VpnService implements SocketProtect {
     }
 
     private void stopAllTunnelEngines() {
+        synchronized (activeSshEngines) {
+            for (SshTunnelEngine engine : activeSshEngines) {
+                try {
+                    engine.stop();
+                } catch (Exception e) {
+                    Log.e(TAG, "Error stopping SSH tunnel engine", e);
+                }
+            }
+            activeSshEngines.clear();
+        }
+        synchronized (activeOpenVpnEngines) {
+            for (OpenVpnTunnelEngine engine : activeOpenVpnEngines) {
+                try {
+                    engine.stop();
+                } catch (Exception e) {
+                    Log.e(TAG, "Error stopping OpenVPN tunnel engine", e);
+                }
+            }
+            activeOpenVpnEngines.clear();
+        }
         synchronized (activeTunnelEngines) {
             for (LocalTunnelEngine engine : activeTunnelEngines) {
                 try {
@@ -607,6 +636,9 @@ public class XiVPNService extends VpnService implements SocketProtect {
                 }
 
                 stderrBuffer.add(line);
+                if (line.contains("[Warning]") || line.contains("[Error]") || line.contains("started") || line.contains("failed")) {
+                    VortexLogManager.log("Core", line);
+                }
             }
             if (log_ != null) {
                 log_.close();
@@ -1013,6 +1045,7 @@ public class XiVPNService extends VpnService implements SocketProtect {
             }
 
             connectedProxy = Objects.requireNonNullElse(catchAll.label, "null");
+            VortexLogManager.log("VPN", "Selected profile: " + connectedProxy + " (" + catchAll.protocol.toUpperCase(Locale.ROOT) + ")");
 
             ArrayList<Long> proxyIdsList = new ArrayList<>(proxyIds);
             proxyIdsList.remove(catchAll.id);
@@ -1080,7 +1113,13 @@ public class XiVPNService extends VpnService implements SocketProtect {
                     Outbound<?> outbound = parseTypedOutbound(gson, proxy.protocol, proxy.config);
                     outbound.tag = tag;
 
-                    configureOutboundWithTunnelOrResolve(outbound, proxy.protocol, config.dns);
+                    if ("ssh".equals(proxy.protocol)) {
+                        outbound = buildSshBackedSocksOutbound(outbound, tag);
+                    } else if ("openvpn".equals(proxy.protocol)) {
+                        outbound = buildOpenVpnBackedSocksOutbound(outbound, tag);
+                    } else {
+                        configureOutboundWithTunnelOrResolve(outbound, proxy.protocol, config.dns);
+                    }
 
                     config.outbounds.add(outbound);
                 }
@@ -1160,11 +1199,127 @@ public class XiVPNService extends VpnService implements SocketProtect {
             case "wireguard":
                 type = new TypeToken<Outbound<WireguardSettings>>() {}.getType();
                 break;
+            case "ssh":
+                type = new TypeToken<Outbound<SshSettings>>() {}.getType();
+                break;
+            case "openvpn":
+                type = new TypeToken<Outbound<OpenVpnSettings>>() {}.getType();
+                break;
             default:
                 type = Outbound.class;
                 break;
         }
         return gson.fromJson(configJson, type);
+    }
+
+    @SuppressWarnings("unchecked")
+    private Outbound<Socks5Settings> buildSshBackedSocksOutbound(Outbound<?> rawOutbound, String tag) throws IOException {
+        Outbound<SshSettings> sshOutbound = (Outbound<SshSettings>) rawOutbound;
+        SshSettings sshSettings = sshOutbound.settings != null ? sshOutbound.settings : new SshSettings();
+        OvpnParser.PairHostPort hp = OvpnParser.splitHostPort(sshSettings.hostPort, 22);
+        String serverHost = hp.host;
+        int serverPort = hp.port;
+
+        String connectHost = serverHost;
+        int connectPort = serverPort;
+
+        boolean hasRemoteProxy = sshOutbound.vortexTunnel != null
+                && sshOutbound.vortexTunnel.remoteProxy != null
+                && !sshOutbound.vortexTunnel.remoteProxy.trim().isEmpty();
+        boolean isTunnelActive = sshOutbound.vortexTunnel != null
+                && (sshOutbound.vortexTunnel.usePayload || sshOutbound.vortexTunnel.useTls || hasRemoteProxy);
+
+        if (isTunnelActive && !serverHost.isEmpty()) {
+            LocalTunnelEngine localTunnel = new LocalTunnelEngine(
+                    this,
+                    sshOutbound.vortexTunnel,
+                    serverHost,
+                    serverPort,
+                    "tcp",
+                    "",
+                    "/"
+            );
+            connectPort = localTunnel.start();
+            connectHost = "127.0.0.1";
+            activeTunnelEngines.add(localTunnel);
+        }
+
+        SshTunnelEngine sshEngine = new SshTunnelEngine(
+                this,
+                sshSettings,
+                sshOutbound.vortexTunnel,
+                connectHost,
+                connectPort
+        );
+        int localSocksPort = sshEngine.start();
+        activeSshEngines.add(sshEngine);
+
+        Outbound<Socks5Settings> socksOutbound = new Outbound<>();
+        socksOutbound.tag = tag;
+        socksOutbound.protocol = "socks";
+        socksOutbound.settings = new Socks5Settings();
+        socksOutbound.settings.address = "127.0.0.1";
+        socksOutbound.settings.port = localSocksPort;
+        socksOutbound.streamSettings = new StreamSettings();
+        socksOutbound.streamSettings.network = "tcp";
+        socksOutbound.streamSettings.security = "none";
+        return socksOutbound;
+    }
+
+    @SuppressWarnings("unchecked")
+    private Outbound<Socks5Settings> buildOpenVpnBackedSocksOutbound(Outbound<?> rawOutbound, String tag) throws IOException {
+        Outbound<OpenVpnSettings> ovpnOutbound = (Outbound<OpenVpnSettings>) rawOutbound;
+        OpenVpnSettings ovpnSettings = ovpnOutbound.settings != null ? ovpnOutbound.settings : new OpenVpnSettings();
+        OvpnParser.PairHostPort hp = OvpnParser.splitHostPort(ovpnSettings.remoteHostPort, 1194);
+        String serverHost = hp.host;
+        int serverPort = hp.port;
+
+        boolean isUdp = "udp".equalsIgnoreCase(ovpnSettings.proto);
+        String connectHost = serverHost;
+        int connectPort = serverPort;
+
+        boolean hasRemoteProxy = ovpnOutbound.vortexTunnel != null
+                && ovpnOutbound.vortexTunnel.remoteProxy != null
+                && !ovpnOutbound.vortexTunnel.remoteProxy.trim().isEmpty();
+        boolean isTunnelActive = !isUdp
+                && ovpnOutbound.vortexTunnel != null
+                && (ovpnOutbound.vortexTunnel.usePayload || ovpnOutbound.vortexTunnel.useTls || hasRemoteProxy);
+
+        if (isTunnelActive && !serverHost.isEmpty()) {
+            LocalTunnelEngine localTunnel = new LocalTunnelEngine(
+                    this,
+                    ovpnOutbound.vortexTunnel,
+                    serverHost,
+                    serverPort,
+                    "tcp",
+                    "",
+                    "/"
+            );
+            connectPort = localTunnel.start();
+            connectHost = "127.0.0.1";
+            activeTunnelEngines.add(localTunnel);
+        }
+
+        OpenVpnTunnelEngine ovpnEngine = new OpenVpnTunnelEngine(
+                this,
+                ovpnSettings,
+                isUdp ? null : ovpnOutbound.vortexTunnel,
+                connectHost,
+                connectPort
+        );
+        int localSocksPort = ovpnEngine.start();
+        activeOpenVpnEngines.add(ovpnEngine);
+
+        Outbound<Socks5Settings> socksOutbound = new Outbound<>();
+        socksOutbound.tag = tag;
+        socksOutbound.protocol = "socks";
+        socksOutbound.settings = new Socks5Settings();
+        socksOutbound.settings.address = "127.0.0.1";
+        socksOutbound.settings.port = localSocksPort;
+        socksOutbound.streamSettings = new StreamSettings();
+        socksOutbound.streamSettings.network = "tcp";
+        socksOutbound.streamSettings.security = "none";
+        return socksOutbound;
     }
 
     private void configureOutboundWithTunnelOrResolve(Outbound<?> outbound, String protocol, XrayDNS dnsConfig) throws IOException {

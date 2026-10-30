@@ -30,4 +30,7 @@
 -keep class com.google.common.reflect.TypeToken
 -keep class * extends com.google.common.reflect.TypeToken
 -keep public class * implements java.lang.reflect.Type
+-keep class com.jcraft.jsch.** { *; }
+-dontwarn com.jcraft.jsch.**
+-dontwarn org.bouncycastle.**
 

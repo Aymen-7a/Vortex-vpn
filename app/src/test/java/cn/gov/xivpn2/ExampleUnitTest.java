@@ -151,4 +151,49 @@ public class ExampleUnitTest {
             serverThread.join(3000);
         }
     }
+
+    @Test
+    public void testOvpnParserTcpAndAuthUserPassExtraction() {
+        String sampleTcpOvpn = "client\n"
+                + "dev tun\n"
+                + "proto tcp\n"
+                + "remote example.vpn.org 1194\n"
+                + "resolv-retry infinite\n"
+                + "<ca>\n"
+                + "-----BEGIN CERTIFICATE-----\n"
+                + "MIIB...\n"
+                + "-----END CERTIFICATE-----\n"
+                + "</ca>\n"
+                + "<auth-user-pass>\n"
+                + "myuser\n"
+                + "mypass\n"
+                + "</auth-user-pass>\n";
+
+        cn.gov.xivpn2.tunnel.OvpnParser.ParsedOvpn parsed = cn.gov.xivpn2.tunnel.OvpnParser.parse(sampleTcpOvpn);
+        assertEquals("tcp", parsed.proto);
+        assertEquals("example.vpn.org", parsed.remoteHost);
+        assertEquals(1194, parsed.remotePort);
+        assertEquals("example.vpn.org:1194", parsed.getRemoteHostPort());
+        assertEquals("myuser", parsed.username);
+        assertEquals("mypass", parsed.password);
+        assertTrue(cn.gov.xivpn2.tunnel.OvpnParser.looksLikeOvpnConfig(sampleTcpOvpn));
+    }
+
+    @Test
+    public void testOvpnParserUdpAndCertOnly() {
+        String sampleUdpOvpn = "client\n"
+                + "dev tun\n"
+                + "proto udp\n"
+                + "remote udp.vpn.org 53\n"
+                + "<ca>\nCERT\n</ca>\n"
+                + "<cert>\nCLIENT_CERT\n</cert>\n"
+                + "<key>\nCLIENT_KEY\n</key>\n";
+
+        cn.gov.xivpn2.tunnel.OvpnParser.ParsedOvpn parsed = cn.gov.xivpn2.tunnel.OvpnParser.parse(sampleUdpOvpn);
+        assertEquals("udp", parsed.proto);
+        assertEquals("udp.vpn.org:53", parsed.getRemoteHostPort());
+        assertEquals("", parsed.username);
+        assertEquals("", parsed.password);
+        assertTrue(parsed.hasInlineCertAndKey);
+    }
 }

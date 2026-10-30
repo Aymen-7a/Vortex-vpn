@@ -202,4 +202,28 @@
     <string name="length">Length</string>
     <string name="interval">Interval</string>
     <string name="payload_fragmentation">Payload Fragmentation</string>
+
+    <!-- SSH, OpenVPN & Connection Log Strings -->
+    <string name="ssh_account_title">الحساب</string>
+    <string name="ssh_host_port">مضيف SSH:المنفذ</string>
+    <string name="ssh_username">اسم مستخدم SSH</string>
+    <string name="ssh_password">كلمة مرور SSH</string>
+    <string name="ovpn_connection_title">الاتصال</string>
+    <string name="ovpn_remote_host_port">المضيف البعيد:المنفذ</string>
+    <string name="ovpn_protocol">البروتوكول (TCP / UDP)</string>
+    <string name="ovpn_custom_options">خيارات مخصصة</string>
+    <string name="ovpn_auth_title">المصادقة</string>
+    <string name="ovpn_username">اسم المستخدم</string>
+    <string name="ovpn_password">كلمة المرور</string>
+    <string name="ovpn_general_options">الخيارات العامة</string>
+    <string name="ovpn_config_content">ملف إعدادات .ovpn</string>
+    <string name="import_ovpn_file">استيراد .ovpn</string>
+    <string name="import_ovpn_clipboard">استيراد من الحافظة</string>
+    <string name="ovpn_imported_success">تم استيراد إعدادات OpenVPN بنجاح</string>
+    <string name="clipboard_empty">الحافظة فارغة</string>
+    <string name="connection_log">سجل الاتصال (Log)</string>
+    <string name="copy_logs">نسخ السجل</string>
+    <string name="clear_logs">مسح السجل</string>
+    <string name="no_logs_yet">لا توجد سجلات اتصال حتى الآن</string>
+    <string name="logs_copied">تم نسخ السجل</string>
 </resources>

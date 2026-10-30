@@ -99,6 +99,7 @@ public class LocalTunnelEngine {
         acceptThread.start();
 
         Log.i(TAG, "Started LocalTunnelEngine on 127.0.0.1:" + localPort + " for " + serverHost + ":" + serverPort);
+        VortexLogManager.log("Tunnel", "Engine listening on 127.0.0.1:" + localPort + " -> target " + serverHost + ":" + serverPort);
         return localPort;
     }
 
@@ -175,16 +176,19 @@ public class LocalTunnelEngine {
 
             if (usePayload && !useTls) {
                 // MODE A: Payload = ON, TLS = OFF
+                VortexLogManager.log("Tunnel", "Connecting to " + connectHost + ":" + connectPort + (hasProxy ? " (Remote Proxy)" : " (Direct)"));
                 remoteSocket = connectRemoteSocket(connectHost, connectPort);
                 activeSockets.add(remoteSocket);
 
                 String formattedPayload = formatPayload(settings.customPayload, serverHost, serverPort, settings.sni, proxyInfo != null ? proxyInfo.authHeader : null);
+                VortexLogManager.log("Payload", "Injecting HTTP payload (" + formattedPayload.length() + " bytes)");
                 sendPayload(remoteSocket.getOutputStream(), formattedPayload);
                 HandshakeResult hs = consumeHttpHandshakeResponses(remoteSocket.getInputStream(), formattedPayload);
                 pipeTraffic(clientSocket, remoteSocket, hs.isWebSocketFramed);
 
             } else if (!usePayload && useTls) {
                 // MODE B: Payload = OFF, TLS = ON
+                VortexLogManager.log("Tunnel", "Connecting to " + connectHost + ":" + connectPort + (hasProxy ? " (Remote Proxy)" : " (Direct)"));
                 remoteSocket = connectRemoteSocket(connectHost, connectPort);
                 activeSockets.add(remoteSocket);
 
@@ -301,6 +305,7 @@ public class LocalTunnelEngine {
 
         } catch (Exception e) {
             Log.e(TAG, "Tunnel session failed: " + e.getMessage(), e);
+            VortexLogManager.log("Tunnel", "Error: " + e.getMessage());
         } finally {
             closeQuietly(remoteSocket);
             activeSockets.remove(remoteSocket);
@@ -377,7 +382,9 @@ public class LocalTunnelEngine {
         }
         sslSocket.setSSLParameters(sslParams);
 
+        VortexLogManager.log("TLS", "Starting TLS handshake (SNI: " + effectiveSni + ", Version: " + (tlsVersion != null ? tlsVersion : "Default") + ")");
         sslSocket.startHandshake();
+        VortexLogManager.log("TLS", "TLS handshake succeeded (" + sslSocket.getSession().getProtocol() + " / " + sslSocket.getSession().getCipherSuite() + ")");
         return sslSocket;
     }
 
@@ -572,6 +579,8 @@ public class LocalTunnelEngine {
                         if (idx101 >= 0) {
                             String finalHeader = str.substring(idx101);
                             if (finalHeader.endsWith("\r\n\r\n")) {
+                                String firstLine = finalHeader.contains("\r\n") ? finalHeader.substring(0, finalHeader.indexOf("\r\n")) : finalHeader;
+                                VortexLogManager.log("HTTP", "Server response: " + firstLine);
                                 boolean isWs = finalHeader.toLowerCase(Locale.ROOT).contains("sec-websocket-accept:");
                                 return new HandshakeResult(isWs);
                             }
@@ -585,6 +594,8 @@ public class LocalTunnelEngine {
         HandshakeResult lastResult = new HandshakeResult(false);
         for (int r = 0; r < expectedRequests; r++) {
             String headerStr = readSingleHttpHeader(in);
+            String firstLine = headerStr.contains("\r\n") ? headerStr.substring(0, headerStr.indexOf("\r\n")) : headerStr;
+            VortexLogManager.log("HTTP", "Server response: " + firstLine);
             String lowerHeader = headerStr.toLowerCase(Locale.ROOT);
             boolean hasWsAccept = lowerHeader.contains("sec-websocket-accept:");
             lastResult = new HandshakeResult(hasWsAccept);
@@ -597,7 +608,6 @@ public class LocalTunnelEngine {
                 if (headerStr.contains(" 200 ") || headerStr.startsWith("HTTP/1.1 200") || headerStr.startsWith("HTTP/1.0 200")) {
                     return lastResult;
                 }
-                String firstLine = headerStr.contains("\r\n") ? headerStr.substring(0, headerStr.indexOf("\r\n")) : headerStr;
                 throw new IOException("Unexpected HTTP handshake status: " + firstLine);
             }
 

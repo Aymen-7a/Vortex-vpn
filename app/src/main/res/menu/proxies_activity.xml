@@ -3,6 +3,11 @@
     xmlns:app="http://schemas.android.com/apk/res-auto">
 
     <item
+        android:id="@+id/open_logs"
+        android:icon="@drawable/article"
+        android:title="@string/connection_log"
+        app:showAsAction="ifRoom" />
+    <item
         android:id="@+id/help"
         android:icon="@drawable/help"
         android:title="@string/help"
@@ -13,6 +18,12 @@
         android:title="@string/add"
         app:showAsAction="always">
         <menu>
+            <item
+                android:id="@+id/openvpn"
+                android:title="OpenVPN" />
+            <item
+                android:id="@+id/ssh"
+                android:title="SSH" />
             <item
                 android:id="@+id/shadowsocks"
                 android:title="Shadowsocks" />

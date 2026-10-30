@@ -40,6 +40,7 @@ import cn.gov.xivpn2.ui.DNSActivity
 import cn.gov.xivpn2.ui.DNSToolboxActivity
 import cn.gov.xivpn2.ui.LatencyActivity
 import cn.gov.xivpn2.ui.LicensesActivity
+import cn.gov.xivpn2.ui.LogActivity
 import cn.gov.xivpn2.ui.PreferenceActivity
 import cn.gov.xivpn2.ui.RulesActivity
 import cn.gov.xivpn2.ui.SubscriptionsActivity
@@ -120,6 +121,10 @@ class AllSettingsFragment : Fragment() {
 
                             MyListItem(R.drawable.network_ping, getString(R.string.latency_test)) {
                                 startActivity(Intent(requireContext(), LatencyActivity::class.java))
+                            }
+
+                            MyListItem(R.drawable.article, getString(R.string.connection_log)) {
+                                startActivity(Intent(requireContext(), LogActivity::class.java))
                             }
                         }
                     }

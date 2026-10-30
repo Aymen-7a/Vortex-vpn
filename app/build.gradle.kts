@@ -19,8 +19,8 @@ android {
     applicationId = "io.github.exclude0122.xivpn"
     minSdk = 28
     targetSdk = 36
-    versionCode = 48
-    versionName = "1.11.1"
+    versionCode = 50
+    versionName = "2.0.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -129,6 +129,7 @@ dependencies {
   implementation("org.apache.commons:commons-collections4:4.4")
   implementation("com.google.zxing:core:3.5.3")
   implementation("com.google.code.findbugs:jsr305:3.0.2")
+  implementation("com.github.mwiede:jsch:0.2.21")
 
   testImplementation(libs.androidx.compose.ui.test.junit4)
   testImplementation(libs.androidx.core)

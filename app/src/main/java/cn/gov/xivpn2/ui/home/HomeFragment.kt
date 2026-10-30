@@ -27,6 +27,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.PrimaryScrollableTabRow
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
@@ -44,6 +45,7 @@ import cn.gov.xivpn2.R
 import cn.gov.xivpn2.database.Rules
 import cn.gov.xivpn2.service.XiVPNService
 import cn.gov.xivpn2.ui.GeoAssetsActivity
+import cn.gov.xivpn2.ui.LogActivity
 import cn.gov.xivpn2.ui.ui.theme.XiVPNTheme
 import cn.gov.xivpn2.xrayconfig.LabelSubscription
 import okio.IOException
@@ -149,6 +151,10 @@ class HomeFragment : Fragment() {
                     if (message.isNotEmpty()) {
                         Text(message, style = MaterialTheme.typography.bodySmall)
                     }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedButton(onClick = { startActivity(Intent(requireContext(), LogActivity::class.java)) }) {
+                        Text(getString(R.string.connection_log))
+                    }
                 }
 
                 // tabs
@@ -210,6 +216,10 @@ class HomeFragment : Fragment() {
                         if (message.isNotEmpty()) {
                             Spacer(modifier = Modifier.height(12.dp))
                             Text(message, color = MaterialTheme.colorScheme.onBackground)
+                        }
+                        Spacer(modifier = Modifier.height(16.dp))
+                        OutlinedButton(onClick = { startActivity(Intent(requireContext(), LogActivity::class.java)) }) {
+                            Text(getString(R.string.connection_log))
                         }
                     }
                 }

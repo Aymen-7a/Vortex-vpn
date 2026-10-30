@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+
+    <item
+        android:id="@+id/import_clipboard"
+        android:icon="@drawable/ic_clipboard_paste"
+        android:title="@string/import_ovpn_clipboard"
+        app:showAsAction="always" />
+
+    <item
+        android:id="@+id/raw_ovpn_editor"
+        android:icon="@drawable/code"
+        android:title="@string/ovpn_general_options"
+        app:showAsAction="always" />
+
+    <item
+        android:id="@+id/save"
+        android:icon="@drawable/baseline_check_24"
+        android:title="@string/save"
+        app:showAsAction="always" />
+
+    <item
+        android:id="@+id/import_ovpn_file"
+        android:icon="@drawable/article"
+        android:title="@string/import_ovpn_file"
+        app:showAsAction="never" />
+
+</menu>

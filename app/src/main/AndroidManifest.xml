@@ -118,6 +118,18 @@
             android:name=".ui.proxy.XHttpStreamActivity"
             android:configChanges="orientation|screenLayout|screenSize"
             android:exported="false" />
+        <activity
+            android:name=".ui.proxy.SshActivity"
+            android:configChanges="orientation|screenLayout|screenSize"
+            android:exported="false" />
+        <activity
+            android:name=".ui.proxy.OpenVpnActivity"
+            android:configChanges="orientation|screenLayout|screenSize"
+            android:exported="false" />
+        <activity
+            android:name=".ui.LogActivity"
+            android:configChanges="orientation|screenLayout|screenSize"
+            android:exported="false" />
 
         <provider
             android:name=".service.FilesProvider"

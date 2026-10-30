@@ -57,10 +57,12 @@ import cn.gov.xivpn2.service.SubscriptionWork
 import cn.gov.xivpn2.service.sharelink.MarshalProxyException
 import cn.gov.xivpn2.ui.proxy.HttpActivity
 import cn.gov.xivpn2.ui.proxy.HysteriaActivity
+import cn.gov.xivpn2.ui.proxy.OpenVpnActivity
 import cn.gov.xivpn2.ui.proxy.ProxyChainActivity
 import cn.gov.xivpn2.ui.proxy.ProxyGroupActivity
 import cn.gov.xivpn2.ui.proxy.ShadowsocksActivity
 import cn.gov.xivpn2.ui.proxy.Socks5Activity
+import cn.gov.xivpn2.ui.proxy.SshActivity
 import cn.gov.xivpn2.ui.proxy.TrojanActivity
 import cn.gov.xivpn2.ui.proxy.VlessActivity
 import cn.gov.xivpn2.ui.proxy.VmessActivity
@@ -72,9 +74,14 @@ import androidx.core.graphics.set
 import androidx.core.graphics.createBitmap
 import cn.gov.xivpn2.database.Rules
 import cn.gov.xivpn2.service.XiVPNService
+import cn.gov.xivpn2.tunnel.OvpnParser
+import cn.gov.xivpn2.ui.LogActivity
 import cn.gov.xivpn2.ui.QRScanActivity
 import cn.gov.xivpn2.ui.ui.theme.XiVPNTheme
+import cn.gov.xivpn2.xrayconfig.OpenVpnSettings
+import cn.gov.xivpn2.xrayconfig.Outbound
 import com.google.android.material.textfield.TextInputEditText
+import com.google.gson.GsonBuilder
 import okio.IOException
 import java.util.Objects
 
@@ -282,6 +289,8 @@ class ProxiesFragment2 : Fragment() {
             "http" -> cls = HttpActivity::class.java
             "socks" -> cls = Socks5Activity::class.java
             "hysteria" -> cls = HysteriaActivity::class.java
+            "ssh" -> cls = SshActivity::class.java
+            "openvpn" -> cls = OpenVpnActivity::class.java
         }
 
         if (cls != null) {
@@ -340,12 +349,25 @@ class ProxiesFragment2 : Fragment() {
 
     override fun onOptionsItemSelected(item: MenuItem): Boolean {
         val id = item.itemId
-        if (id == R.id.from_clipboard) {
+        if (id == R.id.open_logs) {
+            startActivity(Intent(requireContext(), LogActivity::class.java))
+            return true
+        } else if (id == R.id.from_clipboard) {
 
             // import from clipboard
 
             val view = LayoutInflater.from(requireContext()).inflate(R.layout.edit_text, null);
             val editText2: TextInputEditText = view.findViewById(R.id.edit_text);
+
+            // Auto-fill from system clipboard if available
+            val cm = requireContext().getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            if (cm != null && cm.hasPrimaryClip()) {
+                val clipItem = cm.primaryClip?.getItemAt(0)
+                val clipText = clipItem?.coerceToText(requireContext())?.toString()
+                if (!clipText.isNullOrBlank()) {
+                    editText2.setText(clipText)
+                }
+            }
 
             AlertDialog.Builder(requireContext())
                     .setTitle(R.string.import_form_clipboard)
@@ -358,7 +380,32 @@ class ProxiesFragment2 : Fragment() {
                         }
 
                         try {
-                            SubscriptionWork.parseLine(s, "none");
+                            if (OvpnParser.looksLikeOvpnConfig(s)) {
+                                val parsed = OvpnParser.parse(s)
+                                val ovpnOutbound = Outbound<OpenVpnSettings>()
+                                ovpnOutbound.protocol = "openvpn"
+                                ovpnOutbound.settings = OpenVpnSettings()
+                                OvpnParser.applyToSettings(parsed, ovpnOutbound.settings)
+
+                                val proxy = Proxy()
+                                proxy.protocol = "openvpn"
+                                proxy.subscription = "none"
+                                val baseLabel = if (parsed.remoteHost.isNotEmpty()) {
+                                    "OpenVPN (${parsed.proto.uppercase()}) ${parsed.remoteHost}"
+                                } else {
+                                    "OpenVPN (${parsed.proto.uppercase()})"
+                                }
+                                proxy.label = baseLabel
+                                var n = 2
+                                while (AppDatabase.getInstance().proxyDao().find(proxy.label, proxy.subscription) != null) {
+                                    proxy.label = "$baseLabel $n"
+                                    n++
+                                }
+                                proxy.config = GsonBuilder().setPrettyPrinting().create().toJson(ovpnOutbound)
+                                AppDatabase.getInstance().proxyDao().add(proxy)
+                            } else {
+                                SubscriptionWork.parseLine(s, "none");
+                            }
                             Toast.makeText(
                                 requireContext(),
                                 R.string.proxy_added,
@@ -381,7 +428,7 @@ class ProxiesFragment2 : Fragment() {
             view.requestFocus();
 
             return true;
-        } else if (id == R.id.shadowsocks || id == R.id.vmess || id == R.id.socks5 || id == R.id.vless || id == R.id.trojan || id == R.id.wireguard || id == R.id.proxy_chain || id == R.id.proxy_group || id == R.id.http || id == R.id.hysteria) {
+        } else if (id == R.id.openvpn || id == R.id.ssh || id == R.id.shadowsocks || id == R.id.vmess || id == R.id.socks5 || id == R.id.vless || id == R.id.trojan || id == R.id.wireguard || id == R.id.proxy_chain || id == R.id.proxy_group || id == R.id.http || id == R.id.hysteria) {
 
             // add
 
@@ -400,7 +447,11 @@ class ProxiesFragment2 : Fragment() {
                         }
 
                         var cls: Class<*>? = null;
-                        if (id == R.id.shadowsocks) {
+                        if (id == R.id.openvpn) {
+                            cls = OpenVpnActivity::class.java;
+                        } else if (id == R.id.ssh) {
+                            cls = SshActivity::class.java;
+                        } else if (id == R.id.shadowsocks) {
                             cls = ShadowsocksActivity::class.java;
                         } else if (id == R.id.vmess) {
                             cls = VmessActivity::class.java;
