@@ -20,6 +20,7 @@ import org.apache.commons.io.FileUtils;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.concurrent.Executors;
 
@@ -94,9 +95,30 @@ public class MyApplication extends Application {
                         .build()
         );
 
-        // copy assets
-        writeAsset("default_rules.json", new File(getFilesDir(), "rules.json"));
-        writeAsset("default_dns.json", new File(getFilesDir(), "dns.json"));
+        // copy assets and upgrade empty legacy rules/dns if needed
+        File rulesFile = new File(getFilesDir(), "rules.json");
+        if (rulesFile.exists()) {
+            try {
+                String content = FileUtils.readFileToString(rulesFile, StandardCharsets.UTF_8).trim();
+                if (content.equals("[]") || content.equals("[\n\n]") || content.isEmpty()) {
+                    rulesFile.delete();
+                }
+            } catch (IOException ignored) {
+            }
+        }
+        writeAsset("default_rules.json", rulesFile);
+
+        File dnsFile = new File(getFilesDir(), "dns.json");
+        if (dnsFile.exists()) {
+            try {
+                String content = FileUtils.readFileToString(dnsFile, StandardCharsets.UTF_8);
+                if (content.contains("\"1.0.0.1\"") && !content.contains("tcp://")) {
+                    dnsFile.delete();
+                }
+            } catch (IOException ignored) {
+            }
+        }
+        writeAsset("default_dns.json", dnsFile);
     }
 
     private void writeAsset(String asset, File out) {

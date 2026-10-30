@@ -1,3 +1,16 @@
 [
-
+  {
+    "type": "field",
+    "label": "DNS",
+    "domain": [],
+    "ip": [],
+    "port": "53",
+    "network": "tcp,udp",
+    "protocol": [],
+    "outboundTag": "",
+    "inboundTag": [],
+    "process": [],
+    "outboundLabel": "Built-in DNS Server",
+    "outboundSubscription": "none"
+  }
 ]

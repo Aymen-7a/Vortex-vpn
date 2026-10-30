@@ -1,17 +1,154 @@
 package cn.gov.xivpn2;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
+
+import android.util.Pair;
+
+import com.google.gson.Gson;
 
 import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.annotation.Config;
 
-/**
- * Example local unit test, which will execute on the development machine (host).
- *
- * @see <a href="http://d.android.com/tools/testing">Testing documentation</a>
- */
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+
+import cn.gov.xivpn2.database.Proxy;
+import cn.gov.xivpn2.service.XiVPNService;
+import cn.gov.xivpn2.service.sharelink.ShareLinkRegistry;
+import cn.gov.xivpn2.tunnel.LocalTunnelEngine;
+import cn.gov.xivpn2.tunnel.VortexTunnelSettings;
+import cn.gov.xivpn2.xrayconfig.Outbound;
+import cn.gov.xivpn2.xrayconfig.VlessServerSettings;
+import cn.gov.xivpn2.xrayconfig.VlessSettings;
+import cn.gov.xivpn2.xrayconfig.VlessUser;
+
+@RunWith(RobolectricTestRunner.class)
+@Config(application = android.app.Application.class)
 public class ExampleUnitTest {
+
     @Test
-    public void addition_isCorrect() {
-        assertEquals(4, 2 + 2);
+    public void testTypedOutboundDeserializationAndRedirection() throws Exception {
+        Gson gson = new Gson();
+        Outbound<VlessSettings> orig = new Outbound<>();
+        orig.protocol = "vless";
+        orig.settings = new VlessSettings();
+        orig.settings.vnext = new ArrayList<>();
+        VlessServerSettings srv = new VlessServerSettings();
+        srv.address = "example.org";
+        srv.port = 80;
+        VlessUser user = new VlessUser();
+        user.id = "00000000-0000-0000-0000-000000000000";
+        user.encryption = "none";
+        srv.users.add(user);
+        orig.settings.vnext.add(srv);
+
+        String json = gson.toJson(orig);
+        Outbound<?> parsed = XiVPNService.parseTypedOutbound(gson, "vless", json);
+        Pair<String, Integer> endpoint = XiVPNService.extractEndpointFromOutbound(parsed, "vless");
+        assertNotNull(endpoint);
+        assertEquals("example.org", endpoint.first);
+        assertEquals(Integer.valueOf(80), endpoint.second);
+
+        XiVPNService.redirectOutboundToEndpoint(parsed, "vless", "127.0.0.1", 45678);
+        Pair<String, Integer> redirected = XiVPNService.extractEndpointFromOutbound(parsed, "vless");
+        assertNotNull(redirected);
+        assertEquals("127.0.0.1", redirected.first);
+        assertEquals(Integer.valueOf(45678), redirected.second);
+    }
+
+    @Test
+    public void testLocalTunnelEngineWebSocketFramingAndDoublePayload() throws Exception {
+        try (ServerSocket mockRemoteServer = new ServerSocket()) {
+            mockRemoteServer.bind(new InetSocketAddress("127.0.0.1", 0));
+            int remotePort = mockRemoteServer.getLocalPort();
+
+            Thread serverThread = new Thread(() -> {
+                try (Socket s = mockRemoteServer.accept()) {
+                    InputStream in = s.getInputStream();
+                    OutputStream out = s.getOutputStream();
+
+                    // Read two HTTP requests (double payload)
+                    ByteArrayOutputStream reqBuf = new ByteArrayOutputStream();
+                    byte[] tmp = new byte[1024];
+                    while (true) {
+                        int n = in.read(tmp);
+                        if (n == -1) break;
+                        reqBuf.write(tmp, 0, n);
+                        String str = reqBuf.toString(StandardCharsets.ISO_8859_1.name());
+                        if (str.contains("Sec-WebSocket-Key:") && str.endsWith("\r\n\r\n")) {
+                            break;
+                        }
+                    }
+
+                    // Send first HTTP 200 OK chunked response + second HTTP 101 WebSocket response
+                    String resp1 = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+                    String resp2 = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+                    out.write((resp1 + resp2).getBytes(StandardCharsets.ISO_8859_1));
+                    out.flush();
+
+                    // Read RFC 6455 masked binary frame from LocalTunnelEngine
+                    int b0 = in.read();
+                    int b1 = in.read();
+                    assertEquals(0x82, b0);
+                    boolean masked = (b1 & 0x80) != 0;
+                    assertTrue(masked);
+                    int len = b1 & 0x7F;
+                    byte[] maskKey = new byte[4];
+                    in.read(maskKey);
+                    byte[] payload = new byte[len];
+                    in.read(payload);
+                    for (int i = 0; i < len; i++) {
+                        payload[i] ^= maskKey[i & 3];
+                    }
+
+                    // Echo back as unmasked RFC 6455 binary WebSocket frame to LocalTunnelEngine
+                    out.write(0x82);
+                    out.write(len);
+                    out.write(payload);
+                    out.flush();
+                } catch (Exception e) {
+                    e.printStackTrace();
+                }
+            });
+            serverThread.start();
+
+            VortexTunnelSettings vt = new VortexTunnelSettings();
+            vt.usePayload = true;
+            vt.useTls = false;
+            vt.customPayload = "GET / HTTP/1.1[crlf]Host: bug.example.com[crlf][crlf][instant_split]CF-RAY / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf][crlf]";
+
+            LocalTunnelEngine engine = new LocalTunnelEngine(null, vt, "127.0.0.1", remotePort, "ws", "backend.example.com", "/ws-path");
+            int localPort = engine.start();
+
+            try (Socket xrayClient = new Socket("127.0.0.1", localPort)) {
+                xrayClient.setSoTimeout(5000);
+                byte[] vlessTestBytes = "VLESS_RAW_PAYLOAD_DATA".getBytes(StandardCharsets.UTF_8);
+                xrayClient.getOutputStream().write(vlessTestBytes);
+                xrayClient.getOutputStream().flush();
+
+                byte[] echoed = new byte[vlessTestBytes.length];
+                int read = 0;
+                while (read < echoed.length) {
+                    int r = xrayClient.getInputStream().read(echoed, read, echoed.length - read);
+                    if (r == -1) break;
+                    read += r;
+                }
+                assertArrayEquals(vlessTestBytes, echoed);
+            } finally {
+                engine.stop();
+            }
+            serverThread.join(3000);
+        }
     }
 }

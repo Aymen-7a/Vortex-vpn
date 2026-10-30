@@ -50,12 +50,14 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.PrintStream;
 import java.lang.reflect.Field;
+import java.lang.reflect.Type;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -80,6 +82,7 @@ import cn.gov.xivpn2.tunnel.LocalTunnelEngine;
 import cn.gov.xivpn2.ui.CrashLogActivity;
 import cn.gov.xivpn2.ui.home.MainActivity;
 import cn.gov.xivpn2.xrayconfig.Config;
+import cn.gov.xivpn2.xrayconfig.DNSServer;
 import cn.gov.xivpn2.xrayconfig.HttpSettings;
 import cn.gov.xivpn2.xrayconfig.HysteriaSettings;
 import cn.gov.xivpn2.xrayconfig.Inbound;
@@ -100,6 +103,9 @@ import cn.gov.xivpn2.xrayconfig.SystemPolicy;
 import cn.gov.xivpn2.xrayconfig.TrojanSettings;
 import cn.gov.xivpn2.xrayconfig.VlessSettings;
 import cn.gov.xivpn2.xrayconfig.VmessSettings;
+import cn.gov.xivpn2.xrayconfig.WireguardSettings;
+import cn.gov.xivpn2.xrayconfig.WsSettings;
+import cn.gov.xivpn2.xrayconfig.XrayDNS;
 
 public class XiVPNService extends VpnService implements SocketProtect {
     private final String TAG = "XiVPNService";
@@ -129,8 +135,8 @@ public class XiVPNService extends VpnService implements SocketProtect {
     private OutputStream ipcWriter = null;
     private final Object ipcWriteLock = new Object();
 
-    // Local tunnel engine for custom payloads / TLS wrapping
-    private LocalTunnelEngine localTunnelEngine = null;
+    // Local tunnel engines for custom payloads / TLS wrapping / remote proxy
+    private final List<LocalTunnelEngine> activeTunnelEngines = Collections.synchronizedList(new ArrayList<>());
 
     // notification
     private Toast toast;
@@ -234,6 +240,19 @@ public class XiVPNService extends VpnService implements SocketProtect {
             Log.d(TAG, "notification thread stopped");
         });
         notificationThread.start();
+    }
+
+    private void stopAllTunnelEngines() {
+        synchronized (activeTunnelEngines) {
+            for (LocalTunnelEngine engine : activeTunnelEngines) {
+                try {
+                    engine.stop();
+                } catch (Exception e) {
+                    Log.e(TAG, "Error stopping local tunnel engine", e);
+                }
+            }
+            activeTunnelEngines.clear();
+        }
     }
 
     @Override
@@ -475,10 +494,11 @@ public class XiVPNService extends VpnService implements SocketProtect {
             }
         }
 
-        // Always disallow this package to prevent local tunnel socket loops
-        try {
-            vpnBuilder.addDisallowedApplication(getPackageName());
-        } catch (PackageManager.NameNotFoundException ignored) {
+        if (blacklist) {
+            try {
+                vpnBuilder.addDisallowedApplication(getPackageName());
+            } catch (PackageManager.NameNotFoundException ignored) {
+            }
         }
 
         fileDescriptor = vpnBuilder.establish();
@@ -717,14 +737,7 @@ public class XiVPNService extends VpnService implements SocketProtect {
     }
 
     private void stopLibxivpn() {
-        if (localTunnelEngine != null) {
-            try {
-                localTunnelEngine.stop();
-            } catch (Exception e) {
-                Log.e(TAG, "Error stopping local tunnel engine", e);
-            }
-            localTunnelEngine = null;
-        }
+        stopAllTunnelEngines();
 
         try {
             synchronized (ipcWriteLock) {
@@ -784,14 +797,7 @@ public class XiVPNService extends VpnService implements SocketProtect {
     }
 
     private void stopVPN() {
-        if (localTunnelEngine != null) {
-            try {
-                localTunnelEngine.stop();
-            } catch (Exception e) {
-                Log.e(TAG, "Error stopping local tunnel engine", e);
-            }
-            localTunnelEngine = null;
-        }
+        stopAllTunnelEngines();
 
         try {
             if (fileDescriptor != null) {
@@ -866,6 +872,8 @@ public class XiVPNService extends VpnService implements SocketProtect {
     }
 
     private JsonObject buildXrayConfig() throws IOException {
+        stopAllTunnelEngines();
+
         Gson gson = new GsonBuilder().setObjectToNumberStrategy(ToNumberPolicy.LONG_OR_DOUBLE).create();
 
         Config config = new Config();
@@ -898,8 +906,41 @@ public class XiVPNService extends VpnService implements SocketProtect {
             config.inbounds.add(inbound);
 
             config.dns = DNS.readDNSSettings(getFilesDir());
+            if (config.dns.hosts == null) {
+                config.dns.hosts = new HashMap<>();
+            }
+            if (config.dns.servers != null) {
+                for (DNSServer server : config.dns.servers) {
+                    if ("1.1.1.1".equals(server.address)) {
+                        server.address = "tcp://1.1.1.1";
+                    } else if ("1.0.0.1".equals(server.address) || "8.8.8.8".equals(server.address)) {
+                        server.address = "tcp://8.8.8.8";
+                    }
+                }
+            }
 
             List<RoutingRule> rules = Rules.readRules(getFilesDir());
+            if (rules == null) {
+                rules = new ArrayList<>();
+            }
+
+            // Ensure port 53 DNS traffic is intercepted by Built-in DNS Server so DNS works over TCP-only tunnels
+            boolean hasDnsRule = false;
+            for (RoutingRule r : rules) {
+                if ("Built-in DNS Server".equals(r.outboundLabel) || "53".equals(r.port)) {
+                    hasDnsRule = true;
+                    break;
+                }
+            }
+            if (!hasDnsRule && AppDatabase.getInstance().proxyDao().find("Built-in DNS Server", "none") != null) {
+                RoutingRule dnsRule = new RoutingRule();
+                dnsRule.port = "53";
+                dnsRule.network = "tcp,udp";
+                dnsRule.outboundLabel = "Built-in DNS Server";
+                dnsRule.outboundSubscription = "none";
+                rules.add(0, dnsRule);
+            }
+
             config.routing = new Routing();
             config.routing.rules = rules;
 
@@ -924,16 +965,21 @@ public class XiVPNService extends VpnService implements SocketProtect {
             HashSet<Long> proxyIds = new HashSet<>();
 
             for (RoutingRule rule : rules) {
-                long id = AppDatabase.getInstance().proxyDao().find(rule.outboundLabel, rule.outboundSubscription).id;
+                Proxy ruleProxy = AppDatabase.getInstance().proxyDao().find(rule.outboundLabel, rule.outboundSubscription);
+                if (ruleProxy == null) {
+                    ruleProxy = AppDatabase.getInstance().proxyDao().find("No Proxy (Bypass Mode)", "none");
+                }
+                long id = ruleProxy.id;
                 Log.d(TAG, "build xray config: add proxy: " + id + " | " + rule.outboundLabel + " | " + rule.outboundSubscription);
                 proxyIds.add(id);
 
-                rule.outboundTag = String.format(Locale.ROOT, "#%d %s (%s)", id, rule.outboundLabel, rule.outboundSubscription);
+                rule.outboundTag = String.format(Locale.ROOT, "#%d %s (%s)", id, ruleProxy.label, ruleProxy.subscription);
                 if (rule.domain != null && rule.domain.isEmpty()) rule.domain = null;
                 if (rule.ip != null && rule.ip.isEmpty()) rule.ip = null;
                 if (rule.port != null && rule.port.isEmpty()) rule.port = null;
                 if (rule.protocol != null && rule.protocol.isEmpty()) rule.protocol = null;
                 if (rule.process != null && rule.process.isEmpty()) rule.process = null;
+                if (rule.inboundTag != null && rule.inboundTag.isEmpty()) rule.inboundTag = null;
 
                 if (rule.process != null) {
                     List<String> uids = new ArrayList<>();
@@ -962,6 +1008,9 @@ public class XiVPNService extends VpnService implements SocketProtect {
             String selectedLabel = sp.getString("SELECTED_LABEL", "No Proxy (Bypass Mode)");
             String selectedSubscription = sp.getString("SELECTED_SUBSCRIPTION", "none");
             Proxy catchAll = AppDatabase.getInstance().proxyDao().find(selectedLabel, selectedSubscription);
+            if (catchAll == null) {
+                catchAll = AppDatabase.getInstance().proxyDao().find("No Proxy (Bypass Mode)", "none");
+            }
 
             connectedProxy = Objects.requireNonNullElse(catchAll.label, "null");
 
@@ -1001,11 +1050,15 @@ public class XiVPNService extends VpnService implements SocketProtect {
                             throw new IllegalArgumentException(String.format(Locale.ROOT, getString(R.string.proxy_chain_nesting_error), proxy.label));
                         }
 
-                        Outbound<?> outbound = gson.fromJson(p.config, Outbound.class);
+                        Outbound<?> outbound = parseTypedOutbound(gson, p.protocol, p.config);
                         if (i == proxyChains.size() - 1) {
                             outbound.tag = tag;
                         } else {
                             outbound.tag = String.format(Locale.ROOT, "CHAIN #%d %s (%s)", id, each.label, each.subscription);
+                        }
+
+                        if (i == 0) {
+                            configureOutboundWithTunnelOrResolve(outbound, p.protocol, config.dns);
                         }
 
                         if (i > 0) {
@@ -1024,32 +1077,10 @@ public class XiVPNService extends VpnService implements SocketProtect {
                     if (idx != 0) throw new IllegalStateException(getString(R.string.xray_json_must_catch_all));
 
                 } else {
-                    Outbound<?> outbound = gson.fromJson(proxy.config, Outbound.class);
+                    Outbound<?> outbound = parseTypedOutbound(gson, proxy.protocol, proxy.config);
                     outbound.tag = tag;
 
-                    // Check if VortexTunnel is enabled for this outbound (Mode A, B, or C)
-                    if (outbound.vortexTunnel != null && (outbound.vortexTunnel.usePayload || outbound.vortexTunnel.useTls || (outbound.vortexTunnel.remoteProxy != null && !outbound.vortexTunnel.remoteProxy.trim().isEmpty()))) {
-                        Pair<String, Integer> targetEndpoint = extractEndpoint(proxy.protocol, proxy.config);
-                        if (targetEndpoint != null) {
-                            if (localTunnelEngine != null) {
-                                localTunnelEngine.stop();
-                            }
-                            localTunnelEngine = new LocalTunnelEngine(this, outbound.vortexTunnel, targetEndpoint.first, targetEndpoint.second);
-                            int localPort = localTunnelEngine.start();
-
-                            redirectOutboundToLocalPort(outbound, proxy.protocol, localPort);
-
-                            outbound.streamSettings = new StreamSettings();
-                            outbound.streamSettings.network = "tcp";
-                            outbound.streamSettings.security = "none";
-
-                            if (outbound.vortexTunnel.mux) {
-                                outbound.mux = new MuxSettings();
-                                outbound.mux.enabled = true;
-                                outbound.mux.concurrency = 8;
-                            }
-                        }
-                    }
+                    configureOutboundWithTunnelOrResolve(outbound, proxy.protocol, config.dns);
 
                     config.outbounds.add(outbound);
                 }
@@ -1065,7 +1096,9 @@ public class XiVPNService extends VpnService implements SocketProtect {
 
                 JsonArray newOutbounds = new JsonArray();
                 newOutbounds.addAll(xrayJsonObject.getAsJsonArray("outbounds"));
-                if (!catchAllSubscription.ignoreRoutingDns) newOutbounds.addAll(configJsonObject.getAsJsonArray("outbounds"));
+                if (catchAllSubscription == null || !catchAllSubscription.ignoreRoutingDns) {
+                    newOutbounds.addAll(configJsonObject.getAsJsonArray("outbounds"));
+                }
                 configJsonObject.remove("outbounds");
                 configJsonObject.add("outbounds", newOutbounds);
 
@@ -1076,7 +1109,9 @@ public class XiVPNService extends VpnService implements SocketProtect {
                     }
 
                     JsonArray newRules = new JsonArray();
-                    if (!catchAllSubscription.ignoreRoutingDns) newRules.addAll(configJsonObject.getAsJsonObject("routing").getAsJsonArray("rules"));
+                    if (catchAllSubscription == null || !catchAllSubscription.ignoreRoutingDns) {
+                        newRules.addAll(configJsonObject.getAsJsonObject("routing").getAsJsonArray("rules"));
+                    }
                     newRules.addAll(xRouting.getAsJsonArray("rules"));
                     xRouting.remove("rules");
                     xRouting.add("rules", newRules);
@@ -1085,7 +1120,7 @@ public class XiVPNService extends VpnService implements SocketProtect {
                     configJsonObject.add("routing", xRouting);
                 }
 
-                if (xrayJsonObject.has("dns") && xrayJsonObject.get("dns").isJsonObject() && catchAllSubscription.ignoreRoutingDns) {
+                if (xrayJsonObject.has("dns") && xrayJsonObject.get("dns").isJsonObject() && catchAllSubscription != null && catchAllSubscription.ignoreRoutingDns) {
                     configJsonObject.remove("dns");
                     configJsonObject.add("dns", xrayJsonObject.getAsJsonObject("dns"));
                 }
@@ -1098,129 +1133,286 @@ public class XiVPNService extends VpnService implements SocketProtect {
         }
     }
 
-    private Pair<String, Integer> extractEndpoint(String protocol, String configJson) {
-        try {
-            Gson gson = new Gson();
-            switch (protocol) {
-                case "vmess": {
-                    Outbound<VmessSettings> o = gson.fromJson(configJson, new TypeToken<Outbound<VmessSettings>>() {}.getType());
-                    if (o.settings != null && !o.settings.vnext.isEmpty()) {
-                        return new Pair<>(o.settings.vnext.get(0).address, o.settings.vnext.get(0).port);
+    public static Outbound<?> parseTypedOutbound(Gson gson, String protocol, String configJson) {
+        Type type;
+        switch (protocol != null ? protocol : "") {
+            case "vmess":
+                type = new TypeToken<Outbound<VmessSettings>>() {}.getType();
+                break;
+            case "vless":
+                type = new TypeToken<Outbound<VlessSettings>>() {}.getType();
+                break;
+            case "trojan":
+                type = new TypeToken<Outbound<TrojanSettings>>() {}.getType();
+                break;
+            case "shadowsocks":
+                type = new TypeToken<Outbound<ShadowsocksSettings>>() {}.getType();
+                break;
+            case "http":
+                type = new TypeToken<Outbound<HttpSettings>>() {}.getType();
+                break;
+            case "socks":
+                type = new TypeToken<Outbound<Socks5Settings>>() {}.getType();
+                break;
+            case "hysteria":
+                type = new TypeToken<Outbound<HysteriaSettings>>() {}.getType();
+                break;
+            case "wireguard":
+                type = new TypeToken<Outbound<WireguardSettings>>() {}.getType();
+                break;
+            default:
+                type = Outbound.class;
+                break;
+        }
+        return gson.fromJson(configJson, type);
+    }
+
+    private void configureOutboundWithTunnelOrResolve(Outbound<?> outbound, String protocol, XrayDNS dnsConfig) throws IOException {
+        Pair<String, Integer> targetEndpoint = extractEndpointFromOutbound(outbound, protocol);
+        if (targetEndpoint == null || targetEndpoint.first == null || targetEndpoint.first.isEmpty()) {
+            return;
+        }
+
+        String serverHost = targetEndpoint.first;
+        int serverPort = targetEndpoint.second;
+
+        boolean hasRemoteProxy = outbound.vortexTunnel != null
+                && outbound.vortexTunnel.remoteProxy != null
+                && !outbound.vortexTunnel.remoteProxy.trim().isEmpty();
+        boolean isTunnelActive = outbound.vortexTunnel != null
+                && (outbound.vortexTunnel.usePayload || outbound.vortexTunnel.useTls || hasRemoteProxy);
+
+        if (isTunnelActive) {
+            String origNetwork = (outbound.streamSettings != null && outbound.streamSettings.network != null)
+                    ? outbound.streamSettings.network : "tcp";
+            String wsHost = "";
+            String wsPath = "/";
+
+            if (outbound.streamSettings != null) {
+                if ("ws".equals(origNetwork) && outbound.streamSettings.wsSettings != null) {
+                    if (outbound.streamSettings.wsSettings.host != null && !outbound.streamSettings.wsSettings.host.isEmpty()) {
+                        wsHost = outbound.streamSettings.wsSettings.host;
                     }
-                    break;
+                    if (outbound.streamSettings.wsSettings.path != null && !outbound.streamSettings.wsSettings.path.isEmpty()) {
+                        wsPath = outbound.streamSettings.wsSettings.path;
+                    }
+                } else if ("httpupgrade".equals(origNetwork) && outbound.streamSettings.httpupgradeSettings != null) {
+                    if (outbound.streamSettings.httpupgradeSettings.host != null && !outbound.streamSettings.httpupgradeSettings.host.isEmpty()) {
+                        wsHost = outbound.streamSettings.httpupgradeSettings.host;
+                    }
+                    if (outbound.streamSettings.httpupgradeSettings.path != null && !outbound.streamSettings.httpupgradeSettings.path.isEmpty()) {
+                        wsPath = outbound.streamSettings.httpupgradeSettings.path;
+                    }
                 }
-                case "vless": {
-                    Outbound<VlessSettings> o = gson.fromJson(configJson, new TypeToken<Outbound<VlessSettings>>() {}.getType());
-                    if (o.settings != null && !o.settings.vnext.isEmpty()) {
-                        return new Pair<>(o.settings.vnext.get(0).address, o.settings.vnext.get(0).port);
-                    }
-                    break;
-                }
-                case "trojan": {
-                    Outbound<TrojanSettings> o = gson.fromJson(configJson, new TypeToken<Outbound<TrojanSettings>>() {}.getType());
-                    if (o.settings != null && !o.settings.servers.isEmpty()) {
-                        return new Pair<>(o.settings.servers.get(0).address, o.settings.servers.get(0).port);
-                    }
-                    break;
-                }
-                case "shadowsocks": {
-                    Outbound<ShadowsocksSettings> o = gson.fromJson(configJson, new TypeToken<Outbound<ShadowsocksSettings>>() {}.getType());
-                    if (o.settings != null && !o.settings.servers.isEmpty()) {
-                        return new Pair<>(o.settings.servers.get(0).address, o.settings.servers.get(0).port);
-                    }
-                    break;
-                }
-                case "http": {
-                    Outbound<HttpSettings> o = gson.fromJson(configJson, new TypeToken<Outbound<HttpSettings>>() {}.getType());
-                    if (o.settings != null) {
-                        return new Pair<>(o.settings.address, o.settings.port);
-                    }
-                    break;
-                }
-                case "socks": {
-                    Outbound<Socks5Settings> o = gson.fromJson(configJson, new TypeToken<Outbound<Socks5Settings>>() {}.getType());
-                    if (o.settings != null) {
-                        return new Pair<>(o.settings.address, o.settings.port);
-                    }
-                    break;
-                }
-                case "hysteria": {
-                    Outbound<HysteriaSettings> o = gson.fromJson(configJson, new TypeToken<Outbound<HysteriaSettings>>() {}.getType());
-                    if (o.settings != null) {
-                        return new Pair<>(o.settings.address, o.settings.port);
-                    }
-                    break;
+
+                // Fallback SNI from streamSettings.tlsSettings if tunnel SNI was left blank
+                if ((outbound.vortexTunnel.sni == null || outbound.vortexTunnel.sni.trim().isEmpty())
+                        && outbound.streamSettings.tlsSettings != null
+                        && outbound.streamSettings.tlsSettings.serverName != null
+                        && !outbound.streamSettings.tlsSettings.serverName.trim().isEmpty()) {
+                    outbound.vortexTunnel.sni = outbound.streamSettings.tlsSettings.serverName.trim();
                 }
             }
-        } catch (Exception e) {
-            Log.e(TAG, "Error extracting endpoint from config", e);
+
+            LocalTunnelEngine engine = new LocalTunnelEngine(
+                    this,
+                    outbound.vortexTunnel,
+                    serverHost,
+                    serverPort,
+                    origNetwork,
+                    wsHost,
+                    wsPath
+            );
+            int localPort = engine.start();
+            activeTunnelEngines.add(engine);
+
+            redirectOutboundToEndpoint(outbound, protocol, "127.0.0.1", localPort);
+
+            if (outbound.vortexTunnel.usePayload) {
+                // LocalTunnelEngine performs the HTTP/WebSocket handshake and frames/unframes WS if needed
+                outbound.streamSettings = new StreamSettings();
+                outbound.streamSettings.network = "tcp";
+                outbound.streamSettings.security = "none";
+            } else {
+                // Only TLS or Remote Proxy is active: preserve Xray's transport (ws, grpc, tcp, etc.) and strip outer TLS
+                if (outbound.streamSettings == null) {
+                    outbound.streamSettings = new StreamSettings();
+                    outbound.streamSettings.network = "tcp";
+                }
+                if ("ws".equals(outbound.streamSettings.network)) {
+                    if (outbound.streamSettings.wsSettings == null) {
+                        outbound.streamSettings.wsSettings = new WsSettings();
+                        outbound.streamSettings.wsSettings.path = "/";
+                    }
+                    if (outbound.streamSettings.wsSettings.host == null || outbound.streamSettings.wsSettings.host.isEmpty()) {
+                        outbound.streamSettings.wsSettings.host = (outbound.vortexTunnel.sni != null && !outbound.vortexTunnel.sni.isEmpty())
+                                ? outbound.vortexTunnel.sni : serverHost;
+                    }
+                }
+                outbound.streamSettings.security = "none";
+                outbound.streamSettings.tlsSettings = null;
+                outbound.streamSettings.realitySettings = null;
+            }
+
+            if (outbound.vortexTunnel.mux) {
+                outbound.mux = new MuxSettings();
+                outbound.mux.enabled = true;
+                outbound.mux.concurrency = 8;
+            }
+        } else {
+            // Standard Xray direct mode: pre-resolve domain name using Android system DNS so libxivpn.so
+            // does not fail when direct UDP to 8.8.8.8:53 is blocked on mobile carrier networks.
+            preserveHostAndSniBeforeResolve(outbound, serverHost);
+            try {
+                String resolvedIp = LocalTunnelEngine.resolveHostAddress(serverHost).getHostAddress();
+                if (resolvedIp != null && !resolvedIp.isEmpty() && !resolvedIp.equals(serverHost)) {
+                    Log.i(TAG, "Pre-resolved server host " + serverHost + " -> " + resolvedIp);
+                    redirectOutboundToEndpoint(outbound, protocol, resolvedIp, serverPort);
+                    if (dnsConfig != null && dnsConfig.hosts != null) {
+                        dnsConfig.hosts.put(serverHost, resolvedIp);
+                    }
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "Could not pre-resolve host " + serverHost + ", leaving as domain: " + e.getMessage());
+            }
         }
-        return null;
+    }
+
+    private void preserveHostAndSniBeforeResolve(Outbound<?> outbound, String originalHost) {
+        if (outbound.streamSettings == null || originalHost == null || originalHost.isEmpty()) {
+            return;
+        }
+        if ("ws".equals(outbound.streamSettings.network) && outbound.streamSettings.wsSettings != null) {
+            if (outbound.streamSettings.wsSettings.host == null || outbound.streamSettings.wsSettings.host.isEmpty()) {
+                outbound.streamSettings.wsSettings.host = originalHost;
+            }
+        } else if ("httpupgrade".equals(outbound.streamSettings.network) && outbound.streamSettings.httpupgradeSettings != null) {
+            if (outbound.streamSettings.httpupgradeSettings.host == null || outbound.streamSettings.httpupgradeSettings.host.isEmpty()) {
+                outbound.streamSettings.httpupgradeSettings.host = originalHost;
+            }
+        } else if ("xhttp".equals(outbound.streamSettings.network) && outbound.streamSettings.xHttpSettings != null) {
+            if (outbound.streamSettings.xHttpSettings.host == null || outbound.streamSettings.xHttpSettings.host.isEmpty()) {
+                outbound.streamSettings.xHttpSettings.host = originalHost;
+            }
+        }
+
+        if ("tls".equals(outbound.streamSettings.security) && outbound.streamSettings.tlsSettings != null) {
+            if (outbound.streamSettings.tlsSettings.serverName == null || outbound.streamSettings.tlsSettings.serverName.isEmpty()) {
+                outbound.streamSettings.tlsSettings.serverName = originalHost;
+            }
+        } else if ("reality".equals(outbound.streamSettings.security) && outbound.streamSettings.realitySettings != null) {
+            if (outbound.streamSettings.realitySettings.serverName == null || outbound.streamSettings.realitySettings.serverName.isEmpty()) {
+                outbound.streamSettings.realitySettings.serverName = originalHost;
+            }
+        }
     }
 
     @SuppressWarnings("unchecked")
-    private void redirectOutboundToLocalPort(Outbound<?> outbound, String protocol, int localPort) {
+    public static Pair<String, Integer> extractEndpointFromOutbound(Outbound<?> outbound, String protocol) {
         try {
+            if (outbound == null || outbound.settings == null || protocol == null) return null;
             switch (protocol) {
                 case "vmess": {
                     Outbound<VmessSettings> o = (Outbound<VmessSettings>) outbound;
-                    if (o.settings != null && !o.settings.vnext.isEmpty()) {
-                        o.settings.vnext.get(0).address = "127.0.0.1";
-                        o.settings.vnext.get(0).port = localPort;
+                    if (!o.settings.vnext.isEmpty()) {
+                        return new Pair<>(o.settings.vnext.get(0).address, o.settings.vnext.get(0).port);
                     }
                     break;
                 }
                 case "vless": {
                     Outbound<VlessSettings> o = (Outbound<VlessSettings>) outbound;
-                    if (o.settings != null && !o.settings.vnext.isEmpty()) {
-                        o.settings.vnext.get(0).address = "127.0.0.1";
-                        o.settings.vnext.get(0).port = localPort;
+                    if (!o.settings.vnext.isEmpty()) {
+                        return new Pair<>(o.settings.vnext.get(0).address, o.settings.vnext.get(0).port);
                     }
                     break;
                 }
                 case "trojan": {
                     Outbound<TrojanSettings> o = (Outbound<TrojanSettings>) outbound;
-                    if (o.settings != null && !o.settings.servers.isEmpty()) {
-                        o.settings.servers.get(0).address = "127.0.0.1";
-                        o.settings.servers.get(0).port = localPort;
+                    if (!o.settings.servers.isEmpty()) {
+                        return new Pair<>(o.settings.servers.get(0).address, o.settings.servers.get(0).port);
                     }
                     break;
                 }
                 case "shadowsocks": {
                     Outbound<ShadowsocksSettings> o = (Outbound<ShadowsocksSettings>) outbound;
-                    if (o.settings != null && !o.settings.servers.isEmpty()) {
-                        o.settings.servers.get(0).address = "127.0.0.1";
-                        o.settings.servers.get(0).port = localPort;
+                    if (!o.settings.servers.isEmpty()) {
+                        return new Pair<>(o.settings.servers.get(0).address, o.settings.servers.get(0).port);
                     }
                     break;
                 }
                 case "http": {
                     Outbound<HttpSettings> o = (Outbound<HttpSettings>) outbound;
-                    if (o.settings != null) {
-                        o.settings.address = "127.0.0.1";
-                        o.settings.port = localPort;
-                    }
-                    break;
+                    return new Pair<>(o.settings.address, o.settings.port);
                 }
                 case "socks": {
                     Outbound<Socks5Settings> o = (Outbound<Socks5Settings>) outbound;
-                    if (o.settings != null) {
-                        o.settings.address = "127.0.0.1";
-                        o.settings.port = localPort;
-                    }
-                    break;
+                    return new Pair<>(o.settings.address, o.settings.port);
                 }
                 case "hysteria": {
                     Outbound<HysteriaSettings> o = (Outbound<HysteriaSettings>) outbound;
-                    if (o.settings != null) {
-                        o.settings.address = "127.0.0.1";
-                        o.settings.port = localPort;
-                    }
-                    break;
+                    return new Pair<>(o.settings.address, o.settings.port);
                 }
             }
         } catch (Exception e) {
-            Log.e(TAG, "Error redirecting outbound to local port", e);
+            Log.e("XiVPNService", "Error extracting endpoint from outbound", e);
+        }
+        return null;
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void redirectOutboundToEndpoint(Outbound<?> outbound, String protocol, String newAddress, int newPort) {
+        if (outbound == null || outbound.settings == null || protocol == null) return;
+        switch (protocol) {
+            case "vmess": {
+                Outbound<VmessSettings> o = (Outbound<VmessSettings>) outbound;
+                if (!o.settings.vnext.isEmpty()) {
+                    o.settings.vnext.get(0).address = newAddress;
+                    o.settings.vnext.get(0).port = newPort;
+                }
+                break;
+            }
+            case "vless": {
+                Outbound<VlessSettings> o = (Outbound<VlessSettings>) outbound;
+                if (!o.settings.vnext.isEmpty()) {
+                    o.settings.vnext.get(0).address = newAddress;
+                    o.settings.vnext.get(0).port = newPort;
+                }
+                break;
+            }
+            case "trojan": {
+                Outbound<TrojanSettings> o = (Outbound<TrojanSettings>) outbound;
+                if (!o.settings.servers.isEmpty()) {
+                    o.settings.servers.get(0).address = newAddress;
+                    o.settings.servers.get(0).port = newPort;
+                }
+                break;
+            }
+            case "shadowsocks": {
+                Outbound<ShadowsocksSettings> o = (Outbound<ShadowsocksSettings>) outbound;
+                if (!o.settings.servers.isEmpty()) {
+                    o.settings.servers.get(0).address = newAddress;
+                    o.settings.servers.get(0).port = newPort;
+                }
+                break;
+            }
+            case "http": {
+                Outbound<HttpSettings> o = (Outbound<HttpSettings>) outbound;
+                o.settings.address = newAddress;
+                o.settings.port = newPort;
+                break;
+            }
+            case "socks": {
+                Outbound<Socks5Settings> o = (Outbound<Socks5Settings>) outbound;
+                o.settings.address = newAddress;
+                o.settings.port = newPort;
+                break;
+            }
+            case "hysteria": {
+                Outbound<HysteriaSettings> o = (Outbound<HysteriaSettings>) outbound;
+                o.settings.address = newAddress;
+                o.settings.port = newPort;
+                break;
+            }
         }
     }
 
@@ -1248,13 +1440,7 @@ public class XiVPNService extends VpnService implements SocketProtect {
     public void onDestroy() {
         Log.i(TAG, "on destroy");
 
-        if (localTunnelEngine != null) {
-            try {
-                localTunnelEngine.stop();
-            } catch (Exception ignored) {
-            }
-            localTunnelEngine = null;
-        }
+        stopAllTunnelEngines();
 
         try {
             if (stateThread != null) {

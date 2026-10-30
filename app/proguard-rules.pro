@@ -21,6 +21,7 @@
 #-renamesourcefileattribute SourceFile
 
 -keep class cn.gov.xivpn2.xrayconfig.** { *; }
+-keep class cn.gov.xivpn2.tunnel.** { *; }
 -keep class cn.gov.xivpn2.database.Proxy { *; }
 -keep class cn.gov.xivpn2.database.Subscription { *; }
 
@@ -29,3 +30,4 @@
 -keep class com.google.common.reflect.TypeToken
 -keep class * extends com.google.common.reflect.TypeToken
 -keep public class * implements java.lang.reflect.Type
+

@@ -4,9 +4,12 @@ import android.util.Base64;
 import android.util.Log;
 
 import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.Inet4Address;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -15,6 +18,7 @@ import java.security.KeyStore;
 import java.security.SecureRandom;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.Locale;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
@@ -43,12 +47,16 @@ public class LocalTunnelEngine {
     private final VortexTunnelSettings settings;
     private final String serverHost;
     private final int serverPort;
+    private final String transportNetwork;
+    private final String wsHost;
+    private final String wsPath;
 
     private ServerSocket serverSocket;
     private Thread acceptThread;
     private ExecutorService threadPool;
     private volatile boolean isRunning = false;
     private final Set<Socket> activeSockets = Collections.synchronizedSet(new HashSet<>());
+    private final SecureRandom secureRandom = new SecureRandom();
 
     private static class RemoteProxyInfo {
         String host;
@@ -56,15 +64,31 @@ public class LocalTunnelEngine {
         String authHeader;
     }
 
+    private static class HandshakeResult {
+        final boolean isWebSocketFramed;
+
+        HandshakeResult(boolean isWebSocketFramed) {
+            this.isWebSocketFramed = isWebSocketFramed;
+        }
+    }
+
     public LocalTunnelEngine(SocketProtect socketProtect, VortexTunnelSettings settings, String serverHost, int serverPort) {
+        this(socketProtect, settings, serverHost, serverPort, "tcp", "", "/");
+    }
+
+    public LocalTunnelEngine(SocketProtect socketProtect, VortexTunnelSettings settings, String serverHost, int serverPort, String transportNetwork, String wsHost, String wsPath) {
         this.socketProtect = socketProtect;
         this.settings = settings;
         this.serverHost = serverHost;
         this.serverPort = serverPort;
+        this.transportNetwork = transportNetwork != null ? transportNetwork : "tcp";
+        this.wsHost = wsHost != null ? wsHost : "";
+        this.wsPath = (wsPath != null && !wsPath.isEmpty()) ? wsPath : "/";
     }
 
     public synchronized int start() throws IOException {
         serverSocket = new ServerSocket();
+        serverSocket.setReuseAddress(true);
         serverSocket.bind(new InetSocketAddress("127.0.0.1", 0));
         int localPort = serverSocket.getLocalPort();
 
@@ -116,6 +140,7 @@ public class LocalTunnelEngine {
             try {
                 Socket clientSocket = serverSocket.accept();
                 clientSocket.setTcpNoDelay(true);
+                clientSocket.setKeepAlive(true);
                 activeSockets.add(clientSocket);
                 if (threadPool != null && !threadPool.isShutdown()) {
                     threadPool.submit(() -> {
@@ -155,64 +180,62 @@ public class LocalTunnelEngine {
 
                 String formattedPayload = formatPayload(settings.customPayload, serverHost, serverPort, settings.sni, proxyInfo != null ? proxyInfo.authHeader : null);
                 sendPayload(remoteSocket.getOutputStream(), formattedPayload);
-                consumeHttpHandshakeResponses(remoteSocket.getInputStream(), settings.customPayload);
-                pipeBidirectional(clientSocket, remoteSocket);
+                HandshakeResult hs = consumeHttpHandshakeResponses(remoteSocket.getInputStream(), formattedPayload);
+                pipeTraffic(clientSocket, remoteSocket, hs.isWebSocketFramed);
 
             } else if (!usePayload && useTls) {
                 // MODE B: Payload = OFF, TLS = ON
                 remoteSocket = connectRemoteSocket(connectHost, connectPort);
                 activeSockets.add(remoteSocket);
 
-                if (hasProxy) {
-                    if (proxyInfo.port != 443) {
-                        String connectReq = "CONNECT " + serverHost + ":" + serverPort + " HTTP/1.1\r\nHost: " + serverHost + ":" + serverPort + "\r\n";
-                        if (proxyInfo.authHeader != null) {
-                            connectReq += "Proxy-Authorization: " + proxyInfo.authHeader + "\r\n";
-                        }
-                        connectReq += "\r\n";
-                        remoteSocket.getOutputStream().write(connectReq.getBytes(StandardCharsets.US_ASCII));
-                        remoteSocket.getOutputStream().flush();
-                        consumeHttpHandshakeResponses(remoteSocket.getInputStream(), "");
+                if (hasProxy && proxyInfo.port != 443) {
+                    String connectReq = "CONNECT " + serverHost + ":" + serverPort + " HTTP/1.1\r\nHost: " + serverHost + ":" + serverPort + "\r\n";
+                    if (proxyInfo.authHeader != null) {
+                        connectReq += "Proxy-Authorization: " + proxyInfo.authHeader + "\r\n";
                     }
+                    connectReq += "\r\n";
+                    remoteSocket.getOutputStream().write(connectReq.getBytes(StandardCharsets.US_ASCII));
+                    remoteSocket.getOutputStream().flush();
+                    consumeHttpHandshakeResponses(remoteSocket.getInputStream(), connectReq);
                 }
 
-                String sniHost = (settings.sni != null && !settings.sni.isEmpty()) ? settings.sni : serverHost;
+                String sniHost = resolveEffectiveSni(settings.sni);
                 SSLSocket sslSocket = wrapInTls(remoteSocket, connectHost, connectPort, sniHost, settings.tlsVersion, settings.allowInsecure);
                 activeSockets.add(sslSocket);
-                pipeBidirectional(clientSocket, sslSocket);
+                pipeTraffic(clientSocket, sslSocket, false);
 
             } else if (usePayload && useTls) {
                 // MODE C: Payload = ON AND TLS = ON
-                boolean isSubModeC2 = hasProxy && proxyInfo.port != 443 && (settings.customPayload.contains("[ssl_split]") || settings.customPayload.toUpperCase().startsWith("CONNECT"));
+                String rawPayload = settings.customPayload != null ? settings.customPayload : "";
+                boolean isSubModeC2 = hasProxy && proxyInfo.port != 443 && (rawPayload.contains("[ssl_split]") || rawPayload.trim().toUpperCase(Locale.ROOT).startsWith("CONNECT"));
 
                 if (isSubModeC2) {
                     remoteSocket = connectRemoteSocket(connectHost, connectPort);
                     activeSockets.add(remoteSocket);
 
-                    String payload = settings.customPayload;
                     String stage1;
                     String stage2;
-                    int splitIdx = payload.indexOf("[ssl_split]");
+                    int splitIdx = rawPayload.indexOf("[ssl_split]");
                     if (splitIdx >= 0) {
-                        stage1 = payload.substring(0, splitIdx);
-                        stage2 = payload.substring(splitIdx + "[ssl_split]".length());
+                        stage1 = rawPayload.substring(0, splitIdx);
+                        stage2 = rawPayload.substring(splitIdx + "[ssl_split]".length());
                     } else {
                         stage1 = "CONNECT " + serverHost + ":" + serverPort + " HTTP/1.1\r\nHost: " + serverHost + ":" + serverPort + "\r\n\r\n";
-                        stage2 = payload;
+                        stage2 = rawPayload;
                     }
 
                     String formattedStage1 = formatPayload(stage1, serverHost, serverPort, settings.sni, proxyInfo.authHeader);
                     sendPayload(remoteSocket.getOutputStream(), formattedStage1);
-                    consumeHttpHandshakeResponses(remoteSocket.getInputStream(), stage1);
+                    consumeHttpHandshakeResponses(remoteSocket.getInputStream(), formattedStage1);
 
-                    String sniHost = (settings.sni != null && !settings.sni.isEmpty()) ? settings.sni : serverHost;
+                    String sniHost = resolveEffectiveSni(settings.sni);
                     SSLSocket sslSocket = wrapInTls(remoteSocket, serverHost, serverPort, sniHost, settings.tlsVersion, settings.allowInsecure);
                     activeSockets.add(sslSocket);
 
                     String formattedStage2 = formatPayload(stage2, serverHost, serverPort, settings.sni, null);
                     sendPayload(sslSocket.getOutputStream(), formattedStage2);
-                    consumeHttpHandshakeResponses(sslSocket.getInputStream(), stage2);
-                    pipeBidirectional(clientSocket, sslSocket);
+                    HandshakeResult hs = consumeHttpHandshakeResponses(sslSocket.getInputStream(), formattedStage2);
+                    pipeTraffic(clientSocket, sslSocket, hs.isWebSocketFramed);
 
                 } else {
                     // Sub-mode C1 with automatic fallback
@@ -223,7 +246,7 @@ public class LocalTunnelEngine {
                         remoteSocket = connectRemoteSocket(connectHost, connectPort);
                         activeSockets.add(remoteSocket);
 
-                        String sniHost = (settings.sni != null && !settings.sni.isEmpty()) ? settings.sni : serverHost;
+                        String sniHost = resolveEffectiveSni(settings.sni);
                         sslSocket = wrapInTls(remoteSocket, connectHost, connectPort, sniHost, settings.tlsVersion, settings.allowInsecure);
                         activeSockets.add(sslSocket);
                         tlsHandshakeSucceeded = true;
@@ -241,8 +264,8 @@ public class LocalTunnelEngine {
                     if (tlsHandshakeSucceeded && sslSocket != null) {
                         String formattedPayload = formatPayload(settings.customPayload, serverHost, serverPort, settings.sni, proxyInfo != null ? proxyInfo.authHeader : null);
                         sendPayload(sslSocket.getOutputStream(), formattedPayload);
-                        consumeHttpHandshakeResponses(sslSocket.getInputStream(), settings.customPayload);
-                        pipeBidirectional(clientSocket, sslSocket);
+                        HandshakeResult hs = consumeHttpHandshakeResponses(sslSocket.getInputStream(), formattedPayload);
+                        pipeTraffic(clientSocket, sslSocket, hs.isWebSocketFramed);
                     } else {
                         // Fallback: Plaintext payload to proxy first, consume response, then wrap upgraded socket in SSL
                         remoteSocket = connectRemoteSocket(connectHost, connectPort);
@@ -250,20 +273,30 @@ public class LocalTunnelEngine {
 
                         String formattedPayload = formatPayload(settings.customPayload, serverHost, serverPort, settings.sni, proxyInfo.authHeader);
                         sendPayload(remoteSocket.getOutputStream(), formattedPayload);
-                        consumeHttpHandshakeResponses(remoteSocket.getInputStream(), settings.customPayload);
+                        consumeHttpHandshakeResponses(remoteSocket.getInputStream(), formattedPayload);
 
-                        String sniHost = (settings.sni != null && !settings.sni.isEmpty()) ? settings.sni : serverHost;
+                        String sniHost = resolveEffectiveSni(settings.sni);
                         SSLSocket upgradedSsl = wrapInTls(remoteSocket, serverHost, serverPort, sniHost, settings.tlsVersion, settings.allowInsecure);
                         activeSockets.add(upgradedSsl);
-                        pipeBidirectional(clientSocket, upgradedSsl);
+                        pipeTraffic(clientSocket, upgradedSsl, false);
                     }
                 }
 
             } else {
-                // Neither chip active: direct TCP stream pipe
+                // Neither chip active (e.g. Remote Proxy only):
                 remoteSocket = connectRemoteSocket(connectHost, connectPort);
                 activeSockets.add(remoteSocket);
-                pipeBidirectional(clientSocket, remoteSocket);
+                if (hasProxy) {
+                    String connectReq = "CONNECT " + serverHost + ":" + serverPort + " HTTP/1.1\r\nHost: " + serverHost + ":" + serverPort + "\r\n";
+                    if (proxyInfo.authHeader != null) {
+                        connectReq += "Proxy-Authorization: " + proxyInfo.authHeader + "\r\n";
+                    }
+                    connectReq += "\r\n";
+                    remoteSocket.getOutputStream().write(connectReq.getBytes(StandardCharsets.US_ASCII));
+                    remoteSocket.getOutputStream().flush();
+                    consumeHttpHandshakeResponses(remoteSocket.getInputStream(), connectReq);
+                }
+                pipeTraffic(clientSocket, remoteSocket, false);
             }
 
         } catch (Exception e) {
@@ -274,14 +307,38 @@ public class LocalTunnelEngine {
         }
     }
 
+    private String resolveEffectiveSni(String configuredSni) {
+        if (configuredSni != null && !configuredSni.trim().isEmpty()) {
+            return configuredSni.trim();
+        }
+        if (wsHost != null && !wsHost.trim().isEmpty()) {
+            return wsHost.trim();
+        }
+        return serverHost;
+    }
+
     private Socket connectRemoteSocket(String host, int port) throws IOException {
+        InetAddress targetAddress = resolveHostAddress(host);
         Socket socket = new Socket();
+        // Bind before protectSocket so the native file descriptor is allocated in Android's SocketImpl
+        socket.bind(new InetSocketAddress(0));
         if (socketProtect != null) {
             socketProtect.protectSocket(socket);
         }
-        socket.connect(new InetSocketAddress(host, port), 15000);
+        socket.connect(new InetSocketAddress(targetAddress, port), 15000);
         socket.setTcpNoDelay(true);
+        socket.setKeepAlive(true);
         return socket;
+    }
+
+    public static InetAddress resolveHostAddress(String host) throws IOException {
+        InetAddress[] addresses = InetAddress.getAllByName(host);
+        for (InetAddress addr : addresses) {
+            if (addr instanceof Inet4Address) {
+                return addr;
+            }
+        }
+        return addresses[0];
     }
 
     private SSLSocket wrapInTls(Socket plainSocket, String host, int port, String sniHost, String tlsVersion, boolean allowInsecure) throws Exception {
@@ -313,23 +370,40 @@ public class LocalTunnelEngine {
 
         SSLParameters sslParams = sslSocket.getSSLParameters();
         String effectiveSni = (sniHost != null && !sniHost.isEmpty()) ? sniHost : host;
-        sslParams.setServerNames(Collections.singletonList(new SNIHostName(effectiveSni)));
+        try {
+            sslParams.setServerNames(Collections.singletonList(new SNIHostName(effectiveSni)));
+        } catch (IllegalArgumentException ignored) {
+            // effectiveSni might be an IP literal or contain underscores
+        }
         sslSocket.setSSLParameters(sslParams);
 
         sslSocket.startHandshake();
         return sslSocket;
     }
 
-    private String formatPayload(String rawPayload, String sHost, int sPort, String sniHost, String proxyAuthHeader) {
-        if (rawPayload == null) rawPayload = "";
+    public String formatPayload(String rawPayload, String sHost, int sPort, String sniHost, String proxyAuthHeader) {
+        String effectiveSni = resolveEffectiveSni(sniHost);
+        String effectiveHost = (wsHost != null && !wsHost.trim().isEmpty()) ? wsHost.trim() : sHost;
+        String effectivePath = (wsPath != null && !wsPath.trim().isEmpty()) ? wsPath.trim() : "/";
 
-        String effectiveSni = (sniHost != null && !sniHost.isEmpty()) ? sniHost : sHost;
+        if (rawPayload == null || rawPayload.trim().isEmpty()) {
+            rawPayload = "GET " + effectivePath + " HTTP/1.1\r\n"
+                    + "Host: " + effectiveHost + "\r\n"
+                    + "Upgrade: websocket\r\n"
+                    + "Connection: Upgrade\r\n"
+                    + "User-Agent: [ua]\r\n\r\n";
+        }
+
         String p = rawPayload;
 
         p = replaceIgnoreCase(p, "[host_port]", sHost + ":" + sPort);
-        p = replaceIgnoreCase(p, "[host]", sHost);
+        p = replaceIgnoreCase(p, "[server_host]", sHost);
+        p = replaceIgnoreCase(p, "[host]", effectiveHost);
         p = replaceIgnoreCase(p, "[port]", String.valueOf(sPort));
         p = replaceIgnoreCase(p, "[sni]", effectiveSni);
+        p = replaceIgnoreCase(p, "[ws_host]", effectiveHost);
+        p = replaceIgnoreCase(p, "[ws_path]", effectivePath);
+        p = replaceIgnoreCase(p, "[path]", effectivePath);
         p = replaceIgnoreCase(p, "[protocol]", "HTTP/1.1");
         p = replaceIgnoreCase(p, "[ua]", DEFAULT_USER_AGENT);
         p = replaceIgnoreCase(p, "[user-agent]", DEFAULT_USER_AGENT);
@@ -337,8 +411,11 @@ public class LocalTunnelEngine {
         p = replaceIgnoreCase(p, "[lf]", "\n");
         p = replaceIgnoreCase(p, "[cr]", "\r");
 
+        // Normalize any bare LF or CR into standard HTTP CRLF
+        p = p.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n");
+
         if (proxyAuthHeader != null && !proxyAuthHeader.isEmpty()) {
-            if (!p.toLowerCase().contains("proxy-authorization")) {
+            if (!p.toLowerCase(Locale.ROOT).contains("proxy-authorization")) {
                 int firstCrlf = p.indexOf("\r\n");
                 if (firstCrlf >= 0) {
                     p = p.substring(0, firstCrlf + 2) + "Proxy-Authorization: " + proxyAuthHeader + "\r\n" + p.substring(firstCrlf + 2);
@@ -348,14 +425,48 @@ public class LocalTunnelEngine {
             }
         }
 
-        if (!p.endsWith("\r\n\r\n")) {
-            if (p.endsWith("\r\n")) {
-                p += "\r\n";
-            } else {
-                p += "\r\n\r\n";
+        // Trim trailing CRLFs temporarily to inspect and enrich the final HTTP request block
+        while (p.endsWith("\r\n")) {
+            p = p.substring(0, p.length() - 2);
+        }
+
+        // Locate the start of the final HTTP request block
+        int lastDoubleCrlf = p.lastIndexOf("\r\n\r\n");
+        String prefix = (lastDoubleCrlf >= 0) ? p.substring(0, lastDoubleCrlf + 4) : "";
+        String finalBlock = (lastDoubleCrlf >= 0) ? p.substring(lastDoubleCrlf + 4) : p;
+
+        // If the outbound has a non-root WebSocket path (e.g. /44504/ntls) and the final request line targets "/", upgrade "/" to effectivePath
+        if (!"/".equals(effectivePath) && !finalBlock.contains(effectivePath)) {
+            Pattern rootReqLine = Pattern.compile("(?m)^(\\[[a-zA-Z_]+\\])?([A-Z-]+)\\s+/\\s+(HTTP/1\\.[01])");
+            Matcher m = rootReqLine.matcher(finalBlock);
+            if (m.find()) {
+                String splitTag = m.group(1) != null ? m.group(1) : "";
+                String replacement = splitTag + m.group(2) + " " + effectivePath + " " + m.group(3);
+                finalBlock = finalBlock.substring(0, m.start()) + replacement + finalBlock.substring(m.end());
             }
         }
 
+        // If the final request block is a WebSocket Upgrade, ensure RFC 6455 handshake headers are present
+        String finalBlockLower = finalBlock.toLowerCase(Locale.ROOT);
+        if (finalBlockLower.contains("upgrade: websocket") || "ws".equalsIgnoreCase(transportNetwork) || "httpupgrade".equalsIgnoreCase(transportNetwork)) {
+            if (!finalBlockLower.contains("upgrade:")) {
+                finalBlock += "\r\nUpgrade: websocket";
+            }
+            if (!finalBlockLower.contains("connection:")) {
+                finalBlock += "\r\nConnection: Upgrade";
+            }
+            if (!finalBlockLower.contains("sec-websocket-key:")) {
+                byte[] wsKeyBytes = new byte[16];
+                secureRandom.nextBytes(wsKeyBytes);
+                String wsKey = Base64.encodeToString(wsKeyBytes, Base64.NO_WRAP);
+                finalBlock += "\r\nSec-WebSocket-Key: " + wsKey;
+            }
+            if (!finalBlockLower.contains("sec-websocket-version:")) {
+                finalBlock += "\r\nSec-WebSocket-Version: 13";
+            }
+        }
+
+        p = prefix + finalBlock + "\r\n\r\n";
         return p;
     }
 
@@ -369,7 +480,9 @@ public class LocalTunnelEngine {
             String delimiter = matcher.group(1);
             lastIndex = matcher.end();
 
-            writeSegment(out, segment);
+            if (!segment.isEmpty()) {
+                writeSegment(out, segment);
+            }
 
             if ("[instant_split]".equalsIgnoreCase(delimiter)) {
                 out.flush();
@@ -423,60 +536,160 @@ public class LocalTunnelEngine {
         }
     }
 
-    private void consumeHttpHandshakeResponses(InputStream in, String rawPayload) throws IOException {
-        int maxHeaders = 4;
-        boolean hasMultipleRequests = rawPayload != null && (rawPayload.contains("[crlf][crlf]") || countSubstrings(rawPayload, "\r\n\r\n") > 1);
-
-        for (int h = 0; h < maxHeaders; h++) {
-            ByteArrayOutputStream headerBuf = new ByteArrayOutputStream();
-            int matched = 0;
-            int b;
-
-            while ((b = in.read()) != -1) {
-                headerBuf.write(b);
-                if ((matched == 0 || matched == 2) && b == '\r') {
-                    matched++;
-                } else if ((matched == 1 || matched == 3) && b == '\n') {
-                    matched++;
-                    if (matched == 4) {
-                        break;
-                    }
-                } else if (b == '\r') {
-                    matched = 1;
-                } else {
-                    matched = 0;
-                }
-            }
-
-            if (headerBuf.size() == 0 && b == -1) {
-                throw new IOException("Remote server closed connection before HTTP handshake response");
-            }
-
-            String headerStr = headerBuf.toString(StandardCharsets.US_ASCII.name());
-            Log.d(TAG, "Consumed handshake response header #" + h + ": " + (headerStr.length() > 120 ? headerStr.substring(0, 120) + "..." : headerStr));
-
-            if (headerStr.contains(" 101 ") || headerStr.contains("101 Switching") || headerStr.contains("200 Connection established")) {
-                return;
-            }
-
-            if (!hasMultipleRequests && (headerStr.contains(" 200 ") || headerStr.startsWith("HTTP/1.1 200") || headerStr.startsWith("HTTP/1.0 200"))) {
-                return;
-            }
-
-            long contentLength = parseContentLength(headerStr);
-            if (contentLength > 0 && contentLength < 131072) {
-                for (long i = 0; i < contentLength; i++) {
-                    int bodyByte = in.read();
-                    if (bodyByte == -1) {
-                        throw new IOException("Unexpected EOF while reading HTTP response body");
-                    }
-                }
-            }
-
-            if (!hasMultipleRequests) {
-                return;
+    private int countHttpRequests(String formattedPayload) {
+        if (formattedPayload == null || formattedPayload.isEmpty()) return 1;
+        String clean = formattedPayload.replaceAll("(?i)(\\[split\\]|\\[delay_split\\]|\\[instant_split\\])", "");
+        String[] blocks = clean.split("\r\n\r\n");
+        int count = 0;
+        for (String block : blocks) {
+            if (!block.trim().isEmpty()) {
+                count++;
             }
         }
+        return Math.max(1, count);
+    }
+
+    private HandshakeResult consumeHttpHandshakeResponses(InputStream in, String formattedPayload) throws IOException {
+        int expectedRequests = countHttpRequests(formattedPayload);
+        boolean expectsWebSocket101 = formattedPayload != null && formattedPayload.toLowerCase(Locale.ROOT).contains("upgrade: websocket");
+
+        if (expectsWebSocket101 && expectedRequests > 1) {
+            // Multi-request WebSocket payload (e.g. bug host request followed by WS Upgrade request):
+            // Scan stream byte-by-byte until we consume the final "HTTP/1.x 101 ... \r\n\r\n" header block.
+            ByteArrayOutputStream buf = new ByteArrayOutputStream();
+            int b;
+            while ((b = in.read()) != -1) {
+                buf.write(b);
+                if (buf.size() > 262144) {
+                    throw new IOException("Handshake response exceeded maximum buffer size without 101 Switching Protocols");
+                }
+                if (b == '\n') {
+                    byte[] arr = buf.toByteArray();
+                    int len = arr.length;
+                    if (len >= 4 && arr[len - 4] == '\r' && arr[len - 3] == '\n' && arr[len - 2] == '\r' && arr[len - 1] == '\n') {
+                        String str = new String(arr, StandardCharsets.ISO_8859_1);
+                        int idx101 = Math.max(str.lastIndexOf("HTTP/1.1 101"), str.lastIndexOf("HTTP/1.0 101"));
+                        if (idx101 >= 0) {
+                            String finalHeader = str.substring(idx101);
+                            if (finalHeader.endsWith("\r\n\r\n")) {
+                                boolean isWs = finalHeader.toLowerCase(Locale.ROOT).contains("sec-websocket-accept:");
+                                return new HandshakeResult(isWs);
+                            }
+                        }
+                    }
+                }
+            }
+            throw new IOException("Remote server closed connection before 101 Switching Protocols in multi-request payload");
+        }
+
+        HandshakeResult lastResult = new HandshakeResult(false);
+        for (int r = 0; r < expectedRequests; r++) {
+            String headerStr = readSingleHttpHeader(in);
+            String lowerHeader = headerStr.toLowerCase(Locale.ROOT);
+            boolean hasWsAccept = lowerHeader.contains("sec-websocket-accept:");
+            lastResult = new HandshakeResult(hasWsAccept);
+
+            if (headerStr.contains(" 101 ") || headerStr.contains("101 Switching") || headerStr.contains("200 Connection established")) {
+                return lastResult;
+            }
+
+            if (r == expectedRequests - 1) {
+                if (headerStr.contains(" 200 ") || headerStr.startsWith("HTTP/1.1 200") || headerStr.startsWith("HTTP/1.0 200")) {
+                    return lastResult;
+                }
+                String firstLine = headerStr.contains("\r\n") ? headerStr.substring(0, headerStr.indexOf("\r\n")) : headerStr;
+                throw new IOException("Unexpected HTTP handshake status: " + firstLine);
+            }
+
+            // Consume intermediate response body before reading next HTTP response
+            long contentLength = parseContentLength(headerStr);
+            if (contentLength > 0 && contentLength < 262144) {
+                discardBytes(in, contentLength);
+            } else if (lowerHeader.contains("transfer-encoding: chunked")) {
+                consumeChunkedBody(in);
+            }
+        }
+        return lastResult;
+    }
+
+    private String readSingleHttpHeader(InputStream in) throws IOException {
+        ByteArrayOutputStream headerBuf = new ByteArrayOutputStream();
+        int matched = 0;
+        int b;
+        while ((b = in.read()) != -1) {
+            headerBuf.write(b);
+            if (headerBuf.size() > 65536) {
+                throw new IOException("HTTP response header too large");
+            }
+            if ((matched == 0 || matched == 2) && b == '\r') {
+                matched++;
+            } else if ((matched == 1 || matched == 3) && b == '\n') {
+                matched++;
+                if (matched == 4) {
+                    break;
+                }
+            } else if (b == '\r') {
+                matched = 1;
+            } else {
+                matched = 0;
+            }
+        }
+
+        if (headerBuf.size() == 0 && b == -1) {
+            throw new IOException("Remote server closed connection before HTTP handshake response");
+        }
+        return headerBuf.toString(StandardCharsets.ISO_8859_1.name());
+    }
+
+    private void discardBytes(InputStream in, long count) throws IOException {
+        long remaining = count;
+        byte[] buf = new byte[4096];
+        while (remaining > 0) {
+            int toRead = (int) Math.min(buf.length, remaining);
+            int n = in.read(buf, 0, toRead);
+            if (n == -1) {
+                throw new EOFException("Unexpected EOF while discarding HTTP response body");
+            }
+            remaining -= n;
+        }
+    }
+
+    private void consumeChunkedBody(InputStream in) throws IOException {
+        while (true) {
+            String line = readAsciiLineCrlf(in);
+            String hex = line.split(";")[0].trim();
+            if (hex.isEmpty()) continue;
+            int chunkSize;
+            try {
+                chunkSize = Integer.parseInt(hex, 16);
+            } catch (NumberFormatException e) {
+                break;
+            }
+            if (chunkSize == 0) {
+                // Consume trailing CRLF after 0-chunk
+                readAsciiLineCrlf(in);
+                break;
+            }
+            discardBytes(in, chunkSize);
+            // Consume CRLF after chunk data
+            readAsciiLineCrlf(in);
+        }
+    }
+
+    private String readAsciiLineCrlf(InputStream in) throws IOException {
+        ByteArrayOutputStream lineBuf = new ByteArrayOutputStream();
+        int prev = -1;
+        int b;
+        while ((b = in.read()) != -1) {
+            if (prev == '\r' && b == '\n') {
+                byte[] bytes = lineBuf.toByteArray();
+                return new String(bytes, 0, Math.max(0, bytes.length - 1), StandardCharsets.US_ASCII);
+            }
+            lineBuf.write(b);
+            prev = b;
+            if (lineBuf.size() > 4096) break;
+        }
+        return lineBuf.toString(StandardCharsets.US_ASCII.name());
     }
 
     private long parseContentLength(String headers) {
@@ -491,6 +704,14 @@ public class LocalTunnelEngine {
         return 0;
     }
 
+    private void pipeTraffic(Socket clientSocket, Socket remoteSocket, boolean isWebSocketFramed) throws InterruptedException {
+        if (isWebSocketFramed) {
+            pipeWebSocketFramed(clientSocket, remoteSocket);
+        } else {
+            pipeBidirectional(clientSocket, remoteSocket);
+        }
+    }
+
     private void pipeBidirectional(Socket s1, Socket s2) throws InterruptedException {
         Thread t1 = new Thread(() -> pipeStream(s1, s2), "Pipe-ClientToRemote");
         Thread t2 = new Thread(() -> pipeStream(s2, s1), "Pipe-RemoteToClient");
@@ -501,7 +722,7 @@ public class LocalTunnelEngine {
     }
 
     private void pipeStream(Socket src, Socket dst) {
-        byte[] buffer = new byte[8192];
+        byte[] buffer = new byte[16384];
         try (InputStream in = src.getInputStream(); OutputStream out = dst.getOutputStream()) {
             int n;
             while ((n = in.read(buffer)) != -1) {
@@ -512,6 +733,196 @@ public class LocalTunnelEngine {
         } finally {
             closeQuietly(src);
             closeQuietly(dst);
+        }
+    }
+
+    /**
+     * Bridges raw TCP stream from local Xray client <-> RFC 6455 WebSocket frames on remoteSocket.
+     */
+    private void pipeWebSocketFramed(Socket clientSocket, Socket remoteSocket) throws InterruptedException {
+        final Object remoteWriteLock = new Object();
+
+        Thread clientToRemote = new Thread(() -> {
+            byte[] buffer = new byte[16384];
+            byte[] maskKey = new byte[4];
+            try {
+                InputStream in = clientSocket.getInputStream();
+                OutputStream out = remoteSocket.getOutputStream();
+                int n;
+                while ((n = in.read(buffer)) != -1) {
+                    secureRandom.nextBytes(maskKey);
+                    byte[] frame = buildMaskedWebSocketFrame((byte) 0x82, buffer, 0, n, maskKey);
+                    synchronized (remoteWriteLock) {
+                        out.write(frame);
+                        out.flush();
+                    }
+                }
+            } catch (IOException ignored) {
+            } finally {
+                closeQuietly(clientSocket);
+                closeQuietly(remoteSocket);
+            }
+        }, "WS-ClientToRemote");
+
+        Thread remoteToClient = new Thread(() -> {
+            try {
+                InputStream in = remoteSocket.getInputStream();
+                OutputStream clientOut = clientSocket.getOutputStream();
+                OutputStream remoteOut = remoteSocket.getOutputStream();
+                byte[] header2 = new byte[2];
+                byte[] maskKey = new byte[4];
+                byte[] chunkBuf = new byte[16384];
+
+                while (true) {
+                    if (!readFullyOrEof(in, header2, 2)) {
+                        break;
+                    }
+                    int b0 = header2[0] & 0xFF;
+                    int b1 = header2[1] & 0xFF;
+                    int opcode = b0 & 0x0F;
+                    boolean masked = (b1 & 0x80) != 0;
+                    long payloadLen = b1 & 0x7F;
+
+                    if (payloadLen == 126) {
+                        byte[] ext2 = new byte[2];
+                        readFully(in, ext2, 2);
+                        payloadLen = ((ext2[0] & 0xFF) << 8) | (ext2[1] & 0xFF);
+                    } else if (payloadLen == 127) {
+                        byte[] ext8 = new byte[8];
+                        readFully(in, ext8, 8);
+                        payloadLen = 0;
+                        for (int i = 0; i < 8; i++) {
+                            payloadLen = (payloadLen << 8) | (ext8[i] & 0xFF);
+                        }
+                    }
+
+                    if (masked) {
+                        readFully(in, maskKey, 4);
+                    }
+
+                    if (opcode == 0x0 || opcode == 0x1 || opcode == 0x2) {
+                        // Data frame (Continuation, Text, or Binary)
+                        long remaining = payloadLen;
+                        long maskOffset = 0;
+                        while (remaining > 0) {
+                            int toRead = (int) Math.min(chunkBuf.length, remaining);
+                            int r = in.read(chunkBuf, 0, toRead);
+                            if (r == -1) {
+                                throw new EOFException("Unexpected EOF in WebSocket data frame");
+                            }
+                            if (masked) {
+                                for (int i = 0; i < r; i++) {
+                                    chunkBuf[i] ^= maskKey[(int) ((maskOffset + i) & 3)];
+                                }
+                                maskOffset += r;
+                            }
+                            clientOut.write(chunkBuf, 0, r);
+                            remaining -= r;
+                        }
+                        clientOut.flush();
+                    } else if (opcode == 0x8) {
+                        // Close frame
+                        if (payloadLen > 0 && payloadLen <= 4096) {
+                            discardBytes(in, payloadLen);
+                        }
+                        break;
+                    } else if (opcode == 0x9) {
+                        // Ping frame -> reply with Pong (0x8A)
+                        int pingLen = (int) Math.min(payloadLen, 125);
+                        byte[] pingData = new byte[pingLen];
+                        if (pingLen > 0) {
+                            readFully(in, pingData, pingLen);
+                            if (masked) {
+                                for (int i = 0; i < pingLen; i++) {
+                                    pingData[i] ^= maskKey[i & 3];
+                                }
+                            }
+                        }
+                        if (payloadLen > pingLen) {
+                            discardBytes(in, payloadLen - pingLen);
+                        }
+                        byte[] pongMask = new byte[4];
+                        secureRandom.nextBytes(pongMask);
+                        byte[] pongFrame = buildMaskedWebSocketFrame((byte) 0x8A, pingData, 0, pingLen, pongMask);
+                        synchronized (remoteWriteLock) {
+                            remoteOut.write(pongFrame);
+                            remoteOut.flush();
+                        }
+                    } else {
+                        // Pong (0xA) or other control frame
+                        if (payloadLen > 0) {
+                            discardBytes(in, payloadLen);
+                        }
+                    }
+                }
+            } catch (IOException ignored) {
+            } finally {
+                closeQuietly(clientSocket);
+                closeQuietly(remoteSocket);
+            }
+        }, "WS-RemoteToClient");
+
+        clientToRemote.start();
+        remoteToClient.start();
+        clientToRemote.join();
+        remoteToClient.join();
+    }
+
+    private byte[] buildMaskedWebSocketFrame(byte firstByte, byte[] data, int offset, int length, byte[] maskKey) {
+        int headerLen;
+        if (length <= 125) {
+            headerLen = 2 + 4;
+        } else if (length <= 65535) {
+            headerLen = 4 + 4;
+        } else {
+            headerLen = 10 + 4;
+        }
+
+        byte[] frame = new byte[headerLen + length];
+        int pos = 0;
+        frame[pos++] = firstByte;
+
+        if (length <= 125) {
+            frame[pos++] = (byte) (0x80 | length);
+        } else if (length <= 65535) {
+            frame[pos++] = (byte) (0x80 | 126);
+            frame[pos++] = (byte) ((length >> 8) & 0xFF);
+            frame[pos++] = (byte) (length & 0xFF);
+        } else {
+            frame[pos++] = (byte) (0x80 | 127);
+            long l = length;
+            for (int i = 7; i >= 0; i--) {
+                frame[pos + i] = (byte) (l & 0xFF);
+                l >>= 8;
+            }
+            pos += 8;
+        }
+
+        System.arraycopy(maskKey, 0, frame, pos, 4);
+        pos += 4;
+
+        for (int i = 0; i < length; i++) {
+            frame[pos + i] = (byte) (data[offset + i] ^ maskKey[i & 3]);
+        }
+        return frame;
+    }
+
+    private boolean readFullyOrEof(InputStream in, byte[] buf, int len) throws IOException {
+        int offset = 0;
+        while (offset < len) {
+            int r = in.read(buf, offset, len - offset);
+            if (r == -1) {
+                if (offset == 0) return false;
+                throw new EOFException("Unexpected EOF in WebSocket frame header");
+            }
+            offset += r;
+        }
+        return true;
+    }
+
+    private void readFully(InputStream in, byte[] buf, int len) throws IOException {
+        if (!readFullyOrEof(in, buf, len)) {
+            throw new EOFException("Unexpected EOF");
         }
     }
 
@@ -554,16 +965,6 @@ public class LocalTunnelEngine {
         return Pattern.compile(Pattern.quote(target), Pattern.CASE_INSENSITIVE)
                 .matcher(source)
                 .replaceAll(Matcher.quoteReplacement(replacement));
-    }
-
-    private int countSubstrings(String str, String sub) {
-        int count = 0;
-        int idx = 0;
-        while ((idx = str.indexOf(sub, idx)) != -1) {
-            count++;
-            idx += sub.length();
-        }
-        return count;
     }
 
     private int parseRangeMin(String rangeStr, int defaultVal) {

@@ -1,4 +1,7 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import java.net.URI
+import java.util.zip.ZipFile
+
 
 plugins {
   alias(libs.plugins.android.application)
@@ -142,3 +145,42 @@ dependencies {
   debugImplementation(libs.androidx.compose.ui.tooling)
   "ksp"(libs.androidx.room.compiler)
 }
+
+val arm64SoFile = layout.projectDirectory.file("src/main/jniLibs/arm64-v8a/libxivpn.so").asFile
+val x86SoFile = layout.projectDirectory.file("src/main/jniLibs/x86_64/libxivpn.so").asFile
+
+val ensureNativeLibs by tasks.registering {
+  val arm64So = arm64SoFile
+  val x86So = x86SoFile
+  doLast {
+    if (!arm64So.exists() || arm64So.length() < 1000000L || !x86So.exists() || x86So.length() < 1000000L) {
+      arm64So.parentFile.mkdirs()
+      x86So.parentFile.mkdirs()
+      val tmpApk = File(System.getProperty("java.io.tmpdir"), "xivpn-universal.apk")
+      URI("https://github.com/Exclude0122/xivpn/releases/download/v1.11.1/xivpn-universal.apk").toURL().openStream().use { input ->
+        tmpApk.outputStream().use { output -> input.copyTo(output) }
+      }
+      ZipFile(tmpApk).use { zip ->
+        zip.getEntry("lib/arm64-v8a/libxivpn.so")?.let { entry ->
+          zip.getInputStream(entry).use { input ->
+            arm64So.outputStream().use { output -> input.copyTo(output) }
+          }
+          arm64So.setExecutable(true, false)
+        }
+        zip.getEntry("lib/x86_64/libxivpn.so")?.let { entry ->
+          zip.getInputStream(entry).use { input ->
+            x86So.outputStream().use { output -> input.copyTo(output) }
+          }
+          x86So.setExecutable(true, false)
+        }
+      }
+      tmpApk.delete()
+    }
+  }
+}
+
+tasks.matching { it.name == "preBuild" }.configureEach {
+  dependsOn(ensureNativeLibs)
+}
+
+
