@@ -122,21 +122,32 @@ jobs:
           test -s "$apk" || { echo "::error::Release APK missing"; exit 1; }
           tools_dir="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
           "$tools_dir/apksigner" verify --verbose "$apk"
-          cert="$("$tools_dir/apksigner" verify --print-certs "$apk" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n1)"
-          [[ "${cert,,}" == "9b875f193f521cc06cb0fa72d74c853f11086a911dfcb5150de03c19a6f20778" ]] || {
-            echo "::error::APK signature is not the approved Vortex VPN release certificate"; exit 1;
-          }
-          package="$("$tools_dir/aapt" dump badging "$apk" | head -n 1)"
-          [[ "$package" == *"name='io.github.exclude0122.xivpn'"* ]] || {
-            echo "::error::Unexpected applicationId; this would break app updates"; exit 1;
-          }
+          # The signer fingerprint is PUBLIC certificate metadata, never a private key.
+          # Capture apksigner output to distinguish a parser failure from a real certificate mismatch.
+          signer_details="$("$tools_dir/apksigner" verify --print-certs "$apk")"
+          cert="$(printf '%s\n' "$signer_details" | sed -nE 's/^[[:space:]]*Signer #1 certificate SHA-256 digest:[[:space:]]*([0-9a-fA-F:]+)[[:space:]]*$/\1/p' | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+          if [[ ! "$cert" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Could not extract exactly one valid signer #1 SHA-256 digest from apksigner."
+            printf '%s\n' "$signer_details" | grep -E 'certificate SHA-256 digest:' || true
+            exit 1
+          fi
+          echo "APK signer public certificate SHA-256: $cert"
+          if [[ "$cert" != "9b875f193f521cc06cb0fa72d74c853f11086a911dfcb5150de03c19a6f20778" ]]; then
+            echo "::error::APK was signed by a DIFFERENT certificate, not the owner-approved Vortex VPN release key. Refusing to publish."
+            exit 1
+          fi
+          package="$("$tools_dir/aapt" dump badging "$apk" | sed -n '1p')"
+          if [[ "$package" != *"name='io.github.exclude0122.xivpn'"* ]]; then
+            echo "::error::Unexpected applicationId; this would break app updates"
+            exit 1
+          fi
           mkdir -p dist
           cp "$apk" dist/Vortex-VPN-Release.apk
           (cd dist && sha256sum Vortex-VPN-Release.apk > SHA256SUMS.txt)
           {
             echo "### Vortex VPN: signed release verified"
-            echo "- Certificate SHA-256: `$cert`"
-            echo "- `$package`"
+            echo "- Certificate SHA-256: $cert"
+            echo "- $package"
             echo "- Release SHA-256:"
             cat dist/SHA256SUMS.txt
           } >> "$GITHUB_STEP_SUMMARY"
