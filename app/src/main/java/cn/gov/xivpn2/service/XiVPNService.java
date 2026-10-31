@@ -937,11 +937,21 @@ public class XiVPNService extends VpnService implements SocketProtect {
             inbound.settings.put("MTU", 1400);
             config.inbounds.add(inbound);
 
+            SharedPreferences sp = getSharedPreferences("XIVPN", Context.MODE_PRIVATE);
+            String selectedLabel = sp.getString("SELECTED_LABEL", "No Proxy (Bypass Mode)");
+            String selectedSubscription = sp.getString("SELECTED_SUBSCRIPTION", "none");
+            Proxy catchAll = AppDatabase.getInstance().proxyDao().find(selectedLabel, selectedSubscription);
+            if (catchAll == null) {
+                catchAll = AppDatabase.getInstance().proxyDao().find("No Proxy (Bypass Mode)", "none");
+            }
+
+            boolean isTcpOnlyCatchAll = "ssh".equals(catchAll.protocol) || "openvpn".equals(catchAll.protocol);
+
             config.dns = DNS.readDNSSettings(getFilesDir());
             if (config.dns.hosts == null) {
                 config.dns.hosts = new HashMap<>();
             }
-            if (config.dns.servers != null) {
+            if (isTcpOnlyCatchAll && config.dns.servers != null) {
                 for (DNSServer server : config.dns.servers) {
                     if ("1.1.1.1".equals(server.address)) {
                         server.address = "tcp://1.1.1.1";
@@ -956,21 +966,24 @@ public class XiVPNService extends VpnService implements SocketProtect {
                 rules = new ArrayList<>();
             }
 
-            // Ensure port 53 DNS traffic is intercepted by Built-in DNS Server so DNS works over TCP-only tunnels
-            boolean hasDnsRule = false;
-            for (RoutingRule r : rules) {
-                if ("Built-in DNS Server".equals(r.outboundLabel) || "53".equals(r.port)) {
-                    hasDnsRule = true;
-                    break;
+            // Ensure port 53 DNS traffic is intercepted by Built-in DNS Server when using TCP-only SOCKS tunnels (SSH/OpenVPN)
+            if (isTcpOnlyCatchAll) {
+                boolean hasDnsRule = false;
+                for (RoutingRule r : rules) {
+                    if ("Built-in DNS Server".equals(r.outboundLabel) || "53".equals(r.port)) {
+                        hasDnsRule = true;
+                        break;
+                    }
                 }
-            }
-            if (!hasDnsRule && AppDatabase.getInstance().proxyDao().find("Built-in DNS Server", "none") != null) {
-                RoutingRule dnsRule = new RoutingRule();
-                dnsRule.port = "53";
-                dnsRule.network = "tcp,udp";
-                dnsRule.outboundLabel = "Built-in DNS Server";
-                dnsRule.outboundSubscription = "none";
-                rules.add(0, dnsRule);
+                if (!hasDnsRule && AppDatabase.getInstance().proxyDao().find("Built-in DNS Server", "none") != null) {
+                    RoutingRule dnsRule = new RoutingRule();
+                    dnsRule.inboundTag = List.of("tun-in");
+                    dnsRule.port = "53";
+                    dnsRule.network = "tcp,udp";
+                    dnsRule.outboundLabel = "Built-in DNS Server";
+                    dnsRule.outboundSubscription = "none";
+                    rules.add(0, dnsRule);
+                }
             }
 
             config.routing = new Routing();
@@ -1034,14 +1047,6 @@ public class XiVPNService extends VpnService implements SocketProtect {
                 rule.outboundLabel = null;
                 rule.outboundSubscription = null;
                 rule.label = null;
-            }
-
-            SharedPreferences sp = getSharedPreferences("XIVPN", Context.MODE_PRIVATE);
-            String selectedLabel = sp.getString("SELECTED_LABEL", "No Proxy (Bypass Mode)");
-            String selectedSubscription = sp.getString("SELECTED_SUBSCRIPTION", "none");
-            Proxy catchAll = AppDatabase.getInstance().proxyDao().find(selectedLabel, selectedSubscription);
-            if (catchAll == null) {
-                catchAll = AppDatabase.getInstance().proxyDao().find("No Proxy (Bypass Mode)", "none");
             }
 
             connectedProxy = Objects.requireNonNullElse(catchAll.label, "null");
@@ -1117,6 +1122,9 @@ public class XiVPNService extends VpnService implements SocketProtect {
                         outbound = buildSshBackedSocksOutbound(outbound, tag);
                     } else if ("openvpn".equals(proxy.protocol)) {
                         outbound = buildOpenVpnBackedSocksOutbound(outbound, tag);
+                    } else if ("dns".equals(proxy.protocol)) {
+                        // Strip deprecated nonIPQuery / blockTypes from Built-in DNS Server outbound
+                        ((Outbound<Object>) outbound).settings = new HashMap<>();
                     } else {
                         configureOutboundWithTunnelOrResolve(outbound, proxy.protocol, config.dns);
                     }
@@ -1358,6 +1366,13 @@ public class XiVPNService extends VpnService implements SocketProtect {
                     if (outbound.streamSettings.httpupgradeSettings.path != null && !outbound.streamSettings.httpupgradeSettings.path.isEmpty()) {
                         wsPath = outbound.streamSettings.httpupgradeSettings.path;
                     }
+                } else if ("xhttp".equals(origNetwork) && outbound.streamSettings.xHttpSettings != null) {
+                    if (outbound.streamSettings.xHttpSettings.host != null && !outbound.streamSettings.xHttpSettings.host.isEmpty()) {
+                        wsHost = outbound.streamSettings.xHttpSettings.host;
+                    }
+                    if (outbound.streamSettings.xHttpSettings.path != null && !outbound.streamSettings.xHttpSettings.path.isEmpty()) {
+                        wsPath = outbound.streamSettings.xHttpSettings.path;
+                    }
                 }
 
                 // Fallback SNI from streamSettings.tlsSettings if tunnel SNI was left blank
@@ -1409,10 +1424,18 @@ public class XiVPNService extends VpnService implements SocketProtect {
                 outbound.streamSettings.realitySettings = null;
             }
 
-            if (outbound.vortexTunnel.mux) {
+            if (outbound.mux != null && outbound.mux.enabled) {
+                if (outbound.mux.concurrency <= 0) outbound.mux.concurrency = 8;
+                if (outbound.mux.xudpConcurrency <= 0) outbound.mux.xudpConcurrency = 16;
+                if (outbound.mux.xudpProxyUDP443 == null || outbound.mux.xudpProxyUDP443.isEmpty()) {
+                    outbound.mux.xudpProxyUDP443 = "reject";
+                }
+            } else if (outbound.vortexTunnel.mux && "vmess".equals(protocol)) {
                 outbound.mux = new MuxSettings();
                 outbound.mux.enabled = true;
                 outbound.mux.concurrency = 8;
+                outbound.mux.xudpConcurrency = 16;
+                outbound.mux.xudpProxyUDP443 = "reject";
             }
         } else {
             // Standard Xray direct mode: pre-resolve domain name using Android system DNS so libxivpn.so

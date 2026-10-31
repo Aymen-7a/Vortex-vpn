@@ -215,4 +215,91 @@ public class ExampleUnitTest {
         xdh.init("X25519", 32);
         assertNotNull(xdh.getQ());
     }
+
+    @Test
+    public void testMultiRequestPayloadWithSingle101Response() throws Exception {
+        try (ServerSocket mockRemoteServer = new ServerSocket()) {
+            mockRemoteServer.bind(new InetSocketAddress("127.0.0.1", 0));
+            int remotePort = mockRemoteServer.getLocalPort();
+
+            Thread serverThread = new Thread(() -> {
+                try (Socket s = mockRemoteServer.accept()) {
+                    InputStream in = s.getInputStream();
+                    OutputStream out = s.getOutputStream();
+
+                    // Read two HTTP requests separated by [split], where server only replies with ONE 101 Switching Protocols
+                    ByteArrayOutputStream reqBuf = new ByteArrayOutputStream();
+                    byte[] tmp = new byte[1024];
+                    while (true) {
+                        int n = in.read(tmp);
+                        if (n == -1) break;
+                        reqBuf.write(tmp, 0, n);
+                        String str = reqBuf.toString(StandardCharsets.ISO_8859_1.name());
+                        if (str.contains("Upgrade: websocket") && str.endsWith("\r\n\r\n")) {
+                            break;
+                        }
+                    }
+
+                    // Reply with only ONE HTTP/1.1 101 Switching Protocols
+                    String resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+                    out.write(resp.getBytes(StandardCharsets.ISO_8859_1));
+                    out.flush();
+
+                    // Echo raw TCP stream (simulating Xray raw WS mode where Xray sends its own traffic or raw stream)
+                    byte[] payload = new byte[15];
+                    int read = 0;
+                    while (read < payload.length) {
+                        int r = in.read(payload, read, payload.length - read);
+                        if (r == -1) break;
+                        read += r;
+                    }
+                    out.write(payload, 0, read);
+                    out.flush();
+                } catch (Exception e) {
+                    e.printStackTrace();
+                }
+            });
+            serverThread.start();
+
+            VortexTunnelSettings vt = new VortexTunnelSettings();
+            vt.usePayload = true;
+            vt.useTls = false;
+            vt.customPayload = "GET / HTTP/1.1[crlf]Host: bug.host.com[crlf][split][crlf]GET / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf][crlf]";
+
+            // Use tcp network mode so LocalTunnelEngine pipes raw stream after consuming HTTP 101
+            LocalTunnelEngine engine = new LocalTunnelEngine(null, vt, "127.0.0.1", remotePort, "tcp", "real.host.com", "/vless");
+            int localPort = engine.start();
+
+            try (Socket client = new Socket("127.0.0.1", localPort)) {
+                client.setSoTimeout(5000);
+                byte[] testData = "HELLO_V2RAY_123".getBytes(StandardCharsets.UTF_8);
+                client.getOutputStream().write(testData);
+                client.getOutputStream().flush();
+
+                byte[] echoed = new byte[testData.length];
+                int total = 0;
+                while (total < echoed.length) {
+                    int r = client.getInputStream().read(echoed, total, echoed.length - total);
+                    if (r == -1) break;
+                    total += r;
+                }
+                assertArrayEquals(testData, echoed);
+            } finally {
+                engine.stop();
+            }
+            serverThread.join(3000);
+        }
+    }
+
+    @Test
+    public void testVortexLogManagerDeduplicationAndCap() {
+        cn.gov.xivpn2.tunnel.VortexLogManager.clear();
+        for (int i = 0; i < 50; i++) {
+            cn.gov.xivpn2.tunnel.VortexLogManager.log("Tunnel", "Connecting to proxy:80");
+        }
+        String logs = cn.gov.xivpn2.tunnel.VortexLogManager.getAllLogsAsText();
+        // Rapid consecutive identical messages within 2s window should be deduplicated to 1 line
+        int count = logs.isEmpty() ? 0 : logs.split("\n").length;
+        assertEquals(1, count);
+    }
 }

@@ -201,9 +201,6 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
 
         chipPayload.setOnCheckedChangeListener((btn, isChecked) -> {
             updateTunnelCardVisibility();
-            if (isChecked && !switchMux.isChecked()) {
-                switchMux.setChecked(true);
-            }
         });
 
         chipTls.setOnCheckedChangeListener((btn, isChecked) -> updateTunnelCardVisibility());
@@ -602,6 +599,8 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
 
         if (!hasStreamSettings()) return initials;
 
+        if (outbound.streamSettings == null || outbound.streamSettings.network == null) return initials;
+
         initials.put("NETWORK", outbound.streamSettings.network);
         switch (outbound.streamSettings.network) {
             case "tcp":
@@ -617,18 +616,22 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                 }
                 break;
             case "ws":
-                initials.put("NETWORK_WS_PATH", outbound.streamSettings.wsSettings.path);
-                initials.put("NETWORK_WS_HOST", outbound.streamSettings.wsSettings.host);
+                if (outbound.streamSettings.wsSettings != null) {
+                    initials.put("NETWORK_WS_PATH", Objects.requireNonNullElse(outbound.streamSettings.wsSettings.path, "/"));
+                    initials.put("NETWORK_WS_HOST", Objects.requireNonNullElse(outbound.streamSettings.wsSettings.host, ""));
+                }
                 break;
             case "httpupgrade":
-                initials.put("NETWORK_HTTPUPGRADE_PATH", outbound.streamSettings.httpupgradeSettings.path);
-                initials.put("NETWORK_HTTPUPGRADE_HOST", outbound.streamSettings.httpupgradeSettings.host);
+                if (outbound.streamSettings.httpupgradeSettings != null) {
+                    initials.put("NETWORK_HTTPUPGRADE_PATH", Objects.requireNonNullElse(outbound.streamSettings.httpupgradeSettings.path, "/"));
+                    initials.put("NETWORK_HTTPUPGRADE_HOST", Objects.requireNonNullElse(outbound.streamSettings.httpupgradeSettings.host, ""));
+                }
                 break;
             case "xhttp":
-                if (inline) break;
-                initials.put("NETWORK_XHTTP_MODE", outbound.streamSettings.xHttpSettings.mode);
-                initials.put("NETWORK_XHTTP_PATH", outbound.streamSettings.xHttpSettings.path);
-                initials.put("NETWORK_XHTTP_HOST", outbound.streamSettings.xHttpSettings.host);
+                if (inline || outbound.streamSettings.xHttpSettings == null) break;
+                initials.put("NETWORK_XHTTP_MODE", Objects.requireNonNullElse(outbound.streamSettings.xHttpSettings.mode, "auto"));
+                initials.put("NETWORK_XHTTP_PATH", Objects.requireNonNullElse(outbound.streamSettings.xHttpSettings.path, "/"));
+                initials.put("NETWORK_XHTTP_HOST", Objects.requireNonNullElse(outbound.streamSettings.xHttpSettings.host, ""));
 
                 try {
                     Gson gson = new GsonBuilder().setPrettyPrinting().create();
@@ -642,9 +645,10 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                 }
                 break;
             case "hysteria":
-                initials.put("NETWORK_HYSTERIA_AUTH", outbound.streamSettings.hysteriaSettings.auth);
-                initials.put("NETWORK_HYSTERIA_DOWN", outbound.streamSettings.hysteriaSettings.down);
-                initials.put("NETWORK_HYSTERIA_UP", outbound.streamSettings.hysteriaSettings.up);
+                if (outbound.streamSettings.hysteriaSettings == null) break;
+                initials.put("NETWORK_HYSTERIA_AUTH", Objects.requireNonNullElse(outbound.streamSettings.hysteriaSettings.auth, ""));
+                initials.put("NETWORK_HYSTERIA_DOWN", Objects.requireNonNullElse(outbound.streamSettings.hysteriaSettings.down, "10 mb"));
+                initials.put("NETWORK_HYSTERIA_UP", Objects.requireNonNullElse(outbound.streamSettings.hysteriaSettings.up, "5 mb"));
                 if (outbound.streamSettings.hysteriaSettings.udphop != null) {
                     initials.put("NETWORK_HYSTERIA_HOP", "True");
                     initials.put("NETWORK_HYSTERIA_HOP_PORTS", Objects.requireNonNullElse(outbound.streamSettings.hysteriaSettings.udphop.port, "443"));
@@ -654,11 +658,13 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                 }
                 break;
             case "grpc":
-                initials.put("NETWORK_GRPC_AUTHORITY", outbound.streamSettings.grpcSettings.authority);
-                initials.put("NETWORK_GRPC_SERVICE_NAME", outbound.streamSettings.grpcSettings.serviceName);
+                if (outbound.streamSettings.grpcSettings == null) break;
+                initials.put("NETWORK_GRPC_AUTHORITY", Objects.requireNonNullElse(outbound.streamSettings.grpcSettings.authority, ""));
+                initials.put("NETWORK_GRPC_SERVICE_NAME", Objects.requireNonNullElse(outbound.streamSettings.grpcSettings.serviceName, ""));
                 initials.put("NETWORK_GRPC_MODE", outbound.streamSettings.grpcSettings.multiMode ? "multi" : "gun");
                 break;
             case "kcp":
+                if (outbound.streamSettings.kcpSettings == null) break;
                 initials.put("NETWORK_KCP_MTU", String.valueOf(outbound.streamSettings.kcpSettings.mtu));
                 initials.put("NETWORK_KCP_TTI", String.valueOf(outbound.streamSettings.kcpSettings.tti));
                 initials.put("NETWORK_KCP_UPLINK", String.valueOf(outbound.streamSettings.kcpSettings.uplinkCapacity));
@@ -668,22 +674,22 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
         }
 
         if (outbound.streamSettings.security != null && !outbound.streamSettings.security.isEmpty()) {
-            if (outbound.streamSettings.security.equals("tls")) {
+            if (outbound.streamSettings.security.equals("tls") && outbound.streamSettings.tlsSettings != null) {
                 initials.put("SECURITY", "tls");
-                initials.put("SECURITY_TLS_SNI", outbound.streamSettings.tlsSettings.serverName);
-                initials.put("SECURITY_TLS_ALPN", String.join(",", outbound.streamSettings.tlsSettings.alpn));
-                if (outbound.streamSettings.tlsSettings.fingerprint.isEmpty()) {
+                initials.put("SECURITY_TLS_SNI", Objects.requireNonNullElse(outbound.streamSettings.tlsSettings.serverName, ""));
+                initials.put("SECURITY_TLS_ALPN", outbound.streamSettings.tlsSettings.alpn != null ? String.join(",", outbound.streamSettings.tlsSettings.alpn) : "h2,http/1.1");
+                if (outbound.streamSettings.tlsSettings.fingerprint == null || outbound.streamSettings.tlsSettings.fingerprint.isEmpty()) {
                     initials.put("SECURITY_TLS_FINGERPRINT", "None");
                 } else {
                     initials.put("SECURITY_TLS_FINGERPRINT", outbound.streamSettings.tlsSettings.fingerprint);
                 }
                 initials.put("SECURITY_TLS_VERIFY_PEER_CERT_BY_NAME", Objects.requireNonNullElse(outbound.streamSettings.tlsSettings.verifyPeerCertByName, ""));
                 initials.put("SECURITY_TLS_PINNED_PEER_CERT_SHA256", Objects.requireNonNullElse(outbound.streamSettings.tlsSettings.pinnedPeerCertSha256, ""));
-            } else if (outbound.streamSettings.security.equals("reality")) {
+            } else if (outbound.streamSettings.security.equals("reality") && outbound.streamSettings.realitySettings != null) {
                 initials.put("SECURITY", "reality");
-                initials.put("SECURITY_REALITY_SNI", outbound.streamSettings.realitySettings.serverName);
-                initials.put("SECURITY_REALITY_SHORTID", outbound.streamSettings.realitySettings.shortId);
-                initials.put("SECURITY_REALITY_PUBLIC_KEY", outbound.streamSettings.realitySettings.publicKey);
+                initials.put("SECURITY_REALITY_SNI", Objects.requireNonNullElse(outbound.streamSettings.realitySettings.serverName, ""));
+                initials.put("SECURITY_REALITY_SHORTID", Objects.requireNonNullElse(outbound.streamSettings.realitySettings.shortId, ""));
+                initials.put("SECURITY_REALITY_PUBLIC_KEY", Objects.requireNonNullElse(outbound.streamSettings.realitySettings.publicKey, ""));
                 initials.put("SECURITY_REALITY_FINGERPRINT", Objects.requireNonNullElse(outbound.streamSettings.realitySettings.fingerprint, "None"));
                 initials.put("SECURITY_REALITY_MLDSA65VERIFY", Objects.requireNonNullElse(outbound.streamSettings.realitySettings.mldsa65Verify, ""));
             }

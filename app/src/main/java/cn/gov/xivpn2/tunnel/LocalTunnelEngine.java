@@ -8,11 +8,13 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.PushbackInputStream;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.security.SecureRandom;
@@ -21,8 +23,12 @@ import java.util.HashSet;
 import java.util.Locale;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -42,6 +48,20 @@ public class LocalTunnelEngine {
 
     private static final String TAG = "LocalTunnelEngine";
     private static final String DEFAULT_USER_AGENT = "Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
+    private static final long DNS_CACHE_TTL_MS = 60_000L;
+    private static final long ERROR_LOG_COOLDOWN_MS = 3_000L;
+
+    private static class CachedDnsEntry {
+        final InetAddress address;
+        final long timestamp;
+
+        CachedDnsEntry(InetAddress address, long timestamp) {
+            this.address = address;
+            this.timestamp = timestamp;
+        }
+    }
+
+    private static final ConcurrentHashMap<String, CachedDnsEntry> dnsCache = new ConcurrentHashMap<>();
 
     private final SocketProtect socketProtect;
     private final VortexTunnelSettings settings;
@@ -57,6 +77,10 @@ public class LocalTunnelEngine {
     private volatile boolean isRunning = false;
     private final Set<Socket> activeSockets = Collections.synchronizedSet(new HashSet<>());
     private final SecureRandom secureRandom = new SecureRandom();
+    private final Semaphore handshakeSemaphore = new Semaphore(6);
+    private final AtomicBoolean firstHandshakeCompleted = new AtomicBoolean(false);
+    private final AtomicBoolean firstConnectLogged = new AtomicBoolean(false);
+    private final AtomicLong lastErrorLogTime = new AtomicLong(0L);
 
     private static class RemoteProxyInfo {
         String host;
@@ -83,7 +107,12 @@ public class LocalTunnelEngine {
         this.serverPort = serverPort;
         this.transportNetwork = transportNetwork != null ? transportNetwork : "tcp";
         this.wsHost = wsHost != null ? wsHost : "";
-        this.wsPath = (wsPath != null && !wsPath.isEmpty()) ? wsPath : "/";
+        if (wsPath == null || wsPath.trim().isEmpty()) {
+            this.wsPath = "/";
+        } else {
+            String trimmed = wsPath.trim();
+            this.wsPath = trimmed.startsWith("/") ? trimmed : ("/" + trimmed);
+        }
     }
 
     public synchronized int start() throws IOException {
@@ -94,6 +123,8 @@ public class LocalTunnelEngine {
 
         threadPool = Executors.newCachedThreadPool();
         isRunning = true;
+        firstHandshakeCompleted.set(false);
+        firstConnectLogged.set(false);
 
         acceptThread = new Thread(this::acceptLoop, "LocalTunnelEngine-Accept");
         acceptThread.start();
@@ -164,7 +195,11 @@ public class LocalTunnelEngine {
 
     private void handleClient(Socket clientSocket) {
         Socket remoteSocket = null;
+        boolean permitAcquired = false;
         try {
+            handshakeSemaphore.acquire();
+            permitAcquired = true;
+
             RemoteProxyInfo proxyInfo = parseRemoteProxy(settings.remoteProxy);
             boolean hasProxy = (proxyInfo != null && proxyInfo.host != null && !proxyInfo.host.isEmpty());
 
@@ -173,22 +208,35 @@ public class LocalTunnelEngine {
 
             boolean usePayload = settings.usePayload;
             boolean useTls = settings.useTls;
+            boolean shouldLogVerbose = firstConnectLogged.compareAndSet(false, true) || !firstHandshakeCompleted.get();
 
             if (usePayload && !useTls) {
                 // MODE A: Payload = ON, TLS = OFF
-                VortexLogManager.log("Tunnel", "Connecting to " + connectHost + ":" + connectPort + (hasProxy ? " (Remote Proxy)" : " (Direct)"));
+                if (shouldLogVerbose) {
+                    VortexLogManager.log("Tunnel", "Connecting to " + connectHost + ":" + connectPort + (hasProxy ? " (Remote Proxy)" : " (Direct)"));
+                }
                 remoteSocket = connectRemoteSocket(connectHost, connectPort);
                 activeSockets.add(remoteSocket);
 
                 String formattedPayload = formatPayload(settings.customPayload, serverHost, serverPort, settings.sni, proxyInfo != null ? proxyInfo.authHeader : null);
-                VortexLogManager.log("Payload", "Injecting HTTP payload (" + formattedPayload.length() + " bytes)");
+                if (shouldLogVerbose) {
+                    VortexLogManager.log("Payload", "Injecting HTTP payload (" + formattedPayload.length() + " bytes)");
+                }
                 sendPayload(remoteSocket.getOutputStream(), formattedPayload);
-                HandshakeResult hs = consumeHttpHandshakeResponses(remoteSocket.getInputStream(), formattedPayload);
-                pipeTraffic(clientSocket, remoteSocket, hs.isWebSocketFramed);
+                PushbackInputStream remoteIn = new PushbackInputStream(remoteSocket.getInputStream(), 8192);
+                HandshakeResult hs = consumeHttpHandshakeResponses(remoteIn, remoteSocket, formattedPayload, shouldLogVerbose);
+                firstHandshakeCompleted.set(true);
+
+                handshakeSemaphore.release();
+                permitAcquired = false;
+
+                pipeTraffic(clientSocket, remoteSocket, remoteIn, hs.isWebSocketFramed);
 
             } else if (!usePayload && useTls) {
                 // MODE B: Payload = OFF, TLS = ON
-                VortexLogManager.log("Tunnel", "Connecting to " + connectHost + ":" + connectPort + (hasProxy ? " (Remote Proxy)" : " (Direct)"));
+                if (shouldLogVerbose) {
+                    VortexLogManager.log("Tunnel", "Connecting to " + connectHost + ":" + connectPort + (hasProxy ? " (Remote Proxy)" : " (Direct)"));
+                }
                 remoteSocket = connectRemoteSocket(connectHost, connectPort);
                 activeSockets.add(remoteSocket);
 
@@ -200,13 +248,20 @@ public class LocalTunnelEngine {
                     connectReq += "\r\n";
                     remoteSocket.getOutputStream().write(connectReq.getBytes(StandardCharsets.US_ASCII));
                     remoteSocket.getOutputStream().flush();
-                    consumeHttpHandshakeResponses(remoteSocket.getInputStream(), connectReq);
+                    PushbackInputStream proxyIn = new PushbackInputStream(remoteSocket.getInputStream(), 8192);
+                    consumeHttpHandshakeResponses(proxyIn, remoteSocket, connectReq, shouldLogVerbose);
                 }
 
                 String sniHost = resolveEffectiveSni(settings.sni);
-                SSLSocket sslSocket = wrapInTls(remoteSocket, connectHost, connectPort, sniHost, settings.tlsVersion, settings.allowInsecure);
+                SSLSocket sslSocket = wrapInTls(remoteSocket, connectHost, connectPort, sniHost, settings.tlsVersion, settings.allowInsecure, shouldLogVerbose);
                 activeSockets.add(sslSocket);
-                pipeTraffic(clientSocket, sslSocket, false);
+                firstHandshakeCompleted.set(true);
+
+                handshakeSemaphore.release();
+                permitAcquired = false;
+
+                PushbackInputStream sslIn = new PushbackInputStream(sslSocket.getInputStream(), 8192);
+                pipeTraffic(clientSocket, sslSocket, sslIn, false);
 
             } else if (usePayload && useTls) {
                 // MODE C: Payload = ON AND TLS = ON
@@ -214,6 +269,9 @@ public class LocalTunnelEngine {
                 boolean isSubModeC2 = hasProxy && proxyInfo.port != 443 && (rawPayload.contains("[ssl_split]") || rawPayload.trim().toUpperCase(Locale.ROOT).startsWith("CONNECT"));
 
                 if (isSubModeC2) {
+                    if (shouldLogVerbose) {
+                        VortexLogManager.log("Tunnel", "Connecting to " + connectHost + ":" + connectPort + " (Proxy -> TLS -> Payload)");
+                    }
                     remoteSocket = connectRemoteSocket(connectHost, connectPort);
                     activeSockets.add(remoteSocket);
 
@@ -230,16 +288,26 @@ public class LocalTunnelEngine {
 
                     String formattedStage1 = formatPayload(stage1, serverHost, serverPort, settings.sni, proxyInfo.authHeader);
                     sendPayload(remoteSocket.getOutputStream(), formattedStage1);
-                    consumeHttpHandshakeResponses(remoteSocket.getInputStream(), formattedStage1);
+                    PushbackInputStream stage1In = new PushbackInputStream(remoteSocket.getInputStream(), 8192);
+                    consumeHttpHandshakeResponses(stage1In, remoteSocket, formattedStage1, shouldLogVerbose);
 
                     String sniHost = resolveEffectiveSni(settings.sni);
-                    SSLSocket sslSocket = wrapInTls(remoteSocket, serverHost, serverPort, sniHost, settings.tlsVersion, settings.allowInsecure);
+                    SSLSocket sslSocket = wrapInTls(remoteSocket, serverHost, serverPort, sniHost, settings.tlsVersion, settings.allowInsecure, shouldLogVerbose);
                     activeSockets.add(sslSocket);
 
                     String formattedStage2 = formatPayload(stage2, serverHost, serverPort, settings.sni, null);
+                    if (shouldLogVerbose) {
+                        VortexLogManager.log("Payload", "Injecting HTTP payload (" + formattedStage2.length() + " bytes)");
+                    }
                     sendPayload(sslSocket.getOutputStream(), formattedStage2);
-                    HandshakeResult hs = consumeHttpHandshakeResponses(sslSocket.getInputStream(), formattedStage2);
-                    pipeTraffic(clientSocket, sslSocket, hs.isWebSocketFramed);
+                    PushbackInputStream sslIn = new PushbackInputStream(sslSocket.getInputStream(), 8192);
+                    HandshakeResult hs = consumeHttpHandshakeResponses(sslIn, sslSocket, formattedStage2, shouldLogVerbose);
+                    firstHandshakeCompleted.set(true);
+
+                    handshakeSemaphore.release();
+                    permitAcquired = false;
+
+                    pipeTraffic(clientSocket, sslSocket, sslIn, hs.isWebSocketFramed);
 
                 } else {
                     // Sub-mode C1 with automatic fallback
@@ -247,11 +315,14 @@ public class LocalTunnelEngine {
                     SSLSocket sslSocket = null;
 
                     try {
+                        if (shouldLogVerbose) {
+                            VortexLogManager.log("Tunnel", "Connecting to " + connectHost + ":" + connectPort + (hasProxy ? " (Remote Proxy)" : " (Direct)"));
+                        }
                         remoteSocket = connectRemoteSocket(connectHost, connectPort);
                         activeSockets.add(remoteSocket);
 
                         String sniHost = resolveEffectiveSni(settings.sni);
-                        sslSocket = wrapInTls(remoteSocket, connectHost, connectPort, sniHost, settings.tlsVersion, settings.allowInsecure);
+                        sslSocket = wrapInTls(remoteSocket, connectHost, connectPort, sniHost, settings.tlsVersion, settings.allowInsecure, shouldLogVerbose);
                         activeSockets.add(sslSocket);
                         tlsHandshakeSucceeded = true;
                     } catch (SSLException sslEx) {
@@ -267,29 +338,52 @@ public class LocalTunnelEngine {
 
                     if (tlsHandshakeSucceeded && sslSocket != null) {
                         String formattedPayload = formatPayload(settings.customPayload, serverHost, serverPort, settings.sni, proxyInfo != null ? proxyInfo.authHeader : null);
+                        if (shouldLogVerbose) {
+                            VortexLogManager.log("Payload", "Injecting HTTP payload (" + formattedPayload.length() + " bytes)");
+                        }
                         sendPayload(sslSocket.getOutputStream(), formattedPayload);
-                        HandshakeResult hs = consumeHttpHandshakeResponses(sslSocket.getInputStream(), formattedPayload);
-                        pipeTraffic(clientSocket, sslSocket, hs.isWebSocketFramed);
+                        PushbackInputStream sslIn = new PushbackInputStream(sslSocket.getInputStream(), 8192);
+                        HandshakeResult hs = consumeHttpHandshakeResponses(sslIn, sslSocket, formattedPayload, shouldLogVerbose);
+                        firstHandshakeCompleted.set(true);
+
+                        handshakeSemaphore.release();
+                        permitAcquired = false;
+
+                        pipeTraffic(clientSocket, sslSocket, sslIn, hs.isWebSocketFramed);
                     } else {
                         // Fallback: Plaintext payload to proxy first, consume response, then wrap upgraded socket in SSL
                         remoteSocket = connectRemoteSocket(connectHost, connectPort);
                         activeSockets.add(remoteSocket);
 
                         String formattedPayload = formatPayload(settings.customPayload, serverHost, serverPort, settings.sni, proxyInfo.authHeader);
+                        if (shouldLogVerbose) {
+                            VortexLogManager.log("Payload", "Injecting HTTP payload (" + formattedPayload.length() + " bytes)");
+                        }
                         sendPayload(remoteSocket.getOutputStream(), formattedPayload);
-                        consumeHttpHandshakeResponses(remoteSocket.getInputStream(), formattedPayload);
+                        PushbackInputStream plainIn = new PushbackInputStream(remoteSocket.getInputStream(), 8192);
+                        consumeHttpHandshakeResponses(plainIn, remoteSocket, formattedPayload, shouldLogVerbose);
 
                         String sniHost = resolveEffectiveSni(settings.sni);
-                        SSLSocket upgradedSsl = wrapInTls(remoteSocket, serverHost, serverPort, sniHost, settings.tlsVersion, settings.allowInsecure);
+                        SSLSocket upgradedSsl = wrapInTls(remoteSocket, serverHost, serverPort, sniHost, settings.tlsVersion, settings.allowInsecure, shouldLogVerbose);
                         activeSockets.add(upgradedSsl);
-                        pipeTraffic(clientSocket, upgradedSsl, false);
+                        firstHandshakeCompleted.set(true);
+
+                        handshakeSemaphore.release();
+                        permitAcquired = false;
+
+                        PushbackInputStream sslIn = new PushbackInputStream(upgradedSsl.getInputStream(), 8192);
+                        pipeTraffic(clientSocket, upgradedSsl, sslIn, false);
                     }
                 }
 
             } else {
                 // Neither chip active (e.g. Remote Proxy only):
+                if (shouldLogVerbose) {
+                    VortexLogManager.log("Tunnel", "Connecting to " + connectHost + ":" + connectPort + (hasProxy ? " (Remote Proxy)" : " (Direct)"));
+                }
                 remoteSocket = connectRemoteSocket(connectHost, connectPort);
                 activeSockets.add(remoteSocket);
+                PushbackInputStream remoteIn = new PushbackInputStream(remoteSocket.getInputStream(), 8192);
                 if (hasProxy) {
                     String connectReq = "CONNECT " + serverHost + ":" + serverPort + " HTTP/1.1\r\nHost: " + serverHost + ":" + serverPort + "\r\n";
                     if (proxyInfo.authHeader != null) {
@@ -298,15 +392,27 @@ public class LocalTunnelEngine {
                     connectReq += "\r\n";
                     remoteSocket.getOutputStream().write(connectReq.getBytes(StandardCharsets.US_ASCII));
                     remoteSocket.getOutputStream().flush();
-                    consumeHttpHandshakeResponses(remoteSocket.getInputStream(), connectReq);
+                    consumeHttpHandshakeResponses(remoteIn, remoteSocket, connectReq, shouldLogVerbose);
                 }
-                pipeTraffic(clientSocket, remoteSocket, false);
+                firstHandshakeCompleted.set(true);
+
+                handshakeSemaphore.release();
+                permitAcquired = false;
+
+                pipeTraffic(clientSocket, remoteSocket, remoteIn, false);
             }
 
         } catch (Exception e) {
             Log.e(TAG, "Tunnel session failed: " + e.getMessage(), e);
-            VortexLogManager.log("Tunnel", "Error: " + e.getMessage());
+            long now = System.currentTimeMillis();
+            long prev = lastErrorLogTime.get();
+            if (now - prev >= ERROR_LOG_COOLDOWN_MS && lastErrorLogTime.compareAndSet(prev, now)) {
+                VortexLogManager.log("Tunnel", "Error: " + e.getMessage());
+            }
         } finally {
+            if (permitAcquired) {
+                handshakeSemaphore.release();
+            }
             closeQuietly(remoteSocket);
             activeSockets.remove(remoteSocket);
         }
@@ -337,16 +443,28 @@ public class LocalTunnelEngine {
     }
 
     public static InetAddress resolveHostAddress(String host) throws IOException {
+        if (host == null || host.isEmpty()) {
+            throw new IOException("Empty host");
+        }
+        long now = System.currentTimeMillis();
+        CachedDnsEntry cached = dnsCache.get(host);
+        if (cached != null && (now - cached.timestamp) < DNS_CACHE_TTL_MS) {
+            return cached.address;
+        }
+
         InetAddress[] addresses = InetAddress.getAllByName(host);
+        InetAddress selected = addresses[0];
         for (InetAddress addr : addresses) {
             if (addr instanceof Inet4Address) {
-                return addr;
+                selected = addr;
+                break;
             }
         }
-        return addresses[0];
+        dnsCache.put(host, new CachedDnsEntry(selected, now));
+        return selected;
     }
 
-    private SSLSocket wrapInTls(Socket plainSocket, String host, int port, String sniHost, String tlsVersion, boolean allowInsecure) throws Exception {
+    private SSLSocket wrapInTls(Socket plainSocket, String host, int port, String sniHost, String tlsVersion, boolean allowInsecure, boolean shouldLogVerbose) throws Exception {
         SSLContext sslContext = SSLContext.getInstance("TLS");
         TrustManager[] trustManagers;
         if (allowInsecure) {
@@ -382,9 +500,13 @@ public class LocalTunnelEngine {
         }
         sslSocket.setSSLParameters(sslParams);
 
-        VortexLogManager.log("TLS", "Starting TLS handshake (SNI: " + effectiveSni + ", Version: " + (tlsVersion != null ? tlsVersion : "Default") + ")");
+        if (shouldLogVerbose) {
+            VortexLogManager.log("TLS", "Starting TLS handshake (SNI: " + effectiveSni + ", Version: " + (tlsVersion != null ? tlsVersion : "Default") + ")");
+        }
         sslSocket.startHandshake();
-        VortexLogManager.log("TLS", "TLS handshake succeeded (" + sslSocket.getSession().getProtocol() + " / " + sslSocket.getSession().getCipherSuite() + ")");
+        if (shouldLogVerbose) {
+            VortexLogManager.log("TLS", "TLS handshake succeeded (" + sslSocket.getSession().getProtocol() + " / " + sslSocket.getSession().getCipherSuite() + ")");
+        }
         return sslSocket;
     }
 
@@ -392,6 +514,9 @@ public class LocalTunnelEngine {
         String effectiveSni = resolveEffectiveSni(sniHost);
         String effectiveHost = (wsHost != null && !wsHost.trim().isEmpty()) ? wsHost.trim() : sHost;
         String effectivePath = (wsPath != null && !wsPath.trim().isEmpty()) ? wsPath.trim() : "/";
+        if (!effectivePath.startsWith("/")) {
+            effectivePath = "/" + effectivePath;
+        }
 
         if (rawPayload == null || rawPayload.trim().isEmpty()) {
             rawPayload = "GET " + effectivePath + " HTTP/1.1\r\n"
@@ -432,10 +557,14 @@ public class LocalTunnelEngine {
             }
         }
 
-        // Trim trailing CRLFs temporarily to inspect and enrich the final HTTP request block
-        while (p.endsWith("\r\n")) {
-            p = p.substring(0, p.length() - 2);
-        }
+        // Strip trailing CRLFs and trailing split tags at the very end of the payload so headers are never appended after a trailing [split]
+        Pattern trailingSplitOrCrlf = Pattern.compile("(?i)(\\r\\n|\\[split\\]|\\[delay_split\\]|\\[instant_split\\]|\\s)+$");
+        p = trailingSplitOrCrlf.matcher(p).replaceFirst("");
+
+        // Normalize [crlf][split][crlf]GET -> [crlf][crlf][split]GET so multi-request blocks are cleanly separated by \r\n\r\n
+        p = Pattern.compile("(?i)\\r\\n(\\[(?:split|delay_split|instant_split)\\])\\r\\n(?=[A-Z-]+\\s+)")
+                .matcher(p)
+                .replaceAll("\r\n\r\n$1");
 
         // Locate the start of the final HTTP request block
         int lastDoubleCrlf = p.lastIndexOf("\r\n\r\n");
@@ -444,12 +573,19 @@ public class LocalTunnelEngine {
 
         // If the outbound has a non-root WebSocket path (e.g. /44504/ntls) and the final request line targets "/", upgrade "/" to effectivePath
         if (!"/".equals(effectivePath) && !finalBlock.contains(effectivePath)) {
-            Pattern rootReqLine = Pattern.compile("(?m)^(\\[[a-zA-Z_]+\\])?([A-Z-]+)\\s+/\\s+(HTTP/1\\.[01])");
+            Pattern rootReqLine = Pattern.compile("(?m)^((?:\\s*\\[[a-zA-Z_]+\\]\\s*)*)([A-Z-]+)\\s+/\\s+(HTTP/1\\.[01])");
             Matcher m = rootReqLine.matcher(finalBlock);
-            if (m.find()) {
+            int lastStart = -1;
+            int lastEnd = -1;
+            String lastReplacement = null;
+            while (m.find()) {
+                lastStart = m.start();
+                lastEnd = m.end();
                 String splitTag = m.group(1) != null ? m.group(1) : "";
-                String replacement = splitTag + m.group(2) + " " + effectivePath + " " + m.group(3);
-                finalBlock = finalBlock.substring(0, m.start()) + replacement + finalBlock.substring(m.end());
+                lastReplacement = splitTag + m.group(2) + " " + effectivePath + " " + m.group(3);
+            }
+            if (lastStart >= 0 && lastReplacement != null) {
+                finalBlock = finalBlock.substring(0, lastStart) + lastReplacement + finalBlock.substring(lastEnd);
             }
         }
 
@@ -556,57 +692,32 @@ public class LocalTunnelEngine {
         return Math.max(1, count);
     }
 
-    private HandshakeResult consumeHttpHandshakeResponses(InputStream in, String formattedPayload) throws IOException {
+    private HandshakeResult consumeHttpHandshakeResponses(PushbackInputStream in, Socket remoteSocket, String formattedPayload, boolean shouldLogVerbose) throws IOException {
         int expectedRequests = countHttpRequests(formattedPayload);
-        boolean expectsWebSocket101 = formattedPayload != null && formattedPayload.toLowerCase(Locale.ROOT).contains("upgrade: websocket");
+        boolean hasWsAccept = false;
 
-        if (expectsWebSocket101 && expectedRequests > 1) {
-            // Multi-request WebSocket payload (e.g. bug host request followed by WS Upgrade request):
-            // Scan stream byte-by-byte until we consume the final "HTTP/1.x 101 ... \r\n\r\n" header block.
-            ByteArrayOutputStream buf = new ByteArrayOutputStream();
-            int b;
-            while ((b = in.read()) != -1) {
-                buf.write(b);
-                if (buf.size() > 262144) {
-                    throw new IOException("Handshake response exceeded maximum buffer size without 101 Switching Protocols");
-                }
-                if (b == '\n') {
-                    byte[] arr = buf.toByteArray();
-                    int len = arr.length;
-                    if (len >= 4 && arr[len - 4] == '\r' && arr[len - 3] == '\n' && arr[len - 2] == '\r' && arr[len - 1] == '\n') {
-                        String str = new String(arr, StandardCharsets.ISO_8859_1);
-                        int idx101 = Math.max(str.lastIndexOf("HTTP/1.1 101"), str.lastIndexOf("HTTP/1.0 101"));
-                        if (idx101 >= 0) {
-                            String finalHeader = str.substring(idx101);
-                            if (finalHeader.endsWith("\r\n\r\n")) {
-                                String firstLine = finalHeader.contains("\r\n") ? finalHeader.substring(0, finalHeader.indexOf("\r\n")) : finalHeader;
-                                VortexLogManager.log("HTTP", "Server response: " + firstLine);
-                                boolean isWs = finalHeader.toLowerCase(Locale.ROOT).contains("sec-websocket-accept:");
-                                return new HandshakeResult(isWs);
-                            }
-                        }
-                    }
-                }
-            }
-            throw new IOException("Remote server closed connection before 101 Switching Protocols in multi-request payload");
-        }
-
-        HandshakeResult lastResult = new HandshakeResult(false);
         for (int r = 0; r < expectedRequests; r++) {
             String headerStr = readSingleHttpHeader(in);
             String firstLine = headerStr.contains("\r\n") ? headerStr.substring(0, headerStr.indexOf("\r\n")) : headerStr;
-            VortexLogManager.log("HTTP", "Server response: " + firstLine);
+            if (shouldLogVerbose) {
+                VortexLogManager.log("HTTP", "Server response: " + firstLine);
+            }
             String lowerHeader = headerStr.toLowerCase(Locale.ROOT);
-            boolean hasWsAccept = lowerHeader.contains("sec-websocket-accept:");
-            lastResult = new HandshakeResult(hasWsAccept);
+            if (lowerHeader.contains("sec-websocket-accept:")) {
+                hasWsAccept = true;
+            }
 
             if (headerStr.contains(" 101 ") || headerStr.contains("101 Switching") || headerStr.contains("200 Connection established")) {
-                return lastResult;
+                // If this was an early request in a multi-request payload, check if a second HTTP response immediately follows
+                if (r < expectedRequests - 1) {
+                    hasWsAccept |= consumeOptionalTrailingHttpResponses(in, remoteSocket, shouldLogVerbose);
+                }
+                return new HandshakeResult(hasWsAccept);
             }
 
             if (r == expectedRequests - 1) {
                 if (headerStr.contains(" 200 ") || headerStr.startsWith("HTTP/1.1 200") || headerStr.startsWith("HTTP/1.0 200")) {
-                    return lastResult;
+                    return new HandshakeResult(hasWsAccept);
                 }
                 throw new IOException("Unexpected HTTP handshake status: " + firstLine);
             }
@@ -617,9 +728,104 @@ public class LocalTunnelEngine {
                 discardBytes(in, contentLength);
             } else if (lowerHeader.contains("transfer-encoding: chunked")) {
                 consumeChunkedBody(in);
+            } else {
+                // Advance to the start of the next "HTTP/1." response if an unchunked body without Content-Length was sent
+                skipUntilNextHttpHeader(in);
             }
         }
-        return lastResult;
+        return new HandshakeResult(hasWsAccept);
+    }
+
+    private boolean consumeOptionalTrailingHttpResponses(PushbackInputStream in, Socket remoteSocket, boolean shouldLogVerbose) {
+        boolean foundWsAccept = false;
+        int prevTimeout = 0;
+        try {
+            prevTimeout = remoteSocket.getSoTimeout();
+            remoteSocket.setSoTimeout(250);
+            while (peekStartsWithHttp(in)) {
+                String headerStr = readSingleHttpHeader(in);
+                String firstLine = headerStr.contains("\r\n") ? headerStr.substring(0, headerStr.indexOf("\r\n")) : headerStr;
+                if (shouldLogVerbose) {
+                    VortexLogManager.log("HTTP", "Server response: " + firstLine);
+                }
+                String lowerHeader = headerStr.toLowerCase(Locale.ROOT);
+                if (lowerHeader.contains("sec-websocket-accept:")) {
+                    foundWsAccept = true;
+                }
+                if (!headerStr.contains(" 101 ") && !headerStr.contains("101 Switching")) {
+                    long contentLength = parseContentLength(headerStr);
+                    if (contentLength > 0 && contentLength < 262144) {
+                        discardBytes(in, contentLength);
+                    } else if (lowerHeader.contains("transfer-encoding: chunked")) {
+                        consumeChunkedBody(in);
+                    }
+                }
+            }
+        } catch (IOException ignored) {
+            // Timeout or no additional HTTP response immediately buffered
+        } finally {
+            try {
+                remoteSocket.setSoTimeout(prevTimeout);
+            } catch (IOException ignored) {
+            }
+        }
+        return foundWsAccept;
+    }
+
+    private boolean peekStartsWithHttp(PushbackInputStream in) throws IOException {
+        byte[] peek = new byte[5];
+        int read = 0;
+        while (read < 5) {
+            int b;
+            try {
+                b = in.read();
+            } catch (SocketTimeoutException e) {
+                if (read > 0) {
+                    in.unread(peek, 0, read);
+                }
+                throw e;
+            }
+            if (b == -1) {
+                if (read > 0) {
+                    in.unread(peek, 0, read);
+                }
+                return false;
+            }
+            peek[read++] = (byte) b;
+            // Quick exit on first byte if it cannot be 'H'
+            if (read == 1 && peek[0] != 'H') {
+                in.unread(peek, 0, 1);
+                return false;
+            }
+        }
+        boolean isHttp = (peek[0] == 'H' && peek[1] == 'T' && peek[2] == 'T' && peek[3] == 'P' && peek[4] == '/');
+        in.unread(peek, 0, read);
+        return isHttp;
+    }
+
+    private void skipUntilNextHttpHeader(PushbackInputStream in) throws IOException {
+        // Scan until we see "HTTP/" at the start of the next response
+        int state = 0;
+        int scanned = 0;
+        while (scanned < 262144) {
+            int b = in.read();
+            if (b == -1) {
+                throw new EOFException("Remote server closed connection before final HTTP response");
+            }
+            scanned++;
+            if (state == 0 && b == 'H') state = 1;
+            else if (state == 1 && b == 'T') state = 2;
+            else if (state == 2 && b == 'T') state = 3;
+            else if (state == 3 && b == 'P') state = 4;
+            else if (state == 4 && b == '/') {
+                in.unread(new byte[]{'H', 'T', 'T', 'P', '/'});
+                return;
+            } else if (b == 'H') {
+                state = 1;
+            } else {
+                state = 0;
+            }
+        }
     }
 
     private String readSingleHttpHeader(InputStream in) throws IOException {
@@ -714,52 +920,84 @@ public class LocalTunnelEngine {
         return 0;
     }
 
-    private void pipeTraffic(Socket clientSocket, Socket remoteSocket, boolean isWebSocketFramed) throws InterruptedException {
+    private void pipeTraffic(Socket clientSocket, Socket remoteSocket, PushbackInputStream remoteIn, boolean isWebSocketFramed) throws InterruptedException {
         if (isWebSocketFramed) {
-            pipeWebSocketFramed(clientSocket, remoteSocket);
+            pipeWebSocketFramed(clientSocket, remoteSocket, remoteIn);
         } else {
-            pipeBidirectional(clientSocket, remoteSocket);
+            pipeBidirectional(clientSocket, remoteSocket, remoteIn);
         }
     }
 
-    private void pipeBidirectional(Socket s1, Socket s2) throws InterruptedException {
-        Thread t1 = new Thread(() -> pipeStream(s1, s2), "Pipe-ClientToRemote");
-        Thread t2 = new Thread(() -> pipeStream(s2, s1), "Pipe-RemoteToClient");
+    private void pipeBidirectional(Socket clientSocket, Socket remoteSocket, PushbackInputStream remoteIn) throws InterruptedException {
+        Thread t1 = new Thread(() -> {
+            byte[] buffer = new byte[16384];
+            try {
+                InputStream in = clientSocket.getInputStream();
+                OutputStream out = remoteSocket.getOutputStream();
+                int n;
+                while ((n = in.read(buffer)) != -1) {
+                    out.write(buffer, 0, n);
+                    out.flush();
+                }
+            } catch (IOException ignored) {
+            } finally {
+                closeQuietly(clientSocket);
+                closeQuietly(remoteSocket);
+            }
+        }, "Pipe-ClientToRemote");
+
+        Thread t2 = new Thread(() -> {
+            byte[] buffer = new byte[16384];
+            try {
+                OutputStream out = clientSocket.getOutputStream();
+                stripLeadingHttpHeaders(remoteIn);
+                int n;
+                while ((n = remoteIn.read(buffer)) != -1) {
+                    out.write(buffer, 0, n);
+                    out.flush();
+                }
+            } catch (IOException ignored) {
+            } finally {
+                closeQuietly(remoteSocket);
+                closeQuietly(clientSocket);
+            }
+        }, "Pipe-RemoteToClient");
+
         t1.start();
         t2.start();
         t1.join();
         t2.join();
     }
 
-    private void pipeStream(Socket src, Socket dst) {
-        byte[] buffer = new byte[16384];
-        try (InputStream in = src.getInputStream(); OutputStream out = dst.getOutputStream()) {
-            int n;
-            while ((n = in.read(buffer)) != -1) {
-                out.write(buffer, 0, n);
-                out.flush();
+    private void stripLeadingHttpHeaders(PushbackInputStream in) throws IOException {
+        while (peekStartsWithHttp(in)) {
+            String headerStr = readSingleHttpHeader(in);
+            String lowerHeader = headerStr.toLowerCase(Locale.ROOT);
+            if (!headerStr.contains(" 101 ") && !headerStr.contains("101 Switching")) {
+                long contentLength = parseContentLength(headerStr);
+                if (contentLength > 0 && contentLength < 262144) {
+                    discardBytes(in, contentLength);
+                } else if (lowerHeader.contains("transfer-encoding: chunked")) {
+                    consumeChunkedBody(in);
+                }
             }
-        } catch (IOException ignored) {
-        } finally {
-            closeQuietly(src);
-            closeQuietly(dst);
         }
     }
 
     /**
      * Bridges raw TCP stream from local Xray client <-> RFC 6455 WebSocket frames on remoteSocket.
      */
-    private void pipeWebSocketFramed(Socket clientSocket, Socket remoteSocket) throws InterruptedException {
+    private void pipeWebSocketFramed(Socket clientSocket, Socket remoteSocket, PushbackInputStream in) throws InterruptedException {
         final Object remoteWriteLock = new Object();
 
         Thread clientToRemote = new Thread(() -> {
             byte[] buffer = new byte[16384];
             byte[] maskKey = new byte[4];
             try {
-                InputStream in = clientSocket.getInputStream();
+                InputStream clientIn = clientSocket.getInputStream();
                 OutputStream out = remoteSocket.getOutputStream();
                 int n;
-                while ((n = in.read(buffer)) != -1) {
+                while ((n = clientIn.read(buffer)) != -1) {
                     secureRandom.nextBytes(maskKey);
                     byte[] frame = buildMaskedWebSocketFrame((byte) 0x82, buffer, 0, n, maskKey);
                     synchronized (remoteWriteLock) {
@@ -776,9 +1014,10 @@ public class LocalTunnelEngine {
 
         Thread remoteToClient = new Thread(() -> {
             try {
-                InputStream in = remoteSocket.getInputStream();
                 OutputStream clientOut = clientSocket.getOutputStream();
                 OutputStream remoteOut = remoteSocket.getOutputStream();
+                stripLeadingHttpHeaders(in);
+
                 byte[] header2 = new byte[2];
                 byte[] maskKey = new byte[4];
                 byte[] chunkBuf = new byte[16384];
