@@ -29,8 +29,14 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Verify preinstalled Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${ANDROID_HOME:?GitHub runner must provide ANDROID_HOME}"
+          test -d "$ANDROID_HOME/build-tools"
+          echo "Using Android SDK from $ANDROID_HOME (provided by ubuntu-24.04)"
+
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
