@@ -15,3 +15,12 @@
 .cxx
 local.properties
 .env
+
+# Signing material must never be committed
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.keystore.base64
+*.apk
+*.aab
