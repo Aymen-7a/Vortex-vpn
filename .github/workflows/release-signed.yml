@@ -27,24 +27,32 @@ jobs:
 
       - name: Verify trusted release ref (main branch or tag on main)
         shell: bash
+        env:
+          GH_EVENT_NAME: ${{ github.event_name }}
+          GH_REF: ${{ github.ref }}
+          GH_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            if [[ "${{ github.ref }}" != "refs/heads/main" ]]; then
+          if [[ ! "$GH_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid commit SHA format."
+            exit 1
+          fi
+          if [[ "$GH_EVENT_NAME" == "workflow_dispatch" ]]; then
+            if [[ "$GH_REF" != "refs/heads/main" ]]; then
               echo "::error::Manual release workflow must only be dispatched from refs/heads/main."
               exit 1
             fi
-          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+          elif [[ "$GH_REF" =~ ^refs/tags/v[0-9A-Za-z._-]+$ ]]; then
             git fetch origin main:refs/remotes/origin/main
-            if ! git merge-base --is-ancestor "${{ github.sha }}" refs/remotes/origin/main; then
-              echo "::error::Release tag ${{ github.ref }} does not point to a commit on the main branch. Refusing to build untrusted release."
+            if ! git merge-base --is-ancestor "$GH_SHA" refs/remotes/origin/main; then
+              echo "::error::Release tag $GH_REF does not point to a commit on the main branch. Refusing to build untrusted release."
               exit 1
             fi
           else
-            echo "::error::Untrusted ref ${{ github.ref }} for signed release."
+            echo "::error::Untrusted or malformed ref $GH_REF for signed release."
             exit 1
           fi
-          echo "Trusted release source verified for ref ${{ github.ref }} (${{ github.sha }})."
+          echo "Trusted release source verified for ref $GH_REF ($GH_SHA)."
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
@@ -174,6 +182,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          rm -rf dist
           apk="app/build/outputs/apk/release/app-release.apk"
           test -s "$apk" || { echo "::error::Release APK missing"; exit 1; }
           tools_dir="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
@@ -218,20 +227,23 @@ jobs:
           mkdir -p dist
           cp "$apk" dist/Vortex-VPN-Release.apk
           (cd dist && sha256sum Vortex-VPN-Release.apk > SHA256SUMS.txt)
+          test -s dist/Vortex-VPN-Release.apk
+          test -s dist/SHA256SUMS.txt
           {
-            echo "### Vortex VPN — Signed Release Verified"
-            echo "- **Application Name:** Vortex VPN"
-            echo "- **Package Name (`applicationId`):** \`$pkg_name\`"
-            echo "- **Version:** \`$version_name\` (\`versionCode = $version_code\`)"
-            echo "- **Signing Key Alias:** \`upload\`"
-            echo "- **Public Certificate SHA-256:** \`$cert\`"
-            echo "- **Release Artifact SHA-256:**"
-            echo "\`\`\`"
+            printf '%s\n' '### Vortex VPN — Signed Release Verified'
+            printf '%s\n' '- **Application Name:** Vortex VPN'
+            printf -- '- **Package Name (`applicationId`):** `%s`\n' "$pkg_name"
+            printf -- '- **Version:** `%s` (`versionCode = %s`)\n' "$version_name" "$version_code"
+            printf '%s\n' '- **Signing Key Alias:** `upload`'
+            printf -- '- **Public Certificate SHA-256:** `%s`\n' "$cert"
+            printf '%s\n' '- **Release Artifact SHA-256:**'
+            printf '%s\n' '```'
             cat dist/SHA256SUMS.txt
-            echo "\`\`\`"
+            printf '%s\n' '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload verified signed APK
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: Vortex-VPN-SIGNED-RELEASE
