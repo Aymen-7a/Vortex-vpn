@@ -1,4 +1,4 @@
-name: Build Vortex VPN APK
+name: Vortex VPN - Debug CI (test-only)
 
 on:
   push:
@@ -42,11 +42,13 @@ jobs:
     - name: Setup Gradle
       uses: gradle/actions/setup-gradle@v4
 
-    - name: Build Debug APK with Gradle Wrapper
+    - name: Build Debug APK with Gradle Wrapper (not for distribution)
       run: ./gradlew assembleDebug
 
     - name: Upload Vortex VPN APK
       uses: actions/upload-artifact@v4
       with:
-        name: Vortex-VPN-APK
+        name: Vortex-VPN-DEBUG-TEST-ONLY
         path: app/build/outputs/apk/debug/app-debug.apk
+        if-no-files-found: error
+        retention-days: 14
