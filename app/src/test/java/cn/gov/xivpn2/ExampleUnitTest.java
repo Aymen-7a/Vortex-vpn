@@ -196,4 +196,23 @@ public class ExampleUnitTest {
         assertEquals("", parsed.password);
         assertTrue(parsed.hasInlineCertAndKey);
     }
+
+    @Test
+    public void testJschEd25519AndCurve25519Initialization() throws Exception {
+        com.jcraft.jsch.JSch jsch = new com.jcraft.jsch.JSch();
+        com.jcraft.jsch.Session session = jsch.getSession("testuser", "127.0.0.1", 22);
+        cn.gov.xivpn2.tunnel.JschConfigHelper.configureSession(session, "testpass");
+
+        assertEquals("com.jcraft.jsch.bc.SignatureEd25519", session.getConfig("ssh-ed25519"));
+        assertTrue(session.getConfig("server_host_key").contains("ssh-ed25519"));
+        assertTrue(session.getConfig("kex").contains("curve25519-sha256"));
+
+        // Verify that the BouncyCastle Ed25519 signature & XDH implementations initialize cleanly
+        com.jcraft.jsch.SignatureEdDSA sig = (com.jcraft.jsch.SignatureEdDSA) Class.forName(session.getConfig("ssh-ed25519")).getDeclaredConstructor().newInstance();
+        sig.init();
+
+        com.jcraft.jsch.XDH xdh = (com.jcraft.jsch.XDH) Class.forName(session.getConfig("xdh")).getDeclaredConstructor().newInstance();
+        xdh.init("X25519", 32);
+        assertNotNull(xdh.getQ());
+    }
 }

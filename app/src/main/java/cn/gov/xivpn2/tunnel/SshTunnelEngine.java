@@ -40,7 +40,10 @@ public class SshTunnelEngine {
     private Thread acceptThread;
     private ExecutorService threadPool;
     private volatile boolean isRunning = false;
+    private static final long RECONNECT_COOLDOWN_MS = 4000L;
     private Session sshSession;
+    private long lastFailureTimeMs = 0L;
+    private String lastFailureMessage = null;
     private final Object sessionLock = new Object();
     private final Set<Socket> activeSockets = Collections.synchronizedSet(new HashSet<>());
 
@@ -56,6 +59,7 @@ public class SshTunnelEngine {
         this.tunnelSettings = tunnelSettings;
         this.connectHost = connectHost;
         this.connectPort = connectPort;
+        JschConfigHelper.ensureInitialized();
     }
 
     public synchronized int start() throws IOException {
@@ -74,7 +78,7 @@ public class SshTunnelEngine {
             try {
                 ensureSshSession();
             } catch (Exception e) {
-                VortexLogManager.log("SSH", "Initial SSH connection failed: " + e.getMessage());
+                // Already logged inside ensureSshSession
             }
         });
 
@@ -117,6 +121,8 @@ public class SshTunnelEngine {
                 }
                 sshSession = null;
             }
+            lastFailureTimeMs = 0L;
+            lastFailureMessage = null;
         }
 
         if (threadPool != null) {
@@ -140,6 +146,11 @@ public class SshTunnelEngine {
                 sshSession = null;
             }
 
+            long now = System.currentTimeMillis();
+            if (lastFailureTimeMs > 0 && (now - lastFailureTimeMs) < RECONNECT_COOLDOWN_MS) {
+                throw new IOException("SSH reconnect cooldown active (" + lastFailureMessage + ")");
+            }
+
             OvpnParser.PairHostPort target = OvpnParser.splitHostPort(sshSettings.hostPort, 22);
             String displayTarget = target.host + ":" + target.port;
             String user = (sshSettings.username != null && !sshSettings.username.trim().isEmpty())
@@ -148,55 +159,58 @@ public class SshTunnelEngine {
 
             VortexLogManager.log("SSH", "Connecting to SSH server " + displayTarget + " as user '" + user + "'...");
 
-            JSch jsch = new JSch();
-            Session session = jsch.getSession(user, connectHost, connectPort);
-            session.setPassword(pass);
+            try {
+                JSch jsch = new JSch();
+                Session session = jsch.getSession(user, connectHost, connectPort);
+                JschConfigHelper.configureSession(session, pass);
 
-            Properties config = new Properties();
-            config.put("StrictHostKeyChecking", "no");
-            config.put("PreferredAuthentications", "password,keyboard-interactive");
-            config.put("Compression", "none");
-            session.setConfig(config);
-
-            session.setSocketFactory(new SocketFactory() {
-                @Override
-                public Socket createSocket(String host, int port) throws IOException {
-                    Socket socket = new Socket();
-                    socket.bind(new InetSocketAddress(0));
-                    if (!"127.0.0.1".equals(host) && !"localhost".equalsIgnoreCase(host) && socketProtect != null) {
-                        socketProtect.protectSocket(socket);
+                session.setSocketFactory(new SocketFactory() {
+                    @Override
+                    public Socket createSocket(String host, int port) throws IOException {
+                        Socket socket = new Socket();
+                        socket.bind(new InetSocketAddress(0));
+                        if (!"127.0.0.1".equals(host) && !"localhost".equalsIgnoreCase(host) && socketProtect != null) {
+                            socketProtect.protectSocket(socket);
+                        }
+                        InetAddress addr = ("127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host))
+                                ? InetAddress.getByName("127.0.0.1")
+                                : LocalTunnelEngine.resolveHostAddress(host);
+                        socket.connect(new InetSocketAddress(addr, port), 15000);
+                        socket.setTcpNoDelay(true);
+                        socket.setKeepAlive(true);
+                        activeSockets.add(socket);
+                        return socket;
                     }
-                    InetAddress addr = ("127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host))
-                            ? InetAddress.getByName("127.0.0.1")
-                            : LocalTunnelEngine.resolveHostAddress(host);
-                    socket.connect(new InetSocketAddress(addr, port), 15000);
-                    socket.setTcpNoDelay(true);
-                    socket.setKeepAlive(true);
-                    activeSockets.add(socket);
-                    return socket;
-                }
 
-                @Override
-                public InputStream getInputStream(Socket socket) throws IOException {
-                    return socket.getInputStream();
-                }
+                    @Override
+                    public InputStream getInputStream(Socket socket) throws IOException {
+                        return socket.getInputStream();
+                    }
 
-                @Override
-                public OutputStream getOutputStream(Socket socket) throws IOException {
-                    return socket.getOutputStream();
-                }
-            });
+                    @Override
+                    public OutputStream getOutputStream(Socket socket) throws IOException {
+                        return socket.getOutputStream();
+                    }
+                });
 
-            session.setServerAliveInterval(15000);
-            session.setServerAliveCountMax(3);
-            session.connect(20000);
+                session.setServerAliveInterval(15000);
+                session.setServerAliveCountMax(3);
+                session.connect(20000);
 
-            String serverVersion = session.getServerVersion();
-            VortexLogManager.log("SSH", "Handshake complete (" + serverVersion + ")");
-            VortexLogManager.log("SSH", "Authenticated successfully as '" + user + "'. SSH tunnel established.");
+                String serverVersion = session.getServerVersion();
+                VortexLogManager.log("SSH", "Handshake complete (" + serverVersion + ")");
+                VortexLogManager.log("SSH", "Authenticated successfully as '" + user + "'. SSH tunnel established.");
 
-            sshSession = session;
-            return sshSession;
+                lastFailureTimeMs = 0L;
+                lastFailureMessage = null;
+                sshSession = session;
+                return sshSession;
+            } catch (Exception e) {
+                lastFailureTimeMs = System.currentTimeMillis();
+                lastFailureMessage = e.getMessage();
+                VortexLogManager.log("SSH", "SSH connection failed: " + e.getMessage());
+                throw e;
+            }
         }
     }
 

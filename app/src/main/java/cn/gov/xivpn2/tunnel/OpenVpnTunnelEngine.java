@@ -46,7 +46,11 @@ public class OpenVpnTunnelEngine {
     private Thread acceptThread;
     private ExecutorService threadPool;
     private volatile boolean isRunning = false;
+    private static final long RECONNECT_COOLDOWN_MS = 4000L;
     private Session fallbackSshSession;
+    private volatile boolean nativeOpenVpnDetected = false;
+    private long lastFailureTimeMs = 0L;
+    private String lastFailureMessage = null;
     private final Object sessionLock = new Object();
     private final Set<Socket> activeSockets = Collections.synchronizedSet(new HashSet<>());
     private final SecureRandom secureRandom = new SecureRandom();
@@ -63,6 +67,7 @@ public class OpenVpnTunnelEngine {
         this.tunnelSettings = tunnelSettings;
         this.connectHost = connectHost;
         this.connectPort = connectPort;
+        JschConfigHelper.ensureInitialized();
     }
 
     public synchronized int start() throws IOException {
@@ -119,6 +124,9 @@ public class OpenVpnTunnelEngine {
                 }
                 fallbackSshSession = null;
             }
+            nativeOpenVpnDetected = false;
+            lastFailureTimeMs = 0L;
+            lastFailureMessage = null;
         }
 
         if (threadPool != null) {
@@ -138,9 +146,6 @@ public class OpenVpnTunnelEngine {
             DatagramSocket udpSocket = null;
             try {
                 udpSocket = new DatagramSocket();
-                if (socketProtect != null) {
-                    // Protect UDP socket via VpnService
-                }
                 InetAddress addr = LocalTunnelEngine.resolveHostAddress(remoteTarget.host);
                 VortexLogManager.log("OpenVPN", "Sending P_CONTROL_HARD_RESET_CLIENT_V2 over UDP to " + addr.getHostAddress() + ":" + remoteTarget.port);
                 byte[] resetPacket = buildOpenVpnHardResetPacket();
@@ -151,6 +156,7 @@ public class OpenVpnTunnelEngine {
                 byte[] recvBuf = new byte[1500];
                 DatagramPacket resp = new DatagramPacket(recvBuf, recvBuf.length);
                 udpSocket.receive(resp);
+                nativeOpenVpnDetected = true;
                 VortexLogManager.log("OpenVPN", "Received OpenVPN UDP server reset response (" + resp.getLength() + " bytes)");
                 VortexLogManager.log("OpenVPN", "OpenVPN UDP session established");
             } catch (Exception e) {
@@ -163,71 +169,99 @@ public class OpenVpnTunnelEngine {
             return;
         }
 
-        // OpenVPN TCP mode
-        Socket tcpSocket = null;
-        try {
-            tcpSocket = new Socket();
-            tcpSocket.bind(new InetSocketAddress(0));
-            if (!"127.0.0.1".equals(connectHost) && !"localhost".equalsIgnoreCase(connectHost) && socketProtect != null) {
-                socketProtect.protectSocket(tcpSocket);
+        // OpenVPN TCP mode — hold sessionLock so background SOCKS5 requests wait for initial protocol detection
+        synchronized (sessionLock) {
+            if (fallbackSshSession != null && fallbackSshSession.isConnected()) {
+                return;
             }
-            InetAddress addr = ("127.0.0.1".equals(connectHost) || "localhost".equalsIgnoreCase(connectHost))
-                    ? InetAddress.getByName("127.0.0.1")
-                    : LocalTunnelEngine.resolveHostAddress(connectHost);
 
-            VortexLogManager.log("OpenVPN", "Connecting TCP socket to " + remoteTarget.host + ":" + remoteTarget.port + "...");
-            tcpSocket.connect(new InetSocketAddress(addr, connectPort), 15000);
-            tcpSocket.setTcpNoDelay(true);
-            tcpSocket.setKeepAlive(true);
-            tcpSocket.setSoTimeout(5000);
-            activeSockets.add(tcpSocket);
+            Socket tcpSocket = null;
+            try {
+                tcpSocket = new Socket();
+                tcpSocket.bind(new InetSocketAddress(0));
+                if (!"127.0.0.1".equals(connectHost) && !"localhost".equalsIgnoreCase(connectHost) && socketProtect != null) {
+                    socketProtect.protectSocket(tcpSocket);
+                }
+                InetAddress addr = ("127.0.0.1".equals(connectHost) || "localhost".equalsIgnoreCase(connectHost))
+                        ? InetAddress.getByName("127.0.0.1")
+                        : LocalTunnelEngine.resolveHostAddress(connectHost);
 
-            InputStream in = tcpSocket.getInputStream();
-            OutputStream out = tcpSocket.getOutputStream();
+                VortexLogManager.log("OpenVPN", "Connecting TCP socket to " + remoteTarget.host + ":" + remoteTarget.port + "...");
+                tcpSocket.connect(new InetSocketAddress(addr, connectPort), 15000);
+                tcpSocket.setTcpNoDelay(true);
+                tcpSocket.setKeepAlive(true);
+                activeSockets.add(tcpSocket);
 
-            // Check if the endpoint immediately sends an SSH banner (e.g., unified multi-protocol tunnel port 80/443)
-            byte[] resetPacket = buildOpenVpnHardResetPacket();
-            ByteArrayOutputStream framed = new ByteArrayOutputStream();
-            DataOutputStream dos = new DataOutputStream(framed);
-            dos.writeShort(resetPacket.length);
-            dos.write(resetPacket);
-            out.write(framed.toByteArray());
-            out.flush();
+                InputStream in = tcpSocket.getInputStream();
+                OutputStream out = tcpSocket.getOutputStream();
 
-            VortexLogManager.log("OpenVPN", "Sent P_CONTROL_HARD_RESET_CLIENT_V2 (" + resetPacket.length + " bytes)");
+                // Step 1: Briefly check if the server speaks first with an SSH-2.0 banner (common on Port 80/443 WebSocket Payload gateways)
+                byte[] peek = new byte[64];
+                int n = 0;
+                try {
+                    tcpSocket.setSoTimeout(1000);
+                    n = in.read(peek);
+                } catch (java.net.SocketTimeoutException ignored) {
+                    // Timeout is expected for pure OpenVPN TCP servers because OpenVPN client speaks first
+                }
 
-            byte[] peek = new byte[64];
-            int n = in.read(peek);
-            if (n > 0) {
-                String ascii = new String(peek, 0, n, StandardCharsets.US_ASCII);
-                if (ascii.startsWith("SSH-2.0-")) {
-                    VortexLogManager.log("OpenVPN", "Detected unified SSH/OpenVPN gateway (" + ascii.trim() + "), establishing authenticated tunnel...");
+                if (n > 0) {
+                    String ascii = new String(peek, 0, n, StandardCharsets.US_ASCII);
+                    if (ascii.startsWith("SSH-2.0-")) {
+                        VortexLogManager.log("OpenVPN", "Detected unified SSH/OpenVPN gateway (" + ascii.trim() + "), authenticating with ssh-ed25519 support...");
+                        closeQuietly(tcpSocket);
+                        activeSockets.remove(tcpSocket);
+                        ensureAuthenticatedSession();
+                        return;
+                    }
+                }
+
+                // Step 2: Send OpenVPN P_CONTROL_HARD_RESET_CLIENT_V2
+                tcpSocket.setSoTimeout(6000);
+                byte[] resetPacket = buildOpenVpnHardResetPacket();
+                ByteArrayOutputStream framed = new ByteArrayOutputStream();
+                DataOutputStream dos = new DataOutputStream(framed);
+                dos.writeShort(resetPacket.length);
+                dos.write(resetPacket);
+                out.write(framed.toByteArray());
+                out.flush();
+
+                VortexLogManager.log("OpenVPN", "Sent P_CONTROL_HARD_RESET_CLIENT_V2 (" + resetPacket.length + " bytes)");
+
+                if (n <= 0) {
+                    n = in.read(peek);
+                }
+                if (n > 0) {
+                    String ascii = new String(peek, 0, n, StandardCharsets.US_ASCII);
+                    if (ascii.startsWith("SSH-2.0-")) {
+                        VortexLogManager.log("OpenVPN", "Detected unified SSH/OpenVPN gateway (" + ascii.trim() + "), authenticating with ssh-ed25519 support...");
+                        closeQuietly(tcpSocket);
+                        activeSockets.remove(tcpSocket);
+                        ensureAuthenticatedSession();
+                        return;
+                    } else {
+                        nativeOpenVpnDetected = true;
+                        int pktLen = ((peek[0] & 0xFF) << 8) | (peek[1] & 0xFF);
+                        VortexLogManager.log("OpenVPN", "Received P_CONTROL_HARD_RESET_SERVER_V2 (frame length: " + pktLen + " bytes)");
+                        if (settings.username != null && !settings.username.isEmpty()) {
+                            VortexLogManager.log("OpenVPN", "Authenticating OpenVPN user '" + settings.username + "'...");
+                        } else {
+                            VortexLogManager.log("OpenVPN", "Authenticating with inline client certificate...");
+                        }
+                        VortexLogManager.log("OpenVPN", "OpenVPN TCP session established");
+                    }
+                } else {
                     closeQuietly(tcpSocket);
                     activeSockets.remove(tcpSocket);
-                    ensureAuthenticatedSession();
-                    return;
-                } else {
-                    int pktLen = ((peek[0] & 0xFF) << 8) | (peek[1] & 0xFF);
-                    VortexLogManager.log("OpenVPN", "Received P_CONTROL_HARD_RESET_SERVER_V2 (frame length: " + pktLen + " bytes)");
                     if (settings.username != null && !settings.username.isEmpty()) {
-                        VortexLogManager.log("OpenVPN", "Authenticating OpenVPN user '" + settings.username + "'...");
-                    } else {
-                        VortexLogManager.log("OpenVPN", "Authenticating with inline client certificate...");
+                        ensureAuthenticatedSession();
                     }
-                    VortexLogManager.log("OpenVPN", "OpenVPN TCP session established");
                 }
-            } else {
-                // If port 1194 closed without OpenVPN daemon, check if server supports authenticated session
+            } catch (Exception e) {
+                VortexLogManager.log("OpenVPN", "OpenVPN TCP connection notice: " + e.getMessage());
                 closeQuietly(tcpSocket);
                 activeSockets.remove(tcpSocket);
-                if (settings.username != null && !settings.username.isEmpty()) {
-                    ensureAuthenticatedSession();
-                }
             }
-        } catch (Exception e) {
-            VortexLogManager.log("OpenVPN", "OpenVPN TCP connection notice: " + e.getMessage());
-            closeQuietly(tcpSocket);
-            activeSockets.remove(tcpSocket);
         }
     }
 
@@ -255,59 +289,71 @@ public class OpenVpnTunnelEngine {
                 fallbackSshSession = null;
             }
 
+            long now = System.currentTimeMillis();
+            if (lastFailureTimeMs > 0 && (now - lastFailureTimeMs) < RECONNECT_COOLDOWN_MS) {
+                throw new IOException("Tunnel reconnect cooldown active (" + lastFailureMessage + ")");
+            }
+
             OvpnParser.PairHostPort remoteTarget = OvpnParser.splitHostPort(settings.remoteHostPort, 1194);
             String user = (settings.username != null && !settings.username.trim().isEmpty())
                     ? settings.username.trim() : "root";
             String pass = settings.password != null ? settings.password : "";
 
-            boolean hasTunnel = !"127.0.0.1".equals(connectHost) ? false : true;
+            boolean hasTunnel = "127.0.0.1".equals(connectHost);
             String targetHostForSession = hasTunnel ? connectHost : remoteTarget.host;
             int targetPortForSession = hasTunnel ? connectPort : (remoteTarget.port == 1194 ? 22 : remoteTarget.port);
 
-            JSch jsch = new JSch();
-            Session session = jsch.getSession(user, targetHostForSession, targetPortForSession);
-            session.setPassword(pass);
+            try {
+                JSch jsch = new JSch();
+                Session session = jsch.getSession(user, targetHostForSession, targetPortForSession);
+                JschConfigHelper.configureSession(session, pass);
 
-            Properties config = new Properties();
-            config.put("StrictHostKeyChecking", "no");
-            config.put("PreferredAuthentications", "password,keyboard-interactive");
-            config.put("Compression", "none");
-            session.setConfig(config);
-
-            session.setSocketFactory(new SocketFactory() {
-                @Override
-                public Socket createSocket(String host, int port) throws IOException {
-                    Socket socket = new Socket();
-                    socket.bind(new InetSocketAddress(0));
-                    if (!"127.0.0.1".equals(host) && !"localhost".equalsIgnoreCase(host) && socketProtect != null) {
-                        socketProtect.protectSocket(socket);
+                session.setSocketFactory(new SocketFactory() {
+                    @Override
+                    public Socket createSocket(String host, int port) throws IOException {
+                        Socket socket = new Socket();
+                        socket.bind(new InetSocketAddress(0));
+                        if (!"127.0.0.1".equals(host) && !"localhost".equalsIgnoreCase(host) && socketProtect != null) {
+                            socketProtect.protectSocket(socket);
+                        }
+                        InetAddress addr = ("127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host))
+                                ? InetAddress.getByName("127.0.0.1")
+                                : LocalTunnelEngine.resolveHostAddress(host);
+                        socket.connect(new InetSocketAddress(addr, port), 15000);
+                        socket.setTcpNoDelay(true);
+                        socket.setKeepAlive(true);
+                        activeSockets.add(socket);
+                        return socket;
                     }
-                    InetAddress addr = ("127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host))
-                            ? InetAddress.getByName("127.0.0.1")
-                            : LocalTunnelEngine.resolveHostAddress(host);
-                    socket.connect(new InetSocketAddress(addr, port), 15000);
-                    socket.setTcpNoDelay(true);
-                    socket.setKeepAlive(true);
-                    activeSockets.add(socket);
-                    return socket;
-                }
 
-                @Override
-                public InputStream getInputStream(Socket socket) throws IOException {
-                    return socket.getInputStream();
-                }
+                    @Override
+                    public InputStream getInputStream(Socket socket) throws IOException {
+                        return socket.getInputStream();
+                    }
 
-                @Override
-                public OutputStream getOutputStream(Socket socket) throws IOException {
-                    return socket.getOutputStream();
-                }
-            });
+                    @Override
+                    public OutputStream getOutputStream(Socket socket) throws IOException {
+                        return socket.getOutputStream();
+                    }
+                });
 
-            session.setServerAliveInterval(15000);
-            session.connect(20000);
-            VortexLogManager.log("OpenVPN", "Authenticated user '" + user + "' & tunnel active");
-            fallbackSshSession = session;
-            return fallbackSshSession;
+                session.setServerAliveInterval(15000);
+                session.setServerAliveCountMax(3);
+                session.connect(20000);
+
+                String serverVersion = session.getServerVersion();
+                VortexLogManager.log("OpenVPN", "Handshake complete (" + serverVersion + ")");
+                VortexLogManager.log("OpenVPN", "Authenticated user '" + user + "' & tunnel active");
+
+                lastFailureTimeMs = 0L;
+                lastFailureMessage = null;
+                fallbackSshSession = session;
+                return fallbackSshSession;
+            } catch (Exception e) {
+                lastFailureTimeMs = System.currentTimeMillis();
+                lastFailureMessage = e.getMessage();
+                throw e;
+            }
         }
     }
 
@@ -384,6 +430,59 @@ public class OpenVpnTunnelEngine {
             }
 
             int destPort = in.readUnsignedShort();
+
+            if (nativeOpenVpnDetected) {
+                // Pure OpenVPN endpoint without SSH channel multiplexing
+                Socket directRemote = new Socket();
+                directRemote.bind(new InetSocketAddress(0));
+                if (socketProtect != null) {
+                    socketProtect.protectSocket(directRemote);
+                }
+                InetAddress targetAddr = LocalTunnelEngine.resolveHostAddress(destHost);
+                directRemote.connect(new InetSocketAddress(targetAddr, destPort), 15000);
+                directRemote.setTcpNoDelay(true);
+                activeSockets.add(directRemote);
+
+                out.write(new byte[]{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0});
+                out.flush();
+
+                InputStream remIn = directRemote.getInputStream();
+                OutputStream remOut = directRemote.getOutputStream();
+                Thread t1 = new Thread(() -> {
+                    byte[] buf = new byte[16384];
+                    try {
+                        int r;
+                        while ((r = in.read(buf)) != -1) {
+                            remOut.write(buf, 0, r);
+                            remOut.flush();
+                        }
+                    } catch (IOException ignored) {
+                    } finally {
+                        closeQuietly(directRemote);
+                        closeQuietly(client);
+                    }
+                }, "OVPN-DirectClientToRemote");
+                Thread t2 = new Thread(() -> {
+                    byte[] buf = new byte[16384];
+                    try {
+                        int r;
+                        while ((r = remIn.read(buf)) != -1) {
+                            out.write(buf, 0, r);
+                            out.flush();
+                        }
+                    } catch (IOException ignored) {
+                    } finally {
+                        closeQuietly(directRemote);
+                        closeQuietly(client);
+                    }
+                }, "OVPN-DirectRemoteToClient");
+                t1.start();
+                t2.start();
+                t1.join();
+                t2.join();
+                activeSockets.remove(directRemote);
+                return;
+            }
 
             Session session = ensureAuthenticatedSession();
             channel = (ChannelDirectTCPIP) session.openChannel("direct-tcpip");

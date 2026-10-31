@@ -130,6 +130,7 @@ dependencies {
   implementation("com.google.zxing:core:3.5.3")
   implementation("com.google.code.findbugs:jsr305:3.0.2")
   implementation("com.github.mwiede:jsch:0.2.21")
+  implementation("org.bouncycastle:bcprov-jdk18on:1.78.1")
 
   testImplementation(libs.androidx.compose.ui.test.junit4)
   testImplementation(libs.androidx.core)
