@@ -1,4 +1,4 @@
-name: Build Vortex VPN APK
+name: Vortex VPN - Debug CI (test-only)
 
 on:
   push:
@@ -11,56 +11,96 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
+  debug-ci:
+    name: Test and build Debug APK (test-only)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
 
     steps:
-    - name: Checkout repository
-      uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-    - name: Set up JDK 21
-      uses: actions/setup-java@v4
-      with:
-        java-version: '21'
-        distribution: 'temurin'
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
 
-    - name: Ensure Gradle Wrapper and Native Binaries
-      run: |
-        chmod +x gradlew
-        if [ ! -f "debug.keystore" ]; then
-          keytool -genkey -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
-        fi
-        if [ ! -f "app/src/main/jniLibs/arm64-v8a/libxivpn.so" ]; then
-          mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/x86_64
-          curl -sL -o /tmp/xivpn-universal.apk https://github.com/Exclude0122/xivpn/releases/download/v1.11.1/xivpn-universal.apk
-          unzip -p /tmp/xivpn-universal.apk lib/arm64-v8a/libxivpn.so > app/src/main/jniLibs/arm64-v8a/libxivpn.so
-          unzip -p /tmp/xivpn-universal.apk lib/x86_64/libxivpn.so > app/src/main/jniLibs/x86_64/libxivpn.so
-          chmod 755 app/src/main/jniLibs/arm64-v8a/libxivpn.so app/src/main/jniLibs/x86_64/libxivpn.so
-          rm -f /tmp/xivpn-universal.apk
-        fi
+      - name: Verify preinstalled Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${ANDROID_HOME:?GitHub runner must provide ANDROID_HOME}"
+          test -d "$ANDROID_HOME/build-tools"
+          echo "Using Android SDK from $ANDROID_HOME"
 
-    - name: Setup Gradle
-      uses: gradle/actions/setup-gradle@v4
+      - name: Ensure Gradle Wrapper, Ephemeral Debug Keystore, and Verified Native Binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          if [[ -f .env.example && ! -f .env ]]; then
+            cp .env.example .env
+          fi
+          if [[ ! -f "debug.keystore" ]]; then
+            keytool -genkey -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          ARM64_SO="app/src/main/jniLibs/arm64-v8a/libxivpn.so"
+          X86_SO="app/src/main/jniLibs/x86_64/libxivpn.so"
+          EXPECTED_ARM64_SHA="21c1ff02f2252408c0435a3b09beeb95fb3229d96f1d36455fb603919cbc85a8"
+          EXPECTED_X86_SHA="53f96a1aed7db5421399ba45a16f9183c92589c5247cfb3ba450f7f14605e74d"
 
-    - name: Build Debug and Release APKs
-      env:
-        KEYSTORE_PATH: ${{ env.KEYSTORE_PATH || 'vortex-release.jks' }}
-      run: |
-        ./gradlew assembleDebug
-        if [ -f "vortex-release.jks" ] && [ -n "$STORE_PASSWORD" ]; then
-          ./gradlew assembleRelease
-        fi
+          if [[ ! -f "$ARM64_SO" || ! -f "$X86_SO" ]]; then
+            mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/x86_64
+            curl -sSfL -o /tmp/xivpn-universal.apk https://github.com/Exclude0122/xivpn/releases/download/v1.11.1/xivpn-universal.apk
+            unzip -p /tmp/xivpn-universal.apk lib/arm64-v8a/libxivpn.so > "$ARM64_SO"
+            unzip -p /tmp/xivpn-universal.apk lib/x86_64/libxivpn.so > "$X86_SO"
+            chmod 755 "$ARM64_SO" "$X86_SO"
+            rm -f /tmp/xivpn-universal.apk
+          fi
 
-    - name: Verify APK Package Name (com.github.vortexvpn)
-      run: |
-        AAPT=$(find $ANDROID_HOME/build-tools -name "aapt" | sort -V | tail -n 1)
-        if [ -n "$AAPT" ]; then
-          BADGING=$($AAPT dump badging app/build/outputs/apk/debug/app-debug.apk)
-          echo "$BADGING" | grep "package: name='com.github.vortexvpn'"
-        fi
+          ACTUAL_ARM64_SHA="$(sha256sum "$ARM64_SO" | cut -d' ' -f1 | tr '[:upper:]' '[:lower:]')"
+          ACTUAL_X86_SHA="$(sha256sum "$X86_SO" | cut -d' ' -f1 | tr '[:upper:]' '[:lower:]')"
+          if [[ "$ACTUAL_ARM64_SHA" != "$EXPECTED_ARM64_SHA" ]]; then
+            echo "::error::SHA-256 mismatch for $ARM64_SO (expected $EXPECTED_ARM64_SHA, got $ACTUAL_ARM64_SHA)"
+            exit 1
+          fi
+          if [[ "$ACTUAL_X86_SHA" != "$EXPECTED_X86_SHA" ]]; then
+            echo "::error::SHA-256 mismatch for $X86_SO (expected $EXPECTED_X86_SHA, got $ACTUAL_X86_SHA)"
+            exit 1
+          fi
+          echo "Verified pinned SHA-256 checksums for libxivpn.so native binaries."
 
-    - name: Upload Vortex VPN APK
-      uses: actions/upload-artifact@v4
-      with:
-        name: Vortex-VPN-APK
-        path: app/build/outputs/apk/**/*.apk
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run Debug Unit Tests
+        shell: bash
+        run: ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
+
+      - name: Build Debug APK (test-only)
+        shell: bash
+        run: ./gradlew :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Verify Debug APK Package Identity (com.github.vortexvpn)
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk="app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$apk" || { echo "::error::Debug APK missing at $apk"; exit 1; }
+          tools_dir="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          package_line="$("$tools_dir/aapt" dump badging "$apk" | sed -n '1p')"
+          echo "Debug APK package line: $package_line"
+          if [[ "$package_line" != *"name='com.github.vortexvpn'"* ]]; then
+            echo "::error::Unexpected package name in Debug APK; expected com.github.vortexvpn"
+            exit 1
+          fi
+
+      - name: Upload Debug Test-Only APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Vortex-VPN-DEBUG-TEST-ONLY
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+

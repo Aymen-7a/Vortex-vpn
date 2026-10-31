@@ -1,5 +1,7 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import java.io.File
 import java.net.URI
+import java.security.MessageDigest
 import java.util.zip.ZipFile
 
 
@@ -150,12 +152,32 @@ dependencies {
 
 val arm64SoFile = layout.projectDirectory.file("src/main/jniLibs/arm64-v8a/libxivpn.so").asFile
 val x86SoFile = layout.projectDirectory.file("src/main/jniLibs/x86_64/libxivpn.so").asFile
+val defaultReleaseKeystoreFile = file("${rootDir}/my-upload-key.jks")
 
 val ensureNativeLibs by tasks.registering {
   val arm64So = arm64SoFile
   val x86So = x86SoFile
   doLast {
-    if (!arm64So.exists() || arm64So.length() < 1000000L || !x86So.exists() || x86So.length() < 1000000L) {
+    val expectedArm64Sha256 = "21c1ff02f2252408c0435a3b09beeb95fb3229d96f1d36455fb603919cbc85a8"
+    val expectedX86Sha256 = "53f96a1aed7db5421399ba45a16f9183c92589c5247cfb3ba450f7f14605e74d"
+
+    val sha256Hex = { target: File ->
+      val digest = MessageDigest.getInstance("SHA-256")
+      target.inputStream().use { input ->
+        val buffer = ByteArray(8192)
+        var read = input.read(buffer)
+        while (read != -1) {
+          digest.update(buffer, 0, read)
+          read = input.read(buffer)
+        }
+      }
+      digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    val arm64Valid = arm64So.exists() && sha256Hex(arm64So) == expectedArm64Sha256
+    val x86Valid = x86So.exists() && sha256Hex(x86So) == expectedX86Sha256
+
+    if (!arm64Valid || !x86Valid) {
       arm64So.parentFile.mkdirs()
       x86So.parentFile.mkdirs()
       val tmpApk = File(System.getProperty("java.io.tmpdir"), "xivpn-universal.apk")
@@ -178,6 +200,15 @@ val ensureNativeLibs by tasks.registering {
       }
       tmpApk.delete()
     }
+
+    val actualArm64Sha = if (arm64So.exists()) sha256Hex(arm64So) else "missing"
+    val actualX86Sha = if (x86So.exists()) sha256Hex(x86So) else "missing"
+    if (actualArm64Sha != expectedArm64Sha256) {
+      throw GradleException("SHA-256 verification failed for arm64-v8a/libxivpn.so: expected $expectedArm64Sha256, got $actualArm64Sha")
+    }
+    if (actualX86Sha != expectedX86Sha256) {
+      throw GradleException("SHA-256 verification failed for x86_64/libxivpn.so: expected $expectedX86Sha256, got $actualX86Sha")
+    }
   }
 }
 
@@ -185,4 +216,18 @@ tasks.matching { it.name == "preBuild" }.configureEach {
   dependsOn(ensureNativeLibs)
 }
 
-
+tasks.matching { it.name == "validateSigningRelease" }.configureEach {
+  val fallbackKeystore = defaultReleaseKeystoreFile
+  doFirst {
+    val keystorePath = System.getenv("KEYSTORE_PATH")
+    val storePass = System.getenv("STORE_PASSWORD")
+    val keyPass = System.getenv("KEY_PASSWORD")
+    val keystoreFile = if (!keystorePath.isNullOrBlank()) File(keystorePath) else fallbackKeystore
+    if (!keystoreFile.exists() || !keystoreFile.isFile || keystoreFile.length() == 0L) {
+      throw GradleException("Release signing failed closed: permanent release keystore file not found or empty at KEYSTORE_PATH.")
+    }
+    if (storePass.isNullOrBlank() || keyPass.isNullOrBlank()) {
+      throw GradleException("Release signing failed closed: STORE_PASSWORD and KEY_PASSWORD environment variables are required for release builds.")
+    }
+  }
+}

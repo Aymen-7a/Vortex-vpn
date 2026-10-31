@@ -1,48 +1,122 @@
-# Vortex VPN - Android release signing and upgrade policy
+# Vortex VPN — Android Release Signing and Upgrade Policy
 
-## What changed
+## 1. Official Permanent Identity
 
-- Debug APKs are **test-only** and are not guaranteed to update each other. GitHub's build job currently generates a new debug key in its temporary runner environment.
-- Signed Release APKs use the original owner-controlled JKS stored in GitHub Actions secrets, and a verification job checks the resulting signature against the owner's **public** certificate fingerprint.
-- Current release candidate is **2.0.1**, `versionCode = 51`, `applicationId = io.github.exclude0122.xivpn`. Keep `applicationId` unchanged for existing installed users.
+All official releases of **Vortex VPN** are permanently bound to the following Android identity and signing certificate:
 
-## Configure signing (once)
+- **Application Name:** `Vortex VPN`
+- **Package Name (`applicationId`):** `com.github.vortexvpn`
+- **Namespace (`namespace`):** `com.github.vortexvpn`
+- **Current Version:** `2.0.1` (`versionCode = 51`)
+- **Signing Key Alias:** `upload`
+- **Pinned Public Certificate SHA-256 Fingerprint:**
+  `9B:87:5F:19:3F:52:1C:C0:6C:B0:FA:72:D7:4C:85:3F:11:08:6A:91:1D:FC:B5:15:0D:E0:3C:19:A6:F2:07:78`
+  *(Normalized lowercase hex: `9b875f193f521cc06cb0fa72d74c853f11086a911dfcb5150de03c19a6f20778`)*
 
-The GitHub repository must have three **repository Actions secrets**:
+Neither `applicationId` (`com.github.vortexvpn`) nor the release signing key may be changed in future releases, as Android requires both to match identically for seamless in-place updates (`adb install -r` or package installer upgrades).
 
-- `VORTEX_KEYSTORE_BASE64`: Base64 representation of the original `vortex-release.jks` created on the Android phone.
-- `VORTEX_STORE_PASSWORD`: JKS file password.
-- `VORTEX_KEY_PASSWORD`: password for private key alias `upload` (can be the same as the store password).
+---
 
-The pinned **public** signing certificate fingerprint is:
+## 2. Separation Between Debug CI and Signed Release
 
-`9B:87:5F:19:3F:52:1C:C0:6C:B0:FA:72:D7:4C:85:3F:11:08:6A:91:1D:FC:B5:15:0D:E0:3C:19:A6:F2:07:78`
+- **Debug CI (`.github/workflows/gradle.yml` — `Vortex VPN - Debug CI (test-only)`):**
+  - Runs on pushes and pull requests to execute `:app:testDebugUnitTest` and `:app:assembleDebug`.
+  - Uses an isolated, ephemeral `debug.keystore` (`androiddebugkey`).
+  - Does **not** access production secrets and never runs `assembleRelease`.
+  - Publishes artifact `Vortex-VPN-DEBUG-TEST-ONLY` (`app-debug.apk`), which is strictly for automated CI verification and disposable local testing.
 
-Store the JKS and its passwords in encrypted backups outside GitHub. Never commit it, paste it in an issue, or send its Base64 to a chat.
+- **Signed Release (`.github/workflows/release-signed.yml` — `Vortex VPN - Signed Release APK`):**
+  - Runs **only** on manual `workflow_dispatch` from `refs/heads/main` or `v*` tags whose commit is verified to be on `main`.
+  - Recovers the permanent JKS into `$RUNNER_TEMP/vortex-release.jks` from GitHub Actions Secrets, validates the store password, private key password for alias `upload`, and public certificate SHA-256 before building `:app:assembleRelease`.
+  - Fails closed if any secret is missing, invalid, or if the certificate fingerprint does not match.
+  - Always deletes temporary signing files (`$RUNNER_TEMP/vortex-release.jks`) in an `if: always()` cleanup step.
+  - Publishes artifact `Vortex-VPN-SIGNED-RELEASE` containing `Vortex-VPN-Release.apk` and `SHA256SUMS.txt`.
 
-## Build the correct APK
+---
 
-Open **Actions → Vortex VPN - Signed Release APK → Run workflow** on the `main` branch after merging this patch. When the job succeeds, download `Vortex-VPN-SIGNED-RELEASE` from **Artifacts**. Extract **Vortex-VPN-Release.apk** and verify `SHA256SUMS.txt`. The workflow verifies the APK signature and unchanged Android package identity.
+## 3. Required GitHub Actions Secrets
 
-Only `Vortex-VPN-Release.apk` should be distributed to update users who already installed the permanently signed Release version. `app-debug.apk` is an unstable CI test artifact.
+The repository `Aymen-7a/Vortex-vpn` must have three **Repository Actions Secrets** configured:
 
-## Critical one-time migration
+- `VORTEX_KEYSTORE_BASE64`: Base64-encoded contents of the original `vortex-release.jks`.
+- `VORTEX_STORE_PASSWORD`: Keystore password.
+- `VORTEX_KEY_PASSWORD`: Private key password for alias `upload`.
 
-Android refuses to install an APK signed by a different certificate over an existing installation with the same package name. If the current phone installation is signed with an old disposable Debug key, changing version numbers or adding GitHub secrets **cannot** change that fact. There is no safe bypass.
+Store the original JKS and passwords in encrypted offline backups. Never commit any `.jks`, `.keystore`, `.p12`, `.pfx`, or `.keystore.base64` file to Git.
 
-1. Export all VPN profiles, credentials, subscriptions and settings using the application's supported export facility if available. Check that backups are readable and securely stored.
-2. If you still possess the exact old signing keystore, it may be preferable to reuse that key; compare certificate fingerprints before choosing to migrate.
-3. Otherwise, once a new Release APK has successfully built and been verified, uninstall the old Debug app **only after protecting the data** and install the new Release APK. This is a one-time migration for that device.
-4. Confirm the new install and settings, then test the next higher `versionCode` signed with the **same release JKS** installs in place without data loss.
+---
 
-## Future releases
+## 4. How to Run an Official Signed Release Build
 
-For every release:
-- Increment `versionCode` and use an appropriate `versionName`.
-- Build using `Vortex VPN - Signed Release APK` with the **same three secrets**.
-- Do not modify `applicationId` or rotate the signing certificate without a planned migration.
-- Verify an in-place upgrade on a test device, and perform VPN connectivity checks before distribution.
+1. Merge verified changes into the `main` branch.
+2. Open **GitHub → Actions → Vortex VPN - Signed Release APK**.
+3. Click **Run workflow**, select branch `main`, and trigger the run (or push a signed release tag `v2.0.1` pointing to a commit on `main`).
+4. Wait for the `Build and verify permanently signed APK` job to succeed and review the **Step Summary** (which outputs `com.github.vortexvpn`, `versionCode`, public certificate SHA-256, and file SHA-256).
+5. Download the **`Vortex-VPN-SIGNED-RELEASE`** artifact, extract `Vortex-VPN-Release.apk` and `SHA256SUMS.txt`, and verify:
+   ```bash
+   sha256sum -c SHA256SUMS.txt
+   ```
 
-## Limitations
+---
 
-Successful signing only certifies APK provenance, not VPN security or protocol correctness. The existing Gradle build downloads an external native `libxivpn.so` from an upstream APK without a pinned SHA-256. Audit and pin that artifact in a separate, tested supply-chain change.
+## 5. How to Verify an APK Certificate and Identity Locally
+
+Using Android SDK `build-tools` (`apksigner` and `aapt`):
+
+```bash
+# 1. Verify signature schemes and print certificate digests
+apksigner verify --verbose --print-certs Vortex-VPN-Release.apk
+
+# Confirm Signer #1 certificate SHA-256 digest equals:
+# 9b875f193f521cc06cb0fa72d74c853f11086a911dfcb5150de03c19a6f20778
+
+# 2. Verify package name (com.github.vortexvpn) and versionCode
+aapt dump badging Vortex-VPN-Release.apk | sed -n '1p'
+```
+
+---
+
+## 6. One-Time Migration from Old Debug or Legacy Installations
+
+Android enforces signature matching on package updates (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`). If a device currently has an older `com.github.vortexvpn` Debug APK installed (signed with an ephemeral CI debug key):
+
+1. Open **Vortex VPN → Settings → Backup / Restore** and export a full backup `.zip` of all proxies, subscriptions, rules, and DNS settings.
+2. Uninstall the old Debug installation from the device.
+3. Install `Vortex-VPN-Release.apk` (from `Vortex-VPN-SIGNED-RELEASE`).
+4. Import the backup `.zip` via **Settings → Backup / Restore**.
+5. All subsequent `Vortex-VPN-Release.apk` builds will install directly over this installation as seamless in-place updates without uninstalling or losing data.
+
+---
+
+## 7. Future Release & Upgrade Verification Rules
+
+For every new release:
+
+1. Keep `applicationId = "com.github.vortexvpn"` and `namespace = "com.github.vortexvpn"` unchanged.
+2. Increment `versionCode` monotonically (e.g., `51` → `52`) and update `versionName` in `app/build.gradle.kts`.
+3. Build exclusively via `Vortex VPN - Signed Release APK` using the permanent `upload` key.
+4. **In-Place Upgrade Test (when an Android device or emulator is available):**
+   ```bash
+   # Install previous signed release (e.g. versionCode 51)
+   adb install Vortex-VPN-Release-v51.apk
+
+   # Upgrade in place to new signed release (e.g. versionCode 52) without wiping app data
+   adb install -r Vortex-VPN-Release-v52.apk
+
+   # Confirm package versionCode updated while /data/data/com.github.vortexvpn databases remain intact
+   adb shell dumpsys package com.github.vortexvpn | grep -E "versionCode|versionName"
+   ```
+
+---
+
+## 8. Native Library (`libxivpn.so`) Integrity Pinning
+
+Both `app/build.gradle.kts` (`ensureNativeLibs`) and the GitHub Actions workflows verify the exact SHA-256 checksums of the precompiled native libraries before packaging:
+
+- `app/src/main/jniLibs/arm64-v8a/libxivpn.so`:
+  `21c1ff02f2252408c0435a3b09beeb95fb3229d96f1d36455fb603919cbc85a8`
+- `app/src/main/jniLibs/x86_64/libxivpn.so`:
+  `53f96a1aed7db5421399ba45a16f9183c92589c5247cfb3ba450f7f14605e74d`
+
+If either binary is corrupted or differs from its pinned SHA-256 digest, the build fails closed immediately.
+
