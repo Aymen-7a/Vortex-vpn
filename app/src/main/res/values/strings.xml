@@ -57,11 +57,11 @@
     <string name="v2fly_geoip">v2fly/geoip</string>
     <string name="v2fly_geoip_cn">v2fly/geoip CN</string>
     <string name="dbip">Geoip data provided by db-ip.com:</string>
-    <string name="ipinfo_geoip">Exclude0122/geoip</string>
+    <string name="ipinfo_geoip">IPInfo/geoip</string>
     <string name="ipinfo">Geoip data provided by ipinfo.io:</string>
-    <string name="ipinfo_geoip_cn">Exclude0122/geoip CN</string>
-    <string name="ipinfo_geoip_ir">Exclude0122/geoip IR</string>
-    <string name="ipinfo_geoip_ru">Exclude0122/geoip RU</string>
+    <string name="ipinfo_geoip_cn">IPInfo/geoip CN</string>
+    <string name="ipinfo_geoip_ir">IPInfo/geoip IR</string>
+    <string name="ipinfo_geoip_ru">IPInfo/geoip RU</string>
     <string name="custom">Custom</string>
     <string name="custom_geoip_hint">Enter the URL for custom geoip file</string>
     <string name="geoip">Geoip</string>

@@ -20,10 +20,10 @@
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
 
--keep class cn.gov.xivpn2.xrayconfig.** { *; }
--keep class cn.gov.xivpn2.tunnel.** { *; }
--keep class cn.gov.xivpn2.database.Proxy { *; }
--keep class cn.gov.xivpn2.database.Subscription { *; }
+-keep class com.github.vortexvpn.xrayconfig.** { *; }
+-keep class com.github.vortexvpn.tunnel.** { *; }
+-keep class com.github.vortexvpn.database.Proxy { *; }
+-keep class com.github.vortexvpn.database.Subscription { *; }
 
 -keep class com.google.gson.reflect.TypeToken
 -keep class * extends com.google.gson.reflect.TypeToken

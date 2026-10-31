@@ -12,11 +12,11 @@ plugins {
 }
 
 android {
-  namespace = "cn.gov.xivpn2"
+  namespace = "com.github.vortexvpn"
   compileSdk { version = release(36) { minorApiLevel = 1 } }
 
   defaultConfig {
-    applicationId = "io.github.exclude0122.xivpn"
+    applicationId = "com.github.vortexvpn"
     minSdk = 28
     targetSdk = 36
     versionCode = 51

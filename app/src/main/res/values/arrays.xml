@@ -13,7 +13,7 @@
     <string-array name="leak_protection_modes">
         <item>Disabled: Apps are free to send traffic through the VPN interface</item>
         <item>Block: Connections bound to the VPN interface are rejected</item>
-        <item>Direct: Connections bound to the VPN interface bypass XiVPN</item>
+        <item>Direct: Connections bound to the VPN interface bypass Vortex VPN</item>
     </string-array>
     <string-array name="leak_protection_modes_value">
         <item>Disabled</item>
@@ -27,11 +27,11 @@
     <string-array name="geoip">
         <item>v2fly/geoip</item>
         <item>v2fly/geoip CN</item>
-        <item>Exclude0122/geoip</item>
-        <item>Exclude0122/geoip CN</item>
-        <item>Exclude0122/geoip RU</item>
-        <item>Exclude0122/geoip IR</item>
-        <item>Exclude0122/geoip KP</item>
+        <item>IPInfo/geoip</item>
+        <item>IPInfo/geoip CN</item>
+        <item>IPInfo/geoip RU</item>
+        <item>IPInfo/geoip IR</item>
+        <item>IPInfo/geoip KP</item>
         <item>runetfreedom/russia-v2ray-rules-dat</item>
     </string-array>
     <string-array name="geosite">

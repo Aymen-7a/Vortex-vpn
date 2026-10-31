@@ -1,0 +1,211 @@
+package com.github.vortexvpn.ui.proxy;
+
+import android.content.Intent;
+import android.os.Bundle;
+import android.view.Menu;
+import android.view.MenuItem;
+import android.view.View;
+import android.widget.AutoCompleteTextView;
+import android.widget.LinearLayout;
+import android.widget.Toast;
+
+import androidx.activity.EdgeToEdge;
+import androidx.annotation.NonNull;
+import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
+
+import com.google.android.material.card.MaterialCardView;
+import com.google.android.material.chip.Chip;
+import com.google.android.material.materialswitch.MaterialSwitch;
+import com.google.android.material.textfield.TextInputEditText;
+import com.google.common.reflect.TypeToken;
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+
+import java.lang.reflect.Type;
+import java.util.List;
+
+import com.github.vortexvpn.R;
+import com.github.vortexvpn.database.AppDatabase;
+import com.github.vortexvpn.database.Proxy;
+import com.github.vortexvpn.database.ProxyDao;
+import com.github.vortexvpn.service.VortexVpnService;
+import com.github.vortexvpn.tunnel.VortexTunnelSettings;
+import com.github.vortexvpn.ui.BlackBackground;
+import com.github.vortexvpn.ui.NonFilterableArrayAdapter;
+import com.github.vortexvpn.xrayconfig.Outbound;
+import com.github.vortexvpn.xrayconfig.SshSettings;
+
+public class SshActivity extends AppCompatActivity {
+
+    private String label;
+    private String subscription;
+    private boolean inline;
+
+    private Chip chipPayload;
+    private Chip chipTls;
+    private MaterialCardView cardTunnel;
+    private LinearLayout layoutPayloadFields;
+    private LinearLayout layoutTlsFields;
+
+    private TextInputEditText editPayload;
+    private TextInputEditText editRemoteProxy;
+    private TextInputEditText editSni;
+    private AutoCompleteTextView spinnerTlsVersion;
+    private MaterialSwitch switchAllowInsecure;
+
+    private TextInputEditText editSshHostPort;
+    private TextInputEditText editSshUsername;
+    private TextInputEditText editSshPassword;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        BlackBackground.apply(this);
+        EdgeToEdge.enable(this);
+        setContentView(R.layout.activity_ssh);
+
+        ViewCompat.setOnApplyWindowInsetsListener(findViewById(R.id.main), (v, insets) -> {
+            Insets systemBars = insets.getInsets(WindowInsetsCompat.Type.systemBars());
+            v.setPadding(systemBars.left, systemBars.top, systemBars.right, systemBars.bottom);
+            return insets;
+        });
+
+        label = getIntent().getStringExtra("LABEL");
+        subscription = getIntent().getStringExtra("SUBSCRIPTION");
+        String config = getIntent().getStringExtra("CONFIG");
+        inline = getIntent().getBooleanExtra("INLINE", false);
+
+        if (getSupportActionBar() != null) {
+            getSupportActionBar().setTitle(label != null && !label.isEmpty() ? label : "SSH");
+            getSupportActionBar().setDisplayHomeAsUpEnabled(true);
+        }
+
+        chipPayload = findViewById(R.id.chip_payload);
+        chipTls = findViewById(R.id.chip_tls);
+        cardTunnel = findViewById(R.id.card_tunnel);
+        layoutPayloadFields = findViewById(R.id.layout_payload_fields);
+        layoutTlsFields = findViewById(R.id.layout_tls_fields);
+
+        editPayload = findViewById(R.id.edit_payload);
+        editRemoteProxy = findViewById(R.id.edit_remote_proxy);
+        editSni = findViewById(R.id.edit_sni);
+        spinnerTlsVersion = findViewById(R.id.spinner_tls_version);
+        switchAllowInsecure = findViewById(R.id.switch_allow_insecure);
+
+        editSshHostPort = findViewById(R.id.edit_ssh_host_port);
+        editSshUsername = findViewById(R.id.edit_ssh_username);
+        editSshPassword = findViewById(R.id.edit_ssh_password);
+
+        spinnerTlsVersion.setAdapter(new NonFilterableArrayAdapter(this, R.layout.list_item, List.of("Default", "TLSv1.2", "TLSv1.3")));
+        spinnerTlsVersion.setText("Default", false);
+
+        chipPayload.setOnCheckedChangeListener((btn, isChecked) -> updateTunnelCardVisibility());
+        chipTls.setOnCheckedChangeListener((btn, isChecked) -> updateTunnelCardVisibility());
+
+        if (config != null && !config.isEmpty()) {
+            Gson gson = new Gson();
+            Type type = new TypeToken<Outbound<SshSettings>>() {}.getType();
+            Outbound<SshSettings> outbound = gson.fromJson(config, type);
+            if (outbound != null) {
+                if (outbound.settings != null) {
+                    editSshHostPort.setText(outbound.settings.hostPort);
+                    editSshUsername.setText(outbound.settings.username);
+                    editSshPassword.setText(outbound.settings.password);
+                }
+                if (outbound.vortexTunnel != null) {
+                    chipPayload.setChecked(outbound.vortexTunnel.usePayload);
+                    chipTls.setChecked(outbound.vortexTunnel.useTls);
+                    editPayload.setText(outbound.vortexTunnel.customPayload);
+                    editRemoteProxy.setText(outbound.vortexTunnel.remoteProxy);
+                    editSni.setText(outbound.vortexTunnel.sni);
+                    spinnerTlsVersion.setText(outbound.vortexTunnel.tlsVersion, false);
+                    switchAllowInsecure.setChecked(outbound.vortexTunnel.allowInsecure);
+                    updateTunnelCardVisibility();
+                }
+            }
+        }
+    }
+
+    private void updateTunnelCardVisibility() {
+        boolean usePayload = chipPayload.isChecked();
+        boolean useTls = chipTls.isChecked();
+        cardTunnel.setVisibility((usePayload || useTls) ? View.VISIBLE : View.GONE);
+        layoutPayloadFields.setVisibility(usePayload ? View.VISIBLE : View.GONE);
+        layoutTlsFields.setVisibility(useTls ? View.VISIBLE : View.GONE);
+    }
+
+    @Override
+    public boolean onCreateOptionsMenu(Menu menu) {
+        getMenuInflater().inflate(R.menu.proxy_activity, menu);
+        return super.onCreateOptionsMenu(menu);
+    }
+
+    @Override
+    public boolean onOptionsItemSelected(@NonNull MenuItem item) {
+        if (item.getItemId() == android.R.id.home) {
+            finish();
+            return true;
+        } else if (item.getItemId() == R.id.save) {
+            saveConfig();
+            return true;
+        }
+        return super.onOptionsItemSelected(item);
+    }
+
+    private void saveConfig() {
+        String hostPort = editSshHostPort.getText() != null ? editSshHostPort.getText().toString().trim() : "";
+        if (hostPort.isEmpty()) {
+            Toast.makeText(this, R.string.ssh_host_port, Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        Outbound<SshSettings> outbound = new Outbound<>();
+        outbound.protocol = "ssh";
+        outbound.settings = new SshSettings();
+        outbound.settings.hostPort = hostPort;
+        outbound.settings.username = editSshUsername.getText() != null ? editSshUsername.getText().toString().trim() : "";
+        outbound.settings.password = editSshPassword.getText() != null ? editSshPassword.getText().toString() : "";
+
+        boolean usePayload = chipPayload.isChecked();
+        boolean useTls = chipTls.isChecked();
+        String remoteProxy = editRemoteProxy.getText() != null ? editRemoteProxy.getText().toString().trim() : "";
+
+        if (usePayload || useTls || !remoteProxy.isEmpty()) {
+            VortexTunnelSettings vt = new VortexTunnelSettings();
+            vt.usePayload = usePayload;
+            vt.useTls = useTls;
+            vt.customPayload = editPayload.getText() != null ? editPayload.getText().toString() : "";
+            vt.remoteProxy = remoteProxy;
+            vt.sni = editSni.getText() != null ? editSni.getText().toString().trim() : "";
+            vt.tlsVersion = spinnerTlsVersion.getText() != null ? spinnerTlsVersion.getText().toString() : "Default";
+            vt.allowInsecure = switchAllowInsecure.isChecked();
+            outbound.vortexTunnel = vt;
+        }
+
+        Gson gson = new GsonBuilder().setPrettyPrinting().create();
+        String json = gson.toJson(outbound);
+
+        if (!inline) {
+            ProxyDao proxyDao = AppDatabase.getInstance().proxyDao();
+            if (proxyDao.exists(label, subscription) > 0) {
+                proxyDao.updateConfig(label, subscription, json);
+            } else {
+                Proxy proxy = new Proxy();
+                proxy.subscription = subscription != null ? subscription : "none";
+                proxy.label = label;
+                proxy.config = json;
+                proxy.protocol = "ssh";
+                proxyDao.add(proxy);
+            }
+            VortexVpnService.markConfigStale(this);
+        } else {
+            Intent intent = new Intent();
+            intent.putExtra("CONFIG", json);
+            setResult(RESULT_OK, intent);
+        }
+        finish();
+    }
+}
