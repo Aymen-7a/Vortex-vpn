@@ -49,21 +49,58 @@ jobs:
           KEY_PASSWORD: ${{ secrets.VORTEX_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          if [[ -z "$SIGNING_KEY_BASE64" || -z "$STORE_PASSWORD" || -z "$KEY_PASSWORD" ]]; then
-            echo "::error::VORTEX_KEYSTORE_BASE64, VORTEX_STORE_PASSWORD and VORTEX_KEY_PASSWORD must all be set."
+          # All failure paths deliberately avoid logging JKS bytes, secrets, or keytool output.
+          if [[ -z "$SIGNING_KEY_BASE64" ]]; then
+            echo "::error::VORTEX_KEYSTORE_BASE64 is missing or empty in repository Actions secrets."
             exit 1
           fi
+          if [[ -z "$STORE_PASSWORD" ]]; then
+            echo "::error::VORTEX_STORE_PASSWORD is missing or empty."
+            exit 1
+          fi
+          if [[ -z "$KEY_PASSWORD" ]]; then
+            echo "::error::VORTEX_KEY_PASSWORD is missing or empty."
+            exit 1
+          fi
+
           umask 077
-          printf '%s' "$SIGNING_KEY_BASE64" | base64 --decode > "$RUNNER_TEMP/vortex-release.jks"
-          test -s "$RUNNER_TEMP/vortex-release.jks"
-          keytool -list -keystore "$RUNNER_TEMP/vortex-release.jks" -alias upload -storepass "$STORE_PASSWORD" >/dev/null
-          # Pin this public certificate fingerprint to the owner's 2026-10-31 JKS.
-          expected="9b875f193f521cc06cb0fa72d74c853f11086a911dfcb5150de03c19a6f20778"
-          actual="$(keytool -exportcert -alias upload -keystore "$RUNNER_TEMP/vortex-release.jks" -storepass "$STORE_PASSWORD" | sha256sum | cut -d' ' -f1)"
-          if [[ "$actual" != "$expected" ]]; then
-            echo "::error::Signing certificate differs from the owner-approved Vortex VPN certificate."
+          keyfile="$RUNNER_TEMP/vortex-release.jks"
+          if ! printf '%s' "$SIGNING_KEY_BASE64" | base64 --decode > "$keyfile" 2>/dev/null; then
+            echo "::error::VORTEX_KEYSTORE_BASE64 is not valid Base64. Re-encode the ORIGINAL vortex-release.jks, do not encode a filename or a password."
             exit 1
           fi
+          if [[ ! -s "$keyfile" ]]; then
+            echo "::error::Decoded JKS is empty. Check that the entire original file was encoded."
+            exit 1
+          fi
+          if ! keytool -list -keystore "$keyfile" -storepass "$STORE_PASSWORD" >/dev/null 2>&1; then
+            echo "::error::Keystore cannot be opened: decoded contents are not a valid keystore, or VORTEX_STORE_PASSWORD is incorrect."
+            exit 1
+          fi
+          if ! keytool -list -keystore "$keyfile" -alias upload -storepass "$STORE_PASSWORD" >/dev/null 2>&1; then
+            echo "::error::Keystore opened but alias 'upload' is absent. Confirm the original file from Termux."
+            exit 1
+          fi
+          # Cert request accesses the private key and validates its separate password.
+          if ! keytool -certreq -keystore "$keyfile" -alias upload -storepass "$STORE_PASSWORD" -keypass "$KEY_PASSWORD" -file "$RUNNER_TEMP/vortex-key-check.csr" >/dev/null 2>&1; then
+            echo "::error::Private key is inaccessible: VORTEX_KEY_PASSWORD does not unlock alias 'upload', or alias is not a PrivateKeyEntry."
+            exit 1
+          fi
+          rm -f "$RUNNER_TEMP/vortex-key-check.csr"
+
+          # Verify certificate bytes, not just the alias name.
+          if ! keytool -exportcert -keystore "$keyfile" -alias upload -storepass "$STORE_PASSWORD" -file "$RUNNER_TEMP/vortex-public.cer" >/dev/null 2>&1; then
+            echo "::error::Could not export public certificate for verification."
+            exit 1
+          fi
+          expected="9b875f193f521cc06cb0fa72d74c853f11086a911dfcb5150de03c19a6f20778"
+          actual="$(sha256sum "$RUNNER_TEMP/vortex-public.cer" | cut -d' ' -f1)"
+          rm -f "$RUNNER_TEMP/vortex-public.cer"
+          if [[ "$actual" != "$expected" ]]; then
+            echo "::error::Signing certificate is different from the Vortex VPN JKS approved on 2026-10-31 (SHA-256 mismatch)."
+            exit 1
+          fi
+          echo "Signing secrets, key alias, private key and certificate verified."
           echo "KEYSTORE_PATH=$RUNNER_TEMP/vortex-release.jks" >> "$GITHUB_ENV"
 
       - name: Build release APK using permanent key
