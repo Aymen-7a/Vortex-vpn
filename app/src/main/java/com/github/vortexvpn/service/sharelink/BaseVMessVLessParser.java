@@ -247,6 +247,17 @@ public abstract class BaseVMessVLessParser implements ShareLinkParser {
                 if (ss.tlsSettings.verifyPeerCertByName.isEmpty()) {
                     ss.tlsSettings.verifyPeerCertByName = null;
                 }
+
+                String insecureQuery = query.get("allowInsecure");
+                if (insecureQuery == null) {
+                    insecureQuery = query.get("insecure");
+                }
+                if (insecureQuery != null && !insecureQuery.trim().isEmpty()) {
+                    String trimmed = insecureQuery.trim();
+                    ss.tlsSettings.allowInsecure = "1".equals(trimmed) || "true".equalsIgnoreCase(trimmed);
+                } else {
+                    ss.tlsSettings.allowInsecure = true;
+                }
                 break;
 
             case "reality":

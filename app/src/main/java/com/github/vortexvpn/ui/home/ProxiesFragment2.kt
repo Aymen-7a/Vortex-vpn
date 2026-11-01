@@ -169,7 +169,10 @@ class ProxiesFragment2 : Fragment() {
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
 
-                        items(count = filteredProxies.size) { i ->
+                        items(
+                            count = filteredProxies.size,
+                            key = { i -> "${filteredProxies[i].id}_${filteredProxies[i].label}_${filteredProxies[i].subscription}_${filteredProxies[i].config.hashCode()}" }
+                        ) { i ->
                             val p = filteredProxies[i]
                             val highlighted = p.subscription == viewModel.currentSub && p.label == viewModel.currentLabel
                             var menuExpanded by remember { mutableStateOf(false) }
@@ -295,10 +298,11 @@ class ProxiesFragment2 : Fragment() {
         }
 
         if (cls != null) {
+            val fresh = AppDatabase.getInstance().proxyDao().find(p.label, p.subscription) ?: p
             val intent = Intent(requireContext(), cls)
-            intent.putExtra("LABEL", p.label)
-            intent.putExtra("SUBSCRIPTION", p.subscription)
-            intent.putExtra("CONFIG", p.config)
+            intent.putExtra("LABEL", fresh.label)
+            intent.putExtra("SUBSCRIPTION", fresh.subscription)
+            intent.putExtra("CONFIG", fresh.config)
             startActivity(intent)
         }
     }

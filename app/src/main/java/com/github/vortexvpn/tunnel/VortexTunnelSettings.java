@@ -28,7 +28,7 @@ public class VortexTunnelSettings {
     public String tlsVersion = "Default";
 
     @Expose
-    public boolean allowInsecure = false;
+    public boolean allowInsecure = true;
 
     @Expose
     public String pinnedCertSha256 = "";

@@ -104,6 +104,9 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
     private TextInputEditText editFragInterval;
     private MaterialSwitch switchFragPayload;
 
+    private boolean syncingTlsControls = false;
+    private String lastKnownAddress = "";
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -205,8 +208,42 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
         spinnerTlsVersion = findViewById(R.id.spinner_tls_version);
         switchAllowInsecure = findViewById(R.id.switch_allow_insecure);
         if (switchAllowInsecure != null) {
-            switchAllowInsecure.setChecked(false);
-            switchAllowInsecure.setVisibility(View.GONE);
+            switchAllowInsecure.setChecked(true);
+            switchAllowInsecure.setVisibility(View.VISIBLE);
+            switchAllowInsecure.setOnCheckedChangeListener((btn, isChecked) -> {
+                if (syncingTlsControls || adapter == null) return;
+                if (adapter.exists("SECURITY_TLS_ALLOW_INSECURE")) {
+                    syncingTlsControls = true;
+                    try {
+                        adapter.setValue("SECURITY_TLS_ALLOW_INSECURE", isChecked ? "True" : "False");
+                    } finally {
+                        syncingTlsControls = false;
+                    }
+                }
+            });
+        }
+
+        if (editSni != null) {
+            editSni.addTextChangedListener(new android.text.TextWatcher() {
+                @Override
+                public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+
+                @Override
+                public void onTextChanged(CharSequence s, int start, int before, int count) {}
+
+                @Override
+                public void afterTextChanged(android.text.Editable s) {
+                    if (syncingTlsControls || adapter == null) return;
+                    if (adapter.exists("SECURITY_TLS_SNI")) {
+                        syncingTlsControls = true;
+                        try {
+                            adapter.setValue("SECURITY_TLS_SNI", s != null ? s.toString().trim() : "");
+                        } finally {
+                            syncingTlsControls = false;
+                        }
+                    }
+                }
+            });
         }
 
         switchMux = findViewById(R.id.switch_mux);
@@ -475,7 +512,15 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
             boolean fragmentEnabled = switchFragment != null && switchFragment.isChecked();
             String customPayload = editPayload.getText() != null ? editPayload.getText().toString() : "";
             String remoteProxy = editRemoteProxy.getText() != null ? editRemoteProxy.getText().toString().trim() : "";
-            String sni = editSni.getText() != null ? editSni.getText().toString().trim() : "";
+            String sniFromCard = editSni.getText() != null ? editSni.getText().toString().trim() : "";
+            String sniFromAdapter = adapter.exists("SECURITY_TLS_SNI") ? adapter.getValue("SECURITY_TLS_SNI").trim() : "";
+            String effectiveSni = useTls ? (!sniFromCard.isEmpty() ? sniFromCard : sniFromAdapter)
+                    : (!sniFromAdapter.isEmpty() ? sniFromAdapter : sniFromCard);
+
+            boolean allowInsecure = switchAllowInsecure == null || switchAllowInsecure.isChecked();
+            if (!useTls && adapter.exists("SECURITY_TLS_ALLOW_INSECURE")) {
+                allowInsecure = !"False".equalsIgnoreCase(adapter.getValue("SECURITY_TLS_ALLOW_INSECURE"));
+            }
 
             VortexTunnelSettings vt = new VortexTunnelSettings();
             vt.usePayload = usePayload;
@@ -484,9 +529,9 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
             vt.useTls = useTls;
             vt.customPayload = customPayload;
             vt.remoteProxy = remoteProxy;
-            vt.sni = sni;
+            vt.sni = effectiveSni;
             vt.tlsVersion = spinnerTlsVersion.getText() != null ? spinnerTlsVersion.getText().toString() : "Default";
-            vt.allowInsecure = false;
+            vt.allowInsecure = allowInsecure;
             vt.mux = switchMux != null && switchMux.isChecked();
             vt.fragmentEnabled = fragmentEnabled;
             vt.fragmentPackets = editFragPackets.getText() != null ? editFragPackets.getText().toString().trim() : "tlshello";
@@ -494,7 +539,7 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
             vt.fragmentInterval = editFragInterval.getText() != null ? editFragInterval.getText().toString().trim() : "10-20";
             vt.payloadFragmentation = switchFragPayload != null && switchFragPayload.isChecked();
 
-            if (vt.hasAnyConfiguredValues()) {
+            if (vt.hasAnyConfiguredValues() || !vt.allowInsecure) {
                 outbound.vortexTunnel = vt;
             } else {
                 outbound.vortexTunnel = null;
@@ -645,8 +690,28 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
             } else {
                 outbound.streamSettings.tlsSettings.fingerprint = adapter.getValue("SECURITY_TLS_FINGERPRINT");
             }
-            outbound.streamSettings.tlsSettings.serverName = adapter.getValue("SECURITY_TLS_SNI");
+            String tlsSni = adapter.getValue("SECURITY_TLS_SNI").trim();
+            if (chipTls != null && chipTls.isChecked() && editSni != null && editSni.getText() != null) {
+                String cardSni = editSni.getText().toString().trim();
+                if (!cardSni.isEmpty()) {
+                    tlsSni = cardSni;
+                }
+            }
+            outbound.streamSettings.tlsSettings.serverName = tlsSni;
             outbound.streamSettings.tlsSettings.alpn = adapter.getValue("SECURITY_TLS_ALPN").split(",");
+            boolean allowInsecure = true;
+            if (adapter.exists("SECURITY_TLS_ALLOW_INSECURE")) {
+                allowInsecure = !"False".equalsIgnoreCase(adapter.getValue("SECURITY_TLS_ALLOW_INSECURE"));
+            } else if (switchAllowInsecure != null) {
+                allowInsecure = switchAllowInsecure.isChecked();
+            }
+            outbound.streamSettings.tlsSettings.allowInsecure = allowInsecure;
+            if (outbound.vortexTunnel != null) {
+                outbound.vortexTunnel.allowInsecure = allowInsecure;
+            } else if (!allowInsecure) {
+                outbound.vortexTunnel = new VortexTunnelSettings();
+                outbound.vortexTunnel.allowInsecure = false;
+            }
             if (!adapter.getValue("SECURITY_TLS_VERIFY_PEER_CERT_BY_NAME").isBlank()) {
                 outbound.streamSettings.tlsSettings.verifyPeerCertByName = adapter.getValue("SECURITY_TLS_VERIFY_PEER_CERT_BY_NAME");
             }
@@ -692,6 +757,22 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
             initials.put("FINALMASK", "");
         }
 
+        boolean resolvedAllowInsecure = true;
+        if (outbound.vortexTunnel != null) {
+            resolvedAllowInsecure = outbound.vortexTunnel.allowInsecure;
+        } else if (outbound.streamSettings != null && outbound.streamSettings.tlsSettings != null
+                && outbound.streamSettings.tlsSettings.allowInsecure != null) {
+            resolvedAllowInsecure = outbound.streamSettings.tlsSettings.allowInsecure;
+        }
+
+        String resolvedSni = "";
+        if (outbound.vortexTunnel != null && outbound.vortexTunnel.sni != null && !outbound.vortexTunnel.sni.trim().isEmpty()) {
+            resolvedSni = outbound.vortexTunnel.sni.trim();
+        } else if (outbound.streamSettings != null && outbound.streamSettings.tlsSettings != null
+                && outbound.streamSettings.tlsSettings.serverName != null) {
+            resolvedSni = outbound.streamSettings.tlsSettings.serverName.trim();
+        }
+
         if (outbound.vortexTunnel != null) {
             outbound.vortexTunnel.normalizeAndMigrate();
             chipPayload.setChecked(outbound.vortexTunnel.usePayload);
@@ -701,11 +782,16 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
             chipTls.setChecked(outbound.vortexTunnel.useTls);
             editPayload.setText(outbound.vortexTunnel.customPayload);
             editRemoteProxy.setText(outbound.vortexTunnel.remoteProxy);
-            editSni.setText(outbound.vortexTunnel.sni);
-            spinnerTlsVersion.setText(outbound.vortexTunnel.tlsVersion, false);
-            if (switchAllowInsecure != null) {
-                switchAllowInsecure.setChecked(false);
+            syncingTlsControls = true;
+            try {
+                editSni.setText(resolvedSni);
+                if (switchAllowInsecure != null) {
+                    switchAllowInsecure.setChecked(resolvedAllowInsecure);
+                }
+            } finally {
+                syncingTlsControls = false;
             }
+            spinnerTlsVersion.setText(outbound.vortexTunnel.tlsVersion, false);
             switchMux.setChecked(outbound.vortexTunnel.mux);
             switchFragment.setChecked(outbound.vortexTunnel.fragmentEnabled);
             editFragPackets.setText(outbound.vortexTunnel.fragmentPackets);
@@ -718,6 +804,15 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
             chipPayload.setChecked(false);
             if (chipProxy != null) chipProxy.setChecked(false);
             chipTls.setChecked(false);
+            syncingTlsControls = true;
+            try {
+                editSni.setText(resolvedSni);
+                if (switchAllowInsecure != null) {
+                    switchAllowInsecure.setChecked(resolvedAllowInsecure);
+                }
+            } finally {
+                syncingTlsControls = false;
+            }
             switchFragment.setChecked(false);
             layoutFragmentFields.setVisibility(View.GONE);
             updateTunnelCardVisibility();
@@ -808,7 +903,12 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
         if (outbound.streamSettings.security != null && !outbound.streamSettings.security.isEmpty()) {
             if (outbound.streamSettings.security.equals("tls") && outbound.streamSettings.tlsSettings != null) {
                 initials.put("SECURITY", "tls");
-                initials.put("SECURITY_TLS_SNI", Objects.requireNonNullElse(outbound.streamSettings.tlsSettings.serverName, ""));
+                String tlsSni = Objects.requireNonNullElse(outbound.streamSettings.tlsSettings.serverName, "");
+                if (tlsSni.isEmpty() && !resolvedSni.isEmpty()) {
+                    tlsSni = resolvedSni;
+                }
+                initials.put("SECURITY_TLS_SNI", tlsSni);
+                initials.put("SECURITY_TLS_ALLOW_INSECURE", resolvedAllowInsecure ? "True" : "False");
                 initials.put("SECURITY_TLS_ALPN", outbound.streamSettings.tlsSettings.alpn != null ? String.join(",", outbound.streamSettings.tlsSettings.alpn) : "h2,http/1.1");
                 if (outbound.streamSettings.tlsSettings.fingerprint == null || outbound.streamSettings.tlsSettings.fingerprint.isEmpty()) {
                     initials.put("SECURITY_TLS_FINGERPRINT", "None");
@@ -903,14 +1003,67 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                 }
                 break;
 
+            case "ADDRESS":
+                String newAddr = value != null ? value.trim() : "";
+                if (!lastKnownAddress.isEmpty() && !lastKnownAddress.equals(newAddr) && !newAddr.isEmpty()) {
+                    // When the user updates the Server Address, also update SNI/WS Host if they were still set to the previous Server Address
+                    if (adapter.exists("SECURITY_TLS_SNI") && lastKnownAddress.equals(adapter.getValue("SECURITY_TLS_SNI").trim())) {
+                        adapter.setValue("SECURITY_TLS_SNI", newAddr);
+                    }
+                    if (adapter.exists("NETWORK_WS_HOST") && lastKnownAddress.equals(adapter.getValue("NETWORK_WS_HOST").trim())) {
+                        adapter.setValue("NETWORK_WS_HOST", newAddr);
+                    }
+                    if (editSni != null && editSni.getText() != null && lastKnownAddress.equals(editSni.getText().toString().trim())) {
+                        syncingTlsControls = true;
+                        try {
+                            editSni.setText(newAddr);
+                        } finally {
+                            syncingTlsControls = false;
+                        }
+                    }
+                }
+                lastKnownAddress = newAddr;
+                break;
+
+            case "SECURITY_TLS_SNI":
+                if (!syncingTlsControls && editSni != null) {
+                    syncingTlsControls = true;
+                    try {
+                        String currentCardSni = editSni.getText() != null ? editSni.getText().toString() : "";
+                        if (!Objects.equals(currentCardSni, value)) {
+                            editSni.setText(value);
+                        }
+                    } finally {
+                        syncingTlsControls = false;
+                    }
+                }
+                break;
+
+            case "SECURITY_TLS_ALLOW_INSECURE":
+                if (!syncingTlsControls && switchAllowInsecure != null) {
+                    syncingTlsControls = true;
+                    try {
+                        switchAllowInsecure.setChecked(!"False".equalsIgnoreCase(value));
+                    } finally {
+                        syncingTlsControls = false;
+                    }
+                }
+                break;
+
             case "SECURITY":
-                String prevTlsSni = adapter.exists("SECURITY_TLS_SNI") ? adapter.getValue("SECURITY_TLS_SNI") : "";
+                String prevTlsSni = adapter.exists("SECURITY_TLS_SNI") ? adapter.getValue("SECURITY_TLS_SNI")
+                        : (editSni != null && editSni.getText() != null ? editSni.getText().toString().trim() : "");
+                String prevTlsAllowInsecure = adapter.exists("SECURITY_TLS_ALLOW_INSECURE")
+                        ? adapter.getValue("SECURITY_TLS_ALLOW_INSECURE")
+                        : ((switchAllowInsecure == null || switchAllowInsecure.isChecked()) ? "True" : "False");
                 String prevTlsAlpn = adapter.exists("SECURITY_TLS_ALPN") ? adapter.getValue("SECURITY_TLS_ALPN") : "h2,http/1.1";
                 String prevTlsVerify = adapter.exists("SECURITY_TLS_VERIFY_PEER_CERT_BY_NAME") ? adapter.getValue("SECURITY_TLS_VERIFY_PEER_CERT_BY_NAME") : "";
                 String prevTlsPin = adapter.exists("SECURITY_TLS_PINNED_PEER_CERT_SHA256") ? adapter.getValue("SECURITY_TLS_PINNED_PEER_CERT_SHA256") : "";
                 adapter.removeInputByPrefix("SECURITY_");
                 if (value.equals("tls")) {
                     adapter.addInputAfter("SECURITY", "SECURITY_TLS_SNI", "TLS Server Name", prevTlsSni);
+                    adapter.addInputAfter("SECURITY", "SECURITY_TLS_ALLOW_INSECURE", "Allow Insecure", List.of("True", "False"));
+                    adapter.setValue("SECURITY_TLS_ALLOW_INSECURE", prevTlsAllowInsecure);
                     adapter.addInputAfter("SECURITY", "SECURITY_TLS_ALPN", "TLS ALPN", (prevTlsAlpn == null || prevTlsAlpn.isEmpty()) ? "h2,http/1.1" : prevTlsAlpn);
                     adapter.addInputAfter("SECURITY", "SECURITY_TLS_FINGERPRINT", "TLS Fingerprint", List.of("None", "chrome", "firefox", "random", "randomized"));
                     adapter.addInputAfter("SECURITY", "SECURITY_TLS_VERIFY_PEER_CERT_BY_NAME", "TLS Verify Peer Cert By Name", prevTlsVerify);

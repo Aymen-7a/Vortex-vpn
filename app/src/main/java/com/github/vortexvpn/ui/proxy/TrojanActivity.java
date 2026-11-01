@@ -47,10 +47,12 @@ public class TrojanActivity extends ProxyActivity<TrojanSettings> {
     protected LinkedHashMap<String, String> decodeOutboundConfig(Outbound<TrojanSettings> outbound) {
         LinkedHashMap<String, String> hashMap = super.decodeOutboundConfig(outbound);
 
-        TrojanServerSettings trojanServerSettings = outbound.settings.servers.get(0);
-        hashMap.put("PASSWORD", trojanServerSettings.password);
-        hashMap.put("PORT", String.valueOf(trojanServerSettings.port));
-        hashMap.put("ADDRESS", trojanServerSettings.address);
+        if (outbound != null && outbound.settings != null && outbound.settings.servers != null && !outbound.settings.servers.isEmpty()) {
+            TrojanServerSettings trojanServerSettings = outbound.settings.servers.get(0);
+            hashMap.put("PASSWORD", trojanServerSettings.password != null ? trojanServerSettings.password : "");
+            hashMap.put("PORT", String.valueOf(trojanServerSettings.port > 0 ? trojanServerSettings.port : 443));
+            hashMap.put("ADDRESS", trojanServerSettings.address != null ? trojanServerSettings.address : "");
+        }
 
         return hashMap;
     }
@@ -63,7 +65,13 @@ public class TrojanActivity extends ProxyActivity<TrojanSettings> {
     @Override
     protected void initializeInputs(IProxyEditor adapter) {
         adapter.addInput("ADDRESS", "Address");
-        adapter.addInput("PORT", "Port");
+        adapter.addInput("PORT", "Port", "443");
         adapter.addInput("PASSWORD", "Password");
+    }
+
+    @Override
+    protected void afterInitializeInputs(IProxyEditor adapter) {
+        super.afterInitializeInputs(adapter);
+        adapter.setValue("SECURITY", "tls");
     }
 }

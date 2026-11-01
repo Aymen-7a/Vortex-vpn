@@ -57,8 +57,13 @@ public class TunnelEngineOverhaulTest {
     public void testVortexTunnelSettingsRoundTripAndDisablePayloadProxy() throws Exception {
         Gson gson = new Gson();
 
-        // 1. Enable Payload, Proxy, TLS, Fragmentation and verify round-trip
+        // 1. Verify allowInsecure defaults to true in both VortexTunnelSettings and TLSSettings
         VortexTunnelSettings vt = new VortexTunnelSettings();
+        assertTrue("allowInsecure must default to true", vt.allowInsecure);
+        TLSSettings tls = new TLSSettings();
+        assertTrue("TLSSettings.allowInsecure must default to true", Boolean.TRUE.equals(tls.allowInsecure));
+
+        // Enable Payload, Proxy, TLS, Fragmentation and verify round-trip (and user toggling allowInsecure=false)
         vt.usePayload = true;
         vt.customPayload = "GET /ws HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf][crlf]";
         vt.useProxy = true;
@@ -67,6 +72,7 @@ public class TunnelEngineOverhaulTest {
         vt.useTls = true;
         vt.sni = "cdn.example.com";
         vt.tlsVersion = "TLSv1.3";
+        vt.allowInsecure = false;
         vt.fragmentEnabled = true;
         vt.fragmentPackets = "tlshello";
         vt.fragmentLength = "10-50";
@@ -80,7 +86,7 @@ public class TunnelEngineOverhaulTest {
         assertTrue(loaded.isProxyActive());
         assertTrue(loaded.isTlsActive());
         assertTrue(loaded.isFragmentActive());
-        assertFalse(loaded.allowInsecure);
+        assertFalse("User-toggled allowInsecure=false must be preserved", loaded.allowInsecure);
 
         // 2. Now disable Payload, Proxy, TLS, and Fragmentation while keeping draft text in customPayload & remoteProxy
         loaded.usePayload = false;
@@ -110,12 +116,19 @@ public class TunnelEngineOverhaulTest {
 
     @Test
     public void testBuildLayerPlanAllEightModesAndSingleHandshakeOwner() throws Exception {
-        // Mode 1: DIRECT
+        // Mode 1: DIRECT (security=none)
         VortexTunnelSettings vt = new VortexTunnelSettings();
         TunnelLayerPlan plan = LocalTunnelEngine.buildLayerPlan("vless", "ws", "none", vt);
         assertEquals(ConnectionMode.DIRECT, plan.mode);
         assertFalse(plan.engineOwnsWebSocket);
         assertEquals("ws", plan.effectiveXrayNetwork);
+
+        // Mode 1b: security="tls" even with default/null VortexTunnelSettings -> Engine owns TLS (honoring allowInsecure)
+        plan = LocalTunnelEngine.buildLayerPlan("vless", "ws", "tls", null);
+        assertEquals(ConnectionMode.TLS_ONLY, plan.mode);
+        assertTrue(plan.engineOwnsTls);
+        assertEquals("ws", plan.effectiveXrayNetwork);
+        assertEquals("none", plan.effectiveXraySecurity);
 
         // Mode 2: PAYLOAD_ONLY (with WS Upgrade payload) -> Engine owns WS, Xray network becomes "tcp"
         vt = new VortexTunnelSettings();
@@ -340,18 +353,17 @@ public class TunnelEngineOverhaulTest {
         assertFalse(fpConnect.payload.contains("Upgrade: websocket"));
         assertTrue(fpConnect.payload.endsWith("\r\n\r\n"));
 
-        // 2. WebSocket GET payload must inject Upgrade, Connection, Sec-WebSocket-Key, and rewrite "/" to "/custom/path"
-        String wsRaw = "GET / HTTP/1.1[crlf]Host: [ws_host][crlf]X-SNI: [sni][crlf][crlf]";
+        // 2. Custom WebSocket payload must replace [host] with serverHost, [ws_host] with wsHost, [path] with wsPath,
+        // and preserve [crlf][split][crlf] without injecting unrequested headers
+        String wsRaw = "GET / HTTP/1.1[crlf]Host: [sni][crlf][split][crlf]GET [path] HTTP/1.1[crlf]Host: [host][crlf]X-WS: [ws_host][crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]";
         PayloadFinalKind wsKind = LocalTunnelEngine.classifyFinalPayloadRequest(wsRaw, "ws");
         assertEquals(PayloadFinalKind.WEBSOCKET_UPGRADE, wsKind);
         LocalTunnelEngine.FormattedPayloadResult fpWs = engine.buildFormattedPayload(
                 wsRaw, "target.server.com", 443, "sni.host.org", null, wsKind);
-        assertTrue(fpWs.payload.startsWith("GET /custom/path HTTP/1.1\r\n"));
-        assertTrue(fpWs.payload.contains("Host: ws.host.com\r\n"));
-        assertTrue(fpWs.payload.contains("X-SNI: sni.host.org\r\n"));
-        assertTrue(fpWs.payload.contains("Upgrade: websocket\r\n"));
-        assertTrue(fpWs.payload.contains("Sec-WebSocket-Key: "));
-        assertNotNull(fpWs.expectedWsAccept);
+        assertTrue("Must preserve \\r\\n[split]\\r\\n", fpWs.payload.contains("Host: sni.host.org\r\n[split]\r\nGET /custom/path HTTP/1.1\r\n"));
+        assertTrue("[host] must resolve to target.server.com", fpWs.payload.contains("Host: target.server.com\r\n"));
+        assertTrue("[ws_host] must resolve to ws.host.com", fpWs.payload.contains("X-WS: ws.host.com\r\n"));
+        assertEquals("Split payload must count 2 expected HTTP responses", 2, fpWs.expectedResponses);
     }
 
     @Test
@@ -559,8 +571,125 @@ public class TunnelEngineOverhaulTest {
     }
 
     @Test
+    public void testSplitPayloadIntermediate409ConflictThen101SwitchingProtocolsAndRelay() throws Exception {
+        // Exact reproduction of real-world CDN split-payload handshake:
+        // Response [1/2]: HTTP/1.1 409 Conflict (with HTML body)
+        // Response [2/2]: HTTP/1.1 101 Switching Protocols
+        // Followed by bidirectional tunnel relay
+        try (ServerSocket cdnServer = new ServerSocket()) {
+            cdnServer.bind(new InetSocketAddress("127.0.0.1", 0));
+            int cdnPort = cdnServer.getLocalPort();
+
+            Thread serverThread = new Thread(() -> {
+                try (Socket s = cdnServer.accept()) {
+                    InputStream in = s.getInputStream();
+                    OutputStream out = s.getOutputStream();
+
+                    // Read until the second request's "\r\n\r\n" arrives
+                    ByteArrayOutputStream reqBuf = new ByteArrayOutputStream();
+                    int b;
+                    while ((b = in.read()) != -1) {
+                        reqBuf.write(b);
+                        String str = reqBuf.toString(StandardCharsets.ISO_8859_1.name());
+                        int firstEnd = str.indexOf("\r\n\r\n");
+                        if (firstEnd >= 0 && str.indexOf("\r\n\r\n", firstEnd + 4) >= 0) {
+                            break;
+                        }
+                    }
+
+                    String body409 = "<html><body>409 Conflict: Direct IP access not allowed</body></html>";
+                    String resp1 = "HTTP/1.1 409 Conflict\r\n"
+                            + "Server: cloudflare\r\n"
+                            + "Content-Length: " + body409.length() + "\r\n"
+                            + "Connection: keep-alive\r\n\r\n"
+                            + body409;
+                    String resp2 = "HTTP/1.1 101 Switching Protocols\r\n"
+                            + "Upgrade: websocket\r\n"
+                            + "Connection: Upgrade\r\n\r\n";
+
+                    out.write((resp1 + resp2).getBytes(StandardCharsets.ISO_8859_1));
+                    out.flush();
+
+                    // Echo tunnel data after 101 Switching Protocols
+                    byte[] payload = new byte[16];
+                    new DataInputStream(in).readFully(payload);
+                    out.write(payload);
+                    out.flush();
+                } catch (Exception e) {
+                    e.printStackTrace();
+                }
+            });
+            serverThread.start();
+
+            VortexTunnelSettings vt = new VortexTunnelSettings();
+            vt.useProxy = true;
+            vt.proxyEnabled = true;
+            vt.remoteProxy = "127.0.0.1:" + cdnPort;
+            vt.usePayload = true;
+            vt.customPayload = "GET / HTTP/1.1[crlf]Host: api.braintreegateway.com[crlf][split][crlf]"
+                    + "GET / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]";
+
+            LocalTunnelEngine engine = new LocalTunnelEngine(null, vt, "vpn.xserver.cc.cd", 80, "tcp", "smarty.uk", "/");
+            int localPort = engine.start();
+
+            try (Socket client = new Socket("127.0.0.1", localPort)) {
+                client.setSoTimeout(5000);
+                byte[] msg = "VLESS_WS_STREAM!".getBytes(StandardCharsets.US_ASCII);
+                client.getOutputStream().write(msg);
+                client.getOutputStream().flush();
+
+                byte[] echoed = new byte[msg.length];
+                new DataInputStream(client.getInputStream()).readFully(echoed);
+                assertArrayEquals(msg, echoed);
+            } finally {
+                engine.stop();
+            }
+            serverThread.join(3000);
+        }
+    }
+
+    @Test
+    public void testTrojanAndDarkTunnelShareLinkImportAndExport() throws Exception {
+        // 1. Standard trojan:// link import & round-trip export
+        String trojanUri = "trojan://my_secret_pass%40123@vpn.xserver.cc.cd:443?security=tls&type=ws&host=cdn.example.com&path=%2Ftrojan-ws&sni=sni.example.com#TrojanTest";
+        Proxy parsedTrojan = ShareLinkRegistry.parse(trojanUri);
+        assertNotNull(parsedTrojan);
+        assertEquals("trojan", parsedTrojan.protocol);
+        assertEquals("TrojanTest", parsedTrojan.label);
+
+        String marshaledTrojan = ShareLinkRegistry.marshal(parsedTrojan);
+        assertTrue("Standard Trojan without tunnel payload must marshal as trojan://", marshaledTrojan.startsWith("trojan://"));
+        Proxy reparsedTrojan = ShareLinkRegistry.parse(marshaledTrojan);
+        assertEquals("trojan", reparsedTrojan.protocol);
+        assertEquals("TrojanTest", reparsedTrojan.label);
+        assertTrue(reparsedTrojan.config.contains("my_secret_pass@123"));
+        assertTrue(reparsedTrojan.config.contains("vpn.xserver.cc.cd"));
+        assertTrue(reparsedTrojan.config.contains("/trojan-ws"));
+
+        // 2. Trojan with VortexTunnel payload active -> exports as darktunnel:// and restores losslessly
+        Gson gson = new Gson();
+        Outbound<?> outbound = VortexVpnService.parseTypedOutbound(gson, reparsedTrojan.protocol, reparsedTrojan.config);
+        outbound.vortexTunnel = new VortexTunnelSettings();
+        outbound.vortexTunnel.usePayload = true;
+        outbound.vortexTunnel.customPayload = "GET / HTTP/1.1[crlf]Host: [host][crlf][crlf]";
+        outbound.vortexTunnel.useProxy = true;
+        outbound.vortexTunnel.proxyEnabled = true;
+        outbound.vortexTunnel.remoteProxy = "api.braintreegateway.com:80";
+        reparsedTrojan.config = gson.toJson(outbound);
+
+        String darkTunnelUri = ShareLinkRegistry.marshal(reparsedTrojan);
+        assertTrue("Trojan with active payload must marshal as darktunnel://", darkTunnelUri.startsWith("darktunnel://"));
+
+        Proxy restoredFromDt = ShareLinkRegistry.parse(darkTunnelUri);
+        assertEquals("trojan", restoredFromDt.protocol);
+        assertEquals("TrojanTest", restoredFromDt.label);
+        assertTrue(restoredFromDt.config.contains("my_secret_pass@123"));
+        assertTrue(restoredFromDt.config.contains("api.braintreegateway.com:80"));
+    }
+
+    @Test
     public void testWebSocketFragmented101ResponseAndPingPongAndNon101Rejection() throws Exception {
-        // 1. Test fragmented 101 response + Ping/Pong + trailing binary frame
+        // 1. Test fragmented 101 response + Ping/Pong + trailing binary frame (using ws-framed mode)
         try (ServerSocket wsServer = new ServerSocket()) {
             wsServer.bind(new InetSocketAddress("127.0.0.1", 0));
             int wsPort = wsServer.getLocalPort();
@@ -621,7 +750,7 @@ public class TunnelEngineOverhaulTest {
             vt.usePayload = true;
             vt.customPayload = "GET /ws HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf][crlf]";
 
-            LocalTunnelEngine engine = new LocalTunnelEngine(null, vt, "127.0.0.1", wsPort, "ws", "ws.example.com", "/ws");
+            LocalTunnelEngine engine = new LocalTunnelEngine(null, vt, "127.0.0.1", wsPort, "ws-framed", "ws.example.com", "/ws");
             int localPort = engine.start();
 
             try (Socket client = new Socket("127.0.0.1", localPort)) {

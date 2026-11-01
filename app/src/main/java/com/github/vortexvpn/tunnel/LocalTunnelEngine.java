@@ -254,13 +254,18 @@ public class LocalTunnelEngine {
                 ? streamSecurity.trim().toLowerCase(Locale.ROOT) : "none";
 
         if (vt == null) {
-            return new TunnelLayerPlan(
-                    ConnectionMode.DIRECT,
-                    false, false, false, false,
-                    PayloadFinalKind.NONE,
-                    false, false, false,
-                    net, sec
-            );
+            if ("tls".equals(sec) && !"udp".equals(net) && !"wireguard".equals(proto)
+                    && !"hysteria".equals(proto) && !"hysteria".equals(net) && !"kcp".equals(net)) {
+                vt = new VortexTunnelSettings();
+            } else {
+                return new TunnelLayerPlan(
+                        ConnectionMode.DIRECT,
+                        false, false, false, false,
+                        PayloadFinalKind.NONE,
+                        false, false, false,
+                        net, sec
+                );
+            }
         }
 
         vt.normalizeAndMigrate();
@@ -310,7 +315,7 @@ public class LocalTunnelEngine {
             }
         }
 
-        boolean effectiveUseTls = useTls || (usePayload && "tls".equals(sec));
+        boolean effectiveUseTls = useTls || "tls".equals(sec);
 
         ConnectionMode mode;
         if (!usePayload && !useProxy && !effectiveUseTls) {
@@ -347,17 +352,16 @@ public class LocalTunnelEngine {
                 : PayloadFinalKind.NONE;
 
         // Single TLS Owner:
-        // - If effectiveUseTls is true (Vortex TLS chip enabled, or Payload active with Xray security="tls"),
-        //   LocalTunnelEngine performs the single TLS handshake and Xray security becomes "none".
-        // - If effectiveUseTls is false (e.g. PROXY_ONLY), Xray retains its own security ("none" or "tls").
+        // Whenever effectiveUseTls is true (Vortex TLS chip enabled, or Xray security="tls"),
+        // LocalTunnelEngine performs the single TLS handshake (honoring allowInsecure, SNI, and fragmentation)
+        // and Xray security becomes "none" so TLS is never negotiated twice.
         boolean engineOwnsTls = effectiveUseTls;
         String effectiveXraySecurity = engineOwnsTls ? "none" : sec;
 
         // Single WebSocket / HTTPUpgrade Owner:
-        // LocalTunnelEngine ONLY owns WS framing or HTTPUpgrade when usePayload is true AND the payload's
-        // final request performs the WebSocket/HTTPUpgrade handshake.
-        // If usePayload is false (e.g. Proxy only, TLS only, Proxy+TLS) OR if the payload is a pure HTTP CONNECT
-        // request, Xray retains its "ws" / "httpupgrade" / "xhttp" / "grpc" transport over the tunnel stream!
+        // When usePayload is true and transport is "ws" with a WebSocket upgrade payload, LocalTunnelEngine
+        // performs the outer WebSocket upgrade (injecting Sec-WebSocket-Key if missing) and frames Xray's raw stream.
+        // When usePayload is false (e.g. TLS_ONLY, PROXY_ONLY, PROXY_TLS) or payload is HTTP_CONNECT, Xray retains "ws".
         boolean engineOwnsWs = usePayload && "ws".equals(net) && payloadKind == PayloadFinalKind.WEBSOCKET_UPGRADE;
         boolean engineOwnsHttpUpgrade = usePayload && "httpupgrade".equals(net) && payloadKind == PayloadFinalKind.HTTP_UPGRADE;
         String effectiveXrayNetwork = (engineOwnsWs || engineOwnsHttpUpgrade) ? "tcp" : net;
@@ -419,7 +423,7 @@ public class LocalTunnelEngine {
             }
         }
 
-        // Normalize line endings and split markers to find the final HTTP request block
+        // Normalize line endings and remove split markers to inspect the final HTTP request block
         String normalized = targetStage
                 .replaceAll("(?i)\\[crlf\\]", "\r\n")
                 .replaceAll("(?i)\\[lf\\]", "\n")
@@ -432,13 +436,9 @@ public class LocalTunnelEngine {
                 .matcher(normalized)
                 .replaceFirst("");
 
-        normalized = Pattern.compile("(?i)\\r\\n(\\[(?:split|delay_split|instant_split)\\])\\r\\n(?=[A-Z-]+\\s+)")
-                .matcher(normalized)
-                .replaceAll("\r\n\r\n$1");
-
-        int lastDoubleCrlf = normalized.lastIndexOf("\r\n\r\n");
-        String finalBlock = (lastDoubleCrlf >= 0) ? normalized.substring(lastDoubleCrlf + 4) : normalized;
-        String cleanFinal = finalBlock.replaceAll("(?i)\\[(?:split|delay_split|instant_split)\\]", "").trim();
+        String withoutSplits = normalized.replaceAll("(?i)\\[(?:split|delay_split|instant_split)\\]", "");
+        int lastDoubleCrlf = withoutSplits.lastIndexOf("\r\n\r\n");
+        String cleanFinal = (lastDoubleCrlf >= 0) ? withoutSplits.substring(lastDoubleCrlf + 4).trim() : withoutSplits.trim();
         String lowerFinal = cleanFinal.toLowerCase(Locale.ROOT);
 
         if (lowerFinal.startsWith("connect ") && !lowerFinal.contains("upgrade:")) {
@@ -782,6 +782,9 @@ public class LocalTunnelEngine {
     }
 
     private void notifyPhase(String phase) {
+        if (firstHandshakeCompleted.get()) {
+            return;
+        }
         TunnelEventListener listener = this.eventListener;
         if (listener != null) {
             listener.onPhaseChanged(phase);
@@ -798,6 +801,7 @@ public class LocalTunnelEngine {
     }
 
     private void handleTunnelFailure(ErrorCode code, String msg, Throwable cause) {
+        firstHandshakeCompleted.set(false);
         int fails = consecutiveFailures.incrementAndGet();
         Log.e(TAG, "Tunnel session failed [" + code + "] (attempt " + fails + "): " + msg, cause);
         long now = System.currentTimeMillis();
@@ -1171,12 +1175,14 @@ public class LocalTunnelEngine {
             PayloadFinalKind finalKind) {
         String effectiveSni = resolveEffectiveSni(sniHost);
         String effectiveHost = (wsHost != null && !wsHost.trim().isEmpty()) ? wsHost.trim() : sHost;
+        String hostTarget = (sHost != null && !sHost.trim().isEmpty()) ? sHost.trim() : effectiveHost;
         String effectivePath = (wsPath != null && !wsPath.trim().isEmpty()) ? wsPath.trim() : "/";
         if (!effectivePath.startsWith("/")) {
             effectivePath = "/" + effectivePath;
         }
 
-        if (rawPayload == null || rawPayload.trim().isEmpty()) {
+        boolean wasEmptyPayload = (rawPayload == null || rawPayload.trim().isEmpty());
+        if (wasEmptyPayload) {
             if (finalKind == PayloadFinalKind.HTTP_CONNECT) {
                 String hp = formatHostPort(sHost, sPort);
                 rawPayload = "CONNECT " + hp + " HTTP/1.1\r\nHost: " + hp + "\r\nUser-Agent: [ua]\r\n\r\n";
@@ -1193,8 +1199,8 @@ public class LocalTunnelEngine {
 
         String hostPortFormatted = formatHostPort(sHost, sPort);
         p = replaceIgnoreCase(p, "[host_port]", hostPortFormatted);
-        p = replaceIgnoreCase(p, "[server_host]", sHost);
-        p = replaceIgnoreCase(p, "[host]", effectiveHost);
+        p = replaceIgnoreCase(p, "[server_host]", hostTarget);
+        p = replaceIgnoreCase(p, "[host]", hostTarget);
         p = replaceIgnoreCase(p, "[port]", String.valueOf(sPort));
         p = replaceIgnoreCase(p, "[sni]", effectiveSni);
         p = replaceIgnoreCase(p, "[ws_host]", effectiveHost);
@@ -1207,7 +1213,14 @@ public class LocalTunnelEngine {
         p = replaceIgnoreCase(p, "[lf]", "\n");
         p = replaceIgnoreCase(p, "[cr]", "\r");
 
-        // Normalize bare LF/CR into standard HTTP CRLF
+        if (p.toLowerCase(Locale.ROOT).contains("[ws_key]")) {
+            byte[] wsKeyBytes = new byte[16];
+            secureRandom.nextBytes(wsKeyBytes);
+            String generatedKey = Base64.encodeToString(wsKeyBytes, Base64.NO_WRAP);
+            p = replaceIgnoreCase(p, "[ws_key]", generatedKey);
+        }
+
+        // Normalize bare LF/CR into standard HTTP CRLF without altering [split] positions
         p = p.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n");
 
         if (proxyAuthHeader != null && !proxyAuthHeader.isEmpty()) {
@@ -1225,18 +1238,20 @@ public class LocalTunnelEngine {
         Pattern trailingSplitOrCrlf = Pattern.compile("(?i)(\\r\\n|\\[split\\]|\\[delay_split\\]|\\[instant_split\\]|\\s)+$");
         p = trailingSplitOrCrlf.matcher(p).replaceFirst("");
 
-        // Normalize [crlf][split][crlf]GET -> [crlf][crlf][split]GET so multi-request blocks are separated by \r\n\r\n
-        p = Pattern.compile("(?i)\\r\\n(\\[(?:split|delay_split|instant_split)\\])\\r\\n(?=[A-Z-]+\\s+)")
-                .matcher(p)
-                .replaceAll("\r\n\r\n$1");
+        // Locate the start of the final HTTP request block (after the last \r\n\r\n or \r\n[split]\r\n)
+        // WITHOUT moving [split] tags so segment timing on the wire is preserved.
+        Pattern reqBoundary = Pattern.compile("(?i)\\r\\n(?:\\s*\\[(?:split|delay_split|instant_split)\\]\\s*)*\\r\\n");
+        Matcher boundaryMatcher = reqBoundary.matcher(p);
+        int lastBoundaryEnd = -1;
+        while (boundaryMatcher.find()) {
+            lastBoundaryEnd = boundaryMatcher.end();
+        }
+        String prefix = (lastBoundaryEnd >= 0) ? p.substring(0, lastBoundaryEnd) : "";
+        String finalBlock = (lastBoundaryEnd >= 0) ? p.substring(lastBoundaryEnd) : p;
 
-        int lastDoubleCrlf = p.lastIndexOf("\r\n\r\n");
-        String prefix = (lastDoubleCrlf >= 0) ? p.substring(0, lastDoubleCrlf + 4) : "";
-        String finalBlock = (lastDoubleCrlf >= 0) ? p.substring(lastDoubleCrlf + 4) : p;
-
-        // Only rewrite "/" to effectivePath when the final request is NOT a CONNECT request
+        // Rewrite "/" to effectivePath in the final request block when wsPath is non-root
         if (finalKind != PayloadFinalKind.HTTP_CONNECT && !"/".equals(effectivePath) && !finalBlock.contains(effectivePath)) {
-            Pattern rootReqLine = Pattern.compile("(?m)^((?:\\s*\\[[a-zA-Z_]+\\]\\s*)*)(GET|POST|HEAD|PUT|OPTIONS|PATCH)\\s+/\\s+(HTTP/1\\.[01])");
+            Pattern rootReqLine = Pattern.compile("(?m)^((?:\\s*\\[[a-zA-Z_]+\\]\\s*)*)([A-Z-]+)\\s+/\\s+(HTTP/1\\.[01])");
             Matcher m = rootReqLine.matcher(finalBlock);
             int lastStart = -1;
             int lastEnd = -1;
@@ -1523,6 +1538,8 @@ public class LocalTunnelEngine {
 
     /**
      * Reads and validates HTTP handshake responses for single or multi-request payloads.
+     * Tolerates intermediate CDN/proxy responses (e.g. 409 Conflict, 400, 403, 404, 301, 302, 200)
+     * in multi-request split payloads by discarding their bodies and reading until the final 101/200 response.
      * Stops at the exact end of the final "\r\n\r\n" header terminator so any trailing payload/WS frame
      * bytes sent by the server remain untouched in the PushbackInputStream.
      */
@@ -1533,8 +1550,13 @@ public class LocalTunnelEngine {
         int expectedRequests = Math.max(1, fp.expectedResponses);
         boolean hasWsAccept = false;
         int lastStatusCode = -1;
+        boolean useRfc6455Framing = ("ws".equalsIgnoreCase(transportNetwork) || "ws-framed".equalsIgnoreCase(transportNetwork))
+                && fp.finalKind == PayloadFinalKind.WEBSOCKET_UPGRADE;
 
         for (int r = 0; r < expectedRequests; r++) {
+            if (r > 0) {
+                skipUntilNextHttpHeader(in);
+            }
             String headerStr = readSingleHttpHeader(in);
             String firstLine = headerStr.contains("\r\n") ? headerStr.substring(0, headerStr.indexOf("\r\n")).trim() : headerStr.trim();
             if (shouldLogVerbose) {
@@ -1550,25 +1572,15 @@ public class LocalTunnelEngine {
                 continue;
             }
 
-            // Classify error status codes explicitly
+            // 407 Proxy Authentication Required is always fatal and non-retryable
             if (statusCode == 407) {
                 throw new TunnelException(ErrorCode.PROXY_AUTH_REQUIRED, "Proxy authentication required (407): " + firstLine);
-            }
-            if (statusCode == 401 || statusCode == 403) {
-                throw new TunnelException(ErrorCode.PROXY_CONNECT_REJECTED, "HTTP access denied (" + statusCode + "): " + firstLine);
-            }
-            if (statusCode >= 400 && statusCode < 600) {
-                if (r == expectedRequests - 1 && (fp.finalKind == PayloadFinalKind.WEBSOCKET_UPGRADE || fp.finalKind == PayloadFinalKind.HTTP_UPGRADE)) {
-                    throw new TunnelException(ErrorCode.WS_UPGRADE_REJECTED, "WebSocket/HTTP upgrade rejected (" + statusCode + "): " + firstLine);
-                }
-                throw new TunnelException(ErrorCode.PROXY_CONNECT_REJECTED, "HTTP handshake rejected (" + statusCode + "): " + firstLine);
             }
 
             String lowerHeader = headerStr.toLowerCase(Locale.ROOT);
             String receivedWsAccept = extractHeaderValue(headerStr, "Sec-WebSocket-Accept");
             if (receivedWsAccept != null && !receivedWsAccept.isEmpty()) {
                 String trimmedAccept = receivedWsAccept.trim();
-                // Verify Sec-WebSocket-Accept is a valid 28-char Base64 SHA-1 digest (ends with '=')
                 if (trimmedAccept.length() != 28 || !trimmedAccept.endsWith("=")) {
                     throw new TunnelException(ErrorCode.WS_UPGRADE_REJECTED,
                             "Malformed Sec-WebSocket-Accept header in 101 response: " + trimmedAccept);
@@ -1576,46 +1588,18 @@ public class LocalTunnelEngine {
                 hasWsAccept = true;
             }
 
-            boolean is101 = (statusCode == 101);
-            boolean isLastRequest = (r == expectedRequests - 1);
-            boolean useRfc6455Framing = "ws".equalsIgnoreCase(transportNetwork)
-                    && fp.finalKind == PayloadFinalKind.WEBSOCKET_UPGRADE;
-
-            if (is101) {
-                // If the server returned 101 Switching Protocols (even on an earlier split block that the server merged),
-                // the protocol switch is now complete.
+            // If the server returned 101 Switching Protocols at any stage, the protocol switch is complete!
+            if (statusCode == 101) {
                 boolean wsUpgradeHeader = lowerHeader.contains("upgrade: websocket");
-                if (fp.finalKind == PayloadFinalKind.WEBSOCKET_UPGRADE) {
-                    if (!wsUpgradeHeader && !hasWsAccept) {
-                        throw new TunnelException(ErrorCode.WS_UPGRADE_REJECTED,
-                                "101 Switching Protocols response is missing Upgrade: websocket header");
-                    }
-                    return new HandshakeResult(useRfc6455Framing, 101);
-                } else if (fp.finalKind == PayloadFinalKind.HTTP_UPGRADE) {
-                    return new HandshakeResult(false, 101);
-                } else {
-                    return new HandshakeResult(useRfc6455Framing && (hasWsAccept || wsUpgradeHeader), 101);
-                }
-            }
-
-            if (isLastRequest) {
-                if (fp.finalKind == PayloadFinalKind.WEBSOCKET_UPGRADE || fp.finalKind == PayloadFinalKind.HTTP_UPGRADE) {
+                if (fp.finalKind == PayloadFinalKind.WEBSOCKET_UPGRADE && !wsUpgradeHeader && !hasWsAccept) {
                     throw new TunnelException(ErrorCode.WS_UPGRADE_REJECTED,
-                            "Expected HTTP 101 Switching Protocols for upgrade, but received " + statusCode + " (" + firstLine + ")");
+                            "101 Switching Protocols response is missing Upgrade: websocket header");
                 }
-                if (statusCode == 200) {
-                    return new HandshakeResult(false, 200);
-                }
-                throw new TunnelException(ErrorCode.PROXY_CONNECT_REJECTED, "Unexpected final HTTP status: " + firstLine);
+                return new HandshakeResult(useRfc6455Framing, 101);
             }
 
-            // Intermediate response (r < expectedRequests - 1): e.g. 200 Connection established from proxy before GET Upgrade
-            if (statusCode != 200) {
-                throw new TunnelException(ErrorCode.PROXY_CONNECT_REJECTED, "Unexpected intermediate HTTP status: " + firstLine);
-            }
-
-            // If the intermediate response is a normal HTTP 200 with a body (not a bodyless CONNECT 200 response),
-            // consume its body so the stream is aligned at the next HTTP response.
+            // Consume any body attached to a non-101 response (e.g. 409 Conflict, 200 OK with body, 301/302/400/403/404)
+            // unless it is a bodyless "200 Connection established" response to HTTP CONNECT.
             if (!lowerHeader.contains("connection established")) {
                 long contentLength = parseContentLength(headerStr);
                 if (contentLength > 0 && contentLength < 262144) {
@@ -1624,9 +1608,90 @@ public class LocalTunnelEngine {
                     consumeChunkedBody(in);
                 }
             }
+
+            boolean isLastRequest = (r == expectedRequests - 1);
+            if (!isLastRequest) {
+                // Intermediate response in a split/multi-request payload (e.g. [1/2]: HTTP/1.1 409 Conflict from CDN front host):
+                // Continue to read response [2/2]!
+                continue;
+            }
+
+            // Even if r == expectedRequests - 1, check if another HTTP/1.x response is immediately queued in the stream
+            if (hasBufferedNextHttpHeader(in)) {
+                expectedRequests++;
+                continue;
+            }
+
+            // Final response validation when statusCode != 101
+            if (statusCode == 401 || statusCode == 403) {
+                throw new TunnelException(ErrorCode.PROXY_CONNECT_REJECTED, "HTTP access denied (" + statusCode + "): " + firstLine);
+            }
+            if (statusCode >= 400 && statusCode < 600) {
+                if (fp.finalKind == PayloadFinalKind.WEBSOCKET_UPGRADE || fp.finalKind == PayloadFinalKind.HTTP_UPGRADE) {
+                    throw new TunnelException(ErrorCode.WS_UPGRADE_REJECTED, "WebSocket/HTTP upgrade rejected (" + statusCode + "): " + firstLine);
+                }
+                throw new TunnelException(ErrorCode.PROXY_CONNECT_REJECTED, "HTTP handshake rejected (" + statusCode + "): " + firstLine);
+            }
+            if (fp.finalKind == PayloadFinalKind.WEBSOCKET_UPGRADE || fp.finalKind == PayloadFinalKind.HTTP_UPGRADE) {
+                throw new TunnelException(ErrorCode.WS_UPGRADE_REJECTED,
+                        "Expected HTTP 101 Switching Protocols for upgrade, but received " + statusCode + " (" + firstLine + ")");
+            }
+            if (statusCode == 200) {
+                return new HandshakeResult(false, 200);
+            }
+            throw new TunnelException(ErrorCode.PROXY_CONNECT_REJECTED, "Unexpected final HTTP status: " + firstLine);
         }
 
-        return new HandshakeResult(hasWsAccept, lastStatusCode);
+        return new HandshakeResult(useRfc6455Framing && hasWsAccept, lastStatusCode);
+    }
+
+    /**
+     * Scans forward in the PushbackInputStream until "HTTP/1." is encountered, then pushes "HTTP/1." back
+     * so readSingleHttpHeader can read the next HTTP response cleanly even if an intermediate response
+     * had uncounted body bytes.
+     */
+    private void skipUntilNextHttpHeader(PushbackInputStream in) throws IOException {
+        final byte[] target = new byte[]{'H', 'T', 'T', 'P', '/', '1', '.'};
+        int matched = 0;
+        int scanned = 0;
+        while (scanned < MAX_HTTP_HEADER_BYTES) {
+            int b = in.read();
+            if (b == -1) {
+                return;
+            }
+            scanned++;
+            if (b == target[matched]) {
+                matched++;
+                if (matched == target.length) {
+                    in.unread(target);
+                    return;
+                }
+            } else if (b == target[0]) {
+                matched = 1;
+            } else {
+                matched = 0;
+            }
+        }
+    }
+
+    /**
+     * Checks without blocking if another "HTTP/1." response is already buffered in the stream.
+     */
+    private boolean hasBufferedNextHttpHeader(PushbackInputStream in) throws IOException {
+        if (in.available() < 7) {
+            return false;
+        }
+        byte[] peek = new byte[7];
+        int n = in.read(peek, 0, 7);
+        if (n <= 0) {
+            return false;
+        }
+        in.unread(peek, 0, n);
+        if (n < 7) {
+            return false;
+        }
+        String prefix = new String(peek, StandardCharsets.US_ASCII);
+        return "HTTP/1.".equalsIgnoreCase(prefix);
     }
 
     public static int parseHttpStatusCode(String statusLine) throws TunnelException {

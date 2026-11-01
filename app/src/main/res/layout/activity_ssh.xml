@@ -187,8 +187,8 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="12dp"
-                        android:checked="false"
-                        android:visibility="gone"
+                        android:checked="true"
+                        android:visibility="visible"
                         android:text="@string/allow_insecure" />
 
                 </LinearLayout>

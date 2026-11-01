@@ -1609,7 +1609,8 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     public static VortexTunnelSettings prepareEffectiveTunnelSettings(
             Outbound<?> outbound,
             LocalTunnelEngine.TunnelLayerPlan plan) {
-        VortexTunnelSettings src = outbound.vortexTunnel != null ? outbound.vortexTunnel : new VortexTunnelSettings();
+        boolean hasVortexTunnel = outbound.vortexTunnel != null;
+        VortexTunnelSettings src = hasVortexTunnel ? outbound.vortexTunnel : new VortexTunnelSettings();
         src.normalizeAndMigrate();
 
         VortexTunnelSettings effective = new VortexTunnelSettings();
@@ -1633,6 +1634,9 @@ public class VortexVpnService extends VpnService implements SocketProtect {
 
         if (outbound.streamSettings != null && outbound.streamSettings.tlsSettings != null) {
             TLSSettings tls = outbound.streamSettings.tlsSettings;
+            if (!hasVortexTunnel && tls.allowInsecure != null) {
+                effective.allowInsecure = tls.allowInsecure;
+            }
             if ((effective.sni == null || effective.sni.trim().isEmpty())
                     && tls.serverName != null && !tls.serverName.trim().isEmpty()) {
                 effective.sni = tls.serverName.trim();
@@ -1662,7 +1666,6 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         outbound.streamSettings.security = plan.effectiveXraySecurity;
 
         if ("tcp".equals(plan.effectiveXrayNetwork)) {
-            // LocalTunnelEngine owns the outer WebSocket / HTTPUpgrade framing; Xray sends raw protocol stream
             outbound.streamSettings.wsSettings = null;
             outbound.streamSettings.httpupgradeSettings = null;
         } else if ("ws".equals(plan.effectiveXrayNetwork)) {
@@ -1687,6 +1690,10 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             if (outbound.streamSettings.tlsSettings.serverName == null
                     || outbound.streamSettings.tlsSettings.serverName.trim().isEmpty()) {
                 outbound.streamSettings.tlsSettings.serverName = serverHost;
+            }
+            if (outbound.streamSettings.tlsSettings.allowInsecure == null) {
+                outbound.streamSettings.tlsSettings.allowInsecure = (outbound.vortexTunnel != null)
+                        ? outbound.vortexTunnel.allowInsecure : Boolean.TRUE;
             }
         }
     }
@@ -1809,6 +1816,10 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         if ("tls".equals(outbound.streamSettings.security) && outbound.streamSettings.tlsSettings != null) {
             if (outbound.streamSettings.tlsSettings.serverName == null || outbound.streamSettings.tlsSettings.serverName.trim().isEmpty()) {
                 outbound.streamSettings.tlsSettings.serverName = originalHost;
+            }
+            if (outbound.streamSettings.tlsSettings.allowInsecure == null) {
+                outbound.streamSettings.tlsSettings.allowInsecure = (outbound.vortexTunnel != null)
+                        ? outbound.vortexTunnel.allowInsecure : Boolean.TRUE;
             }
         } else if ("reality".equals(outbound.streamSettings.security) && outbound.streamSettings.realitySettings != null) {
             if (outbound.streamSettings.realitySettings.serverName == null || outbound.streamSettings.realitySettings.serverName.trim().isEmpty()) {

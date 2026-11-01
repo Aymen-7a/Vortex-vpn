@@ -11,31 +11,39 @@ public class ShareLinkRegistry {
     private static final LegacyVmessShareLinkParser legacyVmess = new LegacyVmessShareLinkParser();
     private static final VMessShareLinkParser vmess = new VMessShareLinkParser();
     private static final VLessShareLinkParser vless = new VLessShareLinkParser();
+    private static final TrojanShareLinkParser trojan = new TrojanShareLinkParser();
     private static final ShadowsocksShareLinkParser shadowsocks = new ShadowsocksShareLinkParser();
     private static final DarkTunnelShareLinkParser darktunnel = new DarkTunnelShareLinkParser();
 
     /**
      * Parse a share link URI into a Proxy.
      *
-     * @param uri the full share link (e.g. "darktunnel://...", "vless://uuid@host:port?params#label")
+     * @param uri the full share link (e.g. "darktunnel://...", "vless://uuid@host:port?params#label", "trojan://...")
      * @return the parsed Proxy, or null if no parser handles this scheme
      * @throws BadShareLinkException if parsing fails
      */
     public static Proxy parse(String uri) throws BadShareLinkException {
+        if (uri == null || uri.trim().isEmpty()) {
+            throw new BadShareLinkException("Empty share link");
+        }
+        uri = uri.trim();
         // fix illegal url from v2rayng
         uri = uri.replace(" ", "%20").replace("|", "%7C");
 
-        if (uri.startsWith("darktunnel://")) {
+        String lower = uri.toLowerCase();
+        if (lower.startsWith("darktunnel://")) {
             return darktunnel.parse(uri);
-        } else if (uri.startsWith("vmess://")) {
+        } else if (lower.startsWith("vmess://")) {
             if (uri.lastIndexOf(':') > 6) {
                 return vmess.parse(uri);
             } else {
                 return legacyVmess.parse(uri);
             }
-        } else if (uri.startsWith("vless://")) {
+        } else if (lower.startsWith("vless://")) {
             return vless.parse(uri);
-        } else if (uri.startsWith("ss://")) {
+        } else if (lower.startsWith("trojan://")) {
+            return trojan.parse(uri);
+        } else if (lower.startsWith("ss://")) {
             return shadowsocks.parse(uri);
         }
 
@@ -57,7 +65,7 @@ public class ShareLinkRegistry {
      *                                                 or contains unsupported options
      */
     public static String marshal(Proxy proxy) throws MarshalProxyException {
-        if (proxy.config != null && proxy.config.contains("\"vortexTunnel\"")) {
+        if (proxy.config != null && DarkTunnelShareLinkParser.hasActiveTunnelInjection(proxy.config)) {
             return darktunnel.marshal(proxy);
         }
 
@@ -65,6 +73,8 @@ public class ShareLinkRegistry {
             return vmess.marshal(proxy);
         } else if ("vless".equals(proxy.protocol)) {
             return vless.marshal(proxy);
+        } else if ("trojan".equals(proxy.protocol)) {
+            return trojan.marshal(proxy);
         } else if ("shadowsocks".equals(proxy.protocol)) {
             return shadowsocks.marshal(proxy);
         }

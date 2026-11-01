@@ -6,4 +6,5 @@ public class TLSSettings {
     public String fingerprint;
     public String verifyPeerCertByName;
     public String pinnedPeerCertSha256;
+    public Boolean allowInsecure = true;
 }

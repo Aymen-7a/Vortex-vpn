@@ -141,8 +141,8 @@ public class OpenVpnActivity extends AppCompatActivity {
         spinnerTlsVersion = findViewById(R.id.spinner_tls_version);
         switchAllowInsecure = findViewById(R.id.switch_allow_insecure);
         if (switchAllowInsecure != null) {
-            switchAllowInsecure.setChecked(false);
-            switchAllowInsecure.setVisibility(View.GONE);
+            switchAllowInsecure.setChecked(true);
+            switchAllowInsecure.setVisibility(View.VISIBLE);
         }
 
         spinnerOvpnProto = findViewById(R.id.spinner_ovpn_proto);
@@ -214,7 +214,7 @@ public class OpenVpnActivity extends AppCompatActivity {
                     editSni.setText(outbound.vortexTunnel.sni);
                     spinnerTlsVersion.setText(outbound.vortexTunnel.tlsVersion, false);
                     if (switchAllowInsecure != null) {
-                        switchAllowInsecure.setChecked(false);
+                        switchAllowInsecure.setChecked(outbound.vortexTunnel.allowInsecure);
                     }
                     updateTunnelCardVisibility();
                 }
@@ -426,9 +426,9 @@ public class OpenVpnActivity extends AppCompatActivity {
             vt.remoteProxy = remoteProxy;
             vt.sni = editSni.getText() != null ? editSni.getText().toString().trim() : "";
             vt.tlsVersion = spinnerTlsVersion.getText() != null ? spinnerTlsVersion.getText().toString() : "Default";
-            vt.allowInsecure = false;
+            vt.allowInsecure = switchAllowInsecure == null || switchAllowInsecure.isChecked();
 
-            if (vt.hasAnyConfiguredValues()) {
+            if (vt.hasAnyConfiguredValues() || !vt.allowInsecure) {
                 outbound.vortexTunnel = vt;
             } else {
                 outbound.vortexTunnel = null;
