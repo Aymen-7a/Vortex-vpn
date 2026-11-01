@@ -1171,6 +1171,15 @@ public class LocalTunnelEngine {
                 }
             } catch (IllegalArgumentException ignored) {
             }
+            if ("ws".equalsIgnoreCase(transportNetwork)
+                    || "ws-framed".equalsIgnoreCase(transportNetwork)
+                    || "httpupgrade".equalsIgnoreCase(transportNetwork)
+                    || settings.usePayload) {
+                try {
+                    sslParams.setApplicationProtocols(new String[]{"http/1.1"});
+                } catch (Exception ignored) {
+                }
+            }
             sslSocket.setSSLParameters(sslParams);
 
             if (shouldLogVerbose) {

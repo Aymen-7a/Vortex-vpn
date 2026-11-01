@@ -1291,7 +1291,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 config.inbounds.add(verifierInbound);
             }
 
-            boolean isTcpOnlyCatchAll = "ssh".equals(catchAll.protocol) || "openvpn".equals(catchAll.protocol);
+            boolean useTunnelDns = requiresTunnelVerification(currentCatchAllProtocol);
 
             config.dns = DNS.readDNSSettings(getFilesDir());
             config.dns.queryStrategy = preferences.getBoolean("ipv6", false) ? "UseIP" : "UseIPv4";
@@ -1301,12 +1301,24 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             if (config.dns.servers == null || config.dns.servers.isEmpty()) {
                 config.dns.servers = new ArrayList<>();
                 DNSServer defaultDns = new DNSServer();
-                defaultDns.address = isTcpOnlyCatchAll ? "tcp://1.1.1.1" : "1.1.1.1";
+                defaultDns.address = useTunnelDns ? "tcp://1.1.1.1" : "1.1.1.1";
+                defaultDns.port = 53;
+                defaultDns.tag = "dns-out";
                 config.dns.servers.add(defaultDns);
-            } else if (isTcpOnlyCatchAll) {
+            } else {
                 for (DNSServer server : config.dns.servers) {
-                    if (server != null && server.address != null) {
+                    if (server == null) continue;
+                    if (server.port <= 0) {
+                        server.port = 53;
+                    }
+                    if (server.tag == null || server.tag.trim().isEmpty()) {
+                        server.tag = "dns-out";
+                    }
+                    if (useTunnelDns && server.address != null) {
                         String addr = server.address.trim();
+                        if (addr.startsWith("udp://")) {
+                            addr = addr.substring(6).trim();
+                        }
                         if (addr.matches("^\\d{1,3}(\\.\\d{1,3}){3}$")) {
                             server.address = "tcp://" + addr;
                         }
@@ -1320,25 +1332,27 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             }
 
             // Ensure port 53 DNS traffic from tun-in is intercepted by Built-in DNS Server to prevent DNS leaks,
-            // while scoping the rule strictly to "tun-in" so Xray's internal app/dns does not loop into Built-in DNS Server.
-            boolean hasDnsRule = false;
+            // while scoping the rule strictly to "tun-in" so Xray's internal app/dns ("dns-out") never loops into Built-in DNS Server.
+            RoutingRule existingDnsRule = null;
             for (RoutingRule r : rules) {
                 if ("Built-in DNS Server".equals(r.outboundLabel) || "53".equals(r.port)) {
-                    hasDnsRule = true;
+                    existingDnsRule = r;
                     if ("Built-in DNS Server".equals(r.outboundLabel)
                             && (r.inboundTag == null || r.inboundTag.isEmpty())) {
                         r.inboundTag = List.of("tun-in");
                     }
+                    break;
                 }
             }
-            if (!hasDnsRule && AppDatabase.getInstance().proxyDao().find("Built-in DNS Server", "none") != null) {
-                RoutingRule dnsRule = new RoutingRule();
-                dnsRule.inboundTag = List.of("tun-in");
-                dnsRule.port = "53";
-                dnsRule.network = "tcp,udp";
-                dnsRule.outboundLabel = "Built-in DNS Server";
-                dnsRule.outboundSubscription = "none";
-                rules.add(0, dnsRule);
+            if (existingDnsRule != null) {
+                rules.remove(existingDnsRule);
+            } else if (AppDatabase.getInstance().proxyDao().find("Built-in DNS Server", "none") != null) {
+                existingDnsRule = new RoutingRule();
+                existingDnsRule.inboundTag = List.of("tun-in");
+                existingDnsRule.port = "53";
+                existingDnsRule.network = "tcp,udp";
+                existingDnsRule.outboundLabel = "Built-in DNS Server";
+                existingDnsRule.outboundSubscription = "none";
             }
 
             config.routing = new Routing();
@@ -1348,6 +1362,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             Log.d(TAG, "leak protection mode " + leakProtectionMode);
             if (!"Disabled".equals(leakProtectionMode)) {
                 RoutingRule leakProtectionRule = new RoutingRule();
+                leakProtectionRule.inboundTag = List.of("tun-in");
                 leakProtectionRule.process = List.of("-1");
                 leakProtectionRule.network = "tcp,udp";
 
@@ -1362,12 +1377,27 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 rules.add(0, leakProtectionRule);
             }
 
-            if (currentVerifierPort > 0 && requiresTunnelVerification(currentCatchAllProtocol)) {
+            // Place dnsRule BEFORE leakProtectionRule so Android netd (UID -1/0/1051) port 53 queries on tun-in
+            // always reach Built-in DNS Server instead of being dropped by leakProtectionRule.
+            if (existingDnsRule != null) {
+                rules.add(0, existingDnsRule);
+            }
+
+            if (currentVerifierPort > 0 && useTunnelDns) {
                 RoutingRule verifierRule = new RoutingRule();
                 verifierRule.inboundTag = List.of("verifier-in");
                 verifierRule.outboundLabel = catchAll.label;
                 verifierRule.outboundSubscription = catchAll.subscription;
                 rules.add(0, verifierRule);
+            }
+
+            // Highest priority rule: route Xray's internal app/dns ("dns-out") queries directly through the catchAll tunnel.
+            if (useTunnelDns) {
+                RoutingRule dnsOutRule = new RoutingRule();
+                dnsOutRule.inboundTag = List.of("dns-out");
+                dnsOutRule.outboundLabel = catchAll.label;
+                dnsOutRule.outboundSubscription = catchAll.subscription;
+                rules.add(0, dnsOutRule);
             }
 
             HashSet<Long> proxyIds = new HashSet<>();
@@ -1486,11 +1516,28 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                     } else if ("openvpn".equals(proxy.protocol)) {
                         outbound = buildOpenVpnBackedSocksOutbound(outbound, tag);
                     } else if ("dns".equals(proxy.protocol)) {
-                        // Skip non-IP queries (such as Android TYPE_HTTPS / type 65) in memory so proxy/dns
-                        // only resolves A/AAAA via Xray's internal DNS without opening extra TCP streams per query.
+                        // Use Xray proxy/dns default rule behavior (Hijack A/AAAA via config.dns, Return NOERROR in memory
+                        // for TYPE_HTTPS/non-IP queries without opening extra outbound connections), while setting TCP 1.1.1.1:53
+                        // and dialerProxy = catchAllTag for any direct fallback link.
                         Map<String, Object> dnsSettings = new HashMap<>();
-                        dnsSettings.put("nonIPQuery", "skip");
+                        dnsSettings.put("network", "tcp");
+                        dnsSettings.put("address", "1.1.1.1");
+                        dnsSettings.put("port", 53);
                         ((Outbound<Object>) outbound).settings = dnsSettings;
+                        if (idx != 0 && !proxyIdsList.isEmpty()) {
+                            Long catchAllId = proxyIdsList.get(0);
+                            Proxy catchAllProxy = AppDatabase.getInstance().proxyDao().findById(catchAllId);
+                            if (catchAllProxy != null && requiresTunnelVerification(catchAllProxy.protocol)) {
+                                String catchAllTag = String.format(Locale.ROOT, "#%d %s (%s)", catchAllId, catchAllProxy.label, catchAllProxy.subscription);
+                                if (outbound.streamSettings == null) {
+                                    outbound.streamSettings = new StreamSettings();
+                                }
+                                if (outbound.streamSettings.sockopt == null) {
+                                    outbound.streamSettings.sockopt = new Sockopt();
+                                }
+                                outbound.streamSettings.sockopt.dialerProxy = catchAllTag;
+                            }
+                        }
                     } else {
                         configureOutboundWithTunnelOrResolve(outbound, proxy.protocol, config.dns);
                     }
@@ -2180,9 +2227,9 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         }
 
         String[][] probes = new String[][]{
-                {"cp.cloudflare.com", "80", "/generate_204", "false"},
                 {"connectivitycheck.gstatic.com", "80", "/generate_204", "false"},
-                {"cp.cloudflare.com", "443", "/generate_204", "true"}
+                {"connectivitycheck.gstatic.com", "443", "/generate_204", "true"},
+                {"www.google.com", "443", "/generate_204", "true"}
         };
 
         for (int attempt = 0; attempt < 2 && !userRequestedDisconnect; attempt++) {

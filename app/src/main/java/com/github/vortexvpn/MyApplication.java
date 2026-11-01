@@ -127,7 +127,7 @@ public class MyApplication extends Application {
         if (dnsFile.exists()) {
             try {
                 String content = FileUtils.readFileToString(dnsFile, StandardCharsets.UTF_8);
-                if (content.contains("\"1.0.0.1\"") && !content.contains("tcp://")) {
+                if (!content.contains("tcp://") || !content.contains("\"dns-out\"")) {
                     dnsFile.delete();
                 }
             } catch (IOException ignored) {
