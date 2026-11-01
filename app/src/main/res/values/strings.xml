@@ -190,11 +190,12 @@
     <!-- Tunnel Configuration Strings -->
     <string name="tunnel_method">الطريقة</string>
     <string name="payload">Payload</string>
+    <string name="proxy_method">Proxy</string>
     <string name="tls">TLS</string>
     <string name="custom_payload">Payload مخصص</string>
-    <string name="remote_proxy">وكيل بعيد</string>
+    <string name="remote_proxy">وكيل بعيد (Host:Port)</string>
     <string name="sni">SNI (Server Name Indication)</string>
-    <string name="tls_version">إصدار SNI</string>
+    <string name="tls_version">إصدار TLS</string>
     <string name="allow_insecure">السماح بغير الآمن</string>
     <string name="enable_mux">تفعيل Mux</string>
     <string name="fragment_settings">إعدادات التجزئة</string>
@@ -202,6 +203,7 @@
     <string name="length">Length</string>
     <string name="interval">Interval</string>
     <string name="payload_fragmentation">Payload Fragmentation</string>
+    <string name="subscription_no_verify_warning">تحذير أمني: تعطيل التحقق من شهادة HTTPS للاشتراكات قد يعرّض تحديث الاشتراكات لهجمات اعتراض الاتصال (MITM). هذا الخيار يخص جلب روابط الاشتراكات فقط ولا يؤثر على تحقق TLS لاتصال الـ VPN.</string>
 
     <!-- SSH, OpenVPN & Connection Log Strings -->
     <string name="ssh_account_title">الحساب</string>

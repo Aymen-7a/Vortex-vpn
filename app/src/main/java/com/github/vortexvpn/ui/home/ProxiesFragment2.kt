@@ -147,7 +147,7 @@ class ProxiesFragment2 : Fragment() {
                         Tab(selected = selectedIndex == 1, onClick = { selectedIndex = 1 }, text = { Text(getString(R.string.default_)) })
 
                         for ((idx, s) in subscriptions.withIndex()) {
-                            Tab(selected = selectedIndex == idx, onClick = { selectedIndex = idx + 2 }, text = { Text(s) })
+                            Tab(selected = selectedIndex == idx + 2, onClick = { selectedIndex = idx + 2 }, text = { Text(s) })
                         }
                     }
 

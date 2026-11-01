@@ -80,10 +80,12 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
     // Method and Tunnel Views
     private MaterialCardView cardMethod;
     private Chip chipPayload;
+    private Chip chipProxy;
     private Chip chipTls;
 
     private MaterialCardView cardTunnel;
     private LinearLayout layoutPayloadFields;
+    private LinearLayout layoutProxyFields;
     private LinearLayout layoutTlsFields;
 
     private TextInputEditText editPayload;
@@ -120,6 +122,18 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
         subscription = getIntent().getStringExtra("SUBSCRIPTION");
         String config = getIntent().getStringExtra("CONFIG");
         inline = getIntent().getBooleanExtra("INLINE", false);
+
+        // Always load the freshest persisted configuration from Room when not inline
+        if (!inline && label != null && subscription != null) {
+            try {
+                Proxy fresh = AppDatabase.getInstance().proxyDao().find(label, subscription);
+                if (fresh != null && fresh.config != null && !fresh.config.isEmpty()) {
+                    config = fresh.config;
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "Could not query fresh config from DB, falling back to intent extra", e);
+            }
+        }
 
         if (getSupportActionBar() != null) {
             getSupportActionBar().setTitle(label);
@@ -161,23 +175,27 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
         });
 
         // set existing values
-        if (config != null) {
+        if (config != null && !config.isEmpty()) {
             Gson gson = new Gson();
             Outbound<T> outbound = gson.fromJson(config, getType());
-            LinkedHashMap<String, String> initials = decodeOutboundConfig(outbound);
-            initials.forEach((k, v) -> {
-                adapter.setValue(k, v);
-            });
+            if (outbound != null) {
+                LinkedHashMap<String, String> initials = decodeOutboundConfig(outbound);
+                initials.forEach((k, v) -> {
+                    adapter.setValue(k, v);
+                });
+            }
         }
     }
 
     private void bindTunnelViews() {
         cardMethod = findViewById(R.id.card_method);
         chipPayload = findViewById(R.id.chip_payload);
+        chipProxy = findViewById(R.id.chip_proxy);
         chipTls = findViewById(R.id.chip_tls);
 
         cardTunnel = findViewById(R.id.card_tunnel);
         layoutPayloadFields = findViewById(R.id.layout_payload_fields);
+        layoutProxyFields = findViewById(R.id.layout_proxy_fields);
         layoutTlsFields = findViewById(R.id.layout_tls_fields);
 
         editPayload = findViewById(R.id.edit_payload);
@@ -186,6 +204,10 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
         editSni = findViewById(R.id.edit_sni);
         spinnerTlsVersion = findViewById(R.id.spinner_tls_version);
         switchAllowInsecure = findViewById(R.id.switch_allow_insecure);
+        if (switchAllowInsecure != null) {
+            switchAllowInsecure.setChecked(false);
+            switchAllowInsecure.setVisibility(View.GONE);
+        }
 
         switchMux = findViewById(R.id.switch_mux);
 
@@ -199,10 +221,10 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
         spinnerTlsVersion.setAdapter(new NonFilterableArrayAdapter(this, R.layout.list_item, List.of("Default", "TLSv1.2", "TLSv1.3")));
         spinnerTlsVersion.setText("Default", false);
 
-        chipPayload.setOnCheckedChangeListener((btn, isChecked) -> {
-            updateTunnelCardVisibility();
-        });
-
+        chipPayload.setOnCheckedChangeListener((btn, isChecked) -> updateTunnelCardVisibility());
+        if (chipProxy != null) {
+            chipProxy.setOnCheckedChangeListener((btn, isChecked) -> updateTunnelCardVisibility());
+        }
         chipTls.setOnCheckedChangeListener((btn, isChecked) -> updateTunnelCardVisibility());
 
         switchFragment.setOnCheckedChangeListener((btn, isChecked) -> {
@@ -211,11 +233,15 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
     }
 
     private void updateTunnelCardVisibility() {
-        boolean usePayload = chipPayload.isChecked();
-        boolean useTls = chipTls.isChecked();
+        boolean usePayload = chipPayload != null && chipPayload.isChecked();
+        boolean useProxy = chipProxy != null && chipProxy.isChecked();
+        boolean useTls = chipTls != null && chipTls.isChecked();
 
-        cardTunnel.setVisibility((usePayload || useTls) ? View.VISIBLE : View.GONE);
+        cardTunnel.setVisibility((usePayload || useProxy || useTls) ? View.VISIBLE : View.GONE);
         layoutPayloadFields.setVisibility(usePayload ? View.VISIBLE : View.GONE);
+        if (layoutProxyFields != null) {
+            layoutProxyFields.setVisibility(useProxy ? View.VISIBLE : View.GONE);
+        }
         layoutTlsFields.setVisibility(useTls ? View.VISIBLE : View.GONE);
     }
 
@@ -299,7 +325,84 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
             }
 
         }
+
+        if (hasStreamSettings()) {
+            if (chipPayload != null && chipPayload.isChecked()) {
+                String payloadText = editPayload.getText() != null ? editPayload.getText().toString().trim() : "";
+                if (payloadText.isEmpty()) {
+                    editPayload.setError("Payload cannot be empty when Payload mode is enabled");
+                    valid = false;
+                } else {
+                    editPayload.setError(null);
+                }
+            }
+            if (chipProxy != null && chipProxy.isChecked()) {
+                String proxyText = editRemoteProxy.getText() != null ? editRemoteProxy.getText().toString().trim() : "";
+                if (! isValidHostPortSpec(proxyText)) {
+                    editRemoteProxy.setError("Valid Host:Port is required when Proxy mode is enabled");
+                    valid = false;
+                } else {
+                    editRemoteProxy.setError(null);
+                }
+            }
+            if (switchFragment != null && switchFragment.isChecked()) {
+                String fragLen = editFragLength.getText() != null ? editFragLength.getText().toString().trim() : "";
+                String fragInt = editFragInterval.getText() != null ? editFragInterval.getText().toString().trim() : "";
+                if (!isValidNumericRange(fragLen, 1, 16384)) {
+                    editFragLength.setError("Invalid range (e.g. 50-100)");
+                    valid = false;
+                } else {
+                    editFragLength.setError(null);
+                }
+                if (!isValidNumericRange(fragInt, 0, 5000)) {
+                    editFragInterval.setError("Invalid interval in ms (e.g. 10-20)");
+                    valid = false;
+                } else {
+                    editFragInterval.setError(null);
+                }
+            }
+        }
+
         return valid;
+    }
+
+    public static boolean isValidHostPortSpec(String hostPort) {
+        if (hostPort == null) return false;
+        String trimmed = hostPort.trim();
+        if (trimmed.isEmpty()) return false;
+        // Strip optional scheme like socks5:// or http://
+        int schemeIdx = trimmed.indexOf("://");
+        if (schemeIdx > 0) {
+            trimmed = trimmed.substring(schemeIdx + 3);
+        }
+        // Strip optional user:pass@
+        int atIdx = trimmed.lastIndexOf('@');
+        if (atIdx >= 0) {
+            trimmed = trimmed.substring(atIdx + 1);
+        }
+        int colonIdx = trimmed.lastIndexOf(':');
+        if (colonIdx <= 0 || colonIdx == trimmed.length() - 1) return false;
+        String host = trimmed.substring(0, colonIdx).trim();
+        String portStr = trimmed.substring(colonIdx + 1).trim();
+        if (host.isEmpty()) return false;
+        return Utils.isValidPort(portStr);
+    }
+
+    public static boolean isValidNumericRange(String spec, int minAllowed, int maxAllowed) {
+        if (spec == null || spec.trim().isEmpty()) return false;
+        String[] parts = spec.trim().split("-");
+        try {
+            if (parts.length == 1) {
+                int v = Integer.parseInt(parts[0].trim());
+                return v >= minAllowed && v <= maxAllowed;
+            } else if (parts.length == 2) {
+                int min = Integer.parseInt(parts[0].trim());
+                int max = Integer.parseInt(parts[1].trim());
+                return min >= minAllowed && max <= maxAllowed && min <= max;
+            }
+        } catch (NumberFormatException ignored) {
+        }
+        return false;
     }
 
     protected boolean validateField(String key, String value) {
@@ -366,26 +469,35 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
         }
 
         if (hasStreamSettings()) {
-            boolean usePayload = chipPayload.isChecked();
-            boolean useTls = chipTls.isChecked();
+            boolean usePayload = chipPayload != null && chipPayload.isChecked();
+            boolean useProxy = chipProxy != null && chipProxy.isChecked();
+            boolean useTls = chipTls != null && chipTls.isChecked();
+            boolean fragmentEnabled = switchFragment != null && switchFragment.isChecked();
+            String customPayload = editPayload.getText() != null ? editPayload.getText().toString() : "";
             String remoteProxy = editRemoteProxy.getText() != null ? editRemoteProxy.getText().toString().trim() : "";
+            String sni = editSni.getText() != null ? editSni.getText().toString().trim() : "";
 
-            if (usePayload || useTls || !remoteProxy.isEmpty()) {
-                VortexTunnelSettings vt = new VortexTunnelSettings();
-                vt.usePayload = usePayload;
-                vt.useTls = useTls;
-                vt.customPayload = editPayload.getText() != null ? editPayload.getText().toString() : "";
-                vt.remoteProxy = remoteProxy;
-                vt.sni = editSni.getText() != null ? editSni.getText().toString().trim() : "";
-                vt.tlsVersion = spinnerTlsVersion.getText() != null ? spinnerTlsVersion.getText().toString() : "Default";
-                vt.allowInsecure = switchAllowInsecure.isChecked();
-                vt.mux = switchMux.isChecked();
-                vt.fragmentEnabled = switchFragment.isChecked();
-                vt.fragmentPackets = editFragPackets.getText() != null ? editFragPackets.getText().toString().trim() : "tlshello";
-                vt.fragmentLength = editFragLength.getText() != null ? editFragLength.getText().toString().trim() : "100-200";
-                vt.fragmentInterval = editFragInterval.getText() != null ? editFragInterval.getText().toString().trim() : "10-20";
-                vt.payloadFragmentation = switchFragPayload.isChecked();
+            VortexTunnelSettings vt = new VortexTunnelSettings();
+            vt.usePayload = usePayload;
+            vt.useProxy = useProxy;
+            vt.proxyEnabled = useProxy;
+            vt.useTls = useTls;
+            vt.customPayload = customPayload;
+            vt.remoteProxy = remoteProxy;
+            vt.sni = sni;
+            vt.tlsVersion = spinnerTlsVersion.getText() != null ? spinnerTlsVersion.getText().toString() : "Default";
+            vt.allowInsecure = false;
+            vt.mux = switchMux != null && switchMux.isChecked();
+            vt.fragmentEnabled = fragmentEnabled;
+            vt.fragmentPackets = editFragPackets.getText() != null ? editFragPackets.getText().toString().trim() : "tlshello";
+            vt.fragmentLength = editFragLength.getText() != null ? editFragLength.getText().toString().trim() : "100-200";
+            vt.fragmentInterval = editFragInterval.getText() != null ? editFragInterval.getText().toString().trim() : "10-20";
+            vt.payloadFragmentation = switchFragPayload != null && switchFragPayload.isChecked();
+
+            if (vt.hasAnyConfiguredValues()) {
                 outbound.vortexTunnel = vt;
+            } else {
+                outbound.vortexTunnel = null;
             }
         }
 
@@ -409,8 +521,9 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                 break;
             case "ws":
                 outbound.streamSettings.wsSettings = new WsSettings();
-                outbound.streamSettings.wsSettings.path = adapter.getValue("NETWORK_WS_PATH");
-                outbound.streamSettings.wsSettings.host = adapter.getValue("NETWORK_WS_HOST");
+                String wsPath = adapter.getValue("NETWORK_WS_PATH");
+                outbound.streamSettings.wsSettings.path = (wsPath == null || wsPath.isEmpty()) ? "/" : wsPath;
+                outbound.streamSettings.wsSettings.host = Objects.requireNonNullElse(adapter.getValue("NETWORK_WS_HOST"), "").trim();
                 break;
             case "httpupgrade":
                 outbound.streamSettings.httpupgradeSettings = new HttpUpgradeSettings();
@@ -580,13 +693,19 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
         }
 
         if (outbound.vortexTunnel != null) {
+            outbound.vortexTunnel.normalizeAndMigrate();
             chipPayload.setChecked(outbound.vortexTunnel.usePayload);
+            if (chipProxy != null) {
+                chipProxy.setChecked(outbound.vortexTunnel.useProxy);
+            }
             chipTls.setChecked(outbound.vortexTunnel.useTls);
             editPayload.setText(outbound.vortexTunnel.customPayload);
             editRemoteProxy.setText(outbound.vortexTunnel.remoteProxy);
             editSni.setText(outbound.vortexTunnel.sni);
             spinnerTlsVersion.setText(outbound.vortexTunnel.tlsVersion, false);
-            switchAllowInsecure.setChecked(outbound.vortexTunnel.allowInsecure);
+            if (switchAllowInsecure != null) {
+                switchAllowInsecure.setChecked(false);
+            }
             switchMux.setChecked(outbound.vortexTunnel.mux);
             switchFragment.setChecked(outbound.vortexTunnel.fragmentEnabled);
             editFragPackets.setText(outbound.vortexTunnel.fragmentPackets);
@@ -594,6 +713,13 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
             editFragInterval.setText(outbound.vortexTunnel.fragmentInterval);
             switchFragPayload.setChecked(outbound.vortexTunnel.payloadFragmentation);
             layoutFragmentFields.setVisibility(outbound.vortexTunnel.fragmentEnabled ? View.VISIBLE : View.GONE);
+            updateTunnelCardVisibility();
+        } else {
+            chipPayload.setChecked(false);
+            if (chipProxy != null) chipProxy.setChecked(false);
+            chipTls.setChecked(false);
+            switchFragment.setChecked(false);
+            layoutFragmentFields.setVisibility(View.GONE);
             updateTunnelCardVisibility();
         }
 
@@ -619,12 +745,18 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                 if (outbound.streamSettings.wsSettings != null) {
                     initials.put("NETWORK_WS_PATH", Objects.requireNonNullElse(outbound.streamSettings.wsSettings.path, "/"));
                     initials.put("NETWORK_WS_HOST", Objects.requireNonNullElse(outbound.streamSettings.wsSettings.host, ""));
+                } else {
+                    initials.put("NETWORK_WS_PATH", "/");
+                    initials.put("NETWORK_WS_HOST", "");
                 }
                 break;
             case "httpupgrade":
                 if (outbound.streamSettings.httpupgradeSettings != null) {
                     initials.put("NETWORK_HTTPUPGRADE_PATH", Objects.requireNonNullElse(outbound.streamSettings.httpupgradeSettings.path, "/"));
                     initials.put("NETWORK_HTTPUPGRADE_HOST", Objects.requireNonNullElse(outbound.streamSettings.httpupgradeSettings.host, ""));
+                } else {
+                    initials.put("NETWORK_HTTPUPGRADE_PATH", "/");
+                    initials.put("NETWORK_HTTPUPGRADE_HOST", "");
                 }
                 break;
             case "xhttp":
@@ -692,14 +824,20 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                 initials.put("SECURITY_REALITY_PUBLIC_KEY", Objects.requireNonNullElse(outbound.streamSettings.realitySettings.publicKey, ""));
                 initials.put("SECURITY_REALITY_FINGERPRINT", Objects.requireNonNullElse(outbound.streamSettings.realitySettings.fingerprint, "None"));
                 initials.put("SECURITY_REALITY_MLDSA65VERIFY", Objects.requireNonNullElse(outbound.streamSettings.realitySettings.mldsa65Verify, ""));
+            } else {
+                initials.put("SECURITY", "none");
             }
+        } else {
+            initials.put("SECURITY", "none");
         }
 
-        if (outbound.mux != null) {
+        if (outbound.mux != null && outbound.mux.enabled) {
             initials.put("MUX_ENABLED", "enabled");
             initials.put("MUX_CONCURRENCY", String.valueOf(outbound.mux.concurrency));
             initials.put("MUX_XUDP_CONCURRENCY", String.valueOf(outbound.mux.xudpConcurrency));
             initials.put("MUX_XUDP_PROXY_UDP443", outbound.mux.xudpProxyUDP443);
+        } else {
+            initials.put("MUX_ENABLED", "disabled");
         }
 
         return initials;
@@ -720,18 +858,22 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
 
         switch (key) {
             case "NETWORK":
+                String prevWsPath = adapter.exists("NETWORK_WS_PATH") ? adapter.getValue("NETWORK_WS_PATH") : "/";
+                String prevWsHost = adapter.exists("NETWORK_WS_HOST") ? adapter.getValue("NETWORK_WS_HOST") : "";
+                String prevHuPath = adapter.exists("NETWORK_HTTPUPGRADE_PATH") ? adapter.getValue("NETWORK_HTTPUPGRADE_PATH") : "/";
+                String prevHuHost = adapter.exists("NETWORK_HTTPUPGRADE_HOST") ? adapter.getValue("NETWORK_HTTPUPGRADE_HOST") : "";
                 adapter.removeInputByPrefix("NETWORK_");
                 switch (value) {
                     case "tcp":
                         adapter.addInputAfter("NETWORK", "NETWORK_TCP_HEADER", "TCP Header", Arrays.asList("none", "http"));
                         break;
                     case "ws":
-                        adapter.addInputAfter("NETWORK", "NETWORK_WS_PATH", "Websocket Path", "/");
-                        adapter.addInputAfter("NETWORK", "NETWORK_WS_HOST", "Websocket Host");
+                        adapter.addInputAfter("NETWORK", "NETWORK_WS_PATH", "Websocket Path", (prevWsPath == null || prevWsPath.isEmpty()) ? "/" : prevWsPath);
+                        adapter.addInputAfter("NETWORK", "NETWORK_WS_HOST", "Websocket Host", prevWsHost != null ? prevWsHost : "");
                         break;
                     case "httpupgrade":
-                        adapter.addInputAfter("NETWORK", "NETWORK_HTTPUPGRADE_PATH", "HttpUpgrade Path", "/");
-                        adapter.addInputAfter("NETWORK", "NETWORK_HTTPUPGRADE_HOST", "HttpUpgrade Host");
+                        adapter.addInputAfter("NETWORK", "NETWORK_HTTPUPGRADE_PATH", "HttpUpgrade Path", (prevHuPath == null || prevHuPath.isEmpty()) ? "/" : prevHuPath);
+                        adapter.addInputAfter("NETWORK", "NETWORK_HTTPUPGRADE_HOST", "HttpUpgrade Host", prevHuHost != null ? prevHuHost : "");
                         break;
                     case "xhttp":
                         adapter.addInputAfter("NETWORK", "NETWORK_XHTTP_EXTRA", "XHTTP Extra", List.of("Edit JSON", "Manual Input"));
@@ -762,13 +904,17 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                 break;
 
             case "SECURITY":
+                String prevTlsSni = adapter.exists("SECURITY_TLS_SNI") ? adapter.getValue("SECURITY_TLS_SNI") : "";
+                String prevTlsAlpn = adapter.exists("SECURITY_TLS_ALPN") ? adapter.getValue("SECURITY_TLS_ALPN") : "h2,http/1.1";
+                String prevTlsVerify = adapter.exists("SECURITY_TLS_VERIFY_PEER_CERT_BY_NAME") ? adapter.getValue("SECURITY_TLS_VERIFY_PEER_CERT_BY_NAME") : "";
+                String prevTlsPin = adapter.exists("SECURITY_TLS_PINNED_PEER_CERT_SHA256") ? adapter.getValue("SECURITY_TLS_PINNED_PEER_CERT_SHA256") : "";
                 adapter.removeInputByPrefix("SECURITY_");
                 if (value.equals("tls")) {
-                    adapter.addInputAfter("SECURITY", "SECURITY_TLS_SNI", "TLS Server Name");
-                    adapter.addInputAfter("SECURITY", "SECURITY_TLS_ALPN", "TLS ALPN", "h2,http/1.1");
+                    adapter.addInputAfter("SECURITY", "SECURITY_TLS_SNI", "TLS Server Name", prevTlsSni);
+                    adapter.addInputAfter("SECURITY", "SECURITY_TLS_ALPN", "TLS ALPN", (prevTlsAlpn == null || prevTlsAlpn.isEmpty()) ? "h2,http/1.1" : prevTlsAlpn);
                     adapter.addInputAfter("SECURITY", "SECURITY_TLS_FINGERPRINT", "TLS Fingerprint", List.of("None", "chrome", "firefox", "random", "randomized"));
-                    adapter.addInputAfter("SECURITY", "SECURITY_TLS_VERIFY_PEER_CERT_BY_NAME", "TLS Verify Peer Cert By Name", "");
-                    adapter.addInputAfter("SECURITY", "SECURITY_TLS_PINNED_PEER_CERT_SHA256", "TLS Pinned Peer Cert SHA256", "");
+                    adapter.addInputAfter("SECURITY", "SECURITY_TLS_VERIFY_PEER_CERT_BY_NAME", "TLS Verify Peer Cert By Name", prevTlsVerify);
+                    adapter.addInputAfter("SECURITY", "SECURITY_TLS_PINNED_PEER_CERT_SHA256", "TLS Pinned Peer Cert SHA256", prevTlsPin);
                 } else if (value.equals("reality")) {
                     adapter.addInputAfter("SECURITY", "SECURITY_REALITY_MLDSA65VERIFY", "REALITY MLDSA65 Public Key");
                     adapter.addInputAfter("SECURITY", "SECURITY_REALITY_SNI", "REALITY Server Name");

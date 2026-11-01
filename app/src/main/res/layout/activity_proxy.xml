@@ -52,6 +52,14 @@
                         android:text="@string/payload" />
 
                     <com.google.android.material.chip.Chip
+                        android:id="@+id/chip_proxy"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:checkable="true"
+                        android:text="@string/proxy_method" />
+
+                    <com.google.android.material.chip.Chip
                         android:id="@+id/chip_tls"
                         style="@style/Widget.Material3.Chip.Filter"
                         android:layout_width="wrap_content"
@@ -105,6 +113,16 @@
                             android:lines="4" />
 
                     </com.google.android.material.textfield.TextInputLayout>
+
+                </LinearLayout>
+
+                <!-- Proxy Fields -->
+                <LinearLayout
+                    android:id="@+id/layout_proxy_fields"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:visibility="gone">
 
                     <com.google.android.material.textfield.TextInputLayout
                         android:id="@+id/layout_remote_proxy"
@@ -171,7 +189,8 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="12dp"
-                        android:checked="true"
+                        android:checked="false"
+                        android:visibility="gone"
                         android:text="@string/allow_insecure" />
 
                 </LinearLayout>

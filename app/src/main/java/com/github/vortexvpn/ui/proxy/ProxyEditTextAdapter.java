@@ -242,13 +242,15 @@ public class ProxyEditTextAdapter extends RecyclerView.Adapter<RecyclerView.View
             }
 
             holder.onTextChanged = () -> {
-                input.value = (Objects.requireNonNull(holder.editText.getText()).toString());
-                if (onInputChanged != null) {
-                    onInputChanged.accept(input.key, input.value);
-                }
-
-                if (input instanceof TextInputGen) {
-                    ((TextInputGen) input).onTextChanged.run();
+                String newValue = Objects.requireNonNull(holder.editText.getText()).toString();
+                if (!Objects.equals(input.value, newValue)) {
+                    input.value = newValue;
+                    if (onInputChanged != null) {
+                        onInputChanged.accept(input.key, input.value);
+                    }
+                    if (input instanceof TextInputGen) {
+                        ((TextInputGen) input).onTextChanged.run();
+                    }
                 }
             };
 
@@ -272,9 +274,12 @@ public class ProxyEditTextAdapter extends RecyclerView.Adapter<RecyclerView.View
             }
 
             holder.onTextChanged = () -> {
-                input.value = (Objects.requireNonNull(holder.editText.getText()).toString());
-                if (onInputChanged != null) {
-                    onInputChanged.accept(input.key, input.value);
+                String newValue = Objects.requireNonNull(holder.editText.getText()).toString();
+                if (!Objects.equals(input.value, newValue)) {
+                    input.value = newValue;
+                    if (onInputChanged != null) {
+                        onInputChanged.accept(input.key, input.value);
+                    }
                 }
             };
         }
@@ -285,15 +290,18 @@ public class ProxyEditTextAdapter extends RecyclerView.Adapter<RecyclerView.View
 
             holder.onTextChanged = null;
             holder.editText.setAdapter(new NonFilterableArrayAdapter(holder.editText.getContext(), R.layout.list_item, input.selections));
-            holder.editText.setText(input.value);
+            holder.editText.setText(input.value, false);
             holder.layout.setHint(input.title);
             holder.layout.setHelperText(null); // Clean interface: no helper text
             holder.layout.setContentDescription(input.title);
 
             holder.onTextChanged = () -> {
-                input.value = (holder.editText.getText().toString());
-                if (onInputChanged != null) {
-                    onInputChanged.accept(input.key, input.value);
+                String newValue = holder.editText.getText() != null ? holder.editText.getText().toString() : "";
+                if (!Objects.equals(input.value, newValue)) {
+                    input.value = newValue;
+                    if (onInputChanged != null) {
+                        onInputChanged.accept(input.key, input.value);
+                    }
                 }
             };
         }
@@ -345,19 +353,25 @@ public class ProxyEditTextAdapter extends RecyclerView.Adapter<RecyclerView.View
 
     @Override
     public void setValue(String key, String value) {
+        String safeValue = value != null ? value : "";
         for (int i = 0; i < inputs.size(); i++) {
-            if (inputs.get(i).key.equals(key)) {
-                if (inputs.get(i) instanceof TextInput) {
-                    ((TextInput) inputs.get(i)).value = value;
-                    if (inputs.get(i) instanceof TextInputGen) {
-                        ((TextInputGen) inputs.get(i)).onTextChanged.run();
+            Input item = inputs.get(i);
+            if (item.key.equals(key)) {
+                if (item instanceof TextInput) {
+                    ((TextInput) item).value = safeValue;
+                    if (item instanceof TextInputGen) {
+                        ((TextInputGen) item).onTextChanged.run();
                     }
-                } else if (inputs.get(i) instanceof SelectInput) {
-                    ((SelectInput) inputs.get(i)).value = value;
-                } else if (inputs.get(i) instanceof TextAreaInput) {
-                    ((TextAreaInput) inputs.get(i)).value = value;
+                } else if (item instanceof SelectInput) {
+                    ((SelectInput) item).value = safeValue;
+                } else if (item instanceof TextAreaInput) {
+                    ((TextAreaInput) item).value = safeValue;
                 }
-                if (onInputChanged != null) onInputChanged.accept(key, value);
+                this.notifyItemChanged(i);
+                if (onInputChanged != null) {
+                    onInputChanged.accept(key, safeValue);
+                }
+                break;
             }
         }
     }

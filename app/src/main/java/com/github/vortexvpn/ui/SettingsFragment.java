@@ -48,6 +48,17 @@ public class SettingsFragment extends PreferenceFragmentCompat {
             return true;
         });
 
+        Preference subNoVerifyPref = findPreference("subscription_no_verify");
+        if (subNoVerifyPref != null) {
+            subNoVerifyPref.setSummary(R.string.subscription_no_verify_warning);
+            subNoVerifyPref.setOnPreferenceChangeListener((preference, newValue) -> {
+                if (Boolean.TRUE.equals(newValue) && getContext() != null) {
+                    Toast.makeText(getContext(), R.string.subscription_no_verify_warning, Toast.LENGTH_LONG).show();
+                }
+                return true;
+            });
+        }
+
     }
 
 }

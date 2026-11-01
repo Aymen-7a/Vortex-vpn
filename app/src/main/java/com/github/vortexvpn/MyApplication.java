@@ -73,6 +73,7 @@ public class MyApplication extends Application {
 
         // Migrate legacy database & SharedPreferences seamlessly if present
         migrateLegacyDataIfNeeded();
+        PreferenceManager.setDefaultValues(this, R.xml.preferences, false);
 
         // database
         AppDatabase db = Room.databaseBuilder(getApplicationContext(), AppDatabase.class, DB_NAME)

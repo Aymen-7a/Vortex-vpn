@@ -45,9 +45,11 @@ public class SshActivity extends AppCompatActivity {
     private boolean inline;
 
     private Chip chipPayload;
+    private Chip chipProxy;
     private Chip chipTls;
     private MaterialCardView cardTunnel;
     private LinearLayout layoutPayloadFields;
+    private LinearLayout layoutProxyFields;
     private LinearLayout layoutTlsFields;
 
     private TextInputEditText editPayload;
@@ -78,15 +80,27 @@ public class SshActivity extends AppCompatActivity {
         String config = getIntent().getStringExtra("CONFIG");
         inline = getIntent().getBooleanExtra("INLINE", false);
 
+        if (!inline && label != null && subscription != null) {
+            try {
+                Proxy fresh = AppDatabase.getInstance().proxyDao().find(label, subscription);
+                if (fresh != null && fresh.config != null && !fresh.config.isEmpty()) {
+                    config = fresh.config;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+
         if (getSupportActionBar() != null) {
             getSupportActionBar().setTitle(label != null && !label.isEmpty() ? label : "SSH");
             getSupportActionBar().setDisplayHomeAsUpEnabled(true);
         }
 
         chipPayload = findViewById(R.id.chip_payload);
+        chipProxy = findViewById(R.id.chip_proxy);
         chipTls = findViewById(R.id.chip_tls);
         cardTunnel = findViewById(R.id.card_tunnel);
         layoutPayloadFields = findViewById(R.id.layout_payload_fields);
+        layoutProxyFields = findViewById(R.id.layout_proxy_fields);
         layoutTlsFields = findViewById(R.id.layout_tls_fields);
 
         editPayload = findViewById(R.id.edit_payload);
@@ -94,6 +108,10 @@ public class SshActivity extends AppCompatActivity {
         editSni = findViewById(R.id.edit_sni);
         spinnerTlsVersion = findViewById(R.id.spinner_tls_version);
         switchAllowInsecure = findViewById(R.id.switch_allow_insecure);
+        if (switchAllowInsecure != null) {
+            switchAllowInsecure.setChecked(false);
+            switchAllowInsecure.setVisibility(View.GONE);
+        }
 
         editSshHostPort = findViewById(R.id.edit_ssh_host_port);
         editSshUsername = findViewById(R.id.edit_ssh_username);
@@ -103,6 +121,9 @@ public class SshActivity extends AppCompatActivity {
         spinnerTlsVersion.setText("Default", false);
 
         chipPayload.setOnCheckedChangeListener((btn, isChecked) -> updateTunnelCardVisibility());
+        if (chipProxy != null) {
+            chipProxy.setOnCheckedChangeListener((btn, isChecked) -> updateTunnelCardVisibility());
+        }
         chipTls.setOnCheckedChangeListener((btn, isChecked) -> updateTunnelCardVisibility());
 
         if (config != null && !config.isEmpty()) {
@@ -116,13 +137,19 @@ public class SshActivity extends AppCompatActivity {
                     editSshPassword.setText(outbound.settings.password);
                 }
                 if (outbound.vortexTunnel != null) {
+                    outbound.vortexTunnel.normalizeAndMigrate();
                     chipPayload.setChecked(outbound.vortexTunnel.usePayload);
+                    if (chipProxy != null) {
+                        chipProxy.setChecked(outbound.vortexTunnel.useProxy);
+                    }
                     chipTls.setChecked(outbound.vortexTunnel.useTls);
                     editPayload.setText(outbound.vortexTunnel.customPayload);
                     editRemoteProxy.setText(outbound.vortexTunnel.remoteProxy);
                     editSni.setText(outbound.vortexTunnel.sni);
                     spinnerTlsVersion.setText(outbound.vortexTunnel.tlsVersion, false);
-                    switchAllowInsecure.setChecked(outbound.vortexTunnel.allowInsecure);
+                    if (switchAllowInsecure != null) {
+                        switchAllowInsecure.setChecked(false);
+                    }
                     updateTunnelCardVisibility();
                 }
             }
@@ -130,10 +157,14 @@ public class SshActivity extends AppCompatActivity {
     }
 
     private void updateTunnelCardVisibility() {
-        boolean usePayload = chipPayload.isChecked();
-        boolean useTls = chipTls.isChecked();
-        cardTunnel.setVisibility((usePayload || useTls) ? View.VISIBLE : View.GONE);
+        boolean usePayload = chipPayload != null && chipPayload.isChecked();
+        boolean useProxy = chipProxy != null && chipProxy.isChecked();
+        boolean useTls = chipTls != null && chipTls.isChecked();
+        cardTunnel.setVisibility((usePayload || useProxy || useTls) ? View.VISIBLE : View.GONE);
         layoutPayloadFields.setVisibility(usePayload ? View.VISIBLE : View.GONE);
+        if (layoutProxyFields != null) {
+            layoutProxyFields.setVisibility(useProxy ? View.VISIBLE : View.GONE);
+        }
         layoutTlsFields.setVisibility(useTls ? View.VISIBLE : View.GONE);
     }
 
@@ -157,8 +188,25 @@ public class SshActivity extends AppCompatActivity {
 
     private void saveConfig() {
         String hostPort = editSshHostPort.getText() != null ? editSshHostPort.getText().toString().trim() : "";
-        if (hostPort.isEmpty()) {
+        if (!ProxyActivity.isValidHostPortSpec(hostPort)) {
+            editSshHostPort.setError("Valid Host:Port is required");
             Toast.makeText(this, R.string.ssh_host_port, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        editSshHostPort.setError(null);
+
+        boolean usePayload = chipPayload != null && chipPayload.isChecked();
+        boolean useProxy = chipProxy != null && chipProxy.isChecked();
+        boolean useTls = chipTls != null && chipTls.isChecked();
+        String customPayload = editPayload.getText() != null ? editPayload.getText().toString() : "";
+        String remoteProxy = editRemoteProxy.getText() != null ? editRemoteProxy.getText().toString().trim() : "";
+
+        if (usePayload && customPayload.trim().isEmpty()) {
+            editPayload.setError("Payload cannot be empty when Payload mode is enabled");
+            return;
+        }
+        if (useProxy && !ProxyActivity.isValidHostPortSpec(remoteProxy)) {
+            editRemoteProxy.setError("Valid Host:Port is required when Proxy mode is enabled");
             return;
         }
 
@@ -169,20 +217,21 @@ public class SshActivity extends AppCompatActivity {
         outbound.settings.username = editSshUsername.getText() != null ? editSshUsername.getText().toString().trim() : "";
         outbound.settings.password = editSshPassword.getText() != null ? editSshPassword.getText().toString() : "";
 
-        boolean usePayload = chipPayload.isChecked();
-        boolean useTls = chipTls.isChecked();
-        String remoteProxy = editRemoteProxy.getText() != null ? editRemoteProxy.getText().toString().trim() : "";
+        VortexTunnelSettings vt = new VortexTunnelSettings();
+        vt.usePayload = usePayload;
+        vt.useProxy = useProxy;
+        vt.proxyEnabled = useProxy;
+        vt.useTls = useTls;
+        vt.customPayload = customPayload;
+        vt.remoteProxy = remoteProxy;
+        vt.sni = editSni.getText() != null ? editSni.getText().toString().trim() : "";
+        vt.tlsVersion = spinnerTlsVersion.getText() != null ? spinnerTlsVersion.getText().toString() : "Default";
+        vt.allowInsecure = false;
 
-        if (usePayload || useTls || !remoteProxy.isEmpty()) {
-            VortexTunnelSettings vt = new VortexTunnelSettings();
-            vt.usePayload = usePayload;
-            vt.useTls = useTls;
-            vt.customPayload = editPayload.getText() != null ? editPayload.getText().toString() : "";
-            vt.remoteProxy = remoteProxy;
-            vt.sni = editSni.getText() != null ? editSni.getText().toString().trim() : "";
-            vt.tlsVersion = spinnerTlsVersion.getText() != null ? spinnerTlsVersion.getText().toString() : "Default";
-            vt.allowInsecure = switchAllowInsecure.isChecked();
+        if (vt.hasAnyConfiguredValues()) {
             outbound.vortexTunnel = vt;
+        } else {
+            outbound.vortexTunnel = null;
         }
 
         Gson gson = new GsonBuilder().setPrettyPrinting().create();

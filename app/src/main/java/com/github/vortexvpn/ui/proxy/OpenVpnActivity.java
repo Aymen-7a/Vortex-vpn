@@ -39,7 +39,6 @@ import java.io.InputStreamReader;
 import java.lang.reflect.Type;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
-import java.util.Locale;
 
 import com.github.vortexvpn.R;
 import com.github.vortexvpn.database.AppDatabase;
@@ -61,10 +60,12 @@ public class OpenVpnActivity extends AppCompatActivity {
 
     private MaterialCardView cardMethod;
     private Chip chipPayload;
+    private Chip chipProxy;
     private Chip chipTls;
 
     private MaterialCardView cardTunnel;
     private LinearLayout layoutPayloadFields;
+    private LinearLayout layoutProxyFields;
     private LinearLayout layoutTlsFields;
 
     private TextInputEditText editPayload;
@@ -109,6 +110,16 @@ public class OpenVpnActivity extends AppCompatActivity {
         String config = getIntent().getStringExtra("CONFIG");
         inline = getIntent().getBooleanExtra("INLINE", false);
 
+        if (!inline && label != null && subscription != null) {
+            try {
+                Proxy fresh = AppDatabase.getInstance().proxyDao().find(label, subscription);
+                if (fresh != null && fresh.config != null && !fresh.config.isEmpty()) {
+                    config = fresh.config;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+
         if (getSupportActionBar() != null) {
             getSupportActionBar().setTitle(label != null && !label.isEmpty() ? label : "OpenVPN");
             getSupportActionBar().setDisplayHomeAsUpEnabled(true);
@@ -116,10 +127,12 @@ public class OpenVpnActivity extends AppCompatActivity {
 
         cardMethod = findViewById(R.id.card_method);
         chipPayload = findViewById(R.id.chip_payload);
+        chipProxy = findViewById(R.id.chip_proxy);
         chipTls = findViewById(R.id.chip_tls);
 
         cardTunnel = findViewById(R.id.card_tunnel);
         layoutPayloadFields = findViewById(R.id.layout_payload_fields);
+        layoutProxyFields = findViewById(R.id.layout_proxy_fields);
         layoutTlsFields = findViewById(R.id.layout_tls_fields);
 
         editPayload = findViewById(R.id.edit_payload);
@@ -127,6 +140,10 @@ public class OpenVpnActivity extends AppCompatActivity {
         editSni = findViewById(R.id.edit_sni);
         spinnerTlsVersion = findViewById(R.id.spinner_tls_version);
         switchAllowInsecure = findViewById(R.id.switch_allow_insecure);
+        if (switchAllowInsecure != null) {
+            switchAllowInsecure.setChecked(false);
+            switchAllowInsecure.setVisibility(View.GONE);
+        }
 
         spinnerOvpnProto = findViewById(R.id.spinner_ovpn_proto);
         editOvpnRemote = findViewById(R.id.edit_ovpn_remote);
@@ -152,6 +169,9 @@ public class OpenVpnActivity extends AppCompatActivity {
         });
 
         chipPayload.setOnCheckedChangeListener((btn, isChecked) -> updateTunnelCardVisibility());
+        if (chipProxy != null) {
+            chipProxy.setOnCheckedChangeListener((btn, isChecked) -> updateTunnelCardVisibility());
+        }
         chipTls.setOnCheckedChangeListener((btn, isChecked) -> updateTunnelCardVisibility());
 
         switchOvpnCustomOptions.setOnCheckedChangeListener((btn, isChecked) -> {
@@ -183,13 +203,19 @@ public class OpenVpnActivity extends AppCompatActivity {
                 }
 
                 if (outbound.vortexTunnel != null && !"udp".equalsIgnoreCase(outbound.settings != null ? outbound.settings.proto : "tcp")) {
+                    outbound.vortexTunnel.normalizeAndMigrate();
                     chipPayload.setChecked(outbound.vortexTunnel.usePayload);
+                    if (chipProxy != null) {
+                        chipProxy.setChecked(outbound.vortexTunnel.useProxy);
+                    }
                     chipTls.setChecked(outbound.vortexTunnel.useTls);
                     editPayload.setText(outbound.vortexTunnel.customPayload);
                     editRemoteProxy.setText(outbound.vortexTunnel.remoteProxy);
                     editSni.setText(outbound.vortexTunnel.sni);
                     spinnerTlsVersion.setText(outbound.vortexTunnel.tlsVersion, false);
-                    switchAllowInsecure.setChecked(outbound.vortexTunnel.allowInsecure);
+                    if (switchAllowInsecure != null) {
+                        switchAllowInsecure.setChecked(false);
+                    }
                     updateTunnelCardVisibility();
                 }
             }
@@ -203,17 +229,21 @@ public class OpenVpnActivity extends AppCompatActivity {
         boolean isUdp = "udp".equalsIgnoreCase(proto);
         if (isUdp) {
             chipPayload.setChecked(false);
+            if (chipProxy != null) {
+                chipProxy.setChecked(false);
+                chipProxy.setEnabled(false);
+            }
             chipTls.setChecked(false);
             chipPayload.setEnabled(false);
             chipTls.setEnabled(false);
             cardMethod.setVisibility(View.GONE);
             cardTunnel.setVisibility(View.GONE);
-            editPayload.setText("");
-            editRemoteProxy.setText("");
-            editSni.setText("");
         } else {
             cardMethod.setVisibility(View.VISIBLE);
             chipPayload.setEnabled(true);
+            if (chipProxy != null) {
+                chipProxy.setEnabled(true);
+            }
             chipTls.setEnabled(true);
             updateTunnelCardVisibility();
         }
@@ -225,10 +255,14 @@ public class OpenVpnActivity extends AppCompatActivity {
             cardTunnel.setVisibility(View.GONE);
             return;
         }
-        boolean usePayload = chipPayload.isChecked();
-        boolean useTls = chipTls.isChecked();
-        cardTunnel.setVisibility((usePayload || useTls) ? View.VISIBLE : View.GONE);
+        boolean usePayload = chipPayload != null && chipPayload.isChecked();
+        boolean useProxy = chipProxy != null && chipProxy.isChecked();
+        boolean useTls = chipTls != null && chipTls.isChecked();
+        cardTunnel.setVisibility((usePayload || useProxy || useTls) ? View.VISIBLE : View.GONE);
         layoutPayloadFields.setVisibility(usePayload ? View.VISIBLE : View.GONE);
+        if (layoutProxyFields != null) {
+            layoutProxyFields.setVisibility(useProxy ? View.VISIBLE : View.GONE);
+        }
         layoutTlsFields.setVisibility(useTls ? View.VISIBLE : View.GONE);
     }
 
@@ -346,10 +380,12 @@ public class OpenVpnActivity extends AppCompatActivity {
             editOvpnRemote.setText(remoteHostPort);
         }
 
-        if (remoteHostPort.isEmpty()) {
+        if (!ProxyActivity.isValidHostPortSpec(remoteHostPort)) {
+            editOvpnRemote.setError("Valid Host:Port is required");
             Toast.makeText(this, R.string.ovpn_remote_host_port, Toast.LENGTH_SHORT).show();
             return;
         }
+        editOvpnRemote.setError(null);
 
         String protoSpinnerVal = spinnerOvpnProto.getText() != null ? spinnerOvpnProto.getText().toString() : "TCP";
         String proto = "UDP".equalsIgnoreCase(protoSpinnerVal) ? "udp" : "tcp";
@@ -366,20 +402,36 @@ public class OpenVpnActivity extends AppCompatActivity {
         outbound.settings.customOptions = editOvpnCustomOptions.getText() != null ? editOvpnCustomOptions.getText().toString() : "";
 
         if ("tcp".equalsIgnoreCase(proto)) {
-            boolean usePayload = chipPayload.isChecked();
-            boolean useTls = chipTls.isChecked();
+            boolean usePayload = chipPayload != null && chipPayload.isChecked();
+            boolean useProxy = chipProxy != null && chipProxy.isChecked();
+            boolean useTls = chipTls != null && chipTls.isChecked();
+            String customPayload = editPayload.getText() != null ? editPayload.getText().toString() : "";
             String remoteProxy = editRemoteProxy.getText() != null ? editRemoteProxy.getText().toString().trim() : "";
 
-            if (usePayload || useTls || !remoteProxy.isEmpty()) {
-                VortexTunnelSettings vt = new VortexTunnelSettings();
-                vt.usePayload = usePayload;
-                vt.useTls = useTls;
-                vt.customPayload = editPayload.getText() != null ? editPayload.getText().toString() : "";
-                vt.remoteProxy = remoteProxy;
-                vt.sni = editSni.getText() != null ? editSni.getText().toString().trim() : "";
-                vt.tlsVersion = spinnerTlsVersion.getText() != null ? spinnerTlsVersion.getText().toString() : "Default";
-                vt.allowInsecure = switchAllowInsecure.isChecked();
+            if (usePayload && customPayload.trim().isEmpty()) {
+                editPayload.setError("Payload cannot be empty when Payload mode is enabled");
+                return;
+            }
+            if (useProxy && !ProxyActivity.isValidHostPortSpec(remoteProxy)) {
+                editRemoteProxy.setError("Valid Host:Port is required when Proxy mode is enabled");
+                return;
+            }
+
+            VortexTunnelSettings vt = new VortexTunnelSettings();
+            vt.usePayload = usePayload;
+            vt.useProxy = useProxy;
+            vt.proxyEnabled = useProxy;
+            vt.useTls = useTls;
+            vt.customPayload = customPayload;
+            vt.remoteProxy = remoteProxy;
+            vt.sni = editSni.getText() != null ? editSni.getText().toString().trim() : "";
+            vt.tlsVersion = spinnerTlsVersion.getText() != null ? spinnerTlsVersion.getText().toString() : "Default";
+            vt.allowInsecure = false;
+
+            if (vt.hasAnyConfiguredValues()) {
                 outbound.vortexTunnel = vt;
+            } else {
+                outbound.vortexTunnel = null;
             }
         } else {
             outbound.vortexTunnel = null;

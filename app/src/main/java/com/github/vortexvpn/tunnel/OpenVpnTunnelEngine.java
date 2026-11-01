@@ -71,6 +71,18 @@ public class OpenVpnTunnelEngine {
     }
 
     public synchronized int start() throws IOException {
+        boolean isUdp = "udp".equalsIgnoreCase(settings.proto);
+        if (isUdp && tunnelSettings != null) {
+            tunnelSettings.normalizeAndMigrate();
+            if (tunnelSettings.isPayloadActive() || tunnelSettings.isProxyActive() || tunnelSettings.isTlsActive()) {
+                VortexLogManager.logError("OpenVPN", VortexLogManager.ErrorCode.UNSUPPORTED_COMBINATION,
+                        "OpenVPN UDP does not support Payload, Remote Proxy, or TLS/SNI");
+                throw new LocalTunnelEngine.TunnelException(
+                        VortexLogManager.ErrorCode.UNSUPPORTED_COMBINATION,
+                        "OpenVPN UDP does not support Payload, Remote Proxy, or TLS/SNI");
+            }
+        }
+
         socksServerSocket = new ServerSocket();
         socksServerSocket.setReuseAddress(true);
         socksServerSocket.bind(new InetSocketAddress("127.0.0.1", 0));
@@ -79,7 +91,7 @@ public class OpenVpnTunnelEngine {
         threadPool = Executors.newCachedThreadPool();
         isRunning = true;
 
-        String protoUpper = "udp".equalsIgnoreCase(settings.proto) ? "UDP" : "TCP";
+        String protoUpper = isUdp ? "UDP" : "TCP";
         OvpnParser.PairHostPort remoteTarget = OvpnParser.splitHostPort(settings.remoteHostPort, 1194);
         VortexLogManager.log("OpenVPN", "Starting OpenVPN (" + protoUpper + ") engine for " + remoteTarget.host + ":" + remoteTarget.port);
 

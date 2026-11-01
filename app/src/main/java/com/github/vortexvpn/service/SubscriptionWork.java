@@ -83,8 +83,8 @@ public class SubscriptionWork extends Worker {
 
         OkHttpClient.Builder builder = new OkHttpClient.Builder();
 
-        if (PreferenceManager.getDefaultSharedPreferences(getApplicationContext()).getBoolean("subscription_no_verify", false)) {
-            Log.w(TAG, "subscription no verify");
+        if (PreferenceManager.getDefaultSharedPreferences(getApplicationContext()).getBoolean("subscription_no_verify", true)) {
+            Log.w(TAG, "subscription no verify (HTTPS certificate verification disabled for subscription fetch only)");
             builder.sslSocketFactory(Utils.trustAllSslSocketFactory, ((X509TrustManager) Utils.trustAllCerts[0]));
             builder.hostnameVerifier((hostname, session) -> true);
         }

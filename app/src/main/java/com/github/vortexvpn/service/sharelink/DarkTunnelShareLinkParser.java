@@ -74,11 +74,13 @@ public class DarkTunnelShareLinkParser implements ShareLinkParser {
 
             VortexTunnelSettings vt = new VortexTunnelSettings();
             vt.usePayload = injectEnabled && !payload.isEmpty();
-            vt.useTls = tls || injectMode.toUpperCase().contains("SSL");
             vt.remoteProxy = (!proxyHost.isEmpty() && !proxyPort.isEmpty()) ? (proxyHost + ":" + proxyPort) : proxyHost;
+            vt.useProxy = injectEnabled && !vt.remoteProxy.isEmpty();
+            vt.proxyEnabled = vt.useProxy;
+            vt.useTls = tls || injectMode.toUpperCase().contains("SSL");
             vt.sni = sni;
             vt.customPayload = payload;
-            vt.allowInsecure = true;
+            vt.allowInsecure = false;
             vt.mux = mux;
 
             Proxy proxy = new Proxy();

@@ -7,6 +7,12 @@ public class VortexTunnelSettings {
     public boolean usePayload = false;
 
     @Expose
+    public boolean useProxy = false;
+
+    @Expose
+    public Boolean proxyEnabled = null;
+
+    @Expose
     public boolean useTls = false;
 
     @Expose
@@ -22,10 +28,16 @@ public class VortexTunnelSettings {
     public String tlsVersion = "Default";
 
     @Expose
-    public boolean allowInsecure = true;
+    public boolean allowInsecure = false;
 
     @Expose
-    public boolean mux = true;
+    public String pinnedCertSha256 = "";
+
+    @Expose
+    public String verifyPeerCertByName = "";
+
+    @Expose
+    public boolean mux = false;
 
     @Expose
     public boolean fragmentEnabled = false;
@@ -43,5 +55,62 @@ public class VortexTunnelSettings {
     public boolean payloadFragmentation = false;
 
     public VortexTunnelSettings() {
+    }
+
+    /**
+     * Normalizes flags and migrates legacy configurations where proxyEnabled was not explicitly stored.
+     */
+    public void normalizeAndMigrate() {
+        if (customPayload == null) customPayload = "";
+        if (remoteProxy == null) remoteProxy = "";
+        if (sni == null) sni = "";
+        if (tlsVersion == null || tlsVersion.trim().isEmpty()) tlsVersion = "Default";
+        if (fragmentPackets == null || fragmentPackets.trim().isEmpty()) fragmentPackets = "tlshello";
+        if (fragmentLength == null || fragmentLength.trim().isEmpty()) fragmentLength = "100-200";
+        if (fragmentInterval == null || fragmentInterval.trim().isEmpty()) fragmentInterval = "10-20";
+        if (pinnedCertSha256 == null) pinnedCertSha256 = "";
+        if (verifyPeerCertByName == null) verifyPeerCertByName = "";
+
+        if (proxyEnabled != null) {
+            useProxy = proxyEnabled;
+        } else if (useProxy) {
+            proxyEnabled = true;
+        } else {
+            // Legacy config migration: previously remoteProxy was nested inside payload fields.
+            // Only migrate as active proxy if remoteProxy is non-empty AND either payload was enabled
+            // or neither payload nor TLS was enabled (legacy proxy-only config).
+            boolean hasRemoteProxy = !remoteProxy.trim().isEmpty();
+            useProxy = hasRemoteProxy && (usePayload || !useTls);
+            proxyEnabled = useProxy;
+        }
+    }
+
+    public boolean isPayloadActive() {
+        return usePayload && customPayload != null && !customPayload.trim().isEmpty();
+    }
+
+    public boolean isProxyActive() {
+        normalizeAndMigrate();
+        return useProxy && remoteProxy != null && !remoteProxy.trim().isEmpty();
+    }
+
+    public boolean isTlsActive() {
+        return useTls;
+    }
+
+    public boolean isFragmentActive() {
+        return fragmentEnabled;
+    }
+
+    public boolean isActive() {
+        return isPayloadActive() || isProxyActive() || isTlsActive() || isFragmentActive();
+    }
+
+    public boolean hasAnyConfiguredValues() {
+        normalizeAndMigrate();
+        return usePayload || useProxy || useTls || fragmentEnabled
+                || !customPayload.trim().isEmpty()
+                || !remoteProxy.trim().isEmpty()
+                || !sni.trim().isEmpty();
     }
 }

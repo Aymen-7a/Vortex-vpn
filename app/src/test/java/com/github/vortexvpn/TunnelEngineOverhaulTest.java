@@ -1,0 +1,753 @@
+package com.github.vortexvpn;
+
+import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
+
+import com.google.gson.Gson;
+
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.annotation.Config;
+
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+import com.github.vortexvpn.database.Proxy;
+import com.github.vortexvpn.service.VortexVpnService;
+import com.github.vortexvpn.service.sharelink.ShareLinkRegistry;
+import com.github.vortexvpn.tunnel.LocalTunnelEngine;
+import com.github.vortexvpn.tunnel.LocalTunnelEngine.ConnectionMode;
+import com.github.vortexvpn.tunnel.LocalTunnelEngine.PayloadFinalKind;
+import com.github.vortexvpn.tunnel.LocalTunnelEngine.TunnelException;
+import com.github.vortexvpn.tunnel.LocalTunnelEngine.TunnelLayerPlan;
+import com.github.vortexvpn.tunnel.OpenVpnTunnelEngine;
+import com.github.vortexvpn.tunnel.VortexLogManager;
+import com.github.vortexvpn.tunnel.VortexLogManager.ErrorCode;
+import com.github.vortexvpn.tunnel.VortexTunnelSettings;
+import com.github.vortexvpn.xrayconfig.OpenVpnSettings;
+import com.github.vortexvpn.xrayconfig.Outbound;
+import com.github.vortexvpn.xrayconfig.StreamSettings;
+import com.github.vortexvpn.xrayconfig.TLSSettings;
+import com.github.vortexvpn.xrayconfig.VlessSettings;
+import com.github.vortexvpn.xrayconfig.WsSettings;
+
+@RunWith(RobolectricTestRunner.class)
+@Config(application = android.app.Application.class)
+public class TunnelEngineOverhaulTest {
+
+    @Test
+    public void testVortexTunnelSettingsRoundTripAndDisablePayloadProxy() throws Exception {
+        Gson gson = new Gson();
+
+        // 1. Enable Payload, Proxy, TLS, Fragmentation and verify round-trip
+        VortexTunnelSettings vt = new VortexTunnelSettings();
+        vt.usePayload = true;
+        vt.customPayload = "GET /ws HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf][crlf]";
+        vt.useProxy = true;
+        vt.proxyEnabled = true;
+        vt.remoteProxy = "10.0.0.1:8080";
+        vt.useTls = true;
+        vt.sni = "cdn.example.com";
+        vt.tlsVersion = "TLSv1.3";
+        vt.fragmentEnabled = true;
+        vt.fragmentPackets = "tlshello";
+        vt.fragmentLength = "10-50";
+        vt.fragmentInterval = "5-15";
+
+        String json = gson.toJson(vt);
+        VortexTunnelSettings loaded = gson.fromJson(json, VortexTunnelSettings.class);
+        loaded.normalizeAndMigrate();
+
+        assertTrue(loaded.isPayloadActive());
+        assertTrue(loaded.isProxyActive());
+        assertTrue(loaded.isTlsActive());
+        assertTrue(loaded.isFragmentActive());
+        assertFalse(loaded.allowInsecure);
+
+        // 2. Now disable Payload, Proxy, TLS, and Fragmentation while keeping draft text in customPayload & remoteProxy
+        loaded.usePayload = false;
+        loaded.useProxy = false;
+        loaded.proxyEnabled = false;
+        loaded.useTls = false;
+        loaded.fragmentEnabled = false;
+
+        String disabledJson = gson.toJson(loaded);
+        VortexTunnelSettings reloaded = gson.fromJson(disabledJson, VortexTunnelSettings.class);
+        reloaded.normalizeAndMigrate();
+
+        assertFalse("Payload must be inactive when usePayload=false", reloaded.isPayloadActive());
+        assertFalse("Proxy must be inactive when useProxy=false even if remoteProxy text is saved", reloaded.isProxyActive());
+        assertFalse("TLS must be inactive when useTls=false", reloaded.isTlsActive());
+        assertFalse("Tunnel must be completely inactive", reloaded.isActive());
+        assertEquals("10.0.0.1:8080", reloaded.remoteProxy);
+
+        TunnelLayerPlan plan = LocalTunnelEngine.buildLayerPlan("vless", "ws", "none", reloaded);
+        assertEquals(ConnectionMode.DIRECT, plan.mode);
+        assertFalse(plan.usePayload);
+        assertFalse(plan.useProxy);
+        assertFalse(plan.useTls);
+        assertEquals("ws", plan.effectiveXrayNetwork);
+        assertEquals("none", plan.effectiveXraySecurity);
+    }
+
+    @Test
+    public void testBuildLayerPlanAllEightModesAndSingleHandshakeOwner() throws Exception {
+        // Mode 1: DIRECT
+        VortexTunnelSettings vt = new VortexTunnelSettings();
+        TunnelLayerPlan plan = LocalTunnelEngine.buildLayerPlan("vless", "ws", "none", vt);
+        assertEquals(ConnectionMode.DIRECT, plan.mode);
+        assertFalse(plan.engineOwnsWebSocket);
+        assertEquals("ws", plan.effectiveXrayNetwork);
+
+        // Mode 2: PAYLOAD_ONLY (with WS Upgrade payload) -> Engine owns WS, Xray network becomes "tcp"
+        vt = new VortexTunnelSettings();
+        vt.usePayload = true;
+        vt.customPayload = "GET / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf][crlf]";
+        plan = LocalTunnelEngine.buildLayerPlan("vless", "ws", "none", vt);
+        assertEquals(ConnectionMode.PAYLOAD_ONLY, plan.mode);
+        assertTrue(plan.engineOwnsWebSocket);
+        assertEquals("tcp", plan.effectiveXrayNetwork);
+        assertEquals("none", plan.effectiveXraySecurity);
+
+        // Mode 3: PROXY_ONLY over WS -> Engine does NOT own WS; Xray retains "ws" over the proxy tunnel
+        vt = new VortexTunnelSettings();
+        vt.useProxy = true;
+        vt.proxyEnabled = true;
+        vt.remoteProxy = "127.0.0.1:8080";
+        plan = LocalTunnelEngine.buildLayerPlan("vless", "ws", "none", vt);
+        assertEquals(ConnectionMode.PROXY_ONLY, plan.mode);
+        assertFalse(plan.engineOwnsWebSocket);
+        assertEquals("ws", plan.effectiveXrayNetwork);
+        assertEquals("none", plan.effectiveXraySecurity);
+
+        // Mode 4: TLS_ONLY over WS -> Engine owns TLS, Xray retains "ws" with security="none" (no double TLS)
+        vt = new VortexTunnelSettings();
+        vt.useTls = true;
+        vt.sni = "sni.example.com";
+        plan = LocalTunnelEngine.buildLayerPlan("vless", "ws", "tls", vt);
+        assertEquals(ConnectionMode.TLS_ONLY, plan.mode);
+        assertTrue(plan.engineOwnsTls);
+        assertFalse(plan.engineOwnsWebSocket);
+        assertEquals("ws", plan.effectiveXrayNetwork);
+        assertEquals("none", plan.effectiveXraySecurity);
+
+        // Mode 5: PROXY_PAYLOAD with pure CONNECT payload over WS -> Engine does CONNECT, Xray retains "ws"
+        vt = new VortexTunnelSettings();
+        vt.useProxy = true;
+        vt.proxyEnabled = true;
+        vt.remoteProxy = "127.0.0.1:8080";
+        vt.usePayload = true;
+        vt.customPayload = "CONNECT [host_port] HTTP/1.1[crlf]Host: [host_port][crlf][crlf]";
+        plan = LocalTunnelEngine.buildLayerPlan("vless", "ws", "none", vt);
+        assertEquals(ConnectionMode.PROXY_PAYLOAD, plan.mode);
+        assertEquals(PayloadFinalKind.HTTP_CONNECT, plan.payloadKind);
+        assertFalse(plan.engineOwnsWebSocket);
+        assertEquals("ws", plan.effectiveXrayNetwork);
+
+        // Mode 6: TLS_PAYLOAD with WS Upgrade -> Engine owns both TLS and WS, Xray gets tcp + none
+        vt = new VortexTunnelSettings();
+        vt.useTls = true;
+        vt.sni = "sni.example.com";
+        vt.usePayload = true;
+        vt.customPayload = "GET [path] HTTP/1.1[crlf]Host: [ws_host][crlf]Upgrade: websocket[crlf][crlf]";
+        plan = LocalTunnelEngine.buildLayerPlan("vless", "ws", "tls", vt);
+        assertEquals(ConnectionMode.TLS_PAYLOAD, plan.mode);
+        assertTrue(plan.engineOwnsTls);
+        assertTrue(plan.engineOwnsWebSocket);
+        assertEquals("tcp", plan.effectiveXrayNetwork);
+        assertEquals("none", plan.effectiveXraySecurity);
+
+        // Mode 7: PROXY_TLS over WS -> Engine does Proxy + TLS, Xray retains "ws" with security="none"
+        vt = new VortexTunnelSettings();
+        vt.useProxy = true;
+        vt.proxyEnabled = true;
+        vt.remoteProxy = "127.0.0.1:8080";
+        vt.useTls = true;
+        vt.sni = "sni.example.com";
+        plan = LocalTunnelEngine.buildLayerPlan("vless", "ws", "tls", vt);
+        assertEquals(ConnectionMode.PROXY_TLS, plan.mode);
+        assertTrue(plan.engineOwnsTls);
+        assertFalse(plan.engineOwnsWebSocket);
+        assertEquals("ws", plan.effectiveXrayNetwork);
+        assertEquals("none", plan.effectiveXraySecurity);
+
+        // Mode 8: PROXY_TLS_PAYLOAD with WS Upgrade
+        vt.usePayload = true;
+        vt.customPayload = "GET /ws HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf][crlf]";
+        plan = LocalTunnelEngine.buildLayerPlan("vless", "ws", "tls", vt);
+        assertEquals(ConnectionMode.PROXY_TLS_PAYLOAD, plan.mode);
+        assertTrue(plan.engineOwnsTls);
+        assertTrue(plan.engineOwnsWebSocket);
+        assertEquals("tcp", plan.effectiveXrayNetwork);
+        assertEquals("none", plan.effectiveXraySecurity);
+    }
+
+    @Test
+    public void testUnsupportedProtocolCombinationsRejected() {
+        // 1. OpenVPN UDP + Payload
+        VortexTunnelSettings vt = new VortexTunnelSettings();
+        vt.usePayload = true;
+        vt.customPayload = "GET / HTTP/1.1[crlf][crlf]";
+        try {
+            LocalTunnelEngine.buildLayerPlan("openvpn", "udp", "none", vt);
+            fail("Expected UNSUPPORTED_COMBINATION for UDP + Payload");
+        } catch (TunnelException e) {
+            assertEquals(ErrorCode.UNSUPPORTED_COMBINATION, e.errorCode);
+        }
+
+        // 2. OpenVpnTunnelEngine.start() with UDP + Proxy enabled
+        OpenVpnSettings ovpnUdp = new OpenVpnSettings();
+        ovpnUdp.proto = "udp";
+        ovpnUdp.remoteHostPort = "127.0.0.1:1194";
+        VortexTunnelSettings vtProxy = new VortexTunnelSettings();
+        vtProxy.useProxy = true;
+        vtProxy.proxyEnabled = true;
+        vtProxy.remoteProxy = "127.0.0.1:8080";
+        OpenVpnTunnelEngine ovpnEngine = new OpenVpnTunnelEngine(null, ovpnUdp, vtProxy, "127.0.0.1", 1194);
+        try {
+            ovpnEngine.start();
+            fail("Expected UNSUPPORTED_COMBINATION when starting OpenVPN UDP with Proxy");
+        } catch (Exception e) {
+            assertTrue(e instanceof TunnelException);
+            assertEquals(ErrorCode.UNSUPPORTED_COMBINATION, ((TunnelException) e).errorCode);
+        }
+
+        // 3. WireGuard + Payload
+        try {
+            LocalTunnelEngine.buildLayerPlan("wireguard", "tcp", "none", vt);
+            fail("Expected UNSUPPORTED_COMBINATION for WireGuard + Payload");
+        } catch (TunnelException e) {
+            assertEquals(ErrorCode.UNSUPPORTED_COMBINATION, e.errorCode);
+        }
+
+        // 4. REALITY + Vortex TLS
+        VortexTunnelSettings vtTls = new VortexTunnelSettings();
+        vtTls.useTls = true;
+        vtTls.sni = "example.com";
+        try {
+            LocalTunnelEngine.buildLayerPlan("vless", "tcp", "reality", vtTls);
+            fail("Expected UNSUPPORTED_COMBINATION for REALITY + Vortex TLS");
+        } catch (TunnelException e) {
+            assertEquals(ErrorCode.UNSUPPORTED_COMBINATION, e.errorCode);
+        }
+    }
+
+    @Test
+    public void testStandardDirectWebSocketLinkPreservesDomainHostAndPath() throws Exception {
+        String uri = "vless://test@3smarty.uk.myclaude.co.uk:80?type=ws&host=smarty.uk&path=%2F44504%2Fntls&security=none#test";
+        Proxy proxy = ShareLinkRegistry.parse(uri);
+        assertNotNull(proxy);
+        assertEquals("vless", proxy.protocol);
+        assertEquals("test", proxy.label);
+
+        Gson gson = new Gson();
+        @SuppressWarnings("unchecked")
+        Outbound<VlessSettings> outbound = (Outbound<VlessSettings>) VortexVpnService.parseTypedOutbound(gson, proxy.protocol, proxy.config);
+        assertEquals("3smarty.uk.myclaude.co.uk", outbound.settings.vnext.get(0).address);
+        assertEquals(80, outbound.settings.vnext.get(0).port);
+        assertEquals("ws", outbound.streamSettings.network);
+        assertEquals("smarty.uk", outbound.streamSettings.wsSettings.host);
+        assertEquals("/44504/ntls", outbound.streamSettings.wsSettings.path);
+        assertEquals("none", outbound.streamSettings.security);
+
+        VortexVpnService.preserveHostAndSniBeforeResolve(outbound, "3smarty.uk.myclaude.co.uk");
+        assertEquals("3smarty.uk.myclaude.co.uk", outbound.settings.vnext.get(0).address);
+        assertEquals("smarty.uk", outbound.streamSettings.wsSettings.host);
+        assertEquals("/44504/ntls", outbound.streamSettings.wsSettings.path);
+    }
+
+    @Test
+    public void testSniWsHostAndProxyHostremainIndependent() throws Exception {
+        Outbound<VlessSettings> outbound = new Outbound<>();
+        outbound.protocol = "vless";
+        outbound.streamSettings = new StreamSettings();
+        outbound.streamSettings.network = "ws";
+        outbound.streamSettings.security = "tls";
+        outbound.streamSettings.wsSettings = new WsSettings();
+        outbound.streamSettings.wsSettings.host = "ws-cdn.example.net";
+        outbound.streamSettings.wsSettings.path = "/v2ray";
+        outbound.streamSettings.tlsSettings = new TLSSettings();
+        outbound.streamSettings.tlsSettings.serverName = "tls-sni.example.org";
+
+        outbound.vortexTunnel = new VortexTunnelSettings();
+        outbound.vortexTunnel.useProxy = true;
+        outbound.vortexTunnel.proxyEnabled = true;
+        outbound.vortexTunnel.remoteProxy = "198.51.100.10:8080";
+        outbound.vortexTunnel.useTls = true;
+        outbound.vortexTunnel.sni = "custom-sni.example.org";
+
+        TunnelLayerPlan plan = LocalTunnelEngine.buildLayerPlan("vless", "ws", "tls", outbound.vortexTunnel);
+        VortexTunnelSettings effectiveVt = VortexVpnService.prepareEffectiveTunnelSettings(outbound, plan);
+        VortexVpnService.applyLayerPlanToOutboundStreamSettings(
+                outbound, "server.example.com", "ws-cdn.example.net", "/v2ray", plan);
+
+        assertEquals("custom-sni.example.org", effectiveVt.sni);
+        assertEquals("198.51.100.10:8080", effectiveVt.remoteProxy);
+        assertEquals("ws", outbound.streamSettings.network);
+        assertEquals("ws-cdn.example.net", outbound.streamSettings.wsSettings.host);
+        assertEquals("/v2ray", outbound.streamSettings.wsSettings.path);
+        assertEquals("none", outbound.streamSettings.security);
+        assertNull("tlsSettings on Xray must be cleared when LocalTunnelEngine owns TLS", outbound.streamSettings.tlsSettings);
+    }
+
+    @Test
+    public void testPayloadValidationAndConnectVsWebSocketFormatting() throws Exception {
+        try {
+            LocalTunnelEngine.validatePayloadTemplate("   ");
+            fail("Empty payload should fail validation");
+        } catch (TunnelException e) {
+            assertEquals(ErrorCode.PAYLOAD_INVALID, e.errorCode);
+        }
+
+        try {
+            LocalTunnelEngine.validatePayloadTemplate("GET / HTTP/1.1[crlfHost: [host]");
+            fail("Unbalanced bracket should fail validation");
+        } catch (TunnelException e) {
+            assertEquals(ErrorCode.PAYLOAD_INVALID, e.errorCode);
+        }
+
+        VortexTunnelSettings vt = new VortexTunnelSettings();
+        vt.usePayload = true;
+        vt.sni = "sni.host.org";
+        LocalTunnelEngine engine = new LocalTunnelEngine(null, vt, "target.server.com", 443, "ws", "ws.host.com", "/custom/path");
+
+        // 1. Pure CONNECT payload must NOT be rewritten to /custom/path or have Upgrade: websocket injected
+        String connectRaw = "CONNECT [host_port] HTTP/1.1[crlf]Host: [server_host][crlf][crlf]";
+        PayloadFinalKind connectKind = LocalTunnelEngine.classifyFinalPayloadRequest(connectRaw, "ws");
+        assertEquals(PayloadFinalKind.HTTP_CONNECT, connectKind);
+        LocalTunnelEngine.FormattedPayloadResult fpConnect = engine.buildFormattedPayload(
+                connectRaw, "target.server.com", 443, "sni.host.org", "Basic dXNlcjpwYXNz", connectKind);
+        assertTrue(fpConnect.payload.startsWith("CONNECT target.server.com:443 HTTP/1.1\r\n"));
+        assertTrue(fpConnect.payload.contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"));
+        assertFalse(fpConnect.payload.contains("Upgrade: websocket"));
+        assertTrue(fpConnect.payload.endsWith("\r\n\r\n"));
+
+        // 2. WebSocket GET payload must inject Upgrade, Connection, Sec-WebSocket-Key, and rewrite "/" to "/custom/path"
+        String wsRaw = "GET / HTTP/1.1[crlf]Host: [ws_host][crlf]X-SNI: [sni][crlf][crlf]";
+        PayloadFinalKind wsKind = LocalTunnelEngine.classifyFinalPayloadRequest(wsRaw, "ws");
+        assertEquals(PayloadFinalKind.WEBSOCKET_UPGRADE, wsKind);
+        LocalTunnelEngine.FormattedPayloadResult fpWs = engine.buildFormattedPayload(
+                wsRaw, "target.server.com", 443, "sni.host.org", null, wsKind);
+        assertTrue(fpWs.payload.startsWith("GET /custom/path HTTP/1.1\r\n"));
+        assertTrue(fpWs.payload.contains("Host: ws.host.com\r\n"));
+        assertTrue(fpWs.payload.contains("X-SNI: sni.host.org\r\n"));
+        assertTrue(fpWs.payload.contains("Upgrade: websocket\r\n"));
+        assertTrue(fpWs.payload.contains("Sec-WebSocket-Key: "));
+        assertNotNull(fpWs.expectedWsAccept);
+    }
+
+    @Test
+    public void testHttpConnectProxySuccessAnd407AndTrailingBytes() throws Exception {
+        // 1. Test 200 Connection established + immediate trailing server bytes after \r\n\r\n
+        try (ServerSocket proxyServer = new ServerSocket()) {
+            proxyServer.bind(new InetSocketAddress("127.0.0.1", 0));
+            int proxyPort = proxyServer.getLocalPort();
+
+            Thread serverThread = new Thread(() -> {
+                try (Socket s = proxyServer.accept()) {
+                    InputStream in = s.getInputStream();
+                    OutputStream out = s.getOutputStream();
+
+                    ByteArrayOutputStream req = new ByteArrayOutputStream();
+                    int b;
+                    while ((b = in.read()) != -1) {
+                        req.write(b);
+                        byte[] arr = req.toByteArray();
+                        int n = arr.length;
+                        if (n >= 4 && arr[n - 4] == '\r' && arr[n - 3] == '\n' && arr[n - 2] == '\r' && arr[n - 1] == '\n') {
+                            break;
+                        }
+                    }
+
+                    // Send 200 OK AND trailing server greeting in the exact same write
+                    byte[] respWithTrailing = "HTTP/1.1 200 Connection established\r\n\r\nSERVER_GREETING_123".getBytes(StandardCharsets.US_ASCII);
+                    out.write(respWithTrailing);
+                    out.flush();
+
+                    byte[] clientBytes = new byte[11];
+                    new DataInputStream(in).readFully(clientBytes);
+                    out.write(clientBytes);
+                    out.flush();
+                } catch (Exception e) {
+                    e.printStackTrace();
+                }
+            });
+            serverThread.start();
+
+            VortexTunnelSettings vt = new VortexTunnelSettings();
+            vt.useProxy = true;
+            vt.proxyEnabled = true;
+            vt.remoteProxy = "http://user:pass@127.0.0.1:" + proxyPort;
+            vt.usePayload = true;
+            vt.customPayload = "CONNECT [host_port] HTTP/1.1[crlf]Host: [host_port][crlf][crlf]";
+
+            LocalTunnelEngine engine = new LocalTunnelEngine(null, vt, "target.example.com", 443, "tcp", "", "/");
+            int localPort = engine.start();
+
+            try (Socket client = new Socket("127.0.0.1", localPort)) {
+                client.setSoTimeout(5000);
+                DataInputStream clientIn = new DataInputStream(client.getInputStream());
+                byte[] greeting = new byte["SERVER_GREETING_123".length()];
+                clientIn.readFully(greeting);
+                assertEquals("SERVER_GREETING_123", new String(greeting, StandardCharsets.US_ASCII));
+
+                byte[] ping = "CLIENT_PING".getBytes(StandardCharsets.US_ASCII);
+                client.getOutputStream().write(ping);
+                client.getOutputStream().flush();
+
+                byte[] pong = new byte[ping.length];
+                clientIn.readFully(pong);
+                assertArrayEquals(ping, pong);
+            } finally {
+                engine.stop();
+            }
+            serverThread.join(3000);
+        }
+
+        // 2. Test 407 Proxy Authentication Required -> classified as ErrorCode.PROXY_AUTH_REQUIRED (non-retryable)
+        try (ServerSocket proxyServer407 = new ServerSocket()) {
+            proxyServer407.bind(new InetSocketAddress("127.0.0.1", 0));
+            int proxyPort = proxyServer407.getLocalPort();
+
+            Thread serverThread = new Thread(() -> {
+                try (Socket s = proxyServer407.accept()) {
+                    InputStream in = s.getInputStream();
+                    OutputStream out = s.getOutputStream();
+                    byte[] buf = new byte[512];
+                    in.read(buf);
+                    out.write("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"Proxy\"\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                    out.flush();
+                } catch (Exception ignored) {
+                }
+            });
+            serverThread.start();
+
+            CountDownLatch failLatch = new CountDownLatch(1);
+            AtomicReference<ErrorCode> capturedCode = new AtomicReference<>();
+
+            VortexTunnelSettings vt = new VortexTunnelSettings();
+            vt.useProxy = true;
+            vt.proxyEnabled = true;
+            vt.remoteProxy = "127.0.0.1:" + proxyPort;
+
+            LocalTunnelEngine engine = new LocalTunnelEngine(null, vt, "target.example.com", 443, "tcp", "", "/");
+            engine.setEventListener(new LocalTunnelEngine.TunnelEventListener() {
+                @Override
+                public void onHandshakeFailure(ErrorCode errorCode, String message) {
+                    capturedCode.set(errorCode);
+                    failLatch.countDown();
+                }
+            });
+            int localPort = engine.start();
+
+            try (Socket client = new Socket("127.0.0.1", localPort)) {
+                client.setSoTimeout(3000);
+                assertTrue(failLatch.await(3, TimeUnit.SECONDS));
+                assertEquals(ErrorCode.PROXY_AUTH_REQUIRED, capturedCode.get());
+                assertFalse(ErrorCode.PROXY_AUTH_REQUIRED.isRetryable());
+            } finally {
+                engine.stop();
+            }
+            serverThread.join(3000);
+        }
+    }
+
+    @Test
+    public void testSocks5ProxyWithAuthenticationAndRelay() throws Exception {
+        try (ServerSocket socksServer = new ServerSocket()) {
+            socksServer.bind(new InetSocketAddress("127.0.0.1", 0));
+            int socksPort = socksServer.getLocalPort();
+
+            Thread serverThread = new Thread(() -> {
+                try (Socket s = socksServer.accept()) {
+                    DataInputStream in = new DataInputStream(s.getInputStream());
+                    OutputStream out = s.getOutputStream();
+
+                    // Greeting: 0x05, nmethods=2, 0x00, 0x02
+                    int ver = in.readUnsignedByte();
+                    int nmethods = in.readUnsignedByte();
+                    byte[] methods = new byte[nmethods];
+                    in.readFully(methods);
+                    assertEquals(0x05, ver);
+
+                    // Select Username/Password auth (0x02)
+                    out.write(new byte[]{0x05, 0x02});
+                    out.flush();
+
+                    // Read RFC 1929 subnegotiation
+                    int authVer = in.readUnsignedByte();
+                    int ulen = in.readUnsignedByte();
+                    byte[] ubytes = new byte[ulen];
+                    in.readFully(ubytes);
+                    int plen = in.readUnsignedByte();
+                    byte[] pbytes = new byte[plen];
+                    in.readFully(pbytes);
+                    assertEquals(0x01, authVer);
+                    assertEquals("socksuser", new String(ubytes, StandardCharsets.UTF_8));
+                    assertEquals("sockspass", new String(pbytes, StandardCharsets.UTF_8));
+
+                    // Auth success
+                    out.write(new byte[]{0x01, 0x00});
+                    out.flush();
+
+                    // Read CONNECT request
+                    byte[] hdr = new byte[4];
+                    in.readFully(hdr);
+                    assertEquals(0x03, hdr[3]); // Domain ATYP
+                    int dlen = in.readUnsignedByte();
+                    byte[] domain = new byte[dlen];
+                    in.readFully(domain);
+                    int port = in.readUnsignedShort();
+                    assertEquals("backend.internal", new String(domain, StandardCharsets.US_ASCII));
+                    assertEquals(8443, port);
+
+                    // Reply success
+                    out.write(new byte[]{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x20, (byte) 0xFB});
+                    out.flush();
+
+                    // Echo data
+                    byte[] data = new byte[12];
+                    in.readFully(data);
+                    out.write(data);
+                    out.flush();
+                } catch (Exception e) {
+                    e.printStackTrace();
+                }
+            });
+            serverThread.start();
+
+            VortexTunnelSettings vt = new VortexTunnelSettings();
+            vt.useProxy = true;
+            vt.proxyEnabled = true;
+            vt.remoteProxy = "socks5://socksuser:sockspass@127.0.0.1:" + socksPort;
+
+            LocalTunnelEngine engine = new LocalTunnelEngine(null, vt, "backend.internal", 8443, "tcp", "", "/");
+            int localPort = engine.start();
+
+            try (Socket client = new Socket("127.0.0.1", localPort)) {
+                client.setSoTimeout(5000);
+                byte[] msg = "SOCKS5_WORKS".getBytes(StandardCharsets.UTF_8);
+                client.getOutputStream().write(msg);
+                client.getOutputStream().flush();
+
+                byte[] reply = new byte[msg.length];
+                new DataInputStream(client.getInputStream()).readFully(reply);
+                assertArrayEquals(msg, reply);
+            } finally {
+                engine.stop();
+            }
+            serverThread.join(3000);
+        }
+    }
+
+    @Test
+    public void testWebSocketFragmented101ResponseAndPingPongAndNon101Rejection() throws Exception {
+        // 1. Test fragmented 101 response + Ping/Pong + trailing binary frame
+        try (ServerSocket wsServer = new ServerSocket()) {
+            wsServer.bind(new InetSocketAddress("127.0.0.1", 0));
+            int wsPort = wsServer.getLocalPort();
+
+            AtomicReference<byte[]> receivedPongPayload = new AtomicReference<>();
+            CountDownLatch pongLatch = new CountDownLatch(1);
+
+            Thread serverThread = new Thread(() -> {
+                try (Socket s = wsServer.accept()) {
+                    InputStream in = s.getInputStream();
+                    OutputStream out = s.getOutputStream();
+
+                    ByteArrayOutputStream req = new ByteArrayOutputStream();
+                    int b;
+                    while ((b = in.read()) != -1) {
+                        req.write(b);
+                        String str = req.toString(StandardCharsets.ISO_8859_1.name());
+                        if (str.endsWith("\r\n\r\n")) break;
+                    }
+
+                    // Send HTTP 101 header in tiny fragmented chunks
+                    String resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+                    byte[] respBytes = resp.getBytes(StandardCharsets.ISO_8859_1);
+                    for (int i = 0; i < respBytes.length; i += 7) {
+                        int len = Math.min(7, respBytes.length - i);
+                        out.write(respBytes, i, len);
+                        out.flush();
+                    }
+
+                    // Immediately send an unmasked Ping frame (0x89, len=4, "PING") + unmasked Binary frame (0x82, len=5, "HELLO")
+                    out.write(new byte[]{(byte) 0x89, 0x04, 'P', 'I', 'N', 'G'});
+                    out.write(new byte[]{(byte) 0x82, 0x05, 'H', 'E', 'L', 'L', 'O'});
+                    out.flush();
+
+                    // Read masked Pong frame from LocalTunnelEngine
+                    DataInputStream din = new DataInputStream(in);
+                    int b0 = din.readUnsignedByte();
+                    int b1 = din.readUnsignedByte();
+                    assertEquals(0x8A, b0); // Pong opcode
+                    assertTrue((b1 & 0x80) != 0); // Must be masked by client
+                    int plen = b1 & 0x7F;
+                    byte[] mask = new byte[4];
+                    din.readFully(mask);
+                    byte[] pongData = new byte[plen];
+                    din.readFully(pongData);
+                    for (int i = 0; i < plen; i++) {
+                        pongData[i] ^= mask[i & 3];
+                    }
+                    receivedPongPayload.set(pongData);
+                    pongLatch.countDown();
+                } catch (Exception e) {
+                    e.printStackTrace();
+                }
+            });
+            serverThread.start();
+
+            VortexTunnelSettings vt = new VortexTunnelSettings();
+            vt.usePayload = true;
+            vt.customPayload = "GET /ws HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf][crlf]";
+
+            LocalTunnelEngine engine = new LocalTunnelEngine(null, vt, "127.0.0.1", wsPort, "ws", "ws.example.com", "/ws");
+            int localPort = engine.start();
+
+            try (Socket client = new Socket("127.0.0.1", localPort)) {
+                client.setSoTimeout(5000);
+                byte[] received = new byte[5];
+                new DataInputStream(client.getInputStream()).readFully(received);
+                assertEquals("HELLO", new String(received, StandardCharsets.US_ASCII));
+                assertTrue(pongLatch.await(3, TimeUnit.SECONDS));
+                assertArrayEquals("PING".getBytes(StandardCharsets.US_ASCII), receivedPongPayload.get());
+            } finally {
+                engine.stop();
+            }
+            serverThread.join(3000);
+        }
+
+        // 2. Test non-101 (e.g. HTTP 200 OK) returned to a WebSocket Upgrade payload -> rejected with WS_UPGRADE_REJECTED
+        try (ServerSocket badWsServer = new ServerSocket()) {
+            badWsServer.bind(new InetSocketAddress("127.0.0.1", 0));
+            int badPort = badWsServer.getLocalPort();
+
+            Thread serverThread = new Thread(() -> {
+                try (Socket s = badWsServer.accept()) {
+                    byte[] buf = new byte[512];
+                    s.getInputStream().read(buf);
+                    s.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK".getBytes(StandardCharsets.US_ASCII));
+                    s.getOutputStream().flush();
+                } catch (Exception ignored) {
+                }
+            });
+            serverThread.start();
+
+            CountDownLatch failLatch = new CountDownLatch(1);
+            AtomicReference<ErrorCode> errRef = new AtomicReference<>();
+
+            VortexTunnelSettings vt = new VortexTunnelSettings();
+            vt.usePayload = true;
+            vt.customPayload = "GET /ws HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf][crlf]";
+
+            LocalTunnelEngine engine = new LocalTunnelEngine(null, vt, "127.0.0.1", badPort, "ws", "ws.example.com", "/ws");
+            engine.setEventListener(new LocalTunnelEngine.TunnelEventListener() {
+                @Override
+                public void onHandshakeFailure(ErrorCode errorCode, String message) {
+                    errRef.set(errorCode);
+                    failLatch.countDown();
+                }
+            });
+            int localPort = engine.start();
+
+            try (Socket client = new Socket("127.0.0.1", localPort)) {
+                assertTrue(failLatch.await(3, TimeUnit.SECONDS));
+                assertEquals(ErrorCode.WS_UPGRADE_REJECTED, errRef.get());
+            } finally {
+                engine.stop();
+            }
+            serverThread.join(3000);
+        }
+    }
+
+    @Test
+    public void testFragmentingOutputStreamTlsHelloAndPacketRanges() throws Exception {
+        final List<byte[]> writtenChunks = new ArrayList<>();
+        ByteArrayOutputStream reassembled = new ByteArrayOutputStream();
+
+        OutputStream recordingOut = new OutputStream() {
+            @Override
+            public void write(int b) {
+                writtenChunks.add(new byte[]{(byte) b});
+                reassembled.write(b);
+            }
+
+            @Override
+            public void write(byte[] b, int off, int len) {
+                byte[] copy = new byte[len];
+                System.arraycopy(b, off, copy, 0, len);
+                writtenChunks.add(copy);
+                reassembled.write(b, off, len);
+            }
+        };
+
+        VortexTunnelSettings fragSettings = new VortexTunnelSettings();
+        fragSettings.fragmentEnabled = true;
+        fragSettings.fragmentPackets = "tlshello";
+        fragSettings.fragmentLength = "5-12";
+        fragSettings.fragmentInterval = "0-1";
+
+        LocalTunnelEngine.FragmentingOutputStream fragOut = new LocalTunnelEngine.FragmentingOutputStream(
+                recordingOut, fragSettings);
+
+        // Simulated 80-byte TLS ClientHello starting with 0x16 0x03 0x01 [len_hi] [len_lo] 0x01 (ClientHello)
+        byte[] tlsClientHello = new byte[80];
+        tlsClientHello[0] = 0x16;
+        tlsClientHello[1] = 0x03;
+        tlsClientHello[2] = 0x01;
+        for (int i = 3; i < tlsClientHello.length; i++) {
+            tlsClientHello[i] = (byte) (i & 0xFF);
+        }
+        tlsClientHello[5] = 0x01; // HandshakeType: client_hello (1)
+
+        fragOut.write(tlsClientHello);
+        assertTrue("TLS ClientHello must be split into multiple fragments", writtenChunks.size() >= 6);
+        assertArrayEquals("Reassembled fragments must match original TLS ClientHello byte-for-byte",
+                tlsClientHello, reassembled.toByteArray());
+
+        // Second write (not packet #1) should pass through as a single write in "tlshello" mode
+        int chunksBeforeSecond = writtenChunks.size();
+        byte[] appData = "APPLICATION_DATA_RECORD".getBytes(StandardCharsets.US_ASCII);
+        fragOut.write(appData);
+        assertEquals(chunksBeforeSecond + 1, writtenChunks.size());
+    }
+
+    @Test
+    public void testAutoReconnectDelayAndSecretRedaction() {
+        // 1. Auto-reconnect base delay is 10s (10,000ms) with exponential growth up to 120s
+        assertEquals(10000L, VortexVpnService.computeReconnectDelayMs(0, 0));
+        assertEquals(20500L, VortexVpnService.computeReconnectDelayMs(1, 500));
+        assertEquals(40000L, VortexVpnService.computeReconnectDelayMs(2, 0));
+        assertEquals(121000L, VortexVpnService.computeReconnectDelayMs(8, 1000));
+
+        // 2. Secret redaction in VortexLogManager
+        String rawLog = "Connecting with id=123e4567-e89b-12d3-a456-426614174000 via http://myuser:supersecret123@proxy.example.com:8080 "
+                + "and Proxy-Authorization: Basic dXNlcjpwYXNz and \"password\": \"my_ssh_pass\"";
+        String redacted = VortexLogManager.redactSensitive(rawLog);
+        assertFalse("UUID must be redacted", redacted.contains("123e4567-e89b-12d3-a456-426614174000"));
+        assertFalse("URL password must be redacted", redacted.contains("supersecret123"));
+        assertFalse("Basic auth token must be redacted", redacted.contains("dXNlcjpwYXNz"));
+        assertFalse("JSON password must be redacted", redacted.contains("my_ssh_pass"));
+        assertTrue(redacted.contains("[REDACTED]"));
+    }
+}

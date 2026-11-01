@@ -11,33 +11,115 @@ import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
 
 public class VortexLogManager {
 
     private static final String TAG = "VortexLog";
-    private static final int MAX_LINES = 250;
-    private static final long DEDUP_WINDOW_MS = 2000L;
+    private static final int MAX_LINES = 300;
+    private static final long DEDUP_WINDOW_MS = 2500L;
     private static final long UI_UPDATE_THROTTLE_MS = 200L;
+
+    public enum ErrorCode {
+        DNS_RESOLUTION_FAILED(true),
+        PROXY_AUTH_REQUIRED(false),
+        PROXY_CONNECT_REJECTED(true),
+        TLS_HANDSHAKE_FAILED(true),
+        CERTIFICATE_VERIFY_FAILED(false),
+        HOSTNAME_MISMATCH(false),
+        WS_UPGRADE_REJECTED(true),
+        PAYLOAD_INVALID(false),
+        REMOTE_TIMEOUT(true),
+        CORE_EXITED(true),
+        NETWORK_CHANGED(true),
+        RECONNECT_SCHEDULED(true),
+        UNSUPPORTED_COMBINATION(false);
+
+        private final boolean retryable;
+
+        ErrorCode(boolean retryable) {
+            this.retryable = retryable;
+        }
+
+        public boolean isRetryable() {
+            return retryable;
+        }
+    }
+
+    private static final Pattern UUID_PATTERN = Pattern.compile(
+            "\\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\\b");
+    private static final Pattern AUTH_HEADER_PATTERN = Pattern.compile(
+            "(?i)(Proxy-Authorization|Authorization)\\s*:\\s*(Basic|Bearer|Digest)\\s+[^\\r\\n\\s]+");
+    private static final Pattern URL_CREDENTIAL_PATTERN = Pattern.compile(
+            "(?i)((?:socks5|http|https|ssh)://[^:\\s/@]+:)([^@\\s]+)(@)");
+    private static final Pattern JSON_SECRET_PATTERN = Pattern.compile(
+            "(?i)(\"(?:password|id|uuid|privateKey|auth|secret|token)\"\\s*:\\s*\")([^\"]+)(\")");
 
     private static final List<String> logs = new ArrayList<>();
     private static final CopyOnWriteArraySet<LogListener> listeners = new CopyOnWriteArraySet<>();
-    private static final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private static final Handler mainHandler = pickMainHandler();
     private static final SimpleDateFormat sdf = new SimpleDateFormat("HH:mm:ss", Locale.US);
     private static final AtomicBoolean uiNotifyScheduled = new AtomicBoolean(false);
 
     private static String lastRawKey = "";
     private static long lastLogTimeMs = 0L;
     private static String latestLine = "";
+    private static volatile ErrorCode lastErrorCode = null;
+    private static volatile String lastErrorMessage = "";
+
+    private static Handler pickMainHandler() {
+        try {
+            Looper mainLooper = Looper.getMainLooper();
+            if (mainLooper != null) {
+                return new Handler(mainLooper);
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
 
     public interface LogListener {
         void onNewLog(String formattedLine, List<String> allLogs);
         void onLogsCleared();
     }
 
+    public static String redactSensitive(String input) {
+        if (input == null || input.isEmpty()) return "";
+        String sanitized = UUID_PATTERN.matcher(input).replaceAll("****-****-****");
+        sanitized = AUTH_HEADER_PATTERN.matcher(sanitized).replaceAll("$1: $2 [REDACTED]");
+        sanitized = URL_CREDENTIAL_PATTERN.matcher(sanitized).replaceAll("$1[REDACTED]$3");
+        sanitized = JSON_SECRET_PATTERN.matcher(sanitized).replaceAll("$1[REDACTED]$3");
+        if (sanitized.contains("-----BEGIN") && sanitized.contains("PRIVATE KEY-----")) {
+            sanitized = "[REDACTED_PRIVATE_KEY]";
+        }
+        return sanitized;
+    }
+
+    public static void logError(String stage, ErrorCode code, String detail) {
+        lastErrorCode = code;
+        String safeDetail = redactSensitive(detail);
+        lastErrorMessage = code.name() + (safeDetail.isEmpty() ? "" : ": " + safeDetail);
+        log(stage, "[" + code.name() + "] " + safeDetail);
+    }
+
+    public static ErrorCode getLastErrorCode() {
+        return lastErrorCode;
+    }
+
+    public static String getLastErrorMessage() {
+        return lastErrorMessage;
+    }
+
+    public static void clearLastError() {
+        lastErrorCode = null;
+        lastErrorMessage = "";
+    }
+
     public static void log(String category, String message) {
         if (message == null) return;
+        String safeMessage = redactSensitive(message);
         long now = System.currentTimeMillis();
-        String rawKey = category + "|" + message;
+        String rawKey = category + "|" + safeMessage;
         String line;
 
         synchronized (logs) {
@@ -47,8 +129,11 @@ public class VortexLogManager {
             lastRawKey = rawKey;
             lastLogTimeMs = now;
 
-            String timestamp = sdf.format(new Date(now));
-            line = "[" + timestamp + "] [" + category + "] " + message;
+            String timestamp;
+            synchronized (sdf) {
+                timestamp = sdf.format(new Date(now));
+            }
+            line = "[" + timestamp + "] [" + category + "] " + safeMessage;
             latestLine = line;
             logs.add(line);
             while (logs.size() > MAX_LINES) {
@@ -56,9 +141,12 @@ public class VortexLogManager {
             }
         }
 
-        Log.i(TAG, line);
+        try {
+            Log.i(TAG, line);
+        } catch (Throwable ignored) {
+        }
 
-        if (!listeners.isEmpty() && uiNotifyScheduled.compareAndSet(false, true)) {
+        if (!listeners.isEmpty() && mainHandler != null && uiNotifyScheduled.compareAndSet(false, true)) {
             mainHandler.postDelayed(() -> {
                 uiNotifyScheduled.set(false);
                 List<String> snapshot;
@@ -80,12 +168,16 @@ public class VortexLogManager {
             lastRawKey = "";
             lastLogTimeMs = 0L;
             latestLine = "";
+            lastErrorCode = null;
+            lastErrorMessage = "";
         }
-        mainHandler.post(() -> {
-            for (LogListener listener : listeners) {
-                listener.onLogsCleared();
-            }
-        });
+        if (mainHandler != null) {
+            mainHandler.post(() -> {
+                for (LogListener listener : listeners) {
+                    listener.onLogsCleared();
+                }
+            });
+        }
     }
 
     public static List<String> getLogs() {
