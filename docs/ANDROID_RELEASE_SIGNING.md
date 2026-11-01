@@ -17,7 +17,7 @@ Trigger: a push to trusted `main` or manual dispatch on `main`. The workflow doe
 2. Verify pinned hashes of the native libraries.
 3. Restore the private JKS exclusively from the GitHub Actions secrets `VORTEX_KEYSTORE_BASE64`, `VORTEX_STORE_PASSWORD`, `VORTEX_KEY_PASSWORD`.
 4. Verify the JKS, the private key, alias `upload`, and the certificate SHA-256.
-5. Run release unit tests and build `:app:assembleRelease` with the permanent key.
+5. Build `:app:assembleRelease` with the permanent key. (The current Android Gradle plugin configuration does not expose a `testReleaseUnitTest` task.)
 6. Verify APK signature using Android SDK `apksigner`, validate all reported certificate digests, and check `aapt` package and versionCode.
 7. Publish **only `Vortex-VPN.apk`**, without compression, as a single asset on a GitHub Release tagged `build-VERSIONCODE`.
 8. Remove temporary signing files even when the job fails.
