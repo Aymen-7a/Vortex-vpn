@@ -1,15 +1,14 @@
-name: Vortex VPN - Signed Release APK
+name: Vortex VPN - Single Permanent Signed APK
 
 on:
-  workflow_dispatch:
   push:
     branches:
       - main
-    tags:
-      - 'v*'
+  workflow_dispatch:
 
+# Needed only to publish the single verified APK directly to GitHub Releases.
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: vortex-signed-${{ github.ref }}
@@ -18,7 +17,7 @@ concurrency:
 jobs:
   release:
     name: Build and verify permanently signed APK
-    if: (github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -27,38 +26,22 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Verify trusted release ref (main branch or tag on main)
+      - name: Verify trusted main commit
         shell: bash
         env:
-          GH_EVENT_NAME: ${{ github.event_name }}
           GH_REF: ${{ github.ref }}
           GH_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          if [[ ! "$GH_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::Invalid commit SHA format."
-            exit 1
-          fi
-          if [[ "$GH_EVENT_NAME" == "workflow_dispatch" || "$GH_EVENT_NAME" == "push" && "$GH_REF" == "refs/heads/main" ]]; then
-            if [[ "$GH_REF" != "refs/heads/main" ]]; then
-              echo "::error::Manual release workflow must only be dispatched from refs/heads/main."
-              exit 1
-            fi
-          elif [[ "$GH_REF" =~ ^refs/tags/v[0-9A-Za-z._-]+$ ]]; then
-            git fetch origin main:refs/remotes/origin/main
-            if ! git merge-base --is-ancestor "$GH_SHA" refs/remotes/origin/main; then
-              echo "::error::Release tag $GH_REF does not point to a commit on the main branch. Refusing to build untrusted release."
-              exit 1
-            fi
-          else
-            echo "::error::Untrusted or malformed ref $GH_REF for signed release."
+          if [[ "$GH_REF" != "refs/heads/main" || ! "$GH_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Only verified commits on the main branch may use the signing key."
             exit 1
           fi
           if [[ "$(git rev-parse HEAD)" != "$GH_SHA" ]]; then
-            echo "::error::Checked-out commit does not match the trusted GitHub event SHA."
+            echo "::error::Checked-out commit does not match GitHub's trusted event SHA."
             exit 1
           fi
-          echo "Trusted release source verified for ref $GH_REF ($GH_SHA)."
+          echo "Verified trusted main commit $GH_SHA."
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
@@ -173,7 +156,7 @@ jobs:
           echo "Signing secrets, key alias 'upload', private key and certificate SHA-256 verified."
           echo "KEYSTORE_PATH=$RUNNER_TEMP/vortex-release.jks" >> "$GITHUB_ENV"
 
-      - name: Build release APK using permanent key
+      - name: Test and build release APK using permanent key
         shell: bash
         env:
           STORE_PASSWORD: ${{ secrets.VORTEX_STORE_PASSWORD }}
@@ -195,7 +178,8 @@ jobs:
           echo "Building permanently signed Vortex VPN with versionCode=$VORTEX_VERSION_CODE"
           chmod +x gradlew
           if [[ -f .env.example && ! -f .env ]]; then cp .env.example .env; fi
-          ./gradlew :app:assembleRelease --no-daemon --stacktrace
+          # One workflow, one permanent certificate, one production APK.
+          ./gradlew :app:testReleaseUnitTest :app:assembleRelease --no-daemon --stacktrace
 
       - name: Verify APK signature, certificate, package identity, and versionCode
         shell: bash
@@ -258,11 +242,11 @@ jobs:
             exit 1
           fi
 
+          # Keep only one publishable file; no ZIP, checksum sidecar, or signing material.
           mkdir -p dist
-          cp "$apk" dist/Vortex-VPN-Release.apk
-          (cd dist && sha256sum Vortex-VPN-Release.apk > SHA256SUMS.txt)
-          test -s dist/Vortex-VPN-Release.apk
-          test -s dist/SHA256SUMS.txt
+          cp "$apk" dist/Vortex-VPN.apk
+          test -s dist/Vortex-VPN.apk
+          apk_sha256="$(sha256sum dist/Vortex-VPN.apk | cut -d' ' -f1)"
           {
             printf '%s\n' '### Vortex VPN — Signed Release Verified'
             printf '%s\n' '- **Application Name:** Vortex VPN'
@@ -270,22 +254,30 @@ jobs:
             printf -- '- **Version:** `%s` (`versionCode = %s`)\n' "$version_name" "$version_code"
             printf '%s\n' '- **Signing Key Alias:** `upload`'
             printf -- '- **Public Certificate SHA-256:** `%s`\n' "$cert"
-            printf '%s\n' '- **Release Artifact SHA-256:**'
-            printf '%s\n' '```'
-            cat dist/SHA256SUMS.txt
-            printf '%s\n' '```'
+            printf -- '- **APK SHA-256:** `%s`\n' "$apk_sha256"
+            printf -- '- **Single APK download:** [Vortex-VPN.apk](https://github.com/%s/releases/latest/download/Vortex-VPN.apk)\n' "$GITHUB_REPOSITORY"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload verified signed APK
+      - name: Publish ONLY the verified APK as a direct download
         if: success()
-        uses: actions/upload-artifact@v4
-        with:
-          name: Vortex-VPN-SIGNED-RELEASE
-          path: |
-            dist/Vortex-VPN-Release.apk
-            dist/SHA256SUMS.txt
-          if-no-files-found: error
-          retention-days: 90
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          : "${VORTEX_VERSION_CODE:?Missing verified version code}"
+          [[ "$VORTEX_VERSION_CODE" =~ ^[0-9]+$ ]] || exit 1
+          test -s dist/Vortex-VPN.apk
+          release_tag="build-$VORTEX_VERSION_CODE"
+          # GitHub Actions artifacts always download as ZIP; a GitHub Release asset
+          # is a directly downloadable APK with no user-side extraction.
+          gh release create "$release_tag" "dist/Vortex-VPN.apk#Vortex-VPN.apk" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Vortex VPN $release_tag" \
+            --notes "" \
+            --latest
+          echo "Direct signed APK published: https://github.com/$GITHUB_REPOSITORY/releases/download/$release_tag/Vortex-VPN.apk"
 
       - name: Remove temporary JKS
         if: always()
