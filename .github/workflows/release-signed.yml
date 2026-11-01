@@ -3,6 +3,8 @@ name: Vortex VPN - Signed Release APK
 on:
   workflow_dispatch:
   push:
+    branches:
+      - main
     tags:
       - 'v*'
 
@@ -16,7 +18,7 @@ concurrency:
 jobs:
   release:
     name: Build and verify permanently signed APK
-    if: (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || startsWith(github.ref, 'refs/tags/v')
+    if: (github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -37,7 +39,7 @@ jobs:
             echo "::error::Invalid commit SHA format."
             exit 1
           fi
-          if [[ "$GH_EVENT_NAME" == "workflow_dispatch" ]]; then
+          if [[ "$GH_EVENT_NAME" == "workflow_dispatch" || "$GH_EVENT_NAME" == "push" && "$GH_REF" == "refs/heads/main" ]]; then
             if [[ "$GH_REF" != "refs/heads/main" ]]; then
               echo "::error::Manual release workflow must only be dispatched from refs/heads/main."
               exit 1
@@ -50,6 +52,10 @@ jobs:
             fi
           else
             echo "::error::Untrusted or malformed ref $GH_REF for signed release."
+            exit 1
+          fi
+          if [[ "$(git rev-parse HEAD)" != "$GH_SHA" ]]; then
+            echo "::error::Checked-out commit does not match the trusted GitHub event SHA."
             exit 1
           fi
           echo "Trusted release source verified for ref $GH_REF ($GH_SHA)."
@@ -172,8 +178,21 @@ jobs:
         env:
           STORE_PASSWORD: ${{ secrets.VORTEX_STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.VORTEX_KEY_PASSWORD }}
+          GH_RUN_NUMBER: ${{ github.run_number }}
         run: |
           set -euo pipefail
+          # Monotonic across main pushes, tagged releases, and manual runs of this workflow.
+          if [[ ! "$GH_RUN_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid GitHub workflow run number."
+            exit 1
+          fi
+          export VORTEX_VERSION_CODE="$((1000 + GH_RUN_NUMBER))"
+          if (( VORTEX_VERSION_CODE > 2100000000 )); then
+            echo "::error::Android versionCode limit exceeded."
+            exit 1
+          fi
+          echo "VORTEX_VERSION_CODE=$VORTEX_VERSION_CODE" >> "$GITHUB_ENV"
+          echo "Building permanently signed Vortex VPN with versionCode=$VORTEX_VERSION_CODE"
           chmod +x gradlew
           if [[ -f .env.example && ! -f .env ]]; then cp .env.example .env; fi
           ./gradlew :app:assembleRelease --no-daemon --stacktrace
@@ -214,13 +233,13 @@ jobs:
             exit 1
           fi
 
-          gradle_version_code="$(sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*([0-9]+)[[:space:]]*$/\1/p' app/build.gradle.kts | head -n 1)"
-          if [[ -z "$version_code" || ! "$version_code" =~ ^[0-9]+$ || "$version_code" -lt 51 ]]; then
-            echo "::error::Invalid or regressed versionCode '$version_code' in APK (must be >= 51)."
+          expected_version_code="${VORTEX_VERSION_CODE:?Signed release version code was not set}"
+          if [[ -z "$version_code" || ! "$version_code" =~ ^[0-9]+$ || "$version_code" -lt 1001 ]]; then
+            echo "::error::Invalid or regressed versionCode '$version_code' in APK (must be >= 1001)."
             exit 1
           fi
-          if [[ "$version_code" != "$gradle_version_code" ]]; then
-            echo "::error::APK versionCode ($version_code) does not match app/build.gradle.kts ($gradle_version_code)."
+          if [[ "$version_code" != "$expected_version_code" ]]; then
+            echo "::error::APK versionCode ($version_code) does not match the signed-build versionCode ($expected_version_code)."
             exit 1
           fi
 

@@ -21,8 +21,10 @@ android {
     applicationId = "com.github.vortexvpn"
     minSdk = 28
     targetSdk = 36
-    versionCode = 51
-    versionName = "2.0.1"
+    // Local baseline: 52. Official GitHub signed builds use a monotonically increasing
+    // VORTEX_VERSION_CODE derived from the release workflow run number.
+    versionCode = System.getenv("VORTEX_VERSION_CODE")?.toIntOrNull() ?: 52
+    versionName = "2.0.2"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -55,6 +57,10 @@ android {
       signingConfig = signingConfigs.getByName("release")
     }
     debug {
+      // Debug builds are a separate Android application. An ephemeral debug key must
+      // NEVER collide with the installable, permanently signed com.github.vortexvpn.
+      applicationIdSuffix = ".debug"
+      versionNameSuffix = "-debug"
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.
       signingConfig = signingConfigs.getByName("debugConfig")

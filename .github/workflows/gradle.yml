@@ -82,7 +82,7 @@ jobs:
         shell: bash
         run: ./gradlew :app:assembleDebug --no-daemon --stacktrace
 
-      - name: Verify Debug APK Package Identity (com.github.vortexvpn)
+      - name: Verify Debug APK Package Identity (com.github.vortexvpn.debug)
         shell: bash
         run: |
           set -euo pipefail
@@ -91,15 +91,15 @@ jobs:
           tools_dir="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
           package_line="$("$tools_dir/aapt" dump badging "$apk" | sed -n '1p')"
           echo "Debug APK package line: $package_line"
-          if [[ "$package_line" != *"name='com.github.vortexvpn'"* ]]; then
-            echo "::error::Unexpected package name in Debug APK; expected com.github.vortexvpn"
+          if [[ "$package_line" != *"name='com.github.vortexvpn.debug'"* ]]; then
+            echo "::error::Unexpected package name in Debug APK; expected com.github.vortexvpn.debug"
             exit 1
           fi
 
       - name: Upload Debug Test-Only APK
         uses: actions/upload-artifact@v4
         with:
-          name: Vortex-VPN-DEBUG-TEST-ONLY
+          name: Vortex-VPN-DEBUG-SEPARATE-APP-TEST-ONLY
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
