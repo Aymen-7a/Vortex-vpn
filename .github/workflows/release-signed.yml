@@ -178,8 +178,8 @@ jobs:
           echo "Building permanently signed Vortex VPN with versionCode=$VORTEX_VERSION_CODE"
           chmod +x gradlew
           if [[ -f .env.example && ! -f .env ]]; then cp .env.example .env; fi
-          # One workflow, one permanent certificate, one production APK.
-          ./gradlew :app:testReleaseUnitTest :app:assembleRelease --no-daemon --stacktrace
+          # Only the production Release build; this AGP configuration has no testReleaseUnitTest task.
+          ./gradlew :app:assembleRelease --no-daemon --stacktrace
 
       - name: Verify APK signature, certificate, package identity, and versionCode
         shell: bash

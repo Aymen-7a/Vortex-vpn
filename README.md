@@ -12,7 +12,7 @@ Android VPN client with SSH, OpenVPN, Xray-based transports, and additional tunn
 
 This repository has **one GitHub Actions workflow**: [Vortex VPN - Single Permanent Signed APK](.github/workflows/release-signed.yml).
 
-Every update to the trusted `main` branch automatically tests and builds the **Release** variant using the original private JKS from GitHub Actions Secrets, verifies the Android package identity and actual APK signer certificate, and publishes **one uploaded asset: `Vortex-VPN.apk`** to GitHub Releases.
+Every update to the trusted `main` branch automatically builds the **Release** variant using the original private JKS from GitHub Actions Secrets, verifies the Android package identity and actual APK signer certificate, and publishes **one uploaded asset: `Vortex-VPN.apk`** to GitHub Releases.
 
 **[Download the latest verified Vortex-VPN.apk directly](https://github.com/Aymen-7a/Vortex-vpn/releases/latest/download/Vortex-VPN.apk)** (GitHub sign-in required for this private repository).
 
