@@ -237,9 +237,11 @@ jobs:
           # Verify final package identity (com.github.vortexvpn) and versionCode using aapt
           package_line="$("$tools_dir/aapt" dump badging "$apk" | sed -n '1p')"
           echo "APK package header: $package_line"
-          pkg_name="$(printf '%s\n' "$package_line" | sed -nE "s/.*name='([^']+)'.*/\1/p")"
-          version_code="$(printf '%s\n' "$package_line" | sed -nE "s/.*versionCode='([0-9]+)'.*/\1/p")"
-          version_name="$(printf '%s\n' "$package_line" | sed -nE "s/.*versionName='([^']+)'.*/\1/p")"
+          # Anchor to the FIRST Android package fields, not later platformBuildVersionName
+          # or compileSdkVersionCodename (both contain "name" but are unrelated).
+          pkg_name="$(printf '%s\n' "$package_line" | sed -nE "s/^package: name='([^']+)'.*/\1/p")"
+          version_code="$(printf '%s\n' "$package_line" | sed -nE "s/^package: name='[^']+' versionCode='([0-9]+)'.*/\1/p")"
+          version_name="$(printf '%s\n' "$package_line" | sed -nE "s/^package: name='[^']+' versionCode='[0-9]+' versionName='([^']+)'.*/\1/p")"
 
           if [[ "$pkg_name" != "com.github.vortexvpn" ]]; then
             echo "::error::Unexpected applicationId '$pkg_name'; expected 'com.github.vortexvpn'. Refusing to publish."
