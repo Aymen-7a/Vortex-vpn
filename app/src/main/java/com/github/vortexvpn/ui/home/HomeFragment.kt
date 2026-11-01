@@ -303,6 +303,9 @@ class HomeFragment : Fragment() {
                 Log.e(TAG, "read rules", e)
             }
 
+            // Clear previous session logs on manual start
+            com.github.vortexvpn.tunnel.VortexLogManager.clear()
+
             // start service
             val intent2 = Intent(requireContext(), VortexVpnService::class.java)
             intent2.action = VortexVpnService.ACTION_START

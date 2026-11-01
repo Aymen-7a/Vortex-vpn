@@ -168,13 +168,17 @@ public class SshTunnelEngine {
                     @Override
                     public Socket createSocket(String host, int port) throws IOException {
                         Socket socket = new Socket();
-                        socket.bind(new InetSocketAddress(0));
+                        InetAddress addr = ("127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host))
+                                ? InetAddress.getByName("127.0.0.1")
+                                : LocalTunnelEngine.resolveHostAddress(host, socketProtect);
+                        if (addr instanceof java.net.Inet4Address) {
+                            socket.bind(new InetSocketAddress(InetAddress.getByAddress(new byte[]{0, 0, 0, 0}), 0));
+                        } else {
+                            socket.bind(new InetSocketAddress(0));
+                        }
                         if (!"127.0.0.1".equals(host) && !"localhost".equalsIgnoreCase(host) && socketProtect != null) {
                             socketProtect.protectSocket(socket);
                         }
-                        InetAddress addr = ("127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host))
-                                ? InetAddress.getByName("127.0.0.1")
-                                : LocalTunnelEngine.resolveHostAddress(host);
                         socket.connect(new InetSocketAddress(addr, port), 15000);
                         socket.setTcpNoDelay(true);
                         socket.setKeepAlive(true);
@@ -196,10 +200,14 @@ public class SshTunnelEngine {
                 session.setServerAliveInterval(15000);
                 session.setServerAliveCountMax(3);
                 session.connect(20000);
+                if (!"127.0.0.1".equals(connectHost) && !"localhost".equalsIgnoreCase(connectHost)) {
+                    LocalTunnelEngine.pinVerifiedHostAddress(connectHost);
+                }
 
                 String serverVersion = session.getServerVersion();
                 VortexLogManager.log("SSH", "Handshake complete (" + serverVersion + ")");
                 VortexLogManager.log("SSH", "Authenticated successfully as '" + user + "'. SSH tunnel established.");
+                VortexLogManager.log("VPN", "Connected — تم الاتصال بنجاح");
 
                 lastFailureTimeMs = 0L;
                 lastFailureMessage = null;

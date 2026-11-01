@@ -114,7 +114,8 @@ public class MyApplication extends Application {
         if (rulesFile.exists()) {
             try {
                 String content = FileUtils.readFileToString(rulesFile, StandardCharsets.UTF_8).trim();
-                if (content.equals("[]") || content.equals("[\n\n]") || content.isEmpty()) {
+                if (content.equals("[]") || content.equals("[\n\n]") || content.isEmpty()
+                        || (content.contains("\"Built-in DNS Server\"") && content.contains("\"inboundTag\": []"))) {
                     rulesFile.delete();
                 }
             } catch (IOException ignored) {

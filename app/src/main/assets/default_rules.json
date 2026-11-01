@@ -8,7 +8,9 @@
     "network": "tcp,udp",
     "protocol": [],
     "outboundTag": "",
-    "inboundTag": [],
+    "inboundTag": [
+      "tun-in"
+    ],
     "process": [],
     "outboundLabel": "Built-in DNS Server",
     "outboundSubscription": "none"

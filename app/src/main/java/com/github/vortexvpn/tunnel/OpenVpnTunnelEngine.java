@@ -158,7 +158,7 @@ public class OpenVpnTunnelEngine {
             DatagramSocket udpSocket = null;
             try {
                 udpSocket = new DatagramSocket();
-                InetAddress addr = LocalTunnelEngine.resolveHostAddress(remoteTarget.host);
+                InetAddress addr = LocalTunnelEngine.resolveHostAddress(remoteTarget.host, socketProtect);
                 VortexLogManager.log("OpenVPN", "Sending P_CONTROL_HARD_RESET_CLIENT_V2 over UDP to " + addr.getHostAddress() + ":" + remoteTarget.port);
                 byte[] resetPacket = buildOpenVpnHardResetPacket();
                 DatagramPacket dp = new DatagramPacket(resetPacket, resetPacket.length, addr, remoteTarget.port);
@@ -169,8 +169,10 @@ public class OpenVpnTunnelEngine {
                 DatagramPacket resp = new DatagramPacket(recvBuf, recvBuf.length);
                 udpSocket.receive(resp);
                 nativeOpenVpnDetected = true;
+                LocalTunnelEngine.pinVerifiedHostAddress(remoteTarget.host);
                 VortexLogManager.log("OpenVPN", "Received OpenVPN UDP server reset response (" + resp.getLength() + " bytes)");
                 VortexLogManager.log("OpenVPN", "OpenVPN UDP session established");
+                VortexLogManager.log("VPN", "Connected — تم الاتصال بنجاح");
             } catch (Exception e) {
                 VortexLogManager.log("OpenVPN", "OpenVPN UDP handshake notice: " + e.getMessage());
             } finally {
@@ -190,13 +192,17 @@ public class OpenVpnTunnelEngine {
             Socket tcpSocket = null;
             try {
                 tcpSocket = new Socket();
-                tcpSocket.bind(new InetSocketAddress(0));
+                InetAddress addr = ("127.0.0.1".equals(connectHost) || "localhost".equalsIgnoreCase(connectHost))
+                        ? InetAddress.getByName("127.0.0.1")
+                        : LocalTunnelEngine.resolveHostAddress(connectHost, socketProtect);
+                if (addr instanceof java.net.Inet4Address) {
+                    tcpSocket.bind(new InetSocketAddress(InetAddress.getByAddress(new byte[]{0, 0, 0, 0}), 0));
+                } else {
+                    tcpSocket.bind(new InetSocketAddress(0));
+                }
                 if (!"127.0.0.1".equals(connectHost) && !"localhost".equalsIgnoreCase(connectHost) && socketProtect != null) {
                     socketProtect.protectSocket(tcpSocket);
                 }
-                InetAddress addr = ("127.0.0.1".equals(connectHost) || "localhost".equalsIgnoreCase(connectHost))
-                        ? InetAddress.getByName("127.0.0.1")
-                        : LocalTunnelEngine.resolveHostAddress(connectHost);
 
                 VortexLogManager.log("OpenVPN", "Connecting TCP socket to " + remoteTarget.host + ":" + remoteTarget.port + "...");
                 tcpSocket.connect(new InetSocketAddress(addr, connectPort), 15000);
@@ -261,6 +267,7 @@ public class OpenVpnTunnelEngine {
                             VortexLogManager.log("OpenVPN", "Authenticating with inline client certificate...");
                         }
                         VortexLogManager.log("OpenVPN", "OpenVPN TCP session established");
+                        VortexLogManager.log("VPN", "Connected — تم الاتصال بنجاح");
                     }
                 } else {
                     closeQuietly(tcpSocket);
@@ -324,13 +331,17 @@ public class OpenVpnTunnelEngine {
                     @Override
                     public Socket createSocket(String host, int port) throws IOException {
                         Socket socket = new Socket();
-                        socket.bind(new InetSocketAddress(0));
+                        InetAddress addr = ("127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host))
+                                ? InetAddress.getByName("127.0.0.1")
+                                : LocalTunnelEngine.resolveHostAddress(host, socketProtect);
+                        if (addr instanceof java.net.Inet4Address) {
+                            socket.bind(new InetSocketAddress(InetAddress.getByAddress(new byte[]{0, 0, 0, 0}), 0));
+                        } else {
+                            socket.bind(new InetSocketAddress(0));
+                        }
                         if (!"127.0.0.1".equals(host) && !"localhost".equalsIgnoreCase(host) && socketProtect != null) {
                             socketProtect.protectSocket(socket);
                         }
-                        InetAddress addr = ("127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host))
-                                ? InetAddress.getByName("127.0.0.1")
-                                : LocalTunnelEngine.resolveHostAddress(host);
                         socket.connect(new InetSocketAddress(addr, port), 15000);
                         socket.setTcpNoDelay(true);
                         socket.setKeepAlive(true);
@@ -352,10 +363,14 @@ public class OpenVpnTunnelEngine {
                 session.setServerAliveInterval(15000);
                 session.setServerAliveCountMax(3);
                 session.connect(20000);
+                if (!"127.0.0.1".equals(targetHostForSession) && !"localhost".equalsIgnoreCase(targetHostForSession)) {
+                    LocalTunnelEngine.pinVerifiedHostAddress(targetHostForSession);
+                }
 
                 String serverVersion = session.getServerVersion();
                 VortexLogManager.log("OpenVPN", "Handshake complete (" + serverVersion + ")");
                 VortexLogManager.log("OpenVPN", "Authenticated user '" + user + "' & tunnel active");
+                VortexLogManager.log("VPN", "Connected — تم الاتصال بنجاح");
 
                 lastFailureTimeMs = 0L;
                 lastFailureMessage = null;
@@ -446,11 +461,15 @@ public class OpenVpnTunnelEngine {
             if (nativeOpenVpnDetected) {
                 // Pure OpenVPN endpoint without SSH channel multiplexing
                 Socket directRemote = new Socket();
-                directRemote.bind(new InetSocketAddress(0));
+                InetAddress targetAddr = LocalTunnelEngine.resolveHostAddress(destHost, socketProtect);
+                if (targetAddr instanceof java.net.Inet4Address) {
+                    directRemote.bind(new InetSocketAddress(InetAddress.getByAddress(new byte[]{0, 0, 0, 0}), 0));
+                } else {
+                    directRemote.bind(new InetSocketAddress(0));
+                }
                 if (socketProtect != null) {
                     socketProtect.protectSocket(directRemote);
                 }
-                InetAddress targetAddr = LocalTunnelEngine.resolveHostAddress(destHost);
                 directRemote.connect(new InetSocketAddress(targetAddr, destPort), 15000);
                 directRemote.setTcpNoDelay(true);
                 activeSockets.add(directRemote);

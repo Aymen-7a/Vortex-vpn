@@ -266,7 +266,18 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     private void setConnectionPhase(ConnectionPhase phase) {
         if (phase == null || this.connectionPhase == phase) return;
         this.connectionPhase = phase;
-        VortexLogManager.log("Phase", "Transition -> " + phase.name());
+        Log.d(TAG, "Phase -> " + phase.name());
+    }
+
+    private void pauseAllTunnelEnginesForReconnect() {
+        synchronized (activeTunnelEngines) {
+            for (LocalTunnelEngine engine : activeTunnelEngines) {
+                try {
+                    engine.pauseForReconnect();
+                } catch (Exception ignored) {
+                }
+            }
+        }
     }
 
     private synchronized void cancelAutoReconnect() {
@@ -277,6 +288,9 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     }
 
     public static long computeReconnectDelayMs(int attemptIndex, int jitterMs) {
+        if (attemptIndex <= 0) {
+            return AUTO_RECONNECT_BASE_DELAY_MS;
+        }
         int clampedAttempt = Math.max(0, Math.min(attemptIndex, 6));
         long exponential = AUTO_RECONNECT_BASE_DELAY_MS * (1L << clampedAttempt);
         long capped = Math.min(exponential, AUTO_RECONNECT_MAX_DELAY_MS);
@@ -289,22 +303,22 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         if (pendingReconnectTask != null && !pendingReconnectTask.isDone()) {
             return;
         }
+        pauseAllTunnelEnginesForReconnect();
+
         int attempt = reconnectAttempts.getAndIncrement();
         if (attempt >= MAX_AUTO_RECONNECT_ATTEMPTS) {
-            VortexLogManager.logError("Reconnect", VortexLogManager.ErrorCode.REMOTE_TIMEOUT,
+            VortexLogManager.log("Reconnect",
                     "Max auto-reconnect attempts (" + MAX_AUTO_RECONNECT_ATTEMPTS + ") reached; stopping retries.");
             setConnectionPhase(ConnectionPhase.FAILED);
             return;
         }
-        int jitter = jitterRandom.nextInt(2500);
-        long delayMs = computeReconnectDelayMs(attempt, jitter);
+        long delayMs = AUTO_RECONNECT_BASE_DELAY_MS;
         setConnectionPhase(ConnectionPhase.RECONNECTING);
-        VortexLogManager.logError("Reconnect", VortexLogManager.ErrorCode.RECONNECT_SCHEDULED,
-                "Auto-reconnect #" + (attempt + 1) + " scheduled in " + (delayMs / 1000.0) + "s (reason: " + detail + ")");
+        VortexLogManager.log("Reconnect",
+                "Connection interrupted (" + detail + ") — waiting " + (delayMs / 1000) + "s before reconnecting...");
 
         pendingReconnectTask = reconnectScheduler.schedule(() -> {
             if (userRequestedDisconnect) return;
-            LocalTunnelEngine.clearDnsCache();
             synchronized (vpnStateLock) {
                 if (userRequestedDisconnect) return;
                 if (vpnState == VPNState.CONNECTED) {
@@ -334,9 +348,8 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                     if (prev != null && !prev.equals(network) && !userRequestedDisconnect) {
                         LocalTunnelEngine.clearDnsCache();
                         synchronized (vpnStateLock) {
-                            if (vpnState == VPNState.CONNECTED) {
-                                VortexLogManager.logError("Network", VortexLogManager.ErrorCode.NETWORK_CHANGED,
-                                        "Underlying network changed, reloading active tunnel session");
+                            if (vpnState == VPNState.CONNECTED && connectionPhase == ConnectionPhase.DEGRADED) {
+                                VortexLogManager.log("Network", "Network restored — reconnecting...");
                                 isXrayConfigStale = true;
                                 vpnStateLock.notify();
                             }
@@ -350,8 +363,6 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                         synchronized (vpnStateLock) {
                             if (vpnState == VPNState.CONNECTED) {
                                 setConnectionPhase(ConnectionPhase.DEGRADED);
-                                VortexLogManager.logError("Network", VortexLogManager.ErrorCode.NETWORK_CHANGED,
-                                        "Underlying network lost, waiting for connectivity recovery");
                             }
                         }
                     }
@@ -379,7 +390,11 @@ public class VortexVpnService extends VpnService implements SocketProtect {
 
     private void setStateRaw(VPNState newState) {
         Log.w(TAG, "state: " + newState.name());
-        VortexLogManager.log("VPN", "State changed: " + newState.name());
+        if (newState == VPNState.ESTABLISHING_VPN) {
+            VortexLogManager.log("VPN", "Establishing VPN tunnel...");
+        } else if (newState == VPNState.DISCONNECTED && userRequestedDisconnect) {
+            VortexLogManager.log("VPN", "Disconnected");
+        }
 
         new Handler(Looper.getMainLooper()).post(() -> {
             synchronized (listeners) {
@@ -414,6 +429,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 userRequestedDisconnect = true;
                 isXrayConfigStale = false;
                 cancelAutoReconnect();
+                pauseAllTunnelEnginesForReconnect();
             } else if (command == Command.CONNECT) {
                 userRequestedDisconnect = false;
                 reconnectAttempts.set(0);
@@ -578,6 +594,9 @@ public class VortexVpnService extends VpnService implements SocketProtect {
 
                             setConnectionPhase(ConnectionPhase.CORE_READY);
                             setState(VPNState.CONNECTED);
+                            if (activeTunnelEngines.isEmpty() && activeSshEngines.isEmpty() && activeOpenVpnEngines.isEmpty()) {
+                                VortexLogManager.log("VPN", "Connected — تم الاتصال بنجاح");
+                            }
                         };
 
                     } else if (isXrayConfigStale) {
@@ -586,7 +605,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                             continue;
                         }
 
-                        VortexLogManager.log("VPN", "Reloading active tunnel & Xray core with updated configuration...");
+                        VortexLogManager.log("VPN", "Reconnecting tunnel...");
                         setConnectionPhase(ConnectionPhase.VALIDATING_CONFIG);
                         setStateRaw(VPNState.STOPPING_LIBXI);
                         work = () -> {
@@ -603,14 +622,9 @@ public class VortexVpnService extends VpnService implements SocketProtect {
 
                             setConnectionPhase(ConnectionPhase.CORE_READY);
                             setState(VPNState.CONNECTED);
-
-                            new Handler(Looper.getMainLooper()).post(() -> {
-                                if (toast != null) {
-                                    toast.cancel();
-                                }
-                                toast = Toast.makeText(this, R.string.xray_config_reloaded, Toast.LENGTH_SHORT);
-                                toast.show();
-                            });
+                            if (activeTunnelEngines.isEmpty() && activeSshEngines.isEmpty() && activeOpenVpnEngines.isEmpty()) {
+                                VortexLogManager.log("VPN", "Connected — تم الاتصال بنجاح");
+                            }
                         };
                     }
                 }
@@ -650,6 +664,8 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 || "cn.gov.xivpn2.START".equals(action);
 
         if (shouldStart) {
+            VortexLogManager.clear();
+            LocalTunnelEngine.clearDnsCache();
             updateCommand(Command.CONNECT);
         }
 
@@ -898,7 +914,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 }
 
                 stderrBuffer.add(line);
-                if (line.contains("[Warning]") || line.contains("[Error]") || line.contains("started") || line.contains("failed")) {
+                if (line.contains("panic:") || line.contains("Failed to start:")) {
                     VortexLogManager.log("Core", line);
                 }
             }
@@ -1237,12 +1253,16 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 rules = new ArrayList<>();
             }
 
-            // Ensure port 53 DNS traffic from tun-in is intercepted by Built-in DNS Server to prevent DNS leaks
+            // Ensure port 53 DNS traffic from tun-in is intercepted by Built-in DNS Server to prevent DNS leaks,
+            // while scoping the rule strictly to "tun-in" so Xray's internal app/dns does not loop into Built-in DNS Server.
             boolean hasDnsRule = false;
             for (RoutingRule r : rules) {
                 if ("Built-in DNS Server".equals(r.outboundLabel) || "53".equals(r.port)) {
                     hasDnsRule = true;
-                    break;
+                    if ("Built-in DNS Server".equals(r.outboundLabel)
+                            && (r.inboundTag == null || r.inboundTag.isEmpty())) {
+                        r.inboundTag = List.of("tun-in");
+                    }
                 }
             }
             if (!hasDnsRule && AppDatabase.getInstance().proxyDao().find("Built-in DNS Server", "none") != null) {
@@ -1392,8 +1412,26 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                     } else if ("openvpn".equals(proxy.protocol)) {
                         outbound = buildOpenVpnBackedSocksOutbound(outbound, tag);
                     } else if ("dns".equals(proxy.protocol)) {
-                        // Strip deprecated nonIPQuery / blockTypes from Built-in DNS Server outbound
-                        ((Outbound<Object>) outbound).settings = new HashMap<>();
+                        // Configure Built-in DNS Server outbound without deprecated nonIPQuery/blockTypes
+                        // and route its upstream queries over TCP through the catch-all tunnel when active
+                        Map<String, Object> dnsSettings = new HashMap<>();
+                        dnsSettings.put("network", "tcp");
+                        dnsSettings.put("address", "1.1.1.1");
+                        dnsSettings.put("port", 53);
+                        ((Outbound<Object>) outbound).settings = dnsSettings;
+                        if (!"freedom".equals(catchAll.protocol)
+                                && !"blackhole".equals(catchAll.protocol)
+                                && !"dns".equals(catchAll.protocol)
+                                && !"xray-json".equals(catchAll.protocol)) {
+                            if (outbound.streamSettings == null) {
+                                outbound.streamSettings = new StreamSettings();
+                            }
+                            if (outbound.streamSettings.sockopt == null) {
+                                outbound.streamSettings.sockopt = new Sockopt();
+                            }
+                            outbound.streamSettings.sockopt.dialerProxy = String.format(
+                                    Locale.ROOT, "#%d %s (%s)", catchAll.id, catchAll.label, catchAll.subscription);
+                        }
                     } else {
                         configureOutboundWithTunnelOrResolve(outbound, proxy.protocol, config.dns);
                     }
@@ -1955,6 +1993,42 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     public void protectSocket(Socket socket) {
         Log.d(TAG, "protect socket " + socket);
         protect(socket);
+    }
+
+    @Override
+    public java.net.InetAddress[] resolveOnUnderlyingNetwork(String host) throws java.net.UnknownHostException {
+        ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+        if (cm != null) {
+            Network net = lastActiveNetwork;
+            if (net != null) {
+                try {
+                    NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                    if (caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
+                        java.net.InetAddress[] addrs = net.getAllByName(host);
+                        if (addrs != null && addrs.length > 0) {
+                            return addrs;
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+            for (Network candidate : cm.getAllNetworks()) {
+                try {
+                    NetworkCapabilities caps = cm.getNetworkCapabilities(candidate);
+                    if (caps != null
+                            && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                            && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
+                        lastActiveNetwork = candidate;
+                        java.net.InetAddress[] addrs = candidate.getAllByName(host);
+                        if (addrs != null && addrs.length > 0) {
+                            return addrs;
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        return java.net.InetAddress.getAllByName(host);
     }
 
     @Override
