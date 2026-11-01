@@ -681,7 +681,13 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                 break;
         }
 
+        boolean tunnelPayloadOrProxyWithoutTls = (chipPayload != null && chipPayload.isChecked()
+                || (chipProxy != null && chipProxy.isChecked()))
+                && (chipTls == null || !chipTls.isChecked());
         String security = this.adapter.getValue("SECURITY");
+        if (tunnelPayloadOrProxyWithoutTls && "tls".equals(security)) {
+            security = "none";
+        }
         if (security.equals("tls")) {
             outbound.streamSettings.security = "tls";
             outbound.streamSettings.tlsSettings = new TLSSettings();

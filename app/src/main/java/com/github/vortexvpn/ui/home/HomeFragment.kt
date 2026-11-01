@@ -123,7 +123,10 @@ class HomeFragment : Fragment() {
 
         val connected = vpnState != VortexVpnService.VPNState.DISCONNECTED
 
-        val enabled = vpnState == VortexVpnService.VPNState.CONNECTED || vpnState == VortexVpnService.VPNState.DISCONNECTED
+        val enabled = vpnState == VortexVpnService.VPNState.CONNECTED ||
+            vpnState == VortexVpnService.VPNState.DISCONNECTED ||
+            vpnState == VortexVpnService.VPNState.STARTING_LIBXI ||
+            vpnState == VortexVpnService.VPNState.ESTABLISHING_VPN
         val checked = when (vpnState) {
             VortexVpnService.VPNState.CONNECTED -> true
             VortexVpnService.VPNState.ESTABLISHING_VPN, VortexVpnService.VPNState.STARTING_LIBXI -> true

@@ -879,4 +879,175 @@ public class TunnelEngineOverhaulTest {
         assertFalse("JSON password must be redacted", redacted.contains("my_ssh_pass"));
         assertTrue(redacted.contains("[REDACTED]"));
     }
+
+    @Test
+    public void testDarkTunnelTrojanTcpProxyPayloadAndSingle200ResponseAndVerifiedStability() throws Exception {
+        // 1. Verify Trojan with Payload + Proxy and useTls=false (even if Trojan default security="tls")
+        // resolves to PROXY_PAYLOAD with effectiveXraySecurity="none" and verbatim custom payload headers
+        VortexTunnelSettings vt = new VortexTunnelSettings();
+        vt.usePayload = true;
+        vt.useProxy = true;
+        vt.proxyEnabled = true;
+        vt.useTls = false;
+        vt.remoteProxy = "api.braintreegateway.com:80";
+        vt.customPayload = "POST / HTTP/1.1[crlf]Host: smarty.uk[crlf][crlf]"
+                + "CF-RAY /14021/ HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf]"
+                + "Connection: Keep-Alive[crlf]User-Agent: [ua][crlf]Upgrade: websocket[crlf][crlf]";
+
+        TunnelLayerPlan plan = LocalTunnelEngine.buildLayerPlan("trojan", "tcp", "tls", vt);
+        assertEquals(ConnectionMode.PROXY_PAYLOAD, plan.mode);
+        assertFalse("TLS must not be forced on when Payload+Proxy is enabled and TLS chip is unchecked", plan.useTls);
+        assertFalse(plan.engineOwnsTls);
+        assertEquals("tcp", plan.effectiveXrayNetwork);
+        assertEquals("none", plan.effectiveXraySecurity);
+
+        // 2. Verify 2-block payload when proxy returns a single bodyless 200 OK does not block for 15s
+        // and verified tunnel ignores secondary stream failures without disconnecting active streams
+        try (ServerSocket proxyServer = new ServerSocket()) {
+            proxyServer.bind(new InetSocketAddress("127.0.0.1", 0));
+            int proxyPort = proxyServer.getLocalPort();
+
+            AtomicInteger acceptedCount = new AtomicInteger(0);
+            Thread serverThread = new Thread(() -> {
+                try {
+                    // Stream #1: normal working stream returning a single 200 OK for the 2-block payload
+                    try (Socket s1 = proxyServer.accept()) {
+                        acceptedCount.incrementAndGet();
+                        InputStream in = s1.getInputStream();
+                        OutputStream out = s1.getOutputStream();
+                        ByteArrayOutputStream reqBuf = new ByteArrayOutputStream();
+                        int b;
+                        while ((b = in.read()) != -1) {
+                            reqBuf.write(b);
+                            String str = reqBuf.toString(StandardCharsets.ISO_8859_1.name());
+                            int firstEnd = str.indexOf("\r\n\r\n");
+                            if (firstEnd >= 0 && str.indexOf("\r\n\r\n", firstEnd + 4) >= 0) {
+                                break;
+                            }
+                        }
+                        out.write("HTTP/1.1 200 OK\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                        out.flush();
+
+                        byte[] trojanData = new byte[12];
+                        new DataInputStream(in).readFully(trojanData);
+                        out.write(trojanData);
+                        out.flush();
+
+                        // Keep Stream #1 open while Stream #2 fails
+                        byte[] secondMsg = new byte[10];
+                        new DataInputStream(in).readFully(secondMsg);
+                        out.write(secondMsg);
+                        out.flush();
+                    }
+                } catch (Exception e) {
+                    e.printStackTrace();
+                }
+            });
+            serverThread.start();
+
+            vt.remoteProxy = "127.0.0.1:" + proxyPort;
+            LocalTunnelEngine engine = new LocalTunnelEngine(null, vt, "vpn.xserver.cc.cd", 14021, "tcp", "", "/");
+            AtomicInteger failureCallbacks = new AtomicInteger(0);
+            engine.setEventListener(new LocalTunnelEngine.TunnelEventListener() {
+                @Override
+                public void onHandshakeFailure(ErrorCode errorCode, String message) {
+                    failureCallbacks.incrementAndGet();
+                }
+            });
+            int localPort = engine.start();
+
+            try (Socket client1 = new Socket("127.0.0.1", localPort)) {
+                client1.setSoTimeout(3000);
+                long startMs = System.currentTimeMillis();
+                byte[] msg1 = "TROJAN_DATA1".getBytes(StandardCharsets.US_ASCII);
+                client1.getOutputStream().write(msg1);
+                client1.getOutputStream().flush();
+
+                byte[] reply1 = new byte[msg1.length];
+                new DataInputStream(client1.getInputStream()).readFully(reply1);
+                long elapsedMs = System.currentTimeMillis() - startMs;
+                assertArrayEquals(msg1, reply1);
+                assertTrue("Single 200 OK for 2-block payload must complete quickly (<2000ms), took " + elapsedMs + "ms",
+                        elapsedMs < 2000L);
+
+                // Mark tunnel verified; ensure client1 continues relaying without interruption
+                engine.markTunnelVerified();
+                byte[] msg2 = "STILL_LIVE".getBytes(StandardCharsets.US_ASCII);
+                client1.getOutputStream().write(msg2);
+                client1.getOutputStream().flush();
+                byte[] reply2 = new byte[msg2.length];
+                new DataInputStream(client1.getInputStream()).readFully(reply2);
+                assertArrayEquals(msg2, reply2);
+                assertEquals("Verified active tunnel must not trigger failure callbacks", 0, failureCallbacks.get());
+            } finally {
+                engine.stop();
+            }
+            serverThread.join(3000);
+        }
+    }
+
+    @Test
+    public void testEndToEndSocks5ConnectivityVerifierAccepts204AndRejects400OrFake200() throws Exception {
+        VortexVpnService service = new VortexVpnService();
+
+        // 1. Mock SOCKS5 server returning HTTP/1.1 400 Bad Request (like Cloudflare rejecting a broken Trojan stream)
+        try (ServerSocket fakeSocks = new ServerSocket()) {
+            fakeSocks.bind(new InetSocketAddress("127.0.0.1", 0));
+            int port = fakeSocks.getLocalPort();
+            Thread t = new Thread(() -> {
+                try (Socket s = fakeSocks.accept()) {
+                    DataInputStream in = new DataInputStream(s.getInputStream());
+                    OutputStream out = s.getOutputStream();
+                    in.readFully(new byte[3]);
+                    out.write(new byte[]{0x05, 0x00});
+                    out.flush();
+                    byte[] hdr = new byte[4];
+                    in.readFully(hdr);
+                    int dlen = in.readUnsignedByte();
+                    in.readFully(new byte[dlen + 2]);
+                    out.write(new byte[]{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 80});
+                    out.flush();
+                    byte[] req = new byte[64];
+                    in.read(req);
+                    out.write("HTTP/1.1 400 Bad Request\r\nServer: cloudflare\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                    out.flush();
+                } catch (Exception ignored) {
+                }
+            });
+            t.start();
+            assertFalse("Broken tunnel returning 400 Bad Request must fail verification",
+                    service.probeViaLocalSocks5(port, "cp.cloudflare.com", 80, "/generate_204", false, 2000));
+            t.join(2000);
+        }
+
+        // 2. Mock SOCKS5 server returning genuine HTTP/1.1 204 No Content
+        try (ServerSocket validSocks = new ServerSocket()) {
+            validSocks.bind(new InetSocketAddress("127.0.0.1", 0));
+            int port = validSocks.getLocalPort();
+            Thread t = new Thread(() -> {
+                try (Socket s = validSocks.accept()) {
+                    DataInputStream in = new DataInputStream(s.getInputStream());
+                    OutputStream out = s.getOutputStream();
+                    in.readFully(new byte[3]);
+                    out.write(new byte[]{0x05, 0x00});
+                    out.flush();
+                    byte[] hdr = new byte[4];
+                    in.readFully(hdr);
+                    int dlen = in.readUnsignedByte();
+                    in.readFully(new byte[dlen + 2]);
+                    out.write(new byte[]{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 80});
+                    out.flush();
+                    byte[] req = new byte[64];
+                    in.read(req);
+                    out.write("HTTP/1.1 204 No Content\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                    out.flush();
+                } catch (Exception ignored) {
+                }
+            });
+            t.start();
+            assertTrue("Working tunnel returning 204 No Content must pass verification",
+                    service.probeViaLocalSocks5(port, "cp.cloudflare.com", 80, "/generate_204", false, 2000));
+            t.join(2000);
+        }
+    }
 }

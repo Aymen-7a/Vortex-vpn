@@ -194,6 +194,9 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     private final List<LocalTunnelEngine> activeTunnelEngines = Collections.synchronizedList(new ArrayList<>());
     private final List<SshTunnelEngine> activeSshEngines = Collections.synchronizedList(new ArrayList<>());
     private final List<OpenVpnTunnelEngine> activeOpenVpnEngines = Collections.synchronizedList(new ArrayList<>());
+    private volatile int currentVerifierPort = 0;
+    private volatile String currentCatchAllProtocol = "";
+    private volatile Socket activeVerifierSocket = null;
 
     private final LocalTunnelEngine.TunnelEventListener tunnelEventListener = new LocalTunnelEngine.TunnelEventListener() {
         @Override
@@ -206,9 +209,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
 
         @Override
         public void onHandshakeSuccess(LocalTunnelEngine.ConnectionMode mode, boolean isWebSocketFramed) {
-            reconnectAttempts.set(0);
-            cancelAutoReconnect();
-            setConnectionPhase(ConnectionPhase.CONNECTED);
+            // Outer socket transport is ready; full CONNECTED state is set after end-to-end verification succeeds.
         }
 
         @Override
@@ -220,7 +221,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 cancelAutoReconnect();
                 return;
             }
-            if (vpnState == VPNState.CONNECTED) {
+            if (vpnState == VPNState.CONNECTED && connectionPhase == ConnectionPhase.CONNECTED) {
                 setConnectionPhase(ConnectionPhase.DEGRADED);
                 scheduleAutoReconnect(errorCode != null ? errorCode : VortexLogManager.ErrorCode.REMOTE_TIMEOUT, message);
             }
@@ -280,6 +281,17 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         }
     }
 
+    private void markAllTunnelEnginesVerified() {
+        synchronized (activeTunnelEngines) {
+            for (LocalTunnelEngine engine : activeTunnelEngines) {
+                try {
+                    engine.markTunnelVerified();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
     private synchronized void cancelAutoReconnect() {
         if (pendingReconnectTask != null) {
             pendingReconnectTask.cancel(false);
@@ -321,7 +333,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             if (userRequestedDisconnect) return;
             synchronized (vpnStateLock) {
                 if (userRequestedDisconnect) return;
-                if (vpnState == VPNState.CONNECTED) {
+                if (vpnState == VPNState.CONNECTED || vpnState == VPNState.STARTING_LIBXI) {
                     isXrayConfigStale = true;
                     vpnStateLock.notify();
                 } else if (vpnState == VPNState.DISCONNECTED) {
@@ -429,6 +441,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 userRequestedDisconnect = true;
                 isXrayConfigStale = false;
                 cancelAutoReconnect();
+                closeSocketQuietly(activeVerifierSocket);
                 pauseAllTunnelEnginesForReconnect();
             } else if (command == Command.CONNECT) {
                 userRequestedDisconnect = false;
@@ -593,15 +606,34 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                             }
 
                             setConnectionPhase(ConnectionPhase.CORE_READY);
-                            setState(VPNState.CONNECTED);
-                            if (activeTunnelEngines.isEmpty() && activeSshEngines.isEmpty() && activeOpenVpnEngines.isEmpty()) {
-                                VortexLogManager.log("VPN", "Connected — تم الاتصال بنجاح");
+                            if (requiresTunnelVerification(currentCatchAllProtocol)) {
+                                setConnectionPhase(ConnectionPhase.VERIFYING_CONNECTIVITY);
+                                VortexLogManager.log("VPN", "Verifying tunnel internet connectivity...");
+                                if (!verifyTunnelConnectivity(currentVerifierPort)) {
+                                    if (userRequestedDisconnect) {
+                                        return;
+                                    }
+                                    VortexLogManager.logError("VPN", VortexLogManager.ErrorCode.REMOTE_TIMEOUT,
+                                            "فشل التحقق من الاتصال بالإنترنت عبر الخادم — الخادم لا يمرر بيانات الإنترنت");
+                                    stopLibxivpn();
+                                    scheduleAutoReconnect(VortexLogManager.ErrorCode.REMOTE_TIMEOUT, "Tunnel verification failed");
+                                    return;
+                                }
                             }
+                            if (userRequestedDisconnect) {
+                                return;
+                            }
+                            markAllTunnelEnginesVerified();
+                            reconnectAttempts.set(0);
+                            cancelAutoReconnect();
+                            setConnectionPhase(ConnectionPhase.CONNECTED);
+                            setState(VPNState.CONNECTED);
+                            VortexLogManager.log("VPN", "Connected — تم الاتصال بنجاح");
                         };
 
                     } else if (isXrayConfigStale) {
                         isXrayConfigStale = false;
-                        if (vpnState != VPNState.CONNECTED) {
+                        if (vpnState != VPNState.CONNECTED && vpnState != VPNState.STARTING_LIBXI) {
                             continue;
                         }
 
@@ -621,10 +653,29 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                             }
 
                             setConnectionPhase(ConnectionPhase.CORE_READY);
-                            setState(VPNState.CONNECTED);
-                            if (activeTunnelEngines.isEmpty() && activeSshEngines.isEmpty() && activeOpenVpnEngines.isEmpty()) {
-                                VortexLogManager.log("VPN", "Connected — تم الاتصال بنجاح");
+                            if (requiresTunnelVerification(currentCatchAllProtocol)) {
+                                setConnectionPhase(ConnectionPhase.VERIFYING_CONNECTIVITY);
+                                VortexLogManager.log("VPN", "Verifying tunnel internet connectivity...");
+                                if (!verifyTunnelConnectivity(currentVerifierPort)) {
+                                    if (userRequestedDisconnect) {
+                                        return;
+                                    }
+                                    VortexLogManager.logError("VPN", VortexLogManager.ErrorCode.REMOTE_TIMEOUT,
+                                            "فشل التحقق من الاتصال بالإنترنت عبر الخادم — الخادم لا يمرر بيانات الإنترنت");
+                                    stopLibxivpn();
+                                    scheduleAutoReconnect(VortexLogManager.ErrorCode.REMOTE_TIMEOUT, "Tunnel verification failed");
+                                    return;
+                                }
                             }
+                            if (userRequestedDisconnect) {
+                                return;
+                            }
+                            markAllTunnelEnginesVerified();
+                            reconnectAttempts.set(0);
+                            cancelAutoReconnect();
+                            setConnectionPhase(ConnectionPhase.CONNECTED);
+                            setState(VPNState.CONNECTED);
+                            VortexLogManager.log("VPN", "Connected — تم الاتصال بنجاح");
                         };
                     }
                 }
@@ -1226,9 +1277,24 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 catchAll = AppDatabase.getInstance().proxyDao().find("No Proxy (Bypass Mode)", "none");
             }
 
+            currentCatchAllProtocol = (catchAll != null && catchAll.protocol != null) ? catchAll.protocol : "";
+            currentVerifierPort = requiresTunnelVerification(currentCatchAllProtocol) ? allocateFreeLocalPort() : 0;
+            if (currentVerifierPort > 0) {
+                Inbound verifierInbound = new Inbound();
+                verifierInbound.tag = "verifier-in";
+                verifierInbound.listen = "127.0.0.1";
+                verifierInbound.port = currentVerifierPort;
+                verifierInbound.protocol = "socks";
+                verifierInbound.settings = new HashMap<>();
+                verifierInbound.settings.put("auth", "noauth");
+                verifierInbound.settings.put("udp", false);
+                config.inbounds.add(verifierInbound);
+            }
+
             boolean isTcpOnlyCatchAll = "ssh".equals(catchAll.protocol) || "openvpn".equals(catchAll.protocol);
 
             config.dns = DNS.readDNSSettings(getFilesDir());
+            config.dns.queryStrategy = preferences.getBoolean("ipv6", false) ? "UseIP" : "UseIPv4";
             if (config.dns.hosts == null) {
                 config.dns.hosts = new HashMap<>();
             }
@@ -1294,6 +1360,14 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 }
 
                 rules.add(0, leakProtectionRule);
+            }
+
+            if (currentVerifierPort > 0 && requiresTunnelVerification(currentCatchAllProtocol)) {
+                RoutingRule verifierRule = new RoutingRule();
+                verifierRule.inboundTag = List.of("verifier-in");
+                verifierRule.outboundLabel = catchAll.label;
+                verifierRule.outboundSubscription = catchAll.subscription;
+                rules.add(0, verifierRule);
             }
 
             HashSet<Long> proxyIds = new HashSet<>();
@@ -1412,26 +1486,11 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                     } else if ("openvpn".equals(proxy.protocol)) {
                         outbound = buildOpenVpnBackedSocksOutbound(outbound, tag);
                     } else if ("dns".equals(proxy.protocol)) {
-                        // Configure Built-in DNS Server outbound without deprecated nonIPQuery/blockTypes
-                        // and route its upstream queries over TCP through the catch-all tunnel when active
+                        // Skip non-IP queries (such as Android TYPE_HTTPS / type 65) in memory so proxy/dns
+                        // only resolves A/AAAA via Xray's internal DNS without opening extra TCP streams per query.
                         Map<String, Object> dnsSettings = new HashMap<>();
-                        dnsSettings.put("network", "tcp");
-                        dnsSettings.put("address", "1.1.1.1");
-                        dnsSettings.put("port", 53);
+                        dnsSettings.put("nonIPQuery", "skip");
                         ((Outbound<Object>) outbound).settings = dnsSettings;
-                        if (!"freedom".equals(catchAll.protocol)
-                                && !"blackhole".equals(catchAll.protocol)
-                                && !"dns".equals(catchAll.protocol)
-                                && !"xray-json".equals(catchAll.protocol)) {
-                            if (outbound.streamSettings == null) {
-                                outbound.streamSettings = new StreamSettings();
-                            }
-                            if (outbound.streamSettings.sockopt == null) {
-                                outbound.streamSettings.sockopt = new Sockopt();
-                            }
-                            outbound.streamSettings.sockopt.dialerProxy = String.format(
-                                    Locale.ROOT, "#%d %s (%s)", catchAll.id, catchAll.label, catchAll.subscription);
-                        }
                     } else {
                         configureOutboundWithTunnelOrResolve(outbound, proxy.protocol, config.dns);
                     }
@@ -2057,6 +2116,204 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             unregisterReceiver(screenReceiver);
         } catch (Exception ignored) {
         }
+    }
+
+    public static boolean requiresTunnelVerification(String protocol) {
+        if (protocol == null || protocol.isEmpty()) return false;
+        String p = protocol.toLowerCase(Locale.ROOT);
+        return !"freedom".equals(p)
+                && !"blackhole".equals(p)
+                && !"dns".equals(p)
+                && !"xray-json".equals(p);
+    }
+
+    private static int allocateFreeLocalPort() {
+        try (java.net.ServerSocket ss = new java.net.ServerSocket()) {
+            ss.setReuseAddress(true);
+            ss.bind(new InetSocketAddress("127.0.0.1", 0));
+            return ss.getLocalPort();
+        } catch (IOException e) {
+            return 0;
+        }
+    }
+
+    private static void closeSocketQuietly(Socket s) {
+        if (s != null) {
+            try {
+                s.close();
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
+    /**
+     * Verifies true end-to-end internet connectivity through Xray's local SOCKS5 verifier inbound
+     * before the VPN is marked as CONNECTED. Prevents false-positive "Connected" states when a front
+     * TLS/CDN server accepts the outer socket handshake but drops or rejects the inner VPN protocol.
+     */
+    private boolean verifyTunnelConnectivity(int verifierPort) {
+        if (verifierPort <= 0) {
+            return true;
+        }
+        // Wait up to 2.5s for libxivpn to bind 127.0.0.1:verifierPort
+        long waitDeadline = System.currentTimeMillis() + 2500L;
+        boolean portReady = false;
+        while (System.currentTimeMillis() < waitDeadline && !userRequestedDisconnect) {
+            if (libxivpnProcess != null && !libxivpnProcess.isAlive()) {
+                return false;
+            }
+            try (Socket check = new Socket()) {
+                check.connect(new InetSocketAddress("127.0.0.1", verifierPort), 250);
+                portReady = true;
+                break;
+            } catch (IOException ignored) {
+                try {
+                    Thread.sleep(100);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+        }
+        if (!portReady || userRequestedDisconnect) {
+            return false;
+        }
+
+        String[][] probes = new String[][]{
+                {"cp.cloudflare.com", "80", "/generate_204", "false"},
+                {"connectivitycheck.gstatic.com", "80", "/generate_204", "false"},
+                {"cp.cloudflare.com", "443", "/generate_204", "true"}
+        };
+
+        for (int attempt = 0; attempt < 2 && !userRequestedDisconnect; attempt++) {
+            for (String[] probe : probes) {
+                if (userRequestedDisconnect) return false;
+                if (libxivpnProcess != null && !libxivpnProcess.isAlive()) return false;
+                String host = probe[0];
+                int port = Integer.parseInt(probe[1]);
+                String path = probe[2];
+                boolean useTls = Boolean.parseBoolean(probe[3]);
+                if (probeViaLocalSocks5(verifierPort, host, port, path, useTls, 5000)) {
+                    return true;
+                }
+            }
+            if (attempt == 0 && !userRequestedDisconnect) {
+                try {
+                    Thread.sleep(350);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+        }
+        return false;
+    }
+
+    public boolean probeViaLocalSocks5(
+            int socksPort,
+            String targetHost,
+            int targetPort,
+            String path,
+            boolean useTls,
+            int timeoutMs) {
+        Socket sock = new Socket();
+        this.activeVerifierSocket = sock;
+        try {
+            sock.connect(new InetSocketAddress("127.0.0.1", socksPort), Math.min(2500, timeoutMs));
+            sock.setSoTimeout(timeoutMs);
+            sock.setTcpNoDelay(true);
+
+            InputStream in = sock.getInputStream();
+            OutputStream out = sock.getOutputStream();
+
+            // 1. SOCKS5 No-Auth Greeting
+            out.write(new byte[]{0x05, 0x01, 0x00});
+            out.flush();
+            int ver = in.read();
+            int method = in.read();
+            if (ver != 0x05 || method != 0x00) {
+                return false;
+            }
+
+            // 2. SOCKS5 CONNECT with Domain ATYP (0x03) so remote VPN server resolves targetHost
+            byte[] hostBytes = targetHost.getBytes(StandardCharsets.US_ASCII);
+            byte[] req = new byte[4 + 1 + hostBytes.length + 2];
+            req[0] = 0x05;
+            req[1] = 0x01; // CONNECT
+            req[2] = 0x00;
+            req[3] = 0x03; // Domain
+            req[4] = (byte) (hostBytes.length & 0xFF);
+            System.arraycopy(hostBytes, 0, req, 5, hostBytes.length);
+            req[5 + hostBytes.length] = (byte) ((targetPort >> 8) & 0xFF);
+            req[6 + hostBytes.length] = (byte) (targetPort & 0xFF);
+            out.write(req);
+            out.flush();
+
+            byte[] replyHdr = new byte[4];
+            if (!readExact(in, replyHdr, 4) || replyHdr[0] != 0x05 || replyHdr[1] != 0x00) {
+                return false;
+            }
+            int atyp = replyHdr[3] & 0xFF;
+            if (atyp == 0x01) {
+                if (!readExact(in, new byte[6], 6)) return false;
+            } else if (atyp == 0x03) {
+                int dlen = in.read();
+                if (dlen < 0 || !readExact(in, new byte[dlen + 2], dlen + 2)) return false;
+            } else if (atyp == 0x04) {
+                if (!readExact(in, new byte[18], 18)) return false;
+            } else {
+                return false;
+            }
+
+            Socket streamSocket = sock;
+            if (useTls) {
+                javax.net.ssl.SSLContext sslContext = javax.net.ssl.SSLContext.getInstance("TLS");
+                sslContext.init(null, com.github.vortexvpn.Utils.trustAllCerts, new SecureRandom());
+                javax.net.ssl.SSLSocket sslSocket = (javax.net.ssl.SSLSocket) sslContext.getSocketFactory()
+                        .createSocket(sock, targetHost, targetPort, true);
+                sslSocket.setSoTimeout(timeoutMs);
+                javax.net.ssl.SSLParameters params = sslSocket.getSSLParameters();
+                params.setServerNames(Collections.singletonList(new javax.net.ssl.SNIHostName(targetHost)));
+                sslSocket.setSSLParameters(params);
+                sslSocket.startHandshake();
+                streamSocket = sslSocket;
+                in = streamSocket.getInputStream();
+                out = streamSocket.getOutputStream();
+            }
+
+            // 3. Send HTTP GET /generate_204 and verify genuine HTTP 204 No Content response
+            String httpReq = "GET " + path + " HTTP/1.1\r\n"
+                    + "Host: " + targetHost + "\r\n"
+                    + "User-Agent: Mozilla/5.0\r\n"
+                    + "Connection: close\r\n\r\n";
+            out.write(httpReq.getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+
+            StringBuilder statusLine = new StringBuilder();
+            int b;
+            while (statusLine.length() < 128 && (b = in.read()) != -1) {
+                if (b == '\n') break;
+                if (b != '\r') statusLine.append((char) b);
+            }
+            String line = statusLine.toString().trim();
+            return line.startsWith("HTTP/1.1 204") || line.startsWith("HTTP/1.0 204");
+        } catch (Exception e) {
+            Log.d(TAG, "Connectivity probe to " + targetHost + ":" + targetPort + " failed: " + e.getMessage());
+            return false;
+        } finally {
+            this.activeVerifierSocket = null;
+            closeSocketQuietly(sock);
+        }
+    }
+
+    private static boolean readExact(InputStream in, byte[] buf, int len) throws IOException {
+        int off = 0;
+        while (off < len) {
+            int r = in.read(buf, off, len - off);
+            if (r == -1) return false;
+            off += r;
+        }
+        return true;
     }
 
     public enum VPNState {

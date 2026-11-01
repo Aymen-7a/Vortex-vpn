@@ -9,4 +9,5 @@ public class XrayDNS {
     public Map<String, String> hosts = new HashMap<>();
     public List<DNSServer> servers = new ArrayList<>();
     public boolean disableFallbackIfMatch = true;
+    public String queryStrategy = "UseIPv4";
 }
