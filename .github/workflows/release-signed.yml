@@ -209,17 +209,30 @@ jobs:
           # Verify APK signature and print certificate digests
           signer_details="$("$tools_dir/apksigner" verify --verbose --print-certs "$apk")"
           expected_cert="$(printf '%s' "9B:87:5F:19:3F:52:1C:C0:6C:B0:FA:72:D7:4C:85:3F:11:08:6A:91:1D:FC:B5:15:0D:E0:3C:19:A6:F2:07:78" | tr -d ':' | tr '[:upper:]' '[:lower:]')"
-          cert="$(printf '%s\n' "$signer_details" | sed -nE 's/^[[:space:]]*Signer #1 certificate SHA-256 digest:[[:space:]]*([0-9a-fA-F:]+)[[:space:]]*$/\1/p' | tr -d ':' | tr '[:upper:]' '[:lower:]')"
-          if [[ ! "$cert" =~ ^[0-9a-f]{64}$ ]]; then
-            echo "::error::Could not extract exactly one valid 64-hex Signer #1 SHA-256 digest from apksigner."
+          # Android SDK apksigner may label these as "V2 Signer", "V3 Signer",
+          # or "Signer #1". Parse certificate digests independent of the label.
+          # Fail closed if no digest is found, or if ANY reported signer differs.
+          signer_digest_list="$(printf '%s\n' "$signer_details" \
+            | sed -nE 's/^.*certificate SHA-256 digest:[[:space:]]*([0-9a-fA-F:]+)[[:space:]]*$/\1/p' \
+            | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+          if [[ -z "$signer_digest_list" ]]; then
+            echo "::error::apksigner did not report a certificate SHA-256 digest."
             printf '%s\n' "$signer_details" | grep -E 'certificate SHA-256 digest:' || true
             exit 1
           fi
-          echo "APK signer public certificate SHA-256: $cert"
-          if [[ "$cert" != "$expected_cert" ]]; then
-            echo "::error::APK was signed by a DIFFERENT certificate, not the owner-approved Vortex VPN release key. Refusing to publish."
-            exit 1
-          fi
+          cert=""
+          while IFS= read -r reported_cert; do
+            if [[ ! "$reported_cert" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::apksigner returned a malformed certificate SHA-256 digest. Refusing to publish."
+              exit 1
+            fi
+            if [[ "$reported_cert" != "$expected_cert" ]]; then
+              echo "::error::APK signer certificate differs from the permanent owner-approved Vortex VPN key. Refusing to publish."
+              exit 1
+            fi
+            if [[ -z "$cert" ]]; then cert="$reported_cert"; fi
+          done <<< "$signer_digest_list"
+          echo "APK signer public certificate SHA-256 (all reported signers verified): $cert"
 
           # Verify final package identity (com.github.vortexvpn) and versionCode using aapt
           package_line="$("$tools_dir/aapt" dump badging "$apk" | sed -n '1p')"
