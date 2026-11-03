@@ -197,33 +197,44 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     private volatile int currentVerifierPort = 0;
     private volatile String currentCatchAllProtocol = "";
     private volatile Socket activeVerifierSocket = null;
+    private ScheduledFuture<?> keepAliveTask = null;
+    private final AtomicInteger consecutiveKeepAliveFailures = new AtomicInteger(0);
 
     private final LocalTunnelEngine.TunnelEventListener tunnelEventListener = new LocalTunnelEngine.TunnelEventListener() {
         @Override
         public void onPhaseChanged(String phase) {
             try {
-                setConnectionPhase(ConnectionPhase.valueOf(phase));
+                ConnectionPhase next = ConnectionPhase.valueOf(phase);
+                if (vpnState == VPNState.CONNECTED && next != ConnectionPhase.CONNECTED && next != ConnectionPhase.DISCONNECTING) {
+                    return;
+                }
+                setConnectionPhase(next);
             } catch (IllegalArgumentException ignored) {
             }
         }
 
         @Override
         public void onHandshakeSuccess(LocalTunnelEngine.ConnectionMode mode, boolean isWebSocketFramed) {
-            // Outer socket transport is ready; full CONNECTED state is set after end-to-end verification succeeds.
+            consecutiveKeepAliveFailures.set(0);
+            if (vpnState == VPNState.CONNECTED && connectionPhase != ConnectionPhase.CONNECTED) {
+                setConnectionPhase(ConnectionPhase.CONNECTED);
+            }
         }
 
         @Override
         public void onHandshakeFailure(VortexLogManager.ErrorCode errorCode, String message) {
             if (userRequestedDisconnect) return;
+            if (vpnState == VPNState.CONNECTED) {
+                // Once end-to-end tunnel connectivity is verified and CONNECTED, never tear down
+                // libxivpn or pause LocalTunnelEngine on individual stream failures; clear DNS cache
+                // so the next socket resolves fresh CDN/proxy endpoints transparently.
+                LocalTunnelEngine.clearDnsCache();
+                return;
+            }
             if (errorCode != null && !errorCode.isRetryable()) {
                 setConnectionPhase(ConnectionPhase.FAILED);
                 sendMessage("Connection error [" + errorCode.name() + "]: " + message);
                 cancelAutoReconnect();
-                return;
-            }
-            if (vpnState == VPNState.CONNECTED && connectionPhase == ConnectionPhase.CONNECTED) {
-                setConnectionPhase(ConnectionPhase.DEGRADED);
-                scheduleAutoReconnect(errorCode != null ? errorCode : VortexLogManager.ErrorCode.REMOTE_TIMEOUT, message);
             }
         }
     };
@@ -289,6 +300,61 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 } catch (Exception ignored) {
                 }
             }
+        }
+    }
+
+    private synchronized void startKeepAliveHeartbeat() {
+        stopKeepAliveHeartbeat();
+        consecutiveKeepAliveFailures.set(0);
+        keepAliveTask = reconnectScheduler.scheduleWithFixedDelay(() -> {
+            try {
+                if (userRequestedDisconnect || vpnState != VPNState.CONNECTED) {
+                    return;
+                }
+                if (libxivpnProcess == null || !libxivpnProcess.isAlive()) {
+                    return;
+                }
+                int verifierPort = currentVerifierPort;
+                if (verifierPort <= 0 || !requiresTunnelVerification(currentCatchAllProtocol)) {
+                    return;
+                }
+                long now = System.currentTimeMillis();
+                long latestActivity = 0L;
+                int activeStreams = 0;
+                synchronized (activeTunnelEngines) {
+                    for (LocalTunnelEngine engine : activeTunnelEngines) {
+                        latestActivity = Math.max(latestActivity, engine.getLastRelayActivityTimeMs());
+                        activeStreams += engine.getActiveRelayStreams();
+                    }
+                }
+                // Only send a lightweight HTTP 204 keep-alive when traffic has been idle for >= 25s
+                // or no active streams are open, keeping mobile carrier NAT and CDN paths warm.
+                if (activeStreams > 0 && latestActivity > 0L && (now - latestActivity) < 25_000L) {
+                    consecutiveKeepAliveFailures.set(0);
+                    return;
+                }
+                boolean ok = probeViaLocalSocks5(
+                        verifierPort, "connectivitycheck.gstatic.com", 80, "/generate_204", false, 5000);
+                if (ok) {
+                    consecutiveKeepAliveFailures.set(0);
+                    if (connectionPhase == ConnectionPhase.DEGRADED) {
+                        setConnectionPhase(ConnectionPhase.CONNECTED);
+                    }
+                } else {
+                    int fails = consecutiveKeepAliveFailures.incrementAndGet();
+                    LocalTunnelEngine.clearDnsCache();
+                    Log.d(TAG, "Keep-alive probe missed (count=" + fails + "), cleared DNS cache for fresh socket routing");
+                }
+            } catch (Exception e) {
+                Log.d(TAG, "Keep-alive heartbeat error: " + e.getMessage());
+            }
+        }, 30L, 30L, TimeUnit.SECONDS);
+    }
+
+    private synchronized void stopKeepAliveHeartbeat() {
+        if (keepAliveTask != null) {
+            keepAliveTask.cancel(false);
+            keepAliveTask = null;
         }
     }
 
@@ -360,10 +426,14 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                     if (prev != null && !prev.equals(network) && !userRequestedDisconnect) {
                         LocalTunnelEngine.clearDnsCache();
                         synchronized (vpnStateLock) {
-                            if (vpnState == VPNState.CONNECTED && connectionPhase == ConnectionPhase.DEGRADED) {
-                                VortexLogManager.log("Network", "Network restored — reconnecting...");
-                                isXrayConfigStale = true;
-                                vpnStateLock.notify();
+                            if (vpnState == VPNState.CONNECTED) {
+                                if (libxivpnProcess != null && libxivpnProcess.isAlive()) {
+                                    setConnectionPhase(ConnectionPhase.CONNECTED);
+                                } else {
+                                    VortexLogManager.log("Network", "Network restored — reconnecting...");
+                                    isXrayConfigStale = true;
+                                    vpnStateLock.notify();
+                                }
                             }
                         }
                     }
@@ -372,6 +442,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 @Override
                 public void onLost(@NonNull Network network) {
                     if (network.equals(lastActiveNetwork) && !userRequestedDisconnect) {
+                        LocalTunnelEngine.clearDnsCache();
                         synchronized (vpnStateLock) {
                             if (vpnState == VPNState.CONNECTED) {
                                 setConnectionPhase(ConnectionPhase.DEGRADED);
@@ -440,6 +511,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             if (command == Command.DISCONNECT) {
                 userRequestedDisconnect = true;
                 isXrayConfigStale = false;
+                stopKeepAliveHeartbeat();
                 cancelAutoReconnect();
                 closeSocketQuietly(activeVerifierSocket);
                 pauseAllTunnelEnginesForReconnect();
@@ -493,6 +565,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     }
 
     private void stopAllTunnelEngines() {
+        stopKeepAliveHeartbeat();
         synchronized (activeSshEngines) {
             for (SshTunnelEngine engine : activeSshEngines) {
                 try {
@@ -557,6 +630,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                         pendingCommand = Command.NONE;
                         mustDisconnectVpn = false;
                         isXrayConfigStale = false;
+                        stopKeepAliveHeartbeat();
                         cancelAutoReconnect();
 
                         if (vpnState == VPNState.DISCONNECTED) {
@@ -628,6 +702,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                             cancelAutoReconnect();
                             setConnectionPhase(ConnectionPhase.CONNECTED);
                             setState(VPNState.CONNECTED);
+                            startKeepAliveHeartbeat();
                             VortexLogManager.log("VPN", "Connected — تم الاتصال بنجاح");
                         };
 
@@ -675,6 +750,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                             cancelAutoReconnect();
                             setConnectionPhase(ConnectionPhase.CONNECTED);
                             setState(VPNState.CONNECTED);
+                            startKeepAliveHeartbeat();
                             VortexLogManager.log("VPN", "Connected — تم الاتصال بنجاح");
                         };
                     }

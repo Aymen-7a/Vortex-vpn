@@ -1050,4 +1050,101 @@ public class TunnelEngineOverhaulTest {
             t.join(2000);
         }
     }
+
+    @Test
+    public void testHighConcurrencyBeyond8PersistentStreamsAndTransparentRetry() throws Exception {
+        final int concurrentClients = 24;
+        try (ServerSocket proxyServer = new ServerSocket()) {
+            proxyServer.setReuseAddress(true);
+            proxyServer.bind(new InetSocketAddress("127.0.0.1", 0), 128);
+            int proxyPort = proxyServer.getLocalPort();
+
+            AtomicInteger upstreamAcceptCount = new AtomicInteger(0);
+            Thread acceptThread = new Thread(() -> {
+                while (!proxyServer.isClosed()) {
+                    try {
+                        Socket upstream = proxyServer.accept();
+                        int idx = upstreamAcceptCount.incrementAndGet();
+                        new Thread(() -> {
+                            try (Socket s = upstream) {
+                                s.setSoTimeout(5000);
+                                InputStream in = s.getInputStream();
+                                OutputStream out = s.getOutputStream();
+                                ByteArrayOutputStream hdr = new ByteArrayOutputStream();
+                                int b;
+                                while ((b = in.read()) != -1) {
+                                    hdr.write(b);
+                                    if (hdr.toString(StandardCharsets.ISO_8859_1.name()).contains("\r\n\r\n")) {
+                                        break;
+                                    }
+                                }
+                                // Simulate a transient CDN reset / truncated header on upstream connection #12
+                                if (idx == 12) {
+                                    out.write("HTTP/1.1 502".getBytes(StandardCharsets.US_ASCII));
+                                    out.flush();
+                                    s.close();
+                                    return;
+                                }
+                                out.write("HTTP/1.1 101 Switching Protocols\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                                out.flush();
+
+                                byte[] buf = new byte[64];
+                                int n;
+                                while ((n = in.read(buf)) != -1) {
+                                    out.write(buf, 0, n);
+                                    out.flush();
+                                }
+                            } catch (Exception ignored) {
+                            }
+                        }).start();
+                    } catch (Exception e) {
+                        break;
+                    }
+                }
+            });
+            acceptThread.setDaemon(true);
+            acceptThread.start();
+
+            VortexTunnelSettings vt = new VortexTunnelSettings();
+            vt.usePayload = true;
+            vt.useProxy = true;
+            vt.proxyEnabled = true;
+            vt.useTls = false;
+            vt.remoteProxy = "127.0.0.1:" + proxyPort;
+            vt.customPayload = "GET / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf][crlf]";
+
+            LocalTunnelEngine engine = new LocalTunnelEngine(null, vt, "vpn.xserver.cc.cd", 14021, "tcp", "", "/");
+            int localPort = engine.start();
+            engine.markTunnelVerified();
+
+            List<Socket> openClientSockets = new ArrayList<>();
+            try {
+                // Open all 24 persistent connections and keep the first 8 open while testing #9..#24
+                for (int i = 0; i < concurrentClients; i++) {
+                    Socket client = new Socket("127.0.0.1", localPort);
+                    client.setSoTimeout(4000);
+                    openClientSockets.add(client);
+
+                    byte[] payload = ("STREAM_PING_" + i).getBytes(StandardCharsets.US_ASCII);
+                    client.getOutputStream().write(payload);
+                    client.getOutputStream().flush();
+
+                    byte[] echoed = new byte[payload.length];
+                    new DataInputStream(client.getInputStream()).readFully(echoed);
+                    assertArrayEquals("Stream #" + i + " must not starve behind earlier persistent connections",
+                            payload, echoed);
+                }
+                assertTrue("Transparent retry must have triggered an extra upstream accept for stream #12",
+                        upstreamAcceptCount.get() >= concurrentClients + 1);
+            } finally {
+                for (Socket s : openClientSockets) {
+                    try {
+                        s.close();
+                    } catch (Exception ignored) {
+                    }
+                }
+                engine.stop();
+            }
+        }
+    }
 }
