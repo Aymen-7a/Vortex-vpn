@@ -303,9 +303,16 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         }
     }
 
+    public static final int HEARTBEAT_DEGRADED_THRESHOLD = 2;
+    public static final int HEARTBEAT_RECONNECT_THRESHOLD = 4;
+    private volatile long lastHeartbeatDownlinkBytes = 0L;
+    private volatile long lastHeartbeatUplinkBytes = 0L;
+
     private synchronized void startKeepAliveHeartbeat() {
         stopKeepAliveHeartbeat();
         consecutiveKeepAliveFailures.set(0);
+        lastHeartbeatDownlinkBytes = getCombinedDownlinkBytes();
+        lastHeartbeatUplinkBytes = getCombinedUplinkBytes();
         keepAliveTask = reconnectScheduler.scheduleWithFixedDelay(() -> {
             try {
                 if (userRequestedDisconnect || vpnState != VPNState.CONNECTED) {
@@ -318,37 +325,154 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 if (verifierPort <= 0 || !requiresTunnelVerification(currentCatchAllProtocol)) {
                     return;
                 }
-                long now = System.currentTimeMillis();
-                long latestActivity = 0L;
-                int activeStreams = 0;
-                synchronized (activeTunnelEngines) {
-                    for (LocalTunnelEngine engine : activeTunnelEngines) {
-                        latestActivity = Math.max(latestActivity, engine.getLastRelayActivityTimeMs());
-                        activeStreams += engine.getActiveRelayStreams();
-                    }
-                }
-                // Only send a lightweight HTTP 204 keep-alive when traffic has been idle for >= 25s
-                // or no active streams are open, keeping mobile carrier NAT and CDN paths warm.
-                if (activeStreams > 0 && latestActivity > 0L && (now - latestActivity) < 25_000L) {
-                    consecutiveKeepAliveFailures.set(0);
-                    return;
-                }
-                boolean ok = probeViaLocalSocks5(
-                        verifierPort, "connectivitycheck.gstatic.com", 80, "/generate_204", false, 5000);
-                if (ok) {
-                    consecutiveKeepAliveFailures.set(0);
-                    if (connectionPhase == ConnectionPhase.DEGRADED) {
-                        setConnectionPhase(ConnectionPhase.CONNECTED);
-                    }
-                } else {
-                    int fails = consecutiveKeepAliveFailures.incrementAndGet();
-                    LocalTunnelEngine.clearDnsCache();
-                    Log.d(TAG, "Keep-alive probe missed (count=" + fails + "), cleared DNS cache for fresh socket routing");
-                }
+                evaluateTunnelHeartbeat(verifierPort);
             } catch (Exception e) {
                 Log.d(TAG, "Keep-alive heartbeat error: " + e.getMessage());
             }
         }, 30L, 30L, TimeUnit.SECONDS);
+    }
+
+    private long getCombinedDownlinkBytes() {
+        long engineDown = 0L;
+        synchronized (activeTunnelEngines) {
+            for (LocalTunnelEngine engine : activeTunnelEngines) {
+                engineDown += engine.getTotalBytesDownlink();
+            }
+        }
+        return Math.max(downLinkCounter, engineDown);
+    }
+
+    private long getCombinedUplinkBytes() {
+        long engineUp = 0L;
+        synchronized (activeTunnelEngines) {
+            for (LocalTunnelEngine engine : activeTunnelEngines) {
+                engineUp += engine.getTotalBytesUplink();
+            }
+        }
+        return Math.max(uplinkCounter, engineUp);
+    }
+
+    /**
+     * Evaluates tunnel health using passive byte counters first (zero network overhead during active downloads),
+     * then falls back to a two-stage probe (Domain HTTP 204 -> IP-literal HTTP check) to distinguish
+     * DNS failures from tunnel/server failures.
+     * - 1 failure: clear DNS cache only (never restart or degrade on a single probe failure).
+     * - >= 2 failures: transition to DEGRADED and log diagnostic reason.
+     * - >= 4 failures: schedule progressive auto-reconnect if no downlink data is flowing.
+     */
+    private void evaluateTunnelHeartbeat(int verifierPort) {
+        long now = System.currentTimeMillis();
+        long currentDown = getCombinedDownlinkBytes();
+        long currentUp = getCombinedUplinkBytes();
+        long downDelta = Math.max(0L, currentDown - lastHeartbeatDownlinkBytes);
+        long upDelta = Math.max(0L, currentUp - lastHeartbeatUplinkBytes);
+        lastHeartbeatDownlinkBytes = currentDown;
+        lastHeartbeatUplinkBytes = currentUp;
+
+        long latestDownlinkActivity = 0L;
+        int activeStreams = 0;
+        synchronized (activeTunnelEngines) {
+            for (LocalTunnelEngine engine : activeTunnelEngines) {
+                latestDownlinkActivity = Math.max(latestDownlinkActivity, engine.getLastDownlinkActivityTimeMs());
+                activeStreams += engine.getActiveRelayStreams();
+            }
+        }
+
+        // 1. Passive health confirmation: if downlink bytes actively arrived during this window,
+        // the tunnel is proven working without needing any active probe.
+        if (downDelta > 0L || (activeStreams > 0 && latestDownlinkActivity > 0L && (now - latestDownlinkActivity) < 25_000L)) {
+            consecutiveKeepAliveFailures.set(0);
+            reconnectAttempts.set(0);
+            if (connectionPhase == ConnectionPhase.DEGRADED) {
+                setConnectionPhase(ConnectionPhase.CONNECTED);
+                VortexLogManager.log("Health", "Tunnel downlink traffic restored — phase -> CONNECTED");
+            }
+            return;
+        }
+
+        // 2. Active probe when tunnel is idle or when uplink is sending bytes with 0 B/s downlink
+        boolean domainProbeOk = probeViaLocalSocks5(
+                verifierPort, "connectivitycheck.gstatic.com", 80, "/generate_204", false, 5000);
+        if (domainProbeOk) {
+            consecutiveKeepAliveFailures.set(0);
+            reconnectAttempts.set(0);
+            if (connectionPhase == ConnectionPhase.DEGRADED) {
+                setConnectionPhase(ConnectionPhase.CONNECTED);
+                VortexLogManager.log("Health", "Keep-alive probe succeeded — phase -> CONNECTED");
+            }
+            return;
+        }
+
+        // Distinguish remote DNS resolution failure from full tunnel/server failure by probing IP literal 1.1.1.1:80
+        boolean ipProbeOk = probeIpLiteralViaLocalSocks5(verifierPort, "1.1.1.1", 80, 4000);
+        if (ipProbeOk) {
+            consecutiveKeepAliveFailures.set(0);
+            LocalTunnelEngine.clearDnsCache();
+            VortexLogManager.logError("DNS", VortexLogManager.ErrorCode.DNS_RESOLUTION_FAILED,
+                    "Tunnel TCP transport is alive (1.1.1.1 reachable), but domain probe failed — refreshed DNS cache");
+            return;
+        }
+
+        int fails = consecutiveKeepAliveFailures.incrementAndGet();
+        LocalTunnelEngine.clearDnsCache();
+        String stallContext = (upDelta > 1024L && downDelta == 0L)
+                ? " (uplink +" + upDelta + "B but downlink=0 B/s)"
+                : " (idle/no response)";
+
+        if (fails >= HEARTBEAT_DEGRADED_THRESHOLD && connectionPhase == ConnectionPhase.CONNECTED) {
+            setConnectionPhase(ConnectionPhase.DEGRADED);
+            VortexLogManager.logError("Health", VortexLogManager.ErrorCode.TUNNEL_DEGRADED,
+                    "Tunnel health degraded after " + fails + " consecutive failed checks" + stallContext);
+        }
+
+        if (fails >= HEARTBEAT_RECONNECT_THRESHOLD && !userRequestedDisconnect) {
+            consecutiveKeepAliveFailures.set(0);
+            scheduleAutoReconnect(
+                    VortexLogManager.ErrorCode.REMOTE_TIMEOUT,
+                    "Tunnel unresponsive after " + fails + " health checks" + stallContext);
+        }
+    }
+
+    public boolean probeIpLiteralViaLocalSocks5(int socksPort, String ipLiteral, int port, int timeoutMs) {
+        try (Socket sock = new Socket()) {
+            sock.connect(new InetSocketAddress("127.0.0.1", socksPort), Math.min(2000, timeoutMs));
+            sock.setSoTimeout(timeoutMs);
+            sock.setTcpNoDelay(true);
+            InputStream in = sock.getInputStream();
+            OutputStream out = sock.getOutputStream();
+
+            out.write(new byte[]{0x05, 0x01, 0x00});
+            out.flush();
+            if (in.read() != 0x05 || in.read() != 0x00) return false;
+
+            byte[] ipBytes = java.net.InetAddress.getByName(ipLiteral).getAddress();
+            if (ipBytes.length != 4) return false;
+            byte[] req = new byte[]{
+                    0x05, 0x01, 0x00, 0x01,
+                    ipBytes[0], ipBytes[1], ipBytes[2], ipBytes[3],
+                    (byte) ((port >> 8) & 0xFF), (byte) (port & 0xFF)
+            };
+            out.write(req);
+            out.flush();
+
+            byte[] replyHdr = new byte[10];
+            if (!readExact(in, replyHdr, 10) || replyHdr[0] != 0x05 || replyHdr[1] != 0x00) {
+                return false;
+            }
+            String httpReq = "HEAD / HTTP/1.1\r\nHost: one.one.one.one\r\nConnection: close\r\n\r\n";
+            out.write(httpReq.getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+
+            StringBuilder statusLine = new StringBuilder();
+            int b;
+            while (statusLine.length() < 64 && (b = in.read()) != -1) {
+                if (b == '\n') break;
+                if (b != '\r') statusLine.append((char) b);
+            }
+            return statusLine.toString().startsWith("HTTP/1.");
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     private synchronized void stopKeepAliveHeartbeat() {
@@ -367,7 +491,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
 
     public static long computeReconnectDelayMs(int attemptIndex, int jitterMs) {
         if (attemptIndex <= 0) {
-            return AUTO_RECONNECT_BASE_DELAY_MS;
+            return AUTO_RECONNECT_BASE_DELAY_MS + Math.max(0, jitterMs);
         }
         int clampedAttempt = Math.max(0, Math.min(attemptIndex, 6));
         long exponential = AUTO_RECONNECT_BASE_DELAY_MS * (1L << clampedAttempt);
@@ -390,10 +514,10 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             setConnectionPhase(ConnectionPhase.FAILED);
             return;
         }
-        long delayMs = AUTO_RECONNECT_BASE_DELAY_MS;
+        long delayMs = computeReconnectDelayMs(attempt, jitterRandom.nextInt(750));
         setConnectionPhase(ConnectionPhase.RECONNECTING);
         VortexLogManager.log("Reconnect",
-                "Connection interrupted (" + detail + ") — waiting " + (delayMs / 1000) + "s before reconnecting...");
+                "Connection interrupted (" + detail + ") — attempt #" + (attempt + 1) + " in " + delayMs + "ms...");
 
         pendingReconnectTask = reconnectScheduler.schedule(() -> {
             if (userRequestedDisconnect) return;
@@ -914,9 +1038,15 @@ public class VortexVpnService extends VpnService implements SocketProtect {
 
         Set<String> apps = getSharedPreferences(MyApplication.PREFS_NAME, MODE_PRIVATE).getStringSet("APP_LIST", new HashSet<>());
         boolean blacklist = PreferenceManager.getDefaultSharedPreferences(this).getString("split_tunnel_mode", "Blacklist").equals("Blacklist");
+        String selfPkg = getPackageName();
 
         Log.i(TAG, "is blacklist: " + blacklist);
         for (String app : apps) {
+            if (app == null || app.trim().isEmpty()) continue;
+            // Never allow our own VPN package into Whitelist allowed applications to prevent TUN routing loops
+            if (!blacklist && selfPkg.equals(app.trim())) {
+                continue;
+            }
             try {
                 Log.i(TAG, "add app: " + app);
                 if (blacklist) {
@@ -931,7 +1061,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
 
         if (blacklist) {
             try {
-                vpnBuilder.addDisallowedApplication(getPackageName());
+                vpnBuilder.addDisallowedApplication(selfPkg);
             } catch (PackageManager.NameNotFoundException ignored) {
             }
         }

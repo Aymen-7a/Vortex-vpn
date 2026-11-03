@@ -33,6 +33,8 @@ public class VortexLogManager {
         CORE_EXITED(true),
         NETWORK_CHANGED(true),
         RECONNECT_SCHEDULED(true),
+        TUNNEL_DEGRADED(true),
+        RESOURCE_EXHAUSTED(true),
         UNSUPPORTED_COMBINATION(false);
 
         private final boolean retryable;

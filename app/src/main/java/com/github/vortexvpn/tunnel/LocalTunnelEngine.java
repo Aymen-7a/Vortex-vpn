@@ -34,10 +34,11 @@ import java.util.Locale;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
-import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -73,10 +74,165 @@ public class LocalTunnelEngine {
     private static final long ERROR_LOG_COOLDOWN_MS = 2_500L;
     private static final int CONNECT_TIMEOUT_MS = 12_000;
     private static final int HANDSHAKE_READ_TIMEOUT_MS = 12_000;
-    private static final int RELAY_IDLE_TIMEOUT_MS = 180_000;
+    public static final int DEFAULT_RELAY_IDLE_TIMEOUT_MS = 180_000;
+    public static final int LONG_LIVED_RELAY_IDLE_TIMEOUT_MS = 300_000;
+    public static final int DEFAULT_MAX_IDLE_RENEWALS = 12; // Up to 60 minutes for idle SSH/OpenVPN/WS/Gaming TCP streams
     private static final long WS_KEEPALIVE_INTERVAL_MS = 25_000L;
     private static final int MAX_HTTP_HEADER_BYTES = 65_536;
     private static final long MAX_WS_FRAME_PAYLOAD_BYTES = 16L * 1024L * 1024L;
+    public static final int RELAY_BUFFER_SIZE = 16_384;
+    private static final int MAX_POOLED_BUFFERS = 96;
+    private static final int BACKPRESSURE_QUEUE_CAPACITY = 256;
+    private static final long BACKPRESSURE_OFFER_TIMEOUT_MS = 5_000L;
+
+    private static final ConcurrentLinkedQueue<byte[]> RELAY_BUFFER_POOL = new ConcurrentLinkedQueue<>();
+    private static final AtomicInteger pooledBufferCount = new AtomicInteger(0);
+
+    public static byte[] acquireRelayBuffer() {
+        byte[] buf = RELAY_BUFFER_POOL.poll();
+        if (buf != null) {
+            pooledBufferCount.decrementAndGet();
+            return buf;
+        }
+        return new byte[RELAY_BUFFER_SIZE];
+    }
+
+    public static void releaseRelayBuffer(byte[] buf) {
+        if (buf == null || buf.length != RELAY_BUFFER_SIZE) {
+            return;
+        }
+        int current = pooledBufferCount.get();
+        if (current < MAX_POOLED_BUFFERS && pooledBufferCount.compareAndSet(current, current + 1)) {
+            RELAY_BUFFER_POOL.offer(buf);
+        }
+    }
+
+    public static int getPooledBufferCount() {
+        return Math.max(0, pooledBufferCount.get());
+    }
+
+    public static int computeDynamicCoreThreads() {
+        int cores = Math.max(2, Runtime.getRuntime().availableProcessors());
+        return Math.max(8, Math.min(32, cores * 4));
+    }
+
+    public static int computeDynamicMaxThreads() {
+        int cores = Math.max(2, Runtime.getRuntime().availableProcessors());
+        long maxHeapMb = Runtime.getRuntime().maxMemory() / (1024L * 1024L);
+        if (maxHeapMb <= 128L) {
+            return Math.min(128, Math.max(64, cores * 24));
+        } else if (maxHeapMb <= 256L) {
+            return Math.min(192, Math.max(128, cores * 32));
+        }
+        return Math.min(256, Math.max(192, cores * 48));
+    }
+
+    /**
+     * Bounded task queue that prefers scaling worker threads up to maximumPoolSize before queuing,
+     * eliminating thread starvation while strictly preventing unbounded thread creation.
+     */
+    static final class EagerScalingTaskQueue extends LinkedBlockingQueue<Runnable> {
+        private volatile ThreadPoolExecutor executor;
+
+        EagerScalingTaskQueue(int capacity) {
+            super(capacity);
+        }
+
+        void setExecutor(ThreadPoolExecutor executor) {
+            this.executor = executor;
+        }
+
+        @Override
+        public boolean offer(Runnable runnable) {
+            ThreadPoolExecutor exec = this.executor;
+            if (exec != null) {
+                int poolSize = exec.getPoolSize();
+                // If all current worker threads are busy and we haven't reached maximumPoolSize yet,
+                // return false so ThreadPoolExecutor immediately spawns a new worker thread.
+                if (exec.getActiveCount() >= poolSize && poolSize < exec.getMaximumPoolSize()) {
+                    return false;
+                }
+            }
+            return super.offer(runnable);
+        }
+    }
+
+    public static ThreadPoolExecutor createBoundedTunnelExecutor(
+            String threadPrefix,
+            int coreThreads,
+            int maxThreads,
+            int queueCapacity,
+            AtomicLong rejectedCounter) {
+        int safeCore = Math.max(4, coreThreads);
+        int safeMax = Math.max(safeCore, maxThreads);
+        EagerScalingTaskQueue queue = new EagerScalingTaskQueue(Math.max(16, queueCapacity));
+        AtomicInteger threadSeq = new AtomicInteger(1);
+        ThreadPoolExecutor executor = new ThreadPoolExecutor(
+                safeCore,
+                safeMax,
+                45L,
+                TimeUnit.SECONDS,
+                queue,
+                r -> {
+                    Thread t = new Thread(r, threadPrefix + "-" + threadSeq.getAndIncrement());
+                    t.setDaemon(true);
+                    return t;
+                },
+                (r, exec) -> {
+                    if (exec.isShutdown()) {
+                        if (rejectedCounter != null) rejectedCounter.incrementAndGet();
+                        throw new RejectedExecutionException("Tunnel executor is shut down");
+                    }
+                    try {
+                        // Backpressure: wait up to 5 seconds for an active stream/handshake to free a slot
+                        if (!exec.getQueue().offer(r, BACKPRESSURE_OFFER_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                            if (rejectedCounter != null) rejectedCounter.incrementAndGet();
+                            throw new RejectedExecutionException("Tunnel executor saturated (maxThreads=" + safeMax + ")");
+                        }
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        if (rejectedCounter != null) rejectedCounter.incrementAndGet();
+                        throw new RejectedExecutionException("Interrupted while waiting for tunnel executor slot", ie);
+                    }
+                }
+        );
+        queue.setExecutor(executor);
+        executor.allowCoreThreadTimeOut(true);
+        return executor;
+    }
+
+    public static class EngineMetrics {
+        public final int activeConnections;
+        public final int queuedConnections;
+        public final long rejectedConnections;
+        public final int peakConcurrentConnections;
+        public final long totalAcceptedConnections;
+        public final long totalBytesUplink;
+        public final long totalBytesDownlink;
+        public final int currentPoolSize;
+        public final int maxPoolSize;
+
+        public EngineMetrics(
+                int activeConnections,
+                int queuedConnections,
+                long rejectedConnections,
+                int peakConcurrentConnections,
+                long totalAcceptedConnections,
+                long totalBytesUplink,
+                long totalBytesDownlink,
+                int currentPoolSize,
+                int maxPoolSize) {
+            this.activeConnections = activeConnections;
+            this.queuedConnections = queuedConnections;
+            this.rejectedConnections = rejectedConnections;
+            this.peakConcurrentConnections = peakConcurrentConnections;
+            this.totalAcceptedConnections = totalAcceptedConnections;
+            this.totalBytesUplink = totalBytesUplink;
+            this.totalBytesDownlink = totalBytesDownlink;
+            this.currentPoolSize = currentPoolSize;
+            this.maxPoolSize = maxPoolSize;
+        }
+    }
 
     public enum ConnectionMode {
         DIRECT,
@@ -180,7 +336,7 @@ public class LocalTunnelEngine {
 
     private ServerSocket serverSocket;
     private Thread acceptThread;
-    private ExecutorService threadPool;
+    private ThreadPoolExecutor threadPool;
     private volatile boolean isRunning = false;
     private final Set<Socket> activeSockets = Collections.synchronizedSet(new HashSet<>());
     private final SecureRandom secureRandom = new SecureRandom();
@@ -191,9 +347,19 @@ public class LocalTunnelEngine {
     private final AtomicBoolean reconnectingPaused = new AtomicBoolean(false);
     private final AtomicBoolean reconnectNotified = new AtomicBoolean(false);
     private final AtomicInteger activeRelayStreams = new AtomicInteger(0);
+    private final AtomicInteger inFlightHandshakes = new AtomicInteger(0);
+    private final AtomicInteger peakConcurrentStreams = new AtomicInteger(0);
+    private final AtomicLong totalAcceptedConnections = new AtomicLong(0L);
+    private final AtomicLong rejectedConnections = new AtomicLong(0L);
+    private final AtomicLong totalBytesUplink = new AtomicLong(0L);
+    private final AtomicLong totalBytesDownlink = new AtomicLong(0L);
     private final AtomicLong lastRelayActivityTimeMs = new AtomicLong(0L);
+    private final AtomicLong lastDownlinkActivityTimeMs = new AtomicLong(0L);
+    private final AtomicLong lastPongReceivedTimeMs = new AtomicLong(0L);
     private final AtomicLong lastErrorLogTime = new AtomicLong(0L);
     private final AtomicInteger consecutiveFailures = new AtomicInteger(0);
+    private volatile int customRelayIdleTimeoutMs = 0;
+    private volatile int maxIdleRenewals = DEFAULT_MAX_IDLE_RENEWALS;
 
     private volatile TunnelEventListener eventListener;
     private volatile SSLSocketFactory customSslSocketFactory;
@@ -242,18 +408,77 @@ public class LocalTunnelEngine {
         this.eventListener = listener;
     }
 
+    public void setRelayIdleTimeoutMs(int timeoutMs, int maxRenewals) {
+        this.customRelayIdleTimeoutMs = Math.max(0, timeoutMs);
+        this.maxIdleRenewals = Math.max(0, maxRenewals);
+    }
+
+    public int getEffectiveRelayIdleTimeoutMs(boolean isWebSocketFramed) {
+        if (customRelayIdleTimeoutMs > 0) {
+            return customRelayIdleTimeoutMs;
+        }
+        if (isWebSocketFramed || "ws".equalsIgnoreCase(transportNetwork) || "ssh".equalsIgnoreCase(transportNetwork) || "openvpn".equalsIgnoreCase(transportNetwork)) {
+            return LONG_LIVED_RELAY_IDLE_TIMEOUT_MS;
+        }
+        return DEFAULT_RELAY_IDLE_TIMEOUT_MS;
+    }
+
     public long getLastRelayActivityTimeMs() {
         return lastRelayActivityTimeMs.get();
+    }
+
+    public long getLastDownlinkActivityTimeMs() {
+        return lastDownlinkActivityTimeMs.get();
+    }
+
+    public long getLastPongReceivedTimeMs() {
+        return lastPongReceivedTimeMs.get();
     }
 
     public int getActiveRelayStreams() {
         return activeRelayStreams.get();
     }
 
+    public long getTotalBytesUplink() {
+        return totalBytesUplink.get();
+    }
+
+    public long getTotalBytesDownlink() {
+        return totalBytesDownlink.get();
+    }
+
+    public long getRejectedConnectionsCount() {
+        return rejectedConnections.get();
+    }
+
+    public int getPeakConcurrentConnections() {
+        return peakConcurrentStreams.get();
+    }
+
+    public EngineMetrics getMetrics() {
+        ThreadPoolExecutor pool = this.threadPool;
+        int queued = (pool != null ? pool.getQueue().size() : 0) + inFlightHandshakes.get();
+        int poolSize = pool != null ? pool.getPoolSize() : 0;
+        int maxPool = pool != null ? pool.getMaximumPoolSize() : computeDynamicMaxThreads();
+        return new EngineMetrics(
+                activeRelayStreams.get(),
+                queued,
+                rejectedConnections.get(),
+                peakConcurrentStreams.get(),
+                totalAcceptedConnections.get(),
+                totalBytesUplink.get(),
+                totalBytesDownlink.get(),
+                poolSize,
+                maxPool
+        );
+    }
+
     public void markTunnelVerified() {
         tunnelVerified.set(true);
         firstHandshakeCompleted.set(true);
-        lastRelayActivityTimeMs.set(System.currentTimeMillis());
+        long now = System.currentTimeMillis();
+        lastRelayActivityTimeMs.set(now);
+        lastDownlinkActivityTimeMs.set(now);
         consecutiveFailures.set(0);
         reconnectingPaused.set(false);
         reconnectNotified.set(false);
@@ -486,29 +711,17 @@ public class LocalTunnelEngine {
     public synchronized int start() throws IOException {
         serverSocket = new ServerSocket();
         serverSocket.setReuseAddress(true);
-        serverSocket.bind(new InetSocketAddress("127.0.0.1", 0));
+        serverSocket.bind(new InetSocketAddress("127.0.0.1", 0), BACKPRESSURE_QUEUE_CAPACITY);
         int localPort = serverSocket.getLocalPort();
 
-        // Use SynchronousQueue (cached thread pool semantics) so every accepted socket immediately gets a worker thread
-        // and never stalls behind long-lived HTTP/2, WebSocket, or UDP relay connections.
-        threadPool = new ThreadPoolExecutor(
-                16,
-                Integer.MAX_VALUE,
-                60L,
-                TimeUnit.SECONDS,
-                new SynchronousQueue<>(),
-                r -> {
-                    Thread t = new Thread(r, "LocalTunnel-Worker");
-                    t.setDaemon(true);
-                    return t;
-                },
-                (r, executor) -> {
-                    if (!executor.isShutdown()) {
-                        Thread overflow = new Thread(r, "LocalTunnel-Overflow");
-                        overflow.setDaemon(true);
-                        overflow.start();
-                    }
-                }
+        int coreThreads = computeDynamicCoreThreads();
+        int maxThreads = computeDynamicMaxThreads();
+        threadPool = createBoundedTunnelExecutor(
+                "LocalTunnel-Worker",
+                coreThreads,
+                maxThreads,
+                BACKPRESSURE_QUEUE_CAPACITY,
+                rejectedConnections
         );
         isRunning = true;
         firstHandshakeCompleted.set(false);
@@ -517,13 +730,22 @@ public class LocalTunnelEngine {
         reconnectingPaused.set(false);
         reconnectNotified.set(false);
         activeRelayStreams.set(0);
+        inFlightHandshakes.set(0);
+        peakConcurrentStreams.set(0);
+        totalAcceptedConnections.set(0L);
+        rejectedConnections.set(0L);
+        totalBytesUplink.set(0L);
+        totalBytesDownlink.set(0L);
         lastRelayActivityTimeMs.set(0L);
+        lastDownlinkActivityTimeMs.set(0L);
+        lastPongReceivedTimeMs.set(0L);
         consecutiveFailures.set(0);
 
         acceptThread = new Thread(this::acceptLoop, "LocalTunnelEngine-Accept");
         acceptThread.start();
 
-        Log.i(TAG, "Started LocalTunnelEngine on 127.0.0.1:" + localPort + " for " + serverHost + ":" + serverPort);
+        Log.i(TAG, "Started LocalTunnelEngine on 127.0.0.1:" + localPort + " for " + serverHost + ":" + serverPort
+                + " (coreThreads=" + coreThreads + ", maxThreads=" + maxThreads + ")");
         return localPort;
     }
 
@@ -580,6 +802,7 @@ public class LocalTunnelEngine {
                     if (!isRunning) break;
                     continue;
                 }
+                totalAcceptedConnections.incrementAndGet();
                 // Backpressure cooldown if upstream repeatedly fails before initial verification
                 int failures = consecutiveFailures.get();
                 if (failures > 0 && !firstHandshakeCompleted.get() && !tunnelVerified.get()) {
@@ -596,16 +819,28 @@ public class LocalTunnelEngine {
                 clientSocket.setTcpNoDelay(true);
                 clientSocket.setKeepAlive(true);
                 activeSockets.add(clientSocket);
-                ExecutorService pool = this.threadPool;
+                ThreadPoolExecutor pool = this.threadPool;
                 if (pool != null && !pool.isShutdown()) {
-                    pool.submit(() -> {
-                        try {
-                            handleClient(clientSocket);
-                        } finally {
-                            closeQuietly(clientSocket);
-                            activeSockets.remove(clientSocket);
+                    try {
+                        pool.execute(() -> {
+                            try {
+                                handleClient(clientSocket);
+                            } finally {
+                                closeQuietly(clientSocket);
+                                activeSockets.remove(clientSocket);
+                            }
+                        });
+                    } catch (RejectedExecutionException ree) {
+                        closeQuietly(clientSocket);
+                        activeSockets.remove(clientSocket);
+                        long now = System.currentTimeMillis();
+                        long prevLog = lastErrorLogTime.get();
+                        if (now - prevLog > ERROR_LOG_COOLDOWN_MS && lastErrorLogTime.compareAndSet(prevLog, now)) {
+                            VortexLogManager.logError("Tunnel", ErrorCode.RESOURCE_EXHAUSTED,
+                                    "Connection backpressure limit reached (active=" + activeRelayStreams.get()
+                                            + ", maxThreads=" + pool.getMaximumPoolSize() + ")");
                         }
-                    });
+                    }
                 } else {
                     closeQuietly(clientSocket);
                     activeSockets.remove(clientSocket);
@@ -626,9 +861,13 @@ public class LocalTunnelEngine {
         Socket remoteSocket = null;
         Socket tlsOrPlainSocket = null;
         boolean permitAcquired = false;
+        boolean handshakeCounted = false;
         String connectHost = serverHost;
         try {
+            inFlightHandshakes.incrementAndGet();
+            handshakeCounted = true;
             if (!handshakeSemaphore.tryAcquire(15, TimeUnit.SECONDS)) {
+                rejectedConnections.incrementAndGet();
                 return;
             }
             permitAcquired = true;
@@ -840,9 +1079,14 @@ public class LocalTunnelEngine {
             onUpstreamHandshakeSucceeded(plan.mode, isWsFramed, connectHost, shouldLogVerbose);
             handshakeSemaphore.release();
             permitAcquired = false;
+            if (handshakeCounted) {
+                inFlightHandshakes.decrementAndGet();
+                handshakeCounted = false;
+            }
 
             if (relaySocket != null) {
-                relaySocket.setSoTimeout(RELAY_IDLE_TIMEOUT_MS);
+                int effectiveIdleMs = getEffectiveRelayIdleTimeoutMs(isWsFramed);
+                relaySocket.setSoTimeout(effectiveIdleMs);
                 pipeTraffic(clientSocket, relaySocket, relayIn, relayOut, isWsFramed);
             }
 
@@ -863,6 +1107,9 @@ public class LocalTunnelEngine {
             invalidateHostCache(connectHost);
             handleTunnelFailure(ErrorCode.PROXY_CONNECT_REJECTED, e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName(), e);
         } finally {
+            if (handshakeCounted) {
+                inFlightHandshakes.decrementAndGet();
+            }
             if (permitAcquired) {
                 handshakeSemaphore.release();
             }
@@ -2006,14 +2253,18 @@ public class LocalTunnelEngine {
 
     private void discardBytes(InputStream in, long count) throws IOException {
         long remaining = count;
-        byte[] buf = new byte[4096];
-        while (remaining > 0) {
-            int toRead = (int) Math.min(buf.length, remaining);
-            int n = in.read(buf, 0, toRead);
-            if (n == -1) {
-                throw new EOFException("Unexpected EOF while discarding HTTP response body");
+        byte[] buf = acquireRelayBuffer();
+        try {
+            while (remaining > 0) {
+                int toRead = (int) Math.min(buf.length, remaining);
+                int n = in.read(buf, 0, toRead);
+                if (n == -1) {
+                    throw new EOFException("Unexpected EOF while discarding HTTP response body");
+                }
+                remaining -= n;
             }
-            remaining -= n;
+        } finally {
+            releaseRelayBuffer(buf);
         }
     }
 
@@ -2071,17 +2322,20 @@ public class LocalTunnelEngine {
             PushbackInputStream remoteIn,
             OutputStream remoteOut,
             boolean isWebSocketFramed) throws InterruptedException {
-        activeRelayStreams.incrementAndGet();
-        lastRelayActivityTimeMs.set(System.currentTimeMillis());
+        int currentActive = activeRelayStreams.incrementAndGet();
+        peakConcurrentStreams.accumulateAndGet(currentActive, Math::max);
+        long now = System.currentTimeMillis();
+        lastRelayActivityTimeMs.set(now);
+        int effectiveIdleMs = getEffectiveRelayIdleTimeoutMs(isWebSocketFramed);
         try {
             try {
-                clientSocket.setSoTimeout(RELAY_IDLE_TIMEOUT_MS);
+                clientSocket.setSoTimeout(effectiveIdleMs);
             } catch (Exception ignored) {
             }
             if (isWebSocketFramed) {
-                pipeWebSocketFramed(clientSocket, remoteSocket, remoteIn, remoteOut);
+                pipeWebSocketFramed(clientSocket, remoteSocket, remoteIn, remoteOut, effectiveIdleMs);
             } else {
-                pipeBidirectional(clientSocket, remoteSocket, remoteIn, remoteOut);
+                pipeBidirectional(clientSocket, remoteSocket, remoteIn, remoteOut, effectiveIdleMs);
             }
         } finally {
             activeRelayStreams.decrementAndGet();
@@ -2092,17 +2346,50 @@ public class LocalTunnelEngine {
             Socket clientSocket,
             Socket remoteSocket,
             PushbackInputStream remoteIn,
-            OutputStream remoteOut) throws InterruptedException {
+            OutputStream remoteOut,
+            int effectiveIdleMs) throws InterruptedException {
+        final AtomicLong streamLastActivityMs = new AtomicLong(System.currentTimeMillis());
+        final AtomicBoolean clientEofReached = new AtomicBoolean(false);
+        final AtomicBoolean remoteEofReached = new AtomicBoolean(false);
+        final int allowedRenewals = this.maxIdleRenewals;
+
         Thread t1 = new Thread(() -> {
-            byte[] buffer = new byte[16384];
+            byte[] buffer = acquireRelayBuffer();
+            int idleRenewals = 0;
             try {
                 InputStream in = clientSocket.getInputStream();
-                int n;
-                while ((n = in.read(buffer)) != -1) {
-                    lastRelayActivityTimeMs.set(System.currentTimeMillis());
+                while (isRunning && !reconnectingPaused.get() && !clientSocket.isClosed() && !remoteSocket.isClosed()) {
+                    int n;
+                    try {
+                        n = in.read(buffer);
+                    } catch (SocketTimeoutException ste) {
+                        if (remoteEofReached.get() || !isRunning || reconnectingPaused.get()) {
+                            break;
+                        }
+                        long sinceAnyActivity = System.currentTimeMillis() - streamLastActivityMs.get();
+                        if (sinceAnyActivity < effectiveIdleMs) {
+                            // RemoteToClient is actively transferring data (e.g. large download/video stream); do not time out ClientToRemote!
+                            idleRenewals = 0;
+                            continue;
+                        }
+                        if (idleRenewals < allowedRenewals && !clientSocket.isInputShutdown() && !remoteSocket.isOutputShutdown()) {
+                            idleRenewals++;
+                            continue;
+                        }
+                        break;
+                    }
+                    if (n == -1) {
+                        break;
+                    }
+                    idleRenewals = 0;
+                    long now = System.currentTimeMillis();
+                    streamLastActivityMs.set(now);
+                    lastRelayActivityTimeMs.set(now);
+                    totalBytesUplink.addAndGet(n);
                     remoteOut.write(buffer, 0, n);
                     remoteOut.flush();
                 }
+                clientEofReached.set(true);
                 shutdownOutputQuietly(remoteSocket);
                 // Give remoteSocket up to 5s to finish sending any remaining response bytes after client EOF,
                 // preventing half-open CDN sockets from hanging indefinitely.
@@ -2111,30 +2398,64 @@ public class LocalTunnelEngine {
                 } catch (Exception ignored) {
                 }
             } catch (IOException ignored) {
+                clientEofReached.set(true);
                 closeQuietly(remoteSocket);
+            } finally {
+                releaseRelayBuffer(buffer);
             }
         }, "Pipe-ClientToRemote");
         t1.setDaemon(true);
         t1.start();
 
         // Run RemoteToClient directly on the current worker thread to halve thread count per stream
-        byte[] buffer = new byte[16384];
+        byte[] buffer = acquireRelayBuffer();
+        int idleRenewals = 0;
         try {
             OutputStream out = clientSocket.getOutputStream();
-            int n;
-            while ((n = remoteIn.read(buffer)) != -1) {
-                lastRelayActivityTimeMs.set(System.currentTimeMillis());
+            while (isRunning && !reconnectingPaused.get() && !clientSocket.isClosed() && !remoteSocket.isClosed()) {
+                int n;
+                try {
+                    n = remoteIn.read(buffer);
+                } catch (SocketTimeoutException ste) {
+                    if (clientEofReached.get() || !isRunning || reconnectingPaused.get()) {
+                        break;
+                    }
+                    long sinceAnyActivity = System.currentTimeMillis() - streamLastActivityMs.get();
+                    if (sinceAnyActivity < effectiveIdleMs) {
+                        // ClientToRemote was active during this window; reset idle renewal counter and keep reading
+                        idleRenewals = 0;
+                        continue;
+                    }
+                    if (idleRenewals < allowedRenewals && !remoteSocket.isInputShutdown() && !clientSocket.isOutputShutdown()) {
+                        idleRenewals++;
+                        continue;
+                    }
+                    break;
+                }
+                if (n == -1) {
+                    break;
+                }
+                idleRenewals = 0;
+                long now = System.currentTimeMillis();
+                streamLastActivityMs.set(now);
+                lastRelayActivityTimeMs.set(now);
+                lastDownlinkActivityTimeMs.set(now);
+                totalBytesDownlink.addAndGet(n);
                 consecutiveFailures.set(0);
                 out.write(buffer, 0, n);
                 out.flush();
             }
+            remoteEofReached.set(true);
             shutdownOutputQuietly(clientSocket);
             try {
                 clientSocket.setSoTimeout(2_000);
             } catch (Exception ignored) {
             }
         } catch (IOException ignored) {
+            remoteEofReached.set(true);
             closeQuietly(clientSocket);
+        } finally {
+            releaseRelayBuffer(buffer);
         }
 
         t1.join(2_500);
@@ -2144,15 +2465,19 @@ public class LocalTunnelEngine {
 
     /**
      * Bridges raw TCP stream from local Xray/SSH/OpenVPN client <-> RFC 6455 WebSocket frames on remoteSocket,
-     * with automatic 25-second WebSocket Ping (0x89) keep-alive frames so CDN/Proxy tunnels stay alive indefinitely.
+     * with demand-driven RFC 6455 Ping (0x89) / Pong (0x8A) keep-alive frames so idle WebSocket tunnels stay alive indefinitely.
      */
     private void pipeWebSocketFramed(
             Socket clientSocket,
             Socket remoteSocket,
             PushbackInputStream in,
-            OutputStream remoteOut) throws InterruptedException {
+            OutputStream remoteOut,
+            int effectiveIdleMs) throws InterruptedException {
         final Object remoteWriteLock = new Object();
         final AtomicBoolean streamAlive = new AtomicBoolean(true);
+        final AtomicBoolean clientEofReached = new AtomicBoolean(false);
+        final AtomicLong streamLastActivityMs = new AtomicLong(System.currentTimeMillis());
+        final int allowedRenewals = Math.max(DEFAULT_MAX_IDLE_RENEWALS, this.maxIdleRenewals);
 
         Thread wsKeepAlive = new Thread(() -> {
             byte[] maskKey = new byte[4];
@@ -2162,6 +2487,11 @@ public class LocalTunnelEngine {
                     Thread.sleep(WS_KEEPALIVE_INTERVAL_MS);
                     if (!streamAlive.get() || !isRunning || remoteSocket.isClosed()) {
                         break;
+                    }
+                    long idleForMs = System.currentTimeMillis() - streamLastActivityMs.get();
+                    if (idleForMs < WS_KEEPALIVE_INTERVAL_MS - 1_000L) {
+                        // Data was exchanged recently; skip redundant Ping frame to save CPU/battery
+                        continue;
                     }
                     secureRandom.nextBytes(maskKey);
                     byte[] pingFrame = buildMaskedWebSocketFrame((byte) 0x89, pingPayload, 0, pingPayload.length, maskKey);
@@ -2180,13 +2510,33 @@ public class LocalTunnelEngine {
         wsKeepAlive.start();
 
         Thread clientToRemote = new Thread(() -> {
-            byte[] buffer = new byte[16384];
+            byte[] buffer = acquireRelayBuffer();
             byte[] maskKey = new byte[4];
+            int idleRenewals = 0;
             try {
                 InputStream clientIn = clientSocket.getInputStream();
-                int n;
-                while ((n = clientIn.read(buffer)) != -1) {
-                    lastRelayActivityTimeMs.set(System.currentTimeMillis());
+                while (streamAlive.get() && isRunning && !reconnectingPaused.get() && !clientSocket.isClosed() && !remoteSocket.isClosed()) {
+                    int n;
+                    try {
+                        n = clientIn.read(buffer);
+                    } catch (SocketTimeoutException ste) {
+                        if (!streamAlive.get() || !isRunning || reconnectingPaused.get()) {
+                            break;
+                        }
+                        if ((System.currentTimeMillis() - streamLastActivityMs.get()) < effectiveIdleMs || idleRenewals < allowedRenewals) {
+                            idleRenewals++;
+                            continue;
+                        }
+                        break;
+                    }
+                    if (n == -1) {
+                        break;
+                    }
+                    idleRenewals = 0;
+                    long now = System.currentTimeMillis();
+                    streamLastActivityMs.set(now);
+                    lastRelayActivityTimeMs.set(now);
+                    totalBytesUplink.addAndGet(n);
                     secureRandom.nextBytes(maskKey);
                     byte[] frame = buildMaskedWebSocketFrame((byte) 0x82, buffer, 0, n, maskKey);
                     synchronized (remoteWriteLock) {
@@ -2194,6 +2544,7 @@ public class LocalTunnelEngine {
                         remoteOut.flush();
                     }
                 }
+                clientEofReached.set(true);
                 // Send masked WebSocket Close frame (0x88) on clean local EOF
                 secureRandom.nextBytes(maskKey);
                 byte[] closeFrame = buildMaskedWebSocketFrame((byte) 0x88, new byte[]{0x03, (byte) 0xE8}, 0, 2, maskKey);
@@ -2207,8 +2558,10 @@ public class LocalTunnelEngine {
                 } catch (Exception ignored) {
                 }
             } catch (IOException ignored) {
+                clientEofReached.set(true);
                 closeQuietly(remoteSocket);
             } finally {
+                releaseRelayBuffer(buffer);
                 streamAlive.set(false);
                 wsKeepAlive.interrupt();
             }
@@ -2217,18 +2570,43 @@ public class LocalTunnelEngine {
         clientToRemote.start();
 
         // Run WS-RemoteToClient directly on the current worker thread
+        byte[] chunkBuf = acquireRelayBuffer();
         try {
             OutputStream clientOut = clientSocket.getOutputStream();
 
             byte[] header2 = new byte[2];
             byte[] maskKey = new byte[4];
-            byte[] chunkBuf = new byte[16384];
+            int idleRenewals = 0;
 
-            while (true) {
-                if (!readFullyOrEof(in, header2, 2)) {
+            while (isRunning && !reconnectingPaused.get() && !clientSocket.isClosed() && !remoteSocket.isClosed()) {
+                boolean hasHeader;
+                try {
+                    hasHeader = readFullyOrEof(in, header2, 2);
+                } catch (SocketTimeoutException ste) {
+                    if (clientEofReached.get() || !isRunning || reconnectingPaused.get()) {
+                        break;
+                    }
+                    if ((System.currentTimeMillis() - streamLastActivityMs.get()) < effectiveIdleMs || idleRenewals < allowedRenewals) {
+                        idleRenewals++;
+                        // Send on-demand RFC 6455 Ping (0x89) to verify WebSocket peer liveness
+                        byte[] pingMask = new byte[4];
+                        secureRandom.nextBytes(pingMask);
+                        byte[] pingFrame = buildMaskedWebSocketFrame((byte) 0x89, new byte[]{'k', 'a'}, 0, 2, pingMask);
+                        synchronized (remoteWriteLock) {
+                            remoteOut.write(pingFrame);
+                            remoteOut.flush();
+                        }
+                        continue;
+                    }
                     break;
                 }
-                lastRelayActivityTimeMs.set(System.currentTimeMillis());
+                if (!hasHeader) {
+                    break;
+                }
+                idleRenewals = 0;
+                long now = System.currentTimeMillis();
+                streamLastActivityMs.set(now);
+                lastRelayActivityTimeMs.set(now);
                 consecutiveFailures.set(0);
                 int b0 = header2[0] & 0xFF;
                 int b1 = header2[1] & 0xFF;
@@ -2274,8 +2652,10 @@ public class LocalTunnelEngine {
                             maskOffset += r;
                         }
                         clientOut.write(chunkBuf, 0, r);
+                        totalBytesDownlink.addAndGet(r);
                         remaining -= r;
                     }
+                    lastDownlinkActivityTimeMs.set(System.currentTimeMillis());
                     clientOut.flush();
                 } else if (opcode == 0x8) {
                     // Close frame -> reply with masked Close frame and exit loop
@@ -2327,6 +2707,10 @@ public class LocalTunnelEngine {
                     }
                 } else {
                     // Pong (0xA) or other control frame
+                    if (opcode == 0xA) {
+                        lastPongReceivedTimeMs.set(now);
+                        lastDownlinkActivityTimeMs.set(now);
+                    }
                     if (payloadLen > 0) {
                         discardBytes(in, payloadLen);
                     }
@@ -2340,6 +2724,7 @@ public class LocalTunnelEngine {
         } catch (IOException ignored) {
             closeQuietly(clientSocket);
         } finally {
+            releaseRelayBuffer(chunkBuf);
             streamAlive.set(false);
             wsKeepAlive.interrupt();
         }

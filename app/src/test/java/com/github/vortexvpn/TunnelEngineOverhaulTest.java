@@ -17,8 +17,10 @@ import org.robolectric.annotation.Config;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
+import java.io.File;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -1145,6 +1147,291 @@ public class TunnelEngineOverhaulTest {
                 }
                 engine.stop();
             }
+        }
+    }
+
+    @Test
+    public void testGate1DynamicPoolAndBufferPoolingUnder64And128ConcurrentStreams() throws Exception {
+        for (int targetConcurrency : new int[]{64, 128}) {
+            try (ServerSocket upstreamServer = new ServerSocket()) {
+                upstreamServer.setReuseAddress(true);
+                upstreamServer.bind(new InetSocketAddress("127.0.0.1", 0), 256);
+                int upstreamPort = upstreamServer.getLocalPort();
+
+                Thread acceptThread = new Thread(() -> {
+                    while (!upstreamServer.isClosed()) {
+                        try {
+                            Socket s = upstreamServer.accept();
+                            new Thread(() -> {
+                                try (Socket upstream = s) {
+                                    upstream.setSoTimeout(5000);
+                                    InputStream in = upstream.getInputStream();
+                                    OutputStream out = upstream.getOutputStream();
+                                    byte[] buf = new byte[512];
+                                    int n;
+                                    while ((n = in.read(buf)) != -1) {
+                                        out.write(buf, 0, n);
+                                        out.flush();
+                                    }
+                                } catch (Exception ignored) {
+                                }
+                            }).start();
+                        } catch (Exception e) {
+                            break;
+                        }
+                    }
+                });
+                acceptThread.setDaemon(true);
+                acceptThread.start();
+
+                VortexTunnelSettings vt = new VortexTunnelSettings();
+                vt.usePayload = false;
+                vt.useProxy = false;
+                vt.useTls = false;
+
+                LocalTunnelEngine engine = new LocalTunnelEngine(null, vt, "127.0.0.1", upstreamPort, "tcp", "", "/");
+                int localPort = engine.start();
+                engine.markTunnelVerified();
+
+                List<Socket> sockets = new ArrayList<>(targetConcurrency);
+                try {
+                    for (int i = 0; i < targetConcurrency; i++) {
+                        Socket client = new Socket("127.0.0.1", localPort);
+                        client.setSoTimeout(5000);
+                        sockets.add(client);
+                    }
+                    for (int i = 0; i < targetConcurrency; i++) {
+                        Socket client = sockets.get(i);
+                        byte[] msg = ("CONCURRENT_" + targetConcurrency + "_MSG_" + i).getBytes(StandardCharsets.US_ASCII);
+                        client.getOutputStream().write(msg);
+                        client.getOutputStream().flush();
+                        byte[] echoed = new byte[msg.length];
+                        new DataInputStream(client.getInputStream()).readFully(echoed);
+                        assertArrayEquals("Echo mismatch at index " + i + " for concurrency " + targetConcurrency, msg, echoed);
+                    }
+
+                    LocalTunnelEngine.EngineMetrics metrics = engine.getMetrics();
+                    assertEquals("Zero connections may be rejected under " + targetConcurrency + " streams",
+                            0L, metrics.rejectedConnections);
+                    assertTrue("Peak concurrent connections must reflect simultaneous load (" + metrics.peakConcurrentConnections + ")",
+                            metrics.peakConcurrentConnections >= Math.min(targetConcurrency, 32));
+                    assertTrue("Pool size must never exceed dynamically bounded maxPoolSize",
+                            metrics.currentPoolSize <= metrics.maxPoolSize && metrics.maxPoolSize <= 256);
+                    assertTrue("Uplink and downlink byte counters must be tracked accurately",
+                            metrics.totalBytesUplink > 0 && metrics.totalBytesDownlink > 0);
+                } finally {
+                    for (Socket s : sockets) {
+                        try {
+                            s.close();
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    engine.stop();
+                }
+                assertTrue("16KB relay buffers must be returned to the lock-free pool after streams close",
+                        LocalTunnelEngine.getPooledBufferCount() > 0);
+            }
+        }
+    }
+
+    @Test
+    public void testGate2AsymmetricStreamLivenessAndRfc6455PingPong() throws Exception {
+        // Part A: Asymmetric download stream (client sends nothing while remote streams data across multiple idle cycles)
+        try (ServerSocket upstreamServer = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))) {
+            int upstreamPort = upstreamServer.getLocalPort();
+            Thread serverThread = new Thread(() -> {
+                try (Socket s = upstreamServer.accept()) {
+                    OutputStream out = s.getOutputStream();
+                    for (int i = 0; i < 4; i++) {
+                        Thread.sleep(90);
+                        out.write(("CHUNK_" + i).getBytes(StandardCharsets.US_ASCII));
+                        out.flush();
+                    }
+                } catch (Exception ignored) {
+                }
+            });
+            serverThread.setDaemon(true);
+            serverThread.start();
+
+            VortexTunnelSettings vt = new VortexTunnelSettings();
+            LocalTunnelEngine engine = new LocalTunnelEngine(null, vt, "127.0.0.1", upstreamPort, "tcp", "", "/");
+            // Set short 150ms idle timeout with 1 renewal to prove asymmetric traffic keeps both halves alive across >360ms
+            engine.setRelayIdleTimeoutMs(150, 1);
+            int localPort = engine.start();
+            engine.markTunnelVerified();
+
+            try (Socket client = new Socket("127.0.0.1", localPort)) {
+                client.setSoTimeout(2000);
+                DataInputStream in = new DataInputStream(client.getInputStream());
+                for (int i = 0; i < 4; i++) {
+                    byte[] expected = ("CHUNK_" + i).getBytes(StandardCharsets.US_ASCII);
+                    byte[] actual = new byte[expected.length];
+                    in.readFully(actual);
+                    assertArrayEquals("Asymmetric download chunk #" + i + " must not be cut off by ClientToRemote timeout",
+                            expected, actual);
+                }
+            } finally {
+                engine.stop();
+            }
+        }
+
+        // Part B: WebSocket RFC 6455 Ping (0x89) -> Pong (0x8A) liveness during idle window
+        try (ServerSocket proxyServer = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))) {
+            int proxyPort = proxyServer.getLocalPort();
+            AtomicInteger pingReceivedCount = new AtomicInteger(0);
+            Thread proxyThread = new Thread(() -> {
+                try (Socket s = proxyServer.accept()) {
+                    s.setSoTimeout(3000);
+                    InputStream in = s.getInputStream();
+                    OutputStream out = s.getOutputStream();
+                    ByteArrayOutputStream req = new ByteArrayOutputStream();
+                    int b;
+                    while ((b = in.read()) != -1) {
+                        req.write(b);
+                        if (req.toString(StandardCharsets.ISO_8859_1.name()).contains("\r\n\r\n")) break;
+                    }
+                    // Respond with 101 Switching Protocols AND Sec-WebSocket-Accept so engine uses RFC 6455 framing
+                    out.write(("HTTP/1.1 101 Switching Protocols\r\n" +
+                            "Upgrade: websocket\r\n" +
+                            "Connection: Upgrade\r\n" +
+                            "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n")
+                            .getBytes(StandardCharsets.US_ASCII));
+                    out.flush();
+
+                    // Wait for client engine to emit an on-demand RFC 6455 Ping frame (0x89) on idle read timeout
+                    int b0 = in.read();
+                    int b1 = in.read();
+                    if ((b0 & 0x0F) == 0x9) {
+                        pingReceivedCount.incrementAndGet();
+                        int len = b1 & 0x7F;
+                        if ((b1 & 0x80) != 0) {
+                            in.read(new byte[4 + len]);
+                        } else if (len > 0) {
+                            in.read(new byte[len]);
+                        }
+                        // Reply with unmasked RFC 6455 Pong frame (0x8A, len 0)
+                        out.write(new byte[]{(byte) 0x8A, 0x00});
+                        out.flush();
+                    }
+                } catch (Exception ignored) {
+                }
+            });
+            proxyThread.setDaemon(true);
+            proxyThread.start();
+
+            VortexTunnelSettings vt = new VortexTunnelSettings();
+            vt.usePayload = true;
+            vt.useProxy = true;
+            vt.proxyEnabled = true;
+            vt.remoteProxy = "127.0.0.1:" + proxyPort;
+            vt.customPayload = "GET /ws HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]";
+
+            LocalTunnelEngine engine = new LocalTunnelEngine(null, vt, "vpn.xserver.cc.cd", 443, "ws", "vpn.xserver.cc.cd", "/ws");
+            engine.setRelayIdleTimeoutMs(180, 2);
+            int localPort = engine.start();
+            engine.markTunnelVerified();
+
+            try (Socket client = new Socket("127.0.0.1", localPort)) {
+                Thread.sleep(320);
+                assertTrue("Engine must send RFC 6455 Ping on idle WebSocket stream", pingReceivedCount.get() >= 1);
+                assertTrue("Engine must record RFC 6455 Pong receipt timestamp", engine.getLastPongReceivedTimeMs() > 0);
+            } finally {
+                engine.stop();
+            }
+        }
+    }
+
+    @Test
+    public void testGate3ProgressiveReconnectBackoffAndThresholds() throws Exception {
+        long d0 = VortexVpnService.computeReconnectDelayMs(0, 0);
+        long d1 = VortexVpnService.computeReconnectDelayMs(1, 0);
+        long d2 = VortexVpnService.computeReconnectDelayMs(2, 0);
+        long d3 = VortexVpnService.computeReconnectDelayMs(3, 0);
+        long d10 = VortexVpnService.computeReconnectDelayMs(10, 500);
+
+        assertEquals(10000L, d0);
+        assertEquals(20000L, d1);
+        assertEquals(40000L, d2);
+        assertEquals(80000L, d3);
+        assertEquals(120500L, d10);
+        assertTrue("Degraded threshold must be >= 2 to prevent single-glitch false alarms",
+                VortexVpnService.HEARTBEAT_DEGRADED_THRESHOLD >= 2);
+        assertTrue("Reconnect threshold must be strictly greater than degraded threshold",
+                VortexVpnService.HEARTBEAT_RECONNECT_THRESHOLD > VortexVpnService.HEARTBEAT_DEGRADED_THRESHOLD);
+
+        // Verify Stage 2 IP-literal probe (ATYP=0x01 IPv4 1.1.1.1:80) succeeds when DNS fails but tunnel IP routing is alive
+        VortexVpnService service = new VortexVpnService();
+        try (ServerSocket socksServer = new ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))) {
+            int socksPort = socksServer.getLocalPort();
+            Thread t = new Thread(() -> {
+                try (Socket s = socksServer.accept()) {
+                    DataInputStream in = new DataInputStream(s.getInputStream());
+                    OutputStream out = s.getOutputStream();
+                    in.readFully(new byte[3]);
+                    out.write(new byte[]{0x05, 0x00});
+                    out.flush();
+                    byte[] req = new byte[10];
+                    in.readFully(req);
+                    assertEquals("Must use IPv4 literal ATYP=0x01", 0x01, req[3]);
+                    assertEquals(1, req[4]);
+                    assertEquals(1, req[5]);
+                    assertEquals(1, req[6]);
+                    assertEquals(1, req[7]);
+                    out.write(new byte[]{0x05, 0x00, 0x00, 0x01, 1, 1, 1, 1, 0, 80});
+                    out.flush();
+                    byte[] httpBuf = new byte[64];
+                    in.read(httpBuf);
+                    out.write("HTTP/1.1 301 Moved Permanently\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                    out.flush();
+                } catch (Exception ignored) {
+                }
+            });
+            t.setDaemon(true);
+            t.start();
+            assertTrue("Stage 2 IP literal probe must succeed when IP routing works",
+                    service.probeIpLiteralViaLocalSocks5(socksPort, "1.1.1.1", 80, 2000));
+            t.join(2000);
+        }
+    }
+
+    @Test
+    public void testGate5SafeDnsJsonMigrationPreservesUserServersAndCreatesBackup() throws Exception {
+        File tempDir = new File(System.getProperty("java.io.tmpdir"), "vortex_dns_test_" + System.nanoTime());
+        assertTrue(tempDir.mkdirs());
+        try {
+            File dnsFile = new File(tempDir, "dns.json");
+            String legacyUserDnsJson = "{\n" +
+                    "  \"servers\": [\n" +
+                    "    {\n" +
+                    "      \"address\": \"1.1.1.1\",\n" +
+                    "      \"port\": 53\n" +
+                    "    },\n" +
+                    "    {\n" +
+                    "      \"address\": \"9.9.9.9\",\n" +
+                    "      \"port\": 53,\n" +
+                    "      \"domains\": [\"geosite:cn\"]\n" +
+                    "    }\n" +
+                    "  ]\n" +
+                    "}";
+            org.apache.commons.io.FileUtils.writeStringToFile(dnsFile, legacyUserDnsJson, StandardCharsets.UTF_8);
+
+            MyApplication.migrateDnsFileSafely(dnsFile);
+
+            File backupFile = new File(tempDir, "dns.json.bak");
+            assertTrue("dns.json.bak backup must be created before migrating dns.json", backupFile.exists());
+            assertEquals("Backup file must contain exact original user DNS config",
+                    legacyUserDnsJson,
+                    org.apache.commons.io.FileUtils.readFileToString(backupFile, StandardCharsets.UTF_8));
+
+            String migratedJson = org.apache.commons.io.FileUtils.readFileToString(dnsFile, StandardCharsets.UTF_8);
+            assertTrue("Migrated dns.json must upgrade bare 1.1.1.1 to tcp://1.1.1.1",
+                    migratedJson.contains("tcp://1.1.1.1"));
+            assertTrue("Migrated dns.json must preserve custom user server 9.9.9.9",
+                    migratedJson.contains("9.9.9.9"));
+            assertTrue("Migrated dns.json must add dns-out tag for Xray DNS routing",
+                    migratedJson.contains("\"dns-out\""));
+        } finally {
+            org.apache.commons.io.FileUtils.deleteDirectory(tempDir);
         }
     }
 }

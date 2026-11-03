@@ -65,16 +65,22 @@ public class SshTunnelEngine {
     public synchronized int start() throws IOException {
         socksServerSocket = new ServerSocket();
         socksServerSocket.setReuseAddress(true);
-        socksServerSocket.bind(new InetSocketAddress("127.0.0.1", 0));
+        socksServerSocket.bind(new InetSocketAddress("127.0.0.1", 0), 256);
         int localPort = socksServerSocket.getLocalPort();
 
-        threadPool = Executors.newCachedThreadPool();
+        threadPool = LocalTunnelEngine.createBoundedTunnelExecutor(
+                "SSH-Worker",
+                LocalTunnelEngine.computeDynamicCoreThreads(),
+                LocalTunnelEngine.computeDynamicMaxThreads(),
+                256,
+                null
+        );
         isRunning = true;
 
         VortexLogManager.log("SSH", "Starting SSH SOCKS5 bridge on 127.0.0.1:" + localPort);
 
         // Initiate background SSH handshake immediately so user sees real-time progress in Logs
-        threadPool.submit(() -> {
+        threadPool.execute(() -> {
             try {
                 ensureSshSession();
             } catch (Exception e) {
@@ -320,7 +326,7 @@ public class SshTunnelEngine {
 
             final ChannelDirectTCPIP finalChannel = channel;
             Thread t1 = new Thread(() -> {
-                byte[] buf = new byte[16384];
+                byte[] buf = LocalTunnelEngine.acquireRelayBuffer();
                 try {
                     int n;
                     while ((n = in.read(buf)) != -1) {
@@ -329,6 +335,7 @@ public class SshTunnelEngine {
                     }
                 } catch (IOException ignored) {
                 } finally {
+                    LocalTunnelEngine.releaseRelayBuffer(buf);
                     try {
                         finalChannel.disconnect();
                     } catch (Exception ignored) {
@@ -336,29 +343,28 @@ public class SshTunnelEngine {
                     closeQuietly(client);
                 }
             }, "SSH-ClientToRemote");
-
-            Thread t2 = new Thread(() -> {
-                byte[] buf = new byte[16384];
-                try {
-                    int n;
-                    while ((n = chanIn.read(buf)) != -1) {
-                        out.write(buf, 0, n);
-                        out.flush();
-                    }
-                } catch (IOException ignored) {
-                } finally {
-                    try {
-                        finalChannel.disconnect();
-                    } catch (Exception ignored) {
-                    }
-                    closeQuietly(client);
-                }
-            }, "SSH-RemoteToClient");
-
+            t1.setDaemon(true);
             t1.start();
-            t2.start();
-            t1.join();
-            t2.join();
+
+            // Run SSH-RemoteToClient directly on the current worker thread to halve thread creation
+            byte[] buf = LocalTunnelEngine.acquireRelayBuffer();
+            try {
+                int n;
+                while ((n = chanIn.read(buf)) != -1) {
+                    out.write(buf, 0, n);
+                    out.flush();
+                }
+            } catch (IOException ignored) {
+            } finally {
+                LocalTunnelEngine.releaseRelayBuffer(buf);
+                try {
+                    finalChannel.disconnect();
+                } catch (Exception ignored) {
+                }
+                closeQuietly(client);
+            }
+
+            t1.join(2500);
 
         } catch (Exception e) {
             Log.e(TAG, "SSH SOCKS5 forward error: " + e.getMessage());

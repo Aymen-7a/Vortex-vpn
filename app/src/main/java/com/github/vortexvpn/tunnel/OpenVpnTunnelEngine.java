@@ -85,17 +85,23 @@ public class OpenVpnTunnelEngine {
 
         socksServerSocket = new ServerSocket();
         socksServerSocket.setReuseAddress(true);
-        socksServerSocket.bind(new InetSocketAddress("127.0.0.1", 0));
+        socksServerSocket.bind(new InetSocketAddress("127.0.0.1", 0), 256);
         int localPort = socksServerSocket.getLocalPort();
 
-        threadPool = Executors.newCachedThreadPool();
+        threadPool = LocalTunnelEngine.createBoundedTunnelExecutor(
+                "OVPN-Worker",
+                LocalTunnelEngine.computeDynamicCoreThreads(),
+                LocalTunnelEngine.computeDynamicMaxThreads(),
+                256,
+                null
+        );
         isRunning = true;
 
         String protoUpper = isUdp ? "UDP" : "TCP";
         OvpnParser.PairHostPort remoteTarget = OvpnParser.splitHostPort(settings.remoteHostPort, 1194);
         VortexLogManager.log("OpenVPN", "Starting OpenVPN (" + protoUpper + ") engine for " + remoteTarget.host + ":" + remoteTarget.port);
 
-        threadPool.submit(this::initiateOpenVpnSession);
+        threadPool.execute(this::initiateOpenVpnSession);
 
         acceptThread = new Thread(this::acceptLoop, "OpenVpnTunnelEngine-Accept");
         acceptThread.start();
@@ -480,7 +486,7 @@ public class OpenVpnTunnelEngine {
                 InputStream remIn = directRemote.getInputStream();
                 OutputStream remOut = directRemote.getOutputStream();
                 Thread t1 = new Thread(() -> {
-                    byte[] buf = new byte[16384];
+                    byte[] buf = LocalTunnelEngine.acquireRelayBuffer();
                     try {
                         int r;
                         while ((r = in.read(buf)) != -1) {
@@ -489,28 +495,28 @@ public class OpenVpnTunnelEngine {
                         }
                     } catch (IOException ignored) {
                     } finally {
+                        LocalTunnelEngine.releaseRelayBuffer(buf);
                         closeQuietly(directRemote);
                         closeQuietly(client);
                     }
                 }, "OVPN-DirectClientToRemote");
-                Thread t2 = new Thread(() -> {
-                    byte[] buf = new byte[16384];
-                    try {
-                        int r;
-                        while ((r = remIn.read(buf)) != -1) {
-                            out.write(buf, 0, r);
-                            out.flush();
-                        }
-                    } catch (IOException ignored) {
-                    } finally {
-                        closeQuietly(directRemote);
-                        closeQuietly(client);
-                    }
-                }, "OVPN-DirectRemoteToClient");
+                t1.setDaemon(true);
                 t1.start();
-                t2.start();
-                t1.join();
-                t2.join();
+
+                byte[] directBuf = LocalTunnelEngine.acquireRelayBuffer();
+                try {
+                    int r;
+                    while ((r = remIn.read(directBuf)) != -1) {
+                        out.write(directBuf, 0, r);
+                        out.flush();
+                    }
+                } catch (IOException ignored) {
+                } finally {
+                    LocalTunnelEngine.releaseRelayBuffer(directBuf);
+                    closeQuietly(directRemote);
+                    closeQuietly(client);
+                }
+                t1.join(2500);
                 activeSockets.remove(directRemote);
                 return;
             }
@@ -531,7 +537,7 @@ public class OpenVpnTunnelEngine {
 
             final ChannelDirectTCPIP finalChannel = channel;
             Thread t1 = new Thread(() -> {
-                byte[] buf = new byte[16384];
+                byte[] buf = LocalTunnelEngine.acquireRelayBuffer();
                 try {
                     int r;
                     while ((r = in.read(buf)) != -1) {
@@ -540,6 +546,7 @@ public class OpenVpnTunnelEngine {
                     }
                 } catch (IOException ignored) {
                 } finally {
+                    LocalTunnelEngine.releaseRelayBuffer(buf);
                     try {
                         finalChannel.disconnect();
                     } catch (Exception ignored) {
@@ -547,29 +554,26 @@ public class OpenVpnTunnelEngine {
                     closeQuietly(client);
                 }
             }, "OVPN-ClientToRemote");
-
-            Thread t2 = new Thread(() -> {
-                byte[] buf = new byte[16384];
-                try {
-                    int r;
-                    while ((r = chanIn.read(buf)) != -1) {
-                        out.write(buf, 0, r);
-                        out.flush();
-                    }
-                } catch (IOException ignored) {
-                } finally {
-                    try {
-                        finalChannel.disconnect();
-                    } catch (Exception ignored) {
-                    }
-                    closeQuietly(client);
-                }
-            }, "OVPN-RemoteToClient");
-
+            t1.setDaemon(true);
             t1.start();
-            t2.start();
-            t1.join();
-            t2.join();
+
+            byte[] chanBuf = LocalTunnelEngine.acquireRelayBuffer();
+            try {
+                int r;
+                while ((r = chanIn.read(chanBuf)) != -1) {
+                    out.write(chanBuf, 0, r);
+                    out.flush();
+                }
+            } catch (IOException ignored) {
+            } finally {
+                LocalTunnelEngine.releaseRelayBuffer(chanBuf);
+                try {
+                    finalChannel.disconnect();
+                } catch (Exception ignored) {
+                }
+                closeQuietly(client);
+            }
+            t1.join(2500);
         } catch (Exception e) {
             Log.e(TAG, "OpenVPN tunnel forward error: " + e.getMessage());
         } finally {

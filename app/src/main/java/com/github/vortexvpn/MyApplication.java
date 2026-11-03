@@ -109,31 +109,93 @@ public class MyApplication extends Application {
                         .build()
         );
 
-        // copy assets and upgrade empty legacy rules/dns if needed
+        // Safely migrate legacy rules.json and dns.json with .bak backup (preserving user DNS servers)
         File rulesFile = new File(getFilesDir(), "rules.json");
-        if (rulesFile.exists()) {
-            try {
-                String content = FileUtils.readFileToString(rulesFile, StandardCharsets.UTF_8).trim();
-                if (content.equals("[]") || content.equals("[\n\n]") || content.isEmpty()
-                        || (content.contains("\"Built-in DNS Server\"") && content.contains("\"inboundTag\": []"))) {
-                    rulesFile.delete();
-                }
-            } catch (IOException ignored) {
-            }
-        }
+        migrateRulesFileSafely(rulesFile);
         writeAsset("default_rules.json", rulesFile);
 
         File dnsFile = new File(getFilesDir(), "dns.json");
-        if (dnsFile.exists()) {
-            try {
-                String content = FileUtils.readFileToString(dnsFile, StandardCharsets.UTF_8);
-                if (!content.contains("tcp://") || !content.contains("\"dns-out\"")) {
-                    dnsFile.delete();
+        migrateDnsFileSafely(dnsFile);
+        writeAsset("default_dns.json", dnsFile);
+    }
+
+    /**
+     * Safely migrates rules.json if it is empty or contains the broken legacy empty inboundTag rule.
+     * Always creates rules.json.bak before replacing so user rules are never silently destroyed.
+     */
+    public static void migrateRulesFileSafely(File rulesFile) {
+        if (rulesFile == null || !rulesFile.exists()) return;
+        try {
+            String content = FileUtils.readFileToString(rulesFile, StandardCharsets.UTF_8).trim();
+            if (content.equals("[]") || content.equals("[\n\n]") || content.isEmpty()
+                    || (content.contains("\"Built-in DNS Server\"") && content.contains("\"inboundTag\": []"))) {
+                File backupFile = new File(rulesFile.getParentFile(), rulesFile.getName() + ".bak");
+                FileUtils.copyFile(rulesFile, backupFile);
+                rulesFile.delete();
+            }
+        } catch (IOException e) {
+            Log.w(TAG, "Failed to migrate rules.json safely", e);
+        }
+    }
+
+    /**
+     * Safely migrates dns.json in-place without deleting user-configured DNS servers.
+     * Creates a dns.json.bak backup before modifying dns.json, upgrades bare default
+     * 1.1.1.1 / 8.8.8.8 entries to tcp://, and ensures every server has tag="dns-out".
+     */
+    public static void migrateDnsFileSafely(File dnsFile) {
+        if (dnsFile == null || !dnsFile.exists()) return;
+        try {
+            String content = FileUtils.readFileToString(dnsFile, StandardCharsets.UTF_8).trim();
+            if (content.isEmpty()) {
+                File backupFile = new File(dnsFile.getParentFile(), dnsFile.getName() + ".bak");
+                FileUtils.copyFile(dnsFile, backupFile);
+                dnsFile.delete();
+                return;
+            }
+            com.google.gson.Gson gson = new com.google.gson.GsonBuilder().setPrettyPrinting().create();
+            com.github.vortexvpn.xrayconfig.XrayDNS dns = gson.fromJson(content, com.github.vortexvpn.xrayconfig.XrayDNS.class);
+            if (dns == null || dns.servers == null || dns.servers.isEmpty()) {
+                File backupFile = new File(dnsFile.getParentFile(), dnsFile.getName() + ".bak");
+                FileUtils.copyFile(dnsFile, backupFile);
+                dnsFile.delete();
+                return;
+            }
+
+            boolean modified = false;
+            if (dns.queryStrategy == null || dns.queryStrategy.trim().isEmpty()) {
+                dns.queryStrategy = "UseIPv4";
+                modified = true;
+            }
+            for (com.github.vortexvpn.xrayconfig.DNSServer server : dns.servers) {
+                if (server == null) continue;
+                if (server.tag == null || server.tag.trim().isEmpty()) {
+                    server.tag = "dns-out";
+                    modified = true;
                 }
+                if ("1.1.1.1".equals(server.address)) {
+                    server.address = "tcp://1.1.1.1";
+                    modified = true;
+                } else if ("8.8.8.8".equals(server.address)) {
+                    server.address = "tcp://8.8.8.8";
+                    modified = true;
+                }
+            }
+
+            if (modified) {
+                File backupFile = new File(dnsFile.getParentFile(), dnsFile.getName() + ".bak");
+                FileUtils.copyFile(dnsFile, backupFile);
+                FileUtils.writeStringToFile(dnsFile, gson.toJson(dns), StandardCharsets.UTF_8);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to parse/migrate dns.json in-place, backing up to dns.json.bak", e);
+            try {
+                File backupFile = new File(dnsFile.getParentFile(), dnsFile.getName() + ".bak");
+                FileUtils.copyFile(dnsFile, backupFile);
+                dnsFile.delete();
             } catch (IOException ignored) {
             }
         }
-        writeAsset("default_dns.json", dnsFile);
     }
 
     @SuppressWarnings("unchecked")
