@@ -629,7 +629,7 @@ public class TunnelEngineOverhaulTest {
             vt.customPayload = "GET / HTTP/1.1[crlf]Host: api.braintreegateway.com[crlf][split][crlf]"
                     + "GET / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]";
 
-            LocalTunnelEngine engine = new LocalTunnelEngine(null, vt, "vpn.xserver.cc.cd", 80, "tcp", "smarty.uk", "/");
+            LocalTunnelEngine engine = new LocalTunnelEngine(null, vt, "vpn.xserver.cc.cd", 80, "ws", "smarty.uk", "/");
             int localPort = engine.start();
 
             try (Socket client = new Socket("127.0.0.1", localPort)) {
@@ -640,7 +640,7 @@ public class TunnelEngineOverhaulTest {
 
                 byte[] echoed = new byte[msg.length];
                 new DataInputStream(client.getInputStream()).readFully(echoed);
-                assertArrayEquals(msg, echoed);
+                assertArrayEquals("Bare 101 without Sec-WebSocket-Accept must relay raw unframed bytes even when transport=ws", msg, echoed);
             } finally {
                 engine.stop();
             }

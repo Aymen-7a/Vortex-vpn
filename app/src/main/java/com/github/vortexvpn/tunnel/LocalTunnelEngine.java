@@ -1179,6 +1179,12 @@ public class LocalTunnelEngine {
                     sslParams.setApplicationProtocols(new String[]{"http/1.1"});
                 } catch (Exception ignored) {
                 }
+            } else if ("grpc".equalsIgnoreCase(transportNetwork)
+                    || "xhttp".equalsIgnoreCase(transportNetwork)) {
+                try {
+                    sslParams.setApplicationProtocols(new String[]{"h2", "http/1.1"});
+                } catch (Exception ignored) {
+                }
             }
             sslSocket.setSSLParameters(sslParams);
 
@@ -1725,8 +1731,11 @@ public class LocalTunnelEngine {
             }
 
             // If the server returned 101 Switching Protocols at any stage, the protocol switch is complete!
+            // Enable RFC 6455 framing only when the server actually completed an RFC 6455 handshake (Sec-WebSocket-Accept)
+            // or when ws-framed test mode is explicitly requested; raw TCP payload tunnels returning bare 101 stay unframed.
             if (statusCode == 101) {
-                return new HandshakeResult(useRfc6455Framing, 101);
+                boolean framed = (useRfc6455Framing && hasWsAccept) || "ws-framed".equalsIgnoreCase(transportNetwork);
+                return new HandshakeResult(framed, 101);
             }
 
             // Consume any body attached to a non-101 response (e.g. 409 Conflict, 200 OK with body, 301/302/400/403/404)

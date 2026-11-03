@@ -803,6 +803,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         }
 
         Builder vpnBuilder = new Builder();
+        vpnBuilder.setMtu(1400);
         vpnBuilder.addRoute("0.0.0.0", 0);
         vpnBuilder.addAddress("10.89.64.1", 32);
 
@@ -1921,9 +1922,25 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             }
         } else {
             // Standard Xray direct mode:
-            // Preserve original domain in outbound endpoint so Xray handles Host/SNI/CDN routing natively
-            // without losing the domain or failing on pre-startup DNS checks.
+            // Preserve original domain in wsSettings.host / tlsSettings.serverName / realitySettings.serverName,
+            // then pre-resolve serverHost via Android's underlying network DNS so libxivpn does not fail trying to query 8.8.8.8:53 directly on restricted carrier networks.
             preserveHostAndSniBeforeResolve(outbound, serverHost);
+            if (!"127.0.0.1".equals(serverHost)
+                    && !serverHost.matches("^\\d{1,3}(\\.\\d{1,3}){3}$")
+                    && !serverHost.contains(":")) {
+                try {
+                    java.net.InetAddress resolved = LocalTunnelEngine.resolveHostAddress(serverHost, this);
+                    if (resolved != null && resolved.getHostAddress() != null && !resolved.getHostAddress().isEmpty()) {
+                        String resolvedIp = resolved.getHostAddress();
+                        if (dnsConfig != null && dnsConfig.hosts != null) {
+                            dnsConfig.hosts.put(serverHost, resolvedIp);
+                        }
+                        redirectOutboundToEndpoint(outbound, protocol, resolvedIp, serverPort);
+                    }
+                } catch (Exception e) {
+                    Log.w(TAG, "Direct outbound DNS pre-resolve failed for " + serverHost + ", falling back to Xray dialer: " + e.getMessage());
+                }
+            }
         }
     }
 
@@ -1957,7 +1974,10 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             }
         }
 
-        if ("tls".equals(outbound.streamSettings.security) && outbound.streamSettings.tlsSettings != null) {
+        if ("tls".equals(outbound.streamSettings.security)) {
+            if (outbound.streamSettings.tlsSettings == null) {
+                outbound.streamSettings.tlsSettings = new TLSSettings();
+            }
             if (outbound.streamSettings.tlsSettings.serverName == null || outbound.streamSettings.tlsSettings.serverName.trim().isEmpty()) {
                 outbound.streamSettings.tlsSettings.serverName = originalHost;
             }
