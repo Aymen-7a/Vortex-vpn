@@ -106,6 +106,8 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
 
     private boolean syncingTlsControls = false;
     private String lastKnownAddress = "";
+    private Proxy pendingShareProxy = null;
+    private boolean pendingShareIncludeCreds = true;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -328,6 +330,35 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                 finish();
             }
 
+        } else if (item.getItemId() == R.id.share_profile) {
+            if (validate()) {
+                Outbound<T> outbound = buildOutboundConfig(this.adapter);
+                Gson gson = new GsonBuilder().setPrettyPrinting().create();
+                String json = gson.toJson(outbound);
+
+                Proxy snapshot = new Proxy();
+                snapshot.label = label != null && !label.isEmpty() ? label : getProtocolName();
+                snapshot.subscription = subscription != null && !subscription.isEmpty() ? subscription : "none";
+                snapshot.protocol = getProtocolName();
+                snapshot.config = json;
+
+                com.github.vortexvpn.ui.ShareUiHelper.showShareProfileDialog(
+                        this,
+                        snapshot,
+                        (proxyToExport, includeCreds) -> {
+                            pendingShareProxy = proxyToExport;
+                            pendingShareIncludeCreds = includeCreds;
+                            Intent exportIntent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                            exportIntent.addCategory(Intent.CATEGORY_OPENABLE);
+                            exportIntent.setType("application/octet-stream");
+                            exportIntent.putExtra(Intent.EXTRA_TITLE,
+                                    com.github.vortexvpn.ui.ShareUiHelper.sanitizeFilename(proxyToExport.label, ".vtx"));
+                            startActivityForResult(exportIntent, 1001);
+                        },
+                        null
+                );
+            }
+            return true;
         }
         return super.onOptionsItemSelected(item);
     }
@@ -1344,6 +1375,19 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
 
         if (resultCode == RESULT_OK && requestCode == 2) {
             xhttpDownload = data.getStringExtra("CONFIG");
+        } else if (resultCode == RESULT_OK && requestCode == 1001 && data.getData() != null && pendingShareProxy != null) {
+            try (java.io.OutputStream os = getContentResolver().openOutputStream(data.getData())) {
+                if (os != null) {
+                    byte[] bytes = com.github.vortexvpn.service.sharing.ShareEngine.exportVtxBytes(
+                            java.util.Collections.singletonList(pendingShareProxy),
+                            pendingShareIncludeCreds
+                    );
+                    os.write(bytes);
+                    android.widget.Toast.makeText(this, R.string.export_vtx_success, android.widget.Toast.LENGTH_SHORT).show();
+                }
+            } catch (Exception e) {
+                android.widget.Toast.makeText(this, e.getMessage(), android.widget.Toast.LENGTH_LONG).show();
+            }
         }
     }
 }

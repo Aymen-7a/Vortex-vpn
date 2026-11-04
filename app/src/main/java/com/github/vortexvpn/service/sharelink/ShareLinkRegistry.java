@@ -2,9 +2,12 @@ package com.github.vortexvpn.service.sharelink;
 
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.util.List;
 import java.util.Objects;
 
 import com.github.vortexvpn.database.Proxy;
+import com.github.vortexvpn.service.sharing.ShareEngine;
+import com.github.vortexvpn.service.sharing.ShareException;
 
 public class ShareLinkRegistry {
 
@@ -18,8 +21,8 @@ public class ShareLinkRegistry {
     /**
      * Parse a share link URI into a Proxy.
      *
-     * @param uri the full share link (e.g. "darktunnel://...", "vless://uuid@host:port?params#label", "trojan://...")
-     * @return the parsed Proxy, or null if no parser handles this scheme
+     * @param uri the full share link (e.g. "vortexvpn://...", "darktunnel://...", "vless://uuid@host:port?params#label", "trojan://...")
+     * @return the parsed Proxy
      * @throws BadShareLinkException if parsing fails
      */
     public static Proxy parse(String uri) throws BadShareLinkException {
@@ -31,7 +34,19 @@ public class ShareLinkRegistry {
         uri = uri.replace(" ", "%20").replace("|", "%7C");
 
         String lower = uri.toLowerCase();
-        if (lower.startsWith("darktunnel://")) {
+        if (lower.startsWith("vortexvpn://")) {
+            try {
+                com.github.vortexvpn.service.sharing.SharePayload payload =
+                        com.github.vortexvpn.service.sharing.VortexLinkCodec.decode(uri);
+                List<Proxy> proxies = payload.toProxies();
+                if (proxies.isEmpty()) {
+                    throw new BadShareLinkException("Empty vortexvpn:// payload");
+                }
+                return proxies.get(0);
+            } catch (ShareException e) {
+                throw new BadShareLinkException(e.getMessage(), e);
+            }
+        } else if (lower.startsWith("darktunnel://")) {
             return darktunnel.parse(uri);
         } else if (lower.startsWith("vmess://")) {
             if (uri.lastIndexOf(':') > 6) {
@@ -57,27 +72,18 @@ public class ShareLinkRegistry {
     }
 
     /**
-     * Marshal a Proxy into a share link string.
+     * Marshal a Proxy into a lossless share link string.
+     * Uses standard protocol URI when 100% lossless, or vortexvpn://import/v1/... otherwise.
      *
      * @param proxy the proxy to marshal
      * @return the share link string
-     * @throws MarshalProxyException if the proxy's protocol is not supported
-     *                                                 or contains unsupported options
+     * @throws MarshalProxyException if the proxy cannot be marshaled
      */
     public static String marshal(Proxy proxy) throws MarshalProxyException {
-        if (proxy.config != null && DarkTunnelShareLinkParser.hasActiveTunnelInjection(proxy.config)) {
-            return darktunnel.marshal(proxy);
+        try {
+            return ShareEngine.marshalBestLink(proxy, true);
+        } catch (ShareException e) {
+            throw new MarshalProxyException(e.getMessage());
         }
-
-        if ("vmess".equals(proxy.protocol)) {
-            return vmess.marshal(proxy);
-        } else if ("vless".equals(proxy.protocol)) {
-            return vless.marshal(proxy);
-        } else if ("trojan".equals(proxy.protocol)) {
-            return trojan.marshal(proxy);
-        } else if ("shadowsocks".equals(proxy.protocol)) {
-            return shadowsocks.marshal(proxy);
-        }
-        throw new MarshalProxyException("unsupported proxy protocol: " + proxy.protocol);
     }
 }

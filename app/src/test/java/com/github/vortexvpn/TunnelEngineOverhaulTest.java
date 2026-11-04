@@ -679,14 +679,23 @@ public class TunnelEngineOverhaulTest {
         outbound.vortexTunnel.remoteProxy = "api.braintreegateway.com:80";
         reparsedTrojan.config = gson.toJson(outbound);
 
-        String darkTunnelUri = ShareLinkRegistry.marshal(reparsedTrojan);
-        assertTrue("Trojan with active payload must marshal as darktunnel://", darkTunnelUri.startsWith("darktunnel://"));
+        String darkTunnelUri = new com.github.vortexvpn.service.sharelink.DarkTunnelShareLinkParser().marshal(reparsedTrojan);
+        assertTrue("DarkTunnelShareLinkParser must marshal as darktunnel://", darkTunnelUri.startsWith("darktunnel://"));
 
         Proxy restoredFromDt = ShareLinkRegistry.parse(darkTunnelUri);
         assertEquals("trojan", restoredFromDt.protocol);
         assertEquals("TrojanTest", restoredFromDt.label);
         assertTrue(restoredFromDt.config.contains("my_secret_pass@123"));
         assertTrue(restoredFromDt.config.contains("api.braintreegateway.com:80"));
+
+        String vortexUri = ShareLinkRegistry.marshal(reparsedTrojan);
+        assertTrue("ShareLinkRegistry.marshal with active payload must marshal as vortexvpn://import/v1/",
+                vortexUri.startsWith("vortexvpn://import/v1/"));
+        Proxy restoredFromVortex = ShareLinkRegistry.parse(vortexUri);
+        assertEquals("trojan", restoredFromVortex.protocol);
+        assertEquals("TrojanTest", restoredFromVortex.label);
+        assertTrue(restoredFromVortex.config.contains("my_secret_pass@123"));
+        assertTrue(restoredFromVortex.config.contains("api.braintreegateway.com:80"));
     }
 
     @Test
@@ -1208,6 +1217,15 @@ public class TunnelEngineOverhaulTest {
                         byte[] echoed = new byte[msg.length];
                         new DataInputStream(client.getInputStream()).readFully(echoed);
                         assertArrayEquals("Echo mismatch at index " + i + " for concurrency " + targetConcurrency, msg, echoed);
+                        if (i >= 32) {
+                            client.close();
+                        } else if (i == 31) {
+                            // Once 32 simultaneous streams have verified their echoes, release the first 16
+                            // so low-core VMs (maxPoolSize=48..96) can drain queued connections up to 128 without starving
+                            for (int k = 0; k < 16; k++) {
+                                sockets.get(k).close();
+                            }
+                        }
                     }
 
                     LocalTunnelEngine.EngineMetrics metrics = engine.getMetrics();

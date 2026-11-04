@@ -151,18 +151,23 @@ public class QRScanActivity extends AppCompatActivity {
                 cameraProvider.unbind(imageAnalysis);
 
                 try {
-                    SubscriptionWork.parseLine(text, "none");
-                    Toast.makeText(QRScanActivity.this, R.string.proxy_added, Toast.LENGTH_SHORT).show();
+                    com.github.vortexvpn.service.sharing.ImportPreview importPreview =
+                            com.github.vortexvpn.service.sharing.ShareEngine.inspectTextAgainstDatabase(text);
+                    ShareUiHelper.showImportPreviewDialog(
+                            QRScanActivity.this,
+                            importPreview,
+                            QRScanActivity.this::finish,
+                            QRScanActivity.this::finish
+                    );
                 } catch (Exception e) {
-                    Log.e(TAG, "parse line", e);
+                    Log.e(TAG, "parse qr content", e);
                     new AlertDialog.Builder(this)
                             .setTitle(R.string.error)
                             .setMessage(getString(R.string.invalid_link) + "\n\n" + e.getMessage())
-                            .setPositiveButton(R.string.ok, null)
+                            .setPositiveButton(R.string.ok, (d, w) -> finish())
+                            .setOnCancelListener(d -> finish())
                             .show();
                 }
-
-                finish();
 
             } catch (FormatException | ChecksumException | NotFoundException e) {
                 // ignored

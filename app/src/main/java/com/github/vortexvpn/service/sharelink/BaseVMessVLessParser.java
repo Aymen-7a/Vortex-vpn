@@ -44,7 +44,10 @@ public abstract class BaseVMessVLessParser implements ShareLinkParser {
         for (String pair : pairs) {
             int idx = pair.indexOf("=");
             if (idx < 0) continue;
-            queryPairs.put(URLDecoder.decode(pair.substring(0, idx), "UTF-8"), URLDecoder.decode(pair.substring(idx + 1).replace("+", "%2B"), "UTF-8"));
+            queryPairs.put(
+                    URLDecoder.decode(pair.substring(0, idx).replace("+", "%2B"), "UTF-8"),
+                    URLDecoder.decode(pair.substring(idx + 1).replace("+", "%2B"), "UTF-8")
+            );
         }
         return queryPairs;
     }
@@ -387,6 +390,9 @@ public abstract class BaseVMessVLessParser implements ShareLinkParser {
                     queries.put("alpn", ss.tlsSettings.alpn != null ? String.join(",", ss.tlsSettings.alpn) : "");
                     queries.put("pcs", nullable(ss.tlsSettings.pinnedPeerCertSha256, ""));
                     queries.put("vcn", nullable(ss.tlsSettings.verifyPeerCertByName, ""));
+                    if (Boolean.FALSE.equals(ss.tlsSettings.allowInsecure)) {
+                        queries.put("allowInsecure", "0");
+                    }
                 }
                 break;
 

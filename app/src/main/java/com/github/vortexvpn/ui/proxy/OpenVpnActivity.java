@@ -342,6 +342,9 @@ public class OpenVpnActivity extends AppCompatActivity {
         }
     }
 
+    private Proxy pendingShareProxy = null;
+    private boolean pendingShareIncludeCreds = true;
+
     @Override
     public boolean onCreateOptionsMenu(Menu menu) {
         getMenuInflater().inflate(R.menu.openvpn_activity, menu);
@@ -363,6 +366,35 @@ public class OpenVpnActivity extends AppCompatActivity {
         } else if (id == R.id.import_ovpn_file) {
             openOvpnFileLauncher.launch(new String[]{"*/*"});
             return true;
+        } else if (id == R.id.share_profile) {
+            Proxy snapshot = buildOpenVpnProxySnapshot();
+            if (snapshot != null) {
+                com.github.vortexvpn.ui.ShareUiHelper.showShareProfileDialog(
+                        this,
+                        snapshot,
+                        (proxyToExport, includeCreds) -> {
+                            pendingShareProxy = proxyToExport;
+                            pendingShareIncludeCreds = includeCreds;
+                            Intent exportIntent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                            exportIntent.addCategory(Intent.CATEGORY_OPENABLE);
+                            exportIntent.setType("application/octet-stream");
+                            exportIntent.putExtra(Intent.EXTRA_TITLE,
+                                    com.github.vortexvpn.ui.ShareUiHelper.sanitizeFilename(proxyToExport.label, ".vtx"));
+                            startActivityForResult(exportIntent, 1001);
+                        },
+                        (ovpnProxy, includeCreds) -> {
+                            pendingShareProxy = ovpnProxy;
+                            pendingShareIncludeCreds = includeCreds;
+                            Intent exportIntent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                            exportIntent.addCategory(Intent.CATEGORY_OPENABLE);
+                            exportIntent.setType("application/x-openvpn-profile");
+                            exportIntent.putExtra(Intent.EXTRA_TITLE,
+                                    com.github.vortexvpn.ui.ShareUiHelper.sanitizeFilename(ovpnProxy.label, ".ovpn"));
+                            startActivityForResult(exportIntent, 1002);
+                        }
+                );
+            }
+            return true;
         } else if (id == R.id.save) {
             saveConfig();
             return true;
@@ -370,7 +402,41 @@ public class OpenVpnActivity extends AppCompatActivity {
         return super.onOptionsItemSelected(item);
     }
 
-    private void saveConfig() {
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (resultCode == RESULT_OK && data != null && data.getData() != null && pendingShareProxy != null) {
+            if (requestCode == 1001) {
+                try (java.io.OutputStream os = getContentResolver().openOutputStream(data.getData())) {
+                    if (os != null) {
+                        byte[] bytes = com.github.vortexvpn.service.sharing.ShareEngine.exportVtxBytes(
+                                java.util.Collections.singletonList(pendingShareProxy),
+                                pendingShareIncludeCreds
+                        );
+                        os.write(bytes);
+                        Toast.makeText(this, R.string.export_vtx_success, Toast.LENGTH_SHORT).show();
+                    }
+                } catch (Exception e) {
+                    Toast.makeText(this, e.getMessage(), Toast.LENGTH_LONG).show();
+                }
+            } else if (requestCode == 1002) {
+                try (java.io.OutputStream os = getContentResolver().openOutputStream(data.getData())) {
+                    if (os != null) {
+                        String ovpnContent = com.github.vortexvpn.service.sharing.ShareEngine.exportOvpnFileContent(
+                                pendingShareProxy,
+                                pendingShareIncludeCreds
+                        );
+                        os.write(ovpnContent.getBytes(StandardCharsets.UTF_8));
+                        Toast.makeText(this, R.string.export_ovpn_success, Toast.LENGTH_SHORT).show();
+                    }
+                } catch (Exception e) {
+                    Toast.makeText(this, e.getMessage(), Toast.LENGTH_LONG).show();
+                }
+            }
+        }
+    }
+
+    private Proxy buildOpenVpnProxySnapshot() {
         String rawText = editOvpnRawConfig.getText() != null ? editOvpnRawConfig.getText().toString() : "";
         String remoteHostPort = editOvpnRemote.getText() != null ? editOvpnRemote.getText().toString().trim() : "";
 
@@ -383,7 +449,7 @@ public class OpenVpnActivity extends AppCompatActivity {
         if (!ProxyActivity.isValidHostPortSpec(remoteHostPort)) {
             editOvpnRemote.setError("Valid Host:Port is required");
             Toast.makeText(this, R.string.ovpn_remote_host_port, Toast.LENGTH_SHORT).show();
-            return;
+            return null;
         }
         editOvpnRemote.setError(null);
 
@@ -410,11 +476,11 @@ public class OpenVpnActivity extends AppCompatActivity {
 
             if (usePayload && customPayload.trim().isEmpty()) {
                 editPayload.setError("Payload cannot be empty when Payload mode is enabled");
-                return;
+                return null;
             }
             if (useProxy && !ProxyActivity.isValidHostPortSpec(remoteProxy)) {
                 editRemoteProxy.setError("Valid Host:Port is required when Proxy mode is enabled");
-                return;
+                return null;
             }
 
             VortexTunnelSettings vt = new VortexTunnelSettings();
@@ -438,19 +504,25 @@ public class OpenVpnActivity extends AppCompatActivity {
         }
 
         Gson gson = new GsonBuilder().setPrettyPrinting().create();
-        String json = gson.toJson(outbound);
+        Proxy proxy = new Proxy();
+        proxy.subscription = subscription != null ? subscription : "none";
+        proxy.label = label != null && !label.isEmpty() ? label : "OpenVPN";
+        proxy.protocol = "openvpn";
+        proxy.config = gson.toJson(outbound);
+        return proxy;
+    }
+
+    private void saveConfig() {
+        Proxy snapshot = buildOpenVpnProxySnapshot();
+        if (snapshot == null) return;
+        String json = snapshot.config;
 
         if (!inline) {
             ProxyDao proxyDao = AppDatabase.getInstance().proxyDao();
             if (proxyDao.exists(label, subscription) > 0) {
                 proxyDao.updateConfig(label, subscription, json);
             } else {
-                Proxy proxy = new Proxy();
-                proxy.subscription = subscription != null ? subscription : "none";
-                proxy.label = label;
-                proxy.config = json;
-                proxy.protocol = "openvpn";
-                proxyDao.add(proxy);
+                proxyDao.add(snapshot);
             }
             VortexVpnService.markConfigStale(this);
         } else {

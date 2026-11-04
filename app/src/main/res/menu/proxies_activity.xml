@@ -60,6 +60,9 @@
             <item
                 android:id="@+id/qrcode"
                 android:title="@string/import_from_qrcode" />
+            <item
+                android:id="@+id/import_vtx_file"
+                android:title="@string/import_vtx_or_backup" />
         </menu>
     </item>
 

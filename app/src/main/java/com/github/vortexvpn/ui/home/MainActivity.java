@@ -83,6 +83,56 @@ public class MainActivity extends AppCompatActivity {
 
             return false;
         });
+        if (savedInstanceState == null) {
+            handleIncomingShareIntent(getIntent());
+        }
+    }
+
+    @Override
+    protected void onNewIntent(android.content.Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleIncomingShareIntent(intent);
+    }
+
+    private void handleIncomingShareIntent(android.content.Intent intent) {
+        if (intent == null || intent.getData() == null) return;
+        String action = intent.getAction();
+        if (!android.content.Intent.ACTION_VIEW.equals(action)) return;
+
+        android.net.Uri uri = intent.getData();
+        String scheme = uri.getScheme();
+        try {
+            if ("vortexvpn".equalsIgnoreCase(scheme)) {
+                com.github.vortexvpn.service.sharing.ImportPreview preview =
+                        com.github.vortexvpn.service.sharing.ShareEngine.inspectTextAgainstDatabase(uri.toString());
+                com.github.vortexvpn.ui.ShareUiHelper.showImportPreviewDialog(this, preview, null);
+            } else if ("content".equalsIgnoreCase(scheme) || "file".equalsIgnoreCase(scheme)) {
+                try (java.io.InputStream is = getContentResolver().openInputStream(uri)) {
+                    if (is != null) {
+                        byte[] rawBytes = org.apache.commons.io.IOUtils.toByteArray(is);
+                        boolean isZipOrVtx = rawBytes.length >= 4 && rawBytes[0] == 0x50 && rawBytes[1] == 0x4B;
+                        com.github.vortexvpn.service.sharing.ImportPreview preview;
+                        if (isZipOrVtx) {
+                            preview = com.github.vortexvpn.service.sharing.ShareEngine.inspectArchiveStreamAgainstDatabase(
+                                    new java.io.ByteArrayInputStream(rawBytes)
+                            );
+                        } else {
+                            preview = com.github.vortexvpn.service.sharing.ShareEngine.inspectTextAgainstDatabase(
+                                    new String(rawBytes, java.nio.charset.StandardCharsets.UTF_8)
+                            );
+                        }
+                        com.github.vortexvpn.ui.ShareUiHelper.showImportPreviewDialog(this, preview, null);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            new androidx.appcompat.app.AlertDialog.Builder(this)
+                    .setTitle(R.string.error)
+                    .setMessage(e.getMessage())
+                    .setPositiveButton(R.string.ok, null)
+                    .show();
+        }
     }
 
     @Override

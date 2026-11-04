@@ -15,6 +15,12 @@
         app:showAsAction="always" />
 
     <item
+        android:id="@+id/share_profile"
+        android:icon="@drawable/share"
+        android:title="@string/share_profile"
+        app:showAsAction="ifRoom" />
+
+    <item
         android:id="@+id/save"
         android:icon="@drawable/baseline_check_24"
         android:title="@string/save"

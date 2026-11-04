@@ -48,10 +48,14 @@ public class ShadowsocksShareLinkParser implements ShareLinkParser {
             outbound.settings.servers.add(server);
 
             if (!userInfo.contains(":")) {
-                userInfo = new String(Base64.decode(userInfo, Base64.URL_SAFE), StandardCharsets.UTF_8);
+                String b64 = userInfo.replace('-', '+').replace('_', '/').trim();
+                int rem = b64.length() % 4;
+                if (rem == 2) b64 += "==";
+                else if (rem == 3) b64 += "=";
+                userInfo = new String(Base64.decode(b64, Base64.DEFAULT), StandardCharsets.UTF_8);
             } else {
                 // userinfo is percent encoded if it is not base64 encoded
-                userInfo = URLDecoder.decode(userInfo, "UTF-8");
+                userInfo = URLDecoder.decode(userInfo.replace("+", "%2B"), "UTF-8");
             }
 
             String[] parts = userInfo.split(":", 2);
@@ -66,7 +70,11 @@ public class ShadowsocksShareLinkParser implements ShareLinkParser {
             server.port = Integer.parseInt(port);
             server.out = false;
 
-            proxy.label = URLDecoder.decode(label, "UTF-8");
+            if (label != null && !label.isEmpty()) {
+                proxy.label = URLDecoder.decode(label.replace("+", "%2B"), "UTF-8");
+            } else {
+                proxy.label = "SS";
+            }
             proxy.config = new Gson().toJson(outbound);
 
             return proxy;
@@ -82,8 +90,8 @@ public class ShadowsocksShareLinkParser implements ShareLinkParser {
         ShadowsocksServerSettings server = outbound.settings.servers.get(0);
 
         return "ss://"
-                + server.method + ":" + quote(server.password)
-                + "@" + quoteHost(server.address) + ":" + server.port
-                + "#" + quote(proxy.label);
+                + quote(nullable(server.method, "aes-256-gcm")) + ":" + quote(nullable(server.password, ""))
+                + "@" + quoteHost(nullable(server.address, "")) + ":" + server.port
+                + "#" + quote(nullable(proxy.label, "SS"));
     }
 }

@@ -168,6 +168,9 @@ public class SshActivity extends AppCompatActivity {
         layoutTlsFields.setVisibility(useTls ? View.VISIBLE : View.GONE);
     }
 
+    private Proxy pendingShareProxy = null;
+    private boolean pendingShareIncludeCreds = true;
+
     @Override
     public boolean onCreateOptionsMenu(Menu menu) {
         getMenuInflater().inflate(R.menu.proxy_activity, menu);
@@ -182,16 +185,55 @@ public class SshActivity extends AppCompatActivity {
         } else if (item.getItemId() == R.id.save) {
             saveConfig();
             return true;
+        } else if (item.getItemId() == R.id.share_profile) {
+            Proxy snapshot = buildSshProxySnapshot();
+            if (snapshot != null) {
+                com.github.vortexvpn.ui.ShareUiHelper.showShareProfileDialog(
+                        this,
+                        snapshot,
+                        (proxyToExport, includeCreds) -> {
+                            pendingShareProxy = proxyToExport;
+                            pendingShareIncludeCreds = includeCreds;
+                            Intent exportIntent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                            exportIntent.addCategory(Intent.CATEGORY_OPENABLE);
+                            exportIntent.setType("application/octet-stream");
+                            exportIntent.putExtra(Intent.EXTRA_TITLE,
+                                    com.github.vortexvpn.ui.ShareUiHelper.sanitizeFilename(proxyToExport.label, ".vtx"));
+                            startActivityForResult(exportIntent, 1001);
+                        },
+                        null
+                );
+            }
+            return true;
         }
         return super.onOptionsItemSelected(item);
     }
 
-    private void saveConfig() {
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (resultCode == RESULT_OK && requestCode == 1001 && data != null && data.getData() != null && pendingShareProxy != null) {
+            try (java.io.OutputStream os = getContentResolver().openOutputStream(data.getData())) {
+                if (os != null) {
+                    byte[] bytes = com.github.vortexvpn.service.sharing.ShareEngine.exportVtxBytes(
+                            java.util.Collections.singletonList(pendingShareProxy),
+                            pendingShareIncludeCreds
+                    );
+                    os.write(bytes);
+                    Toast.makeText(this, R.string.export_vtx_success, Toast.LENGTH_SHORT).show();
+                }
+            } catch (Exception e) {
+                Toast.makeText(this, e.getMessage(), Toast.LENGTH_LONG).show();
+            }
+        }
+    }
+
+    private Proxy buildSshProxySnapshot() {
         String hostPort = editSshHostPort.getText() != null ? editSshHostPort.getText().toString().trim() : "";
         if (!ProxyActivity.isValidHostPortSpec(hostPort)) {
             editSshHostPort.setError("Valid Host:Port is required");
             Toast.makeText(this, R.string.ssh_host_port, Toast.LENGTH_SHORT).show();
-            return;
+            return null;
         }
         editSshHostPort.setError(null);
 
@@ -203,11 +245,11 @@ public class SshActivity extends AppCompatActivity {
 
         if (usePayload && customPayload.trim().isEmpty()) {
             editPayload.setError("Payload cannot be empty when Payload mode is enabled");
-            return;
+            return null;
         }
         if (useProxy && !ProxyActivity.isValidHostPortSpec(remoteProxy)) {
             editRemoteProxy.setError("Valid Host:Port is required when Proxy mode is enabled");
-            return;
+            return null;
         }
 
         Outbound<SshSettings> outbound = new Outbound<>();
@@ -235,19 +277,25 @@ public class SshActivity extends AppCompatActivity {
         }
 
         Gson gson = new GsonBuilder().setPrettyPrinting().create();
-        String json = gson.toJson(outbound);
+        Proxy proxy = new Proxy();
+        proxy.subscription = subscription != null ? subscription : "none";
+        proxy.label = label != null && !label.isEmpty() ? label : "SSH";
+        proxy.protocol = "ssh";
+        proxy.config = gson.toJson(outbound);
+        return proxy;
+    }
+
+    private void saveConfig() {
+        Proxy snapshot = buildSshProxySnapshot();
+        if (snapshot == null) return;
+        String json = snapshot.config;
 
         if (!inline) {
             ProxyDao proxyDao = AppDatabase.getInstance().proxyDao();
             if (proxyDao.exists(label, subscription) > 0) {
                 proxyDao.updateConfig(label, subscription, json);
             } else {
-                Proxy proxy = new Proxy();
-                proxy.subscription = subscription != null ? subscription : "none";
-                proxy.label = label;
-                proxy.config = json;
-                proxy.protocol = "ssh";
-                proxyDao.add(proxy);
+                proxyDao.add(snapshot);
             }
             VortexVpnService.markConfigStale(this);
         } else {

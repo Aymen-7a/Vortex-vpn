@@ -36,7 +36,12 @@ public class VLessShareLinkParser extends BaseVMessVLessParser {
             URI parsed = new URI(uri);
 
             Proxy proxy = new Proxy();
-            proxy.label = URLDecoder.decode(nullable(parsed.getFragment(), "VLESS"), "UTF-8");
+            String rawFragment = parsed.getRawFragment();
+            if (rawFragment != null && !rawFragment.isEmpty()) {
+                proxy.label = URLDecoder.decode(rawFragment.replace("+", "%2B"), "UTF-8");
+            } else {
+                proxy.label = "VLESS";
+            }
             proxy.protocol = "vless";
 
             Map<String, String> query = splitQuery(parsed.getRawQuery());
@@ -52,7 +57,12 @@ public class VLessShareLinkParser extends BaseVMessVLessParser {
             server.port = parsed.getPort();
 
             VlessUser vlessUser = new VlessUser();
-            vlessUser.id = nullable(parsed.getUserInfo(), "");
+            String rawUserInfo = parsed.getRawUserInfo();
+            if (rawUserInfo != null) {
+                vlessUser.id = URLDecoder.decode(rawUserInfo.replace("+", "%2B"), "UTF-8");
+            } else {
+                vlessUser.id = nullable(parsed.getUserInfo(), "");
+            }
             vlessUser.encryption = query.getOrDefault("encryption", "none");
             vlessUser.flow = nullable(query.get("flow"), "");
 
@@ -107,9 +117,9 @@ public class VLessShareLinkParser extends BaseVMessVLessParser {
         queries.putAll(streamQueries);
 
         return "vless://"
-                + vlessUser.id
-                + "@" + quoteHost(server.address) + ":" + server.port
+                + quote(nullable(vlessUser.id, ""))
+                + "@" + quoteHost(nullable(server.address, "")) + ":" + server.port
                 + queryFromMap(queries)
-                + "#" + quote(proxy.label);
+                + "#" + quote(nullable(proxy.label, "VLESS"));
     }
 }

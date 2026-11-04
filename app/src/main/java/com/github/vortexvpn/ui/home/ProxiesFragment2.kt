@@ -73,17 +73,24 @@ import com.google.zxing.WriterException
 import com.google.zxing.qrcode.QRCodeWriter
 import androidx.core.graphics.set
 import androidx.core.graphics.createBitmap
+import androidx.activity.result.contract.ActivityResultContracts
 import com.github.vortexvpn.database.Rules
 import com.github.vortexvpn.service.VortexVpnService
+import com.github.vortexvpn.service.sharing.ImportPreview
+import com.github.vortexvpn.service.sharing.ShareEngine
 import com.github.vortexvpn.tunnel.OvpnParser
 import com.github.vortexvpn.ui.LogActivity
 import com.github.vortexvpn.ui.QRScanActivity
+import com.github.vortexvpn.ui.ShareUiHelper
 import com.github.vortexvpn.ui.ui.theme.VortexVpnTheme
 import com.github.vortexvpn.xrayconfig.OpenVpnSettings
 import com.github.vortexvpn.xrayconfig.Outbound
 import com.google.android.material.textfield.TextInputEditText
 import com.google.gson.GsonBuilder
 import okio.IOException
+import java.io.ByteArrayInputStream
+import java.nio.charset.StandardCharsets
+import java.util.Collections
 import java.util.Objects
 
 
@@ -91,6 +98,77 @@ class ProxiesFragment2 : Fragment() {
 
     private val viewModel: ProxiesViewModel by lazy {
         ViewModelProvider(this)[ProxiesViewModel::class.java]
+    }
+
+    private var pendingExportProxy: Proxy? = null
+    private var pendingExportIncludeCredentials: Boolean = true
+
+    private val exportVtxLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        val proxy = pendingExportProxy
+        if (uri != null && proxy != null) {
+            try {
+                val bytes = ShareEngine.exportVtxBytes(
+                    Collections.singletonList(proxy),
+                    pendingExportIncludeCredentials
+                )
+                requireContext().contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(bytes)
+                }
+                Toast.makeText(requireContext(), R.string.export_vtx_success, Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) {
+                Toast.makeText(requireContext(), e.message, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private val exportOvpnLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/x-openvpn-profile")
+    ) { uri ->
+        val proxy = pendingExportProxy
+        if (uri != null && proxy != null) {
+            try {
+                val content = ShareEngine.exportOvpnFileContent(proxy, pendingExportIncludeCredentials)
+                requireContext().contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(content.toByteArray(StandardCharsets.UTF_8))
+                }
+                Toast.makeText(requireContext(), R.string.export_ovpn_success, Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) {
+                Toast.makeText(requireContext(), e.message, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private val importFileLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            try {
+                val rawBytes = requireContext().contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                if (rawBytes == null || rawBytes.isEmpty()) {
+                    throw IllegalArgumentException("Empty file")
+                }
+                val isZipOrVtx = rawBytes.size >= 4 &&
+                        rawBytes[0] == 0x50.toByte() &&
+                        rawBytes[1] == 0x4B.toByte()
+                val preview: ImportPreview = if (isZipOrVtx) {
+                    ShareEngine.inspectArchiveStreamAgainstDatabase(ByteArrayInputStream(rawBytes))
+                } else {
+                    val text = String(rawBytes, StandardCharsets.UTF_8)
+                    ShareEngine.inspectTextAgainstDatabase(text)
+                }
+                ShareUiHelper.showImportPreviewDialog(requireContext(), preview) {
+                    refresh()
+                }
+            } catch (e: Exception) {
+                AlertDialog.Builder(requireContext())
+                    .setTitle(R.string.error)
+                    .setMessage(e.message)
+                    .setPositiveButton(R.string.ok, null)
+                    .show()
+            }
+        }
     }
 
 
@@ -308,43 +386,21 @@ class ProxiesFragment2 : Fragment() {
     }
 
     private fun onShareProxy(p: Proxy) {
-        val link: String
-        try {
-            link = SubscriptionWork.marshalProxy(p)
-        } catch (e: MarshalProxyException) {
-            Toast.makeText(requireContext(), e.message, Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        var bmp: Bitmap? = null
-        try {
-            val writer = QRCodeWriter()
-            val bitMatrix = writer.encode(link, BarcodeFormat.QR_CODE, 512, 512)
-            val width = bitMatrix.width
-            val height = bitMatrix.height
-            bmp = createBitmap(width, height, Bitmap.Config.RGB_565)
-            for (x in 0..<width) {
-                for (y in 0..<height) {
-                    bmp[x, y] = if (bitMatrix.get(x, y)) Color.BLACK else Color.WHITE
-                }
+        val fresh = AppDatabase.getInstance().proxyDao().find(p.label, p.subscription) ?: p
+        ShareUiHelper.showShareProfileDialog(
+            requireContext(),
+            fresh,
+            { proxyToExport, includeCreds ->
+                pendingExportProxy = proxyToExport
+                pendingExportIncludeCredentials = includeCreds
+                exportVtxLauncher.launch(ShareUiHelper.sanitizeFilename(proxyToExport.label, ".vtx"))
+            },
+            { ovpnProxy, includeCreds ->
+                pendingExportProxy = ovpnProxy
+                pendingExportIncludeCredentials = includeCreds
+                exportOvpnLauncher.launch(ShareUiHelper.sanitizeFilename(ovpnProxy.label, ".ovpn"))
             }
-        } catch (e: WriterException) {
-            Log.e("ProxiesFragment", "could not generate qr code", e)
-            return
-        }
-
-        val imageView = ImageView(requireContext())
-        imageView.setImageBitmap(bmp)
-
-        AlertDialog.Builder(requireContext())
-            .setTitle(R.string.share)
-            .setView(imageView)
-            .setPositiveButton(R.string.copy_share_link) { dialog, which ->
-                val clipboardManager: ClipboardManager =
-                    requireContext().getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                clipboardManager.setPrimaryClip(ClipData.newPlainText("", link))
-            }
-            .show()
+        )
     }
 
     override fun onCreateOptionsMenu(menu: Menu, inflater: MenuInflater) {
@@ -358,8 +414,6 @@ class ProxiesFragment2 : Fragment() {
             startActivity(Intent(requireContext(), LogActivity::class.java))
             return true
         } else if (id == R.id.from_clipboard) {
-
-            // import from clipboard
 
             val view = LayoutInflater.from(requireContext()).inflate(R.layout.edit_text, null);
             val editText2: TextInputEditText = view.findViewById(R.id.edit_text);
@@ -377,62 +431,36 @@ class ProxiesFragment2 : Fragment() {
             AlertDialog.Builder(requireContext())
                     .setTitle(R.string.import_form_clipboard)
                     .setView(view)
-                    .setPositiveButton(R.string.ok) { dialog, which ->
+                    .setPositiveButton(R.string.ok) { _, _ ->
 
                         val s = Objects.requireNonNull(editText2.getText()).toString()
                         if (s.isEmpty()) {
-                            return@setPositiveButton;
+                            return@setPositiveButton
                         }
 
                         try {
-                            if (OvpnParser.looksLikeOvpnConfig(s)) {
-                                val parsed = OvpnParser.parse(s)
-                                val ovpnOutbound = Outbound<OpenVpnSettings>()
-                                ovpnOutbound.protocol = "openvpn"
-                                ovpnOutbound.settings = OpenVpnSettings()
-                                OvpnParser.applyToSettings(parsed, ovpnOutbound.settings)
-
-                                val proxy = Proxy()
-                                proxy.protocol = "openvpn"
-                                proxy.subscription = "none"
-                                val baseLabel = if (parsed.remoteHost.isNotEmpty()) {
-                                    "OpenVPN (${parsed.proto.uppercase()}) ${parsed.remoteHost}"
-                                } else {
-                                    "OpenVPN (${parsed.proto.uppercase()})"
-                                }
-                                proxy.label = baseLabel
-                                var n = 2
-                                while (AppDatabase.getInstance().proxyDao().find(proxy.label, proxy.subscription) != null) {
-                                    proxy.label = "$baseLabel $n"
-                                    n++
-                                }
-                                proxy.config = GsonBuilder().setPrettyPrinting().create().toJson(ovpnOutbound)
-                                AppDatabase.getInstance().proxyDao().add(proxy)
-                            } else {
-                                SubscriptionWork.parseLine(s, "none");
+                            val preview = ShareEngine.inspectTextAgainstDatabase(s)
+                            ShareUiHelper.showImportPreviewDialog(requireContext(), preview) {
+                                refresh()
                             }
-                            Toast.makeText(
-                                requireContext(),
-                                R.string.proxy_added,
-                                Toast.LENGTH_SHORT
-                            ).show();
-                            VortexVpnService.markConfigStale(requireContext());
-                            refresh();
                         } catch (e: Exception) {
-                            Log.e("ProxiesFragment", "parse line", e);
+                            Log.e("ProxiesFragment", "parse line", e)
 
-                            AlertDialog.Builder (requireContext())
+                            AlertDialog.Builder(requireContext())
                                 .setTitle(R.string.invalid_link)
                                 .setMessage(e.message)
                                 .setPositiveButton(R.string.ok, null)
-                                .show();
+                                .show()
                         }
 
-                    }.show();
+                    }.show()
 
-            view.requestFocus();
+            view.requestFocus()
 
-            return true;
+            return true
+        } else if (id == R.id.import_vtx_file) {
+            importFileLauncher.launch(arrayOf("*/*"))
+            return true
         } else if (id == R.id.openvpn || id == R.id.ssh || id == R.id.shadowsocks || id == R.id.vmess || id == R.id.socks5 || id == R.id.vless || id == R.id.trojan || id == R.id.wireguard || id == R.id.proxy_chain || id == R.id.proxy_group || id == R.id.http || id == R.id.hysteria) {
 
             // add
