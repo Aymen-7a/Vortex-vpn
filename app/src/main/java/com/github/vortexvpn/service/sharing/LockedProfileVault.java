@@ -15,31 +15,26 @@ import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.Locale;
 
-import javax.crypto.Cipher;
-import javax.crypto.spec.GCMParameterSpec;
-import javax.crypto.spec.SecretKeySpec;
-
 /**
- * Vortex Shield V3 — Zero-String At-Rest SQLite Vault & DirectByteBuffer Unsealer.
+ * Vortex Shield V4 — Zero-String & Zero-`javax.crypto` At-Rest SQLite Vault & DirectByteBuffer Unsealer.
  *
  * Security Guarantees:
- * 1. Locked profiles are stored in SQLite encrypted with AES-256-GCM bound to:
- *    - Off-heap White-Box ARX Seed
- *    - Device Hardware ID (HWID)
- *    - Dual-Path APK Signing Block (V2/V3) & PackageManager HMAC/HKDF Key (`ApkSignatureVerifier`)
- * 2. Anti-Rollback Expiration Enforcement:
- *    Verified against {@link SecureTimeKeeper#isExpired(Context, long)} so rolling back the phone
- *    clock cannot revive an expired locked profile.
- * 3. Zero-String Exposure in RAM:
- *    Does NOT return decrypted configuration JSON as a `java.lang.String`.
- *    Unseals exclusively into wipeable `byte[]` / off-heap `DirectByteBuffer` and streams via
- *    {@link VortexNativeBridge.WipeableUtf8Reader} directly into `Gson`, wiping every byte and char
- *    buffer with zeros inside `finally` before returning!
+ * 1. Native-Only AES-256-GCM Sealing (`VortexNativeBridge.aeadSealAes256Gcm` / `aeadOpenAes256Gcm`):
+ *    Never instantiates `javax.crypto.Cipher` or `javax.crypto.spec.SecretKeySpec`, defeating
+ *    Frida Java Crypto hooks completely.
+ * 2. Entangled Key Schedule:
+ *    Bound to Polymorphic Build Secret (`VORTEX_BUILD_SECRET_HEX`), MBA White-Box ARX Seed,
+ *    Device HWID, Dual-Path APK Signing Block (v2/v3), `/proc/self/status` `TracerPid`,
+ *    `/proc/self/maps` Frida scan, and `.text` machine-code prologue integrity.
+ * 3. Anti-Rollback & Anti-Clear-Data Expiration Enforcement:
+ *    Binds `createdAtMillis` and `expiresAtMillis` into the 128-bit GCM AAD tag and enforces
+ *    {@link SecureTimeKeeper#isExpired(Context, long, long)}.
  */
 public class LockedProfileVault {
 
     private static final String KEY_LOCKED = "vortexLocked";
     private static final String KEY_EXPIRES_AT = "vortexExpiresAt";
+    private static final String KEY_CREATED_AT = "vortexCreatedAt";
     private static final String KEY_SEALED_BLOB = "vortexSealed";
     private static final String KEY_SEAL_IV = "vortexSealIv";
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
@@ -79,13 +74,31 @@ public class LockedProfileVault {
         return 0L;
     }
 
+    public static long getCreatedAtTimestamp(String configJson) {
+        if (configJson == null || !configJson.contains(KEY_CREATED_AT)) {
+            return 0L;
+        }
+        try {
+            JsonElement el = JsonParser.parseString(configJson);
+            if (el.isJsonObject()) {
+                JsonObject obj = el.getAsJsonObject();
+                if (obj.has(KEY_CREATED_AT) && !obj.get(KEY_CREATED_AT).isJsonNull()) {
+                    return obj.get(KEY_CREATED_AT).getAsLong();
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return 0L;
+    }
+
     public static boolean isExpired(String configJson) {
         return isExpired(null, configJson);
     }
 
     public static boolean isExpired(Context context, String configJson) {
         long exp = getExpirationTimestamp(configJson);
-        return SecureTimeKeeper.isExpired(context, exp);
+        long cat = getCreatedAtTimestamp(configJson);
+        return SecureTimeKeeper.isExpired(context, exp, cat);
     }
 
     /**
@@ -109,8 +122,8 @@ public class LockedProfileVault {
     }
 
     /**
-     * Seals raw UTF-8 configuration bytes into an encrypted at-rest wrapper for SQLite storage,
-     * without requiring a plaintext String.
+     * Seals raw UTF-8 configuration bytes into an encrypted at-rest wrapper for SQLite storage
+     * using Native-Only AES-256-GCM (`VortexNativeBridge.aeadSealAes256Gcm`).
      */
     public static String sealConfigBytesForAtRestStorage(
             Context context,
@@ -119,23 +132,28 @@ public class LockedProfileVault {
             long expiresAtMillis
     ) throws ShareException {
         byte[] key = null;
+        byte[] ciphertext = null;
         try {
             key = VortexCryptoEngine.getLocalDeviceAndCertSealKey(context);
             byte[] iv = new byte[12];
             SECURE_RANDOM.nextBytes(iv);
 
             String protoNorm = protocol != null ? protocol.toLowerCase(Locale.ROOT) : "vless";
-            String aadStr = "VORTEX-LOCAL-SEAL|" + protoNorm + "|" + expiresAtMillis;
+            long createdAtMillis = SecureTimeKeeper.getTrustedCurrentTimeMillis(context);
+            String aadStr = "VORTEX-LOCAL-SEAL-V4|" + protoNorm + "|" + expiresAtMillis + "|" + createdAtMillis;
 
-            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-            cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(key, "AES"), new GCMParameterSpec(128, iv));
-            cipher.updateAAD(aadStr.getBytes(StandardCharsets.UTF_8));
-            byte[] ciphertext = cipher.doFinal(rawConfigUtf8Bytes);
+            ciphertext = VortexNativeBridge.aeadSealAes256Gcm(
+                    key,
+                    iv,
+                    aadStr.getBytes(StandardCharsets.UTF_8),
+                    rawConfigUtf8Bytes
+            );
 
             JsonObject wrapper = new JsonObject();
             wrapper.addProperty("protocol", protoNorm);
             wrapper.addProperty(KEY_LOCKED, true);
             wrapper.addProperty(KEY_EXPIRES_AT, Math.max(0L, expiresAtMillis));
+            wrapper.addProperty(KEY_CREATED_AT, createdAtMillis);
             wrapper.addProperty(KEY_SEAL_IV, Base64.encodeToString(iv, Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING));
             wrapper.addProperty(KEY_SEALED_BLOB, Base64.encodeToString(ciphertext, Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING));
 
@@ -145,13 +163,14 @@ public class LockedProfileVault {
             throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Failed to seal locked profile: " + e.getMessage(), e);
         } finally {
             VortexCryptoEngine.zeroize(key);
+            VortexCryptoEngine.zeroize(ciphertext);
         }
     }
 
     /**
-     * Unseals a locked profile into a wipeable `byte[]` buffer (UTF-8 JSON bytes).
-     * NEVER creates or returns an immutable `java.lang.String`.
-     * Caller MUST zeroize the returned `byte[]` in a `finally` block (or use {@link #unsealAndParseWithGson}).
+     * Unseals a locked profile into a wipeable `byte[]` buffer (UTF-8 JSON bytes) using
+     * Native-Only AES-256-GCM (`VortexNativeBridge.aeadOpenAes256Gcm`).
+     * NEVER creates or returns an immutable `java.lang.String` or `SecretKeySpec`.
      */
     public static byte[] unsealToWipeableBytes(Context context, String configJson) {
         if (!isLockedConfig(configJson)) {
@@ -166,8 +185,10 @@ public class LockedProfileVault {
                     ? wrapper.get("protocol").getAsString().toLowerCase(Locale.ROOT) : "vless";
             long expiresAt = wrapper.has(KEY_EXPIRES_AT) && !wrapper.get(KEY_EXPIRES_AT).isJsonNull()
                     ? wrapper.get(KEY_EXPIRES_AT).getAsLong() : 0L;
+            long createdAt = wrapper.has(KEY_CREATED_AT) && !wrapper.get(KEY_CREATED_AT).isJsonNull()
+                    ? wrapper.get(KEY_CREATED_AT).getAsLong() : 0L;
 
-            if (expiresAt > 0L && SecureTimeKeeper.isExpired(context, expiresAt)) {
+            if (expiresAt > 0L && SecureTimeKeeper.isExpired(context, expiresAt, createdAt)) {
                 throw new IllegalStateException("انتهت صلاحية هذا الإعداد المقفول (Expired Locked Profile - Anti-Rollback Guard)");
             }
 
@@ -175,12 +196,23 @@ public class LockedProfileVault {
             ciphertext = Base64.decode(wrapper.get(KEY_SEALED_BLOB).getAsString(), Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
 
             key = VortexCryptoEngine.getLocalDeviceAndCertSealKey(context);
-            String aadStr = "VORTEX-LOCAL-SEAL|" + protoNorm + "|" + expiresAt;
+            String aadStr = (createdAt > 0L)
+                    ? ("VORTEX-LOCAL-SEAL-V4|" + protoNorm + "|" + expiresAt + "|" + createdAt)
+                    : ("VORTEX-LOCAL-SEAL|" + protoNorm + "|" + expiresAt);
 
-            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-            cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"), new GCMParameterSpec(128, iv));
-            cipher.updateAAD(aadStr.getBytes(StandardCharsets.UTF_8));
-            return cipher.doFinal(ciphertext);
+            byte[] plain = VortexNativeBridge.aeadOpenAes256Gcm(
+                    key,
+                    iv,
+                    aadStr.getBytes(StandardCharsets.UTF_8),
+                    ciphertext
+            );
+            if (plain == null) {
+                throw new IllegalStateException("تعذر فك تشفير الإعداد المقفول (قد يكون مرتبطًا بجهاز آخر أو تم التلاعب بتوقيع التطبيق)");
+            }
+            if (createdAt > 0L) {
+                SecureTimeKeeper.observeAuthenticatedTimestamp(context, createdAt);
+            }
+            return plain;
         } catch (IllegalStateException e) {
             throw e;
         } catch (Exception e) {
@@ -194,7 +226,6 @@ public class LockedProfileVault {
 
     /**
      * Unseals a locked profile into an off-heap {@link ByteBuffer#allocateDirect(int)}.
-     * Caller MUST call {@link VortexCryptoEngine#zeroize(ByteBuffer)} in a `finally` block.
      */
     public static ByteBuffer unsealToDirectBuffer(Context context, String configJson) {
         byte[] plainBytes = null;

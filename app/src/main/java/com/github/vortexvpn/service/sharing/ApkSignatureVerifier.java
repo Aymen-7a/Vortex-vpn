@@ -10,7 +10,6 @@ import android.os.Build;
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.FileReader;
 import java.io.IOException;
 import java.io.RandomAccessFile;
@@ -20,21 +19,18 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Arrays;
 
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
-
 /**
- * Vortex Shield V3 — Anti-Hook Dual-Path APK Signature Extractor & Cryptographic Binder.
+ * Vortex Shield V4 — Anti-Hook Dual-Path APK Signature Extractor & Native Runtime Integrity Entangler.
  *
- * Defeats Frida / Xposed / Pine / SandHook `PackageManager.getPackageInfo` hooks by:
- * 1. Resolving the real on-disk APK path from `/proc/self/maps` (and `ApplicationInfo.sourceDir`).
- * 2. Parsing the binary ZIP End-Of-Central-Directory (EOCD) and the Android APK Signing Block
- *    (Magic "APK Sig Block 42") directly at the byte level without calling Android framework APIs.
- * 3. Extracting the X.509 certificate directly from APK Signature Scheme v3 (0xf05368c0) or
- *    Scheme v2 (0x7109871a).
- * 4. Cryptographically mixing (XOR + HMAC-SHA256) the raw APK Signing Block certificate digest
- *    with the PackageManager certificate digest and feeding the result directly into HKDF key
- *    derivation—with ZERO `if (isTampered) throw` conditional branches that could be patched out.
+ * Defeats Frida / Xposed / Zygisk VFS Redirection / SandHook by:
+ * 1. Extracting the APK Signing Block (Scheme v2 0x7109871a / Scheme v3 0xf05368c0) directly inside
+ *    native C++ (`VortexNativeBridge.extractApkSigningBlockDigestNative`) from `/proc/self/maps`.
+ * 2. Mixing (`XOR` + native `HMAC-SHA256`) the raw APK Signing Block certificate digest with the
+ *    `PackageManager` certificate digest without instantiating `javax.crypto.Mac` or `SecretKeySpec`.
+ * 3. Entangling the mixed Dual-Path digest with `VortexNativeBridge.computeEntangledIntegrityKey`
+ *    (which folds in `VORTEX_BUILD_SECRET_HEX`, `/proc/self/status` `TracerPid`, `/proc/self/maps`
+ *    Frida/Xposed memory scan, and `.text` machine-code prologue integrity)—with ZERO `if (isHooked)`
+ *    conditional branches.
  */
 public final class ApkSignatureVerifier {
 
@@ -68,16 +64,22 @@ public final class ApkSignatureVerifier {
 
     /**
      * Computes a 32-byte cryptographic binding key that fuses:
-     * - Path A: Raw byte-level APK Signing Block (v2/v3) certificate digest read from disk
+     * - Path A: Native C++ / Raw byte-level APK Signing Block (v2/v3) certificate digest from `/proc/self/maps`
      * - Path B: PackageManager runtime signing certificate digest
+     * - Path C: Native C++ Runtime Integrity & Build-Secret Entanglement (`TracerPid`, `/proc/self/maps` Frida scan,
+     *           `.text` prologue verification, and `VORTEX_BUILD_SECRET_HEX`)
      *
-     * Any discrepancy between Path A and Path B (e.g., when a hooking framework spoofs PackageManager
-     * on a repackaged APK) non-linearly alters the resulting 32-byte key via XOR + HMAC-SHA256,
-     * causing AES-256-GCM decryption to fail mathematically with AEADBadTagException.
+     * Any discrepancy between Path A and Path B, or any active debugger / Frida injection / wrong build secret,
+     * non-linearly alters the resulting 32-byte key with zero conditional branches.
      */
     public static byte[] computeDualPathApkBindingKey(Context context) {
         if (testOverrideRawApkDigest != null && testOverridePmDigest != null) {
-            return mixDualPathDigests(testOverrideRawApkDigest, testOverridePmDigest);
+            byte[] dual = mixDualPathDigests(testOverrideRawApkDigest, testOverridePmDigest);
+            try {
+                return VortexNativeBridge.computeEntangledIntegrityKey(dual);
+            } finally {
+                VortexCryptoEngine.zeroize(dual);
+            }
         }
         Context ctx = VortexCryptoEngine.resolveContext(context);
         byte[] pmDigest = extractPackageManagerCertDigest(ctx);
@@ -95,22 +97,20 @@ public final class ApkSignatureVerifier {
             rawApkDigest = fallback;
         }
 
+        byte[] dualMixed = null;
         try {
-            return mixDualPathDigests(rawApkDigest, pmDigest);
+            dualMixed = mixDualPathDigests(rawApkDigest, pmDigest);
+            return VortexNativeBridge.computeEntangledIntegrityKey(dualMixed);
         } finally {
             VortexCryptoEngine.zeroize(pmDigest);
             VortexCryptoEngine.zeroize(rawApkDigest);
+            VortexCryptoEngine.zeroize(dualMixed);
         }
     }
 
     /**
      * Mixes the raw APK Signing Block digest and the PackageManager digest without any conditional
-     * `if (Arrays.equals(...))` branch.
-     *
-     * When `rawApkDigest == pmDigest` (genuine unhooked APK):
-     *   `xorDiff` is all-zero, and HMAC-SHA256 produces the canonical binding key.
-     * When `rawApkDigest != pmDigest` (hooked PackageManager or tampered APK):
-     *   `xorDiff` is non-zero, completely changing the HMAC key and producing an invalid K_outer!
+     * `if (Arrays.equals(...))` branch and without using `javax.crypto.Mac` or `SecretKeySpec`.
      */
     public static byte[] mixDualPathDigests(byte[] rawApkDigest, byte[] pmDigest) {
         byte[] xorDiff = new byte[32];
@@ -120,18 +120,9 @@ public final class ApkSignatureVerifier {
                 byte r = i < rawApkDigest.length ? rawApkDigest[i] : 0;
                 byte p = i < pmDigest.length ? pmDigest[i] : 0;
                 xorDiff[i] = (byte) (r ^ p);
-                // Mix xorDiff with rawApkDigest so both mismatch and raw cert replacement change hmacKey
                 hmacKey[i] = (byte) (r ^ ((xorDiff[i] & 0xFF) * 31) ^ 0x5C);
             }
-
-            Mac mac = Mac.getInstance("HmacSHA256");
-            mac.init(new SecretKeySpec(hmacKey, "HmacSHA256"));
-            mac.update(rawApkDigest);
-            mac.update(xorDiff);
-            mac.update(pmDigest);
-            return mac.doFinal();
-        } catch (Exception e) {
-            return Arrays.copyOf(rawApkDigest, 32);
+            return VortexNativeBridge.rawHmacSha256(hmacKey, rawApkDigest, xorDiff, pmDigest);
         } finally {
             VortexCryptoEngine.zeroize(xorDiff);
             VortexCryptoEngine.zeroize(hmacKey);
@@ -139,13 +130,21 @@ public final class ApkSignatureVerifier {
     }
 
     /**
-     * Path A: Locates the APK file on disk via `/proc/self/maps` (falling back to `ApplicationInfo.sourceDir`)
-     * and parses the X.509 certificate directly from the APK Signing Block (v2/v3).
+     * Path A: Locates the APK file via Native C++ `/proc/self/maps` first (defeating Java VFS / IO redirection),
+     * then falls back to byte-level APK Signing Block (v2/v3) parsing.
      */
     public static byte[] extractDiskApkSigningBlockCertDigest(Context context) {
+        byte[] nativeDigest = VortexNativeBridge.extractApkSigningBlockDigestNative(null);
+        if (nativeDigest != null && nativeDigest.length == 32) {
+            return nativeDigest;
+        }
         File apkFile = resolveApkFileOnDisk(context);
         if (apkFile == null || !apkFile.isFile() || !apkFile.canRead()) {
             return null;
+        }
+        byte[] nativeFromPath = VortexNativeBridge.extractApkSigningBlockDigestNative(apkFile.getAbsolutePath());
+        if (nativeFromPath != null && nativeFromPath.length == 32) {
+            return nativeFromPath;
         }
         byte[] certBytes = null;
         try {
@@ -153,8 +152,7 @@ public final class ApkSignatureVerifier {
             if (certBytes == null || certBytes.length == 0) {
                 return null;
             }
-            MessageDigest sha256 = MessageDigest.getInstance("SHA-256");
-            return sha256.digest(certBytes);
+            return VortexNativeBridge.rawSha256(certBytes);
         } catch (Exception e) {
             return null;
         } finally {

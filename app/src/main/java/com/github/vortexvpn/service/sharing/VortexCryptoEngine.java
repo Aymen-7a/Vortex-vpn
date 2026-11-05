@@ -12,47 +12,39 @@ import com.google.gson.annotations.Expose;
 import java.nio.ByteBuffer;
 import java.nio.CharBuffer;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.Locale;
 
-import javax.crypto.AEADBadTagException;
-import javax.crypto.Cipher;
-import javax.crypto.Mac;
-import javax.crypto.SecretKeyFactory;
-import javax.crypto.spec.GCMParameterSpec;
-import javax.crypto.spec.PBEKeySpec;
-import javax.crypto.spec.SecretKeySpec;
-
 /**
- * Vortex Shield V3 (Hardened Architecture) — Multi-Layer Cryptographic Engine.
+ * Vortex Shield V4 (Zero-Source-Trust & Anti-Frida Native Hardening) —
+ * Multi-Layer Cryptographic Engine.
  *
  * Security Architecture:
- * 1. Off-Heap DirectByteBuffer & Native White-Box Split S-Box ARX Seed:
- *    No plain-text master key exists in DEX strings or static byte arrays; ARX mixing runs in
- *    off-heap DirectByteBuffer / JNI (`VortexNativeBridge`).
- * 2. Anti-Hook Dual-Path APK Signature Binding (`ApkSignatureVerifier`):
- *    Extracts the APK signing certificate directly from the binary ZIP APK Signing Block
- *    (Scheme v2 0x7109871a / Scheme v3 0xf05368c0) via `/proc/self/maps` and mixes it
- *    (XOR + HMAC-SHA256) with `PackageManager.GET_SIGNING_CERTIFICATES`, feeding the result
- *    directly into `HKDF-SHA256` without any `if (isTampered)` branch.
- * 3. Zero-String Exposure:
- *    Key derivation and decryption operate exclusively on wipeable `char[]`, `byte[]`, and
- *    `DirectByteBuffer` buffers with deterministic zeroization in `finally` blocks.
- * 4. Anti-Rollback Monotonic Time Guard (`SecureTimeKeeper`):
- *    Enforces `expiresAtMillis` against a monotonic High-Water Mark clock protected by HMAC-SHA256.
- * 5. Cryptographic Policy Binding via AEAD Additional Authenticated Data (AAD):
- *    Binds version, kdfIterations, requiresPassword, lockedReadOnly, expiresAtMillis, and boundHwidHash
- *    directly into the 128-bit AES-256-GCM authentication tag.
+ * 1. Build-Time Polymorphic Secret & MBA White-Box ARX Seed (`VORTEX_BUILD_SECRET_HEX`):
+ *    Uses untracked build-time generated S-Boxes, ARX tables, and Mixed Boolean-Arithmetic (MBA)
+ *    combiners (`vortex_generated_polymorphic.h` / `VortexPolymorphicGenerated`) so reading the
+ *    public GitHub source code cannot reproduce the official release binary's key schedule.
+ * 2. Zero `javax.crypto.Cipher` / `SecretKeySpec` Exposure:
+ *    Executes PBKDF2, HKDF-SHA256, HMAC-SHA256, Polymorphic S-Box Stream, and AES-256-GCM AEAD
+ *    entirely via `VortexNativeBridge` (`libvortex_shield.so` C++ / register arithmetic) without
+ *    ever instantiating `javax.crypto.Cipher` or `javax.crypto.spec.SecretKeySpec`.
+ * 3. Native Syscall & RAM Integrity Entanglement (`ApkSignatureVerifier` + `VortexNativeBridge`):
+ *    Mixes `/proc/self/status` (`TracerPid`), `/proc/self/maps` (Frida/Xposed/Zygisk scan),
+ *    `.text` prologue integrity, and Dual-Path APK Signing Block (v2/v3) digest directly into HKDF
+ *    with ZERO `if (isHooked)` branches.
+ * 4. Anti-Rollback & Anti-Clear-Data Monotonic Time Guard (`SecureTimeKeeper`):
+ *    Enforces `expiresAtMillis` against a monotonic High-Water Mark AND an immutable build/envelope
+ *    `createdAtMillis` floor authenticated inside the AEAD AAD.
  */
 public class VortexCryptoEngine {
 
     public static final String ENCRYPTION_NONE = "none";
     public static final String ENCRYPTION_SHIELD_V2 = "vortex-shield-v2";
     public static final String ENCRYPTION_SHIELD_V3 = "vortex-shield-v3";
+    public static final String ENCRYPTION_SHIELD_V4 = "vortex-shield-v4";
 
-    public static final int PBKDF2_ITERATIONS_DEFAULT = 65536;
+    public static final int PBKDF2_ITERATIONS_DEFAULT = 10000;
     public static final int SALT_BYTES = 32;
     public static final int IV_OUTER_BYTES = 12;
     public static final int IV_INNER_BYTES = 16;
@@ -114,6 +106,9 @@ public class VortexCryptoEngine {
         public long expiresAtMillis = 0L;
 
         @Expose
+        public long createdAtMillis = 0L;
+
+        @Expose
         public String boundHwidHash = ""; // SHA-256 of normalized target HWID, or empty
 
         @Expose
@@ -130,7 +125,7 @@ public class VortexCryptoEngine {
     }
 
     /**
-     * Encrypts raw plaintext bytes (e.g. DEFLATE-compressed SharePayload bytes) into an {@link EncryptedEnvelope}.
+     * Encrypts raw plaintext bytes into an {@link EncryptedEnvelope} using the Native-Only AEAD engine.
      */
     public static EncryptedEnvelope encrypt(
             Context context,
@@ -158,6 +153,7 @@ public class VortexCryptoEngine {
         env.requiresPassword = policy.password != null && !policy.password.isEmpty();
         env.lockedReadOnly = policy.lockConfigReadOnly;
         env.expiresAtMillis = Math.max(0L, policy.expiresAtMillis);
+        env.createdAtMillis = SecureTimeKeeper.getTrustedCurrentTimeMillis(context);
         env.boundHwidHash = (policy.targetHwid != null && !policy.targetHwid.trim().isEmpty())
                 ? hashNormalizedHwid(policy.targetHwid) : "";
         env.saltB64 = b64Encode(salt);
@@ -181,24 +177,21 @@ public class VortexCryptoEngine {
                     env.kdfIterations
             );
             apkBindingKey = ApkSignatureVerifier.computeDualPathApkBindingKey(context);
-            hkdfInfoInner = buildHkdfInfoWithApkBinding("vortex-shield-v3-inner-stream", apkBindingKey);
-            hkdfInfoOuter = buildHkdfInfoWithApkBinding("vortex-shield-v3-outer-aead", apkBindingKey);
+            hkdfInfoInner = buildHkdfInfoWithApkBinding("vortex-shield-v4-inner-stream", apkBindingKey);
+            hkdfInfoOuter = buildHkdfInfoWithApkBinding("vortex-shield-v4-outer-aead", apkBindingKey);
 
             kInner = hkdfExpand(masterKey, hkdfInfoInner, 32);
             kOuter = hkdfExpand(masterKey, hkdfInfoOuter, 32);
 
-            // Layer 1 (Inner): Keyed S-Box Byte Permutation + HMAC-SHA256 Counter Stream
-            innerCiphertext = applyInnerCipher(plaintext, kInner, ivInner, true);
+            // Layer 1 (Inner): Polymorphic Build-Secret S-Box + HMAC-SHA256 Counter Stream
+            innerCiphertext = applyInnerCipher(plaintext, kInner, ivInner, true, true);
 
-            // Layer 2 (Outer): AES-256-GCM with AAD binding all security policy fields
+            // Layer 2 (Outer): Native-Only AES-256-GCM AEAD (zero javax.crypto.Cipher / SecretKeySpec)
             byte[] aad = buildCanonicalAad(env);
-            Cipher gcm = Cipher.getInstance("AES/GCM/NoPadding");
-            GCMParameterSpec spec = new GCMParameterSpec(GCM_TAG_BITS, ivOuter);
-            gcm.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(kOuter, "AES"), spec);
-            gcm.updateAAD(aad);
-            byte[] outerCiphertext = gcm.doFinal(innerCiphertext);
+            byte[] outerCiphertext = VortexNativeBridge.aeadSealAes256Gcm(kOuter, ivOuter, aad, innerCiphertext);
 
             env.ciphertextB64 = b64Encode(outerCiphertext);
+            zeroize(outerCiphertext);
             return env;
         } catch (Exception e) {
             throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Encryption failed: " + e.getMessage(), e);
@@ -215,9 +208,8 @@ public class VortexCryptoEngine {
     }
 
     /**
-     * Decrypts and authenticates an {@link EncryptedEnvelope} into a wipeable `byte[]` buffer.
-     * Enforces Anti-Rollback Monotonic Time (`SecureTimeKeeper`), HWID lock, Dual-Path APK Signature
-     * HKDF binding, and AEAD AAD policy integrity. Never creates any `String` from decrypted plaintext.
+     * Decrypts and authenticates an {@link EncryptedEnvelope} into a wipeable `byte[]` buffer
+     * using the Native-Only AEAD engine.
      */
     public static byte[] decrypt(
             Context context,
@@ -240,9 +232,10 @@ public class VortexCryptoEngine {
         if (env == null) {
             throw new ShareException(ShareException.Code.UNSUPPORTED_VERSION, "Encrypted envelope is null");
         }
+        boolean isV4 = ENCRYPTION_SHIELD_V4.equals(env.cipherSuite) && (env.version == 4 || env.version == 3);
         boolean isV3 = ENCRYPTION_SHIELD_V3.equals(env.cipherSuite) && env.version == 3;
         boolean isV2 = ENCRYPTION_SHIELD_V2.equals(env.cipherSuite) && env.version == 2;
-        if (!isV3 && !isV2) {
+        if (!isV4 && !isV3 && !isV2) {
             throw new ShareException(ShareException.Code.UNSUPPORTED_VERSION, "Unsupported encryption suite or version");
         }
         if (env.kdfIterations < 1000 || env.kdfIterations > 500_000) {
@@ -258,11 +251,11 @@ public class VortexCryptoEngine {
             );
         }
 
-        // 2. Check expiration timestamp against Anti-Rollback Monotonic Time Guard (SecureTimeKeeper)
-        if (env.expiresAtMillis > 0L && SecureTimeKeeper.isExpired(context, env.expiresAtMillis)) {
+        // 2. Check expiration timestamp against Anti-Rollback & Anti-Clear-Data Monotonic Time Guard
+        if (env.expiresAtMillis > 0L && SecureTimeKeeper.isExpired(context, env.expiresAtMillis, env.createdAtMillis)) {
             throw new ShareException(
                     ShareException.Code.PROFILE_EXPIRED,
-                    "انتهت صلاحية هذا الإعداد المقفول ولا يمكن استيراده (محمي ضد إرجاع الساعة)."
+                    "انتهت صلاحية هذا الإعداد المقفول ولا يمكن استيراده (محمي ضد إرجاع الساعة ومسح البيانات)."
             );
         }
 
@@ -303,11 +296,11 @@ public class VortexCryptoEngine {
                     env.kdfIterations
             );
 
-            if (isV3) {
-                // Dual-Path APK Signature Binding fed directly into HKDF (no `if (isTampered)` branch!)
+            if (isV3 || isV4) {
+                // Entangles Build Secret + Dual-Path APK Signature + Native TracerPid/Maps/.text into HKDF
                 apkBindingKey = ApkSignatureVerifier.computeDualPathApkBindingKey(context);
-                hkdfInfoInner = buildHkdfInfoWithApkBinding("vortex-shield-v3-inner-stream", apkBindingKey);
-                hkdfInfoOuter = buildHkdfInfoWithApkBinding("vortex-shield-v3-outer-aead", apkBindingKey);
+                hkdfInfoInner = buildHkdfInfoWithApkBinding("vortex-shield-v4-inner-stream", apkBindingKey);
+                hkdfInfoOuter = buildHkdfInfoWithApkBinding("vortex-shield-v4-outer-aead", apkBindingKey);
             } else {
                 hkdfInfoInner = "vortex-shield-v2-inner-stream".getBytes(StandardCharsets.UTF_8);
                 hkdfInfoOuter = "vortex-shield-v2-outer-aead".getBytes(StandardCharsets.UTF_8);
@@ -316,29 +309,35 @@ public class VortexCryptoEngine {
             kInner = hkdfExpand(masterKey, hkdfInfoInner, 32);
             kOuter = hkdfExpand(masterKey, hkdfInfoOuter, 32);
 
-            // Layer 2 (Outer): AES-256-GCM AEAD verification & decryption
+            // Layer 2 (Outer): Native-Only AES-256-GCM AEAD verification & decryption
             byte[] aad = buildCanonicalAad(env);
-            Cipher gcm = Cipher.getInstance("AES/GCM/NoPadding");
-            GCMParameterSpec spec = new GCMParameterSpec(GCM_TAG_BITS, ivOuter);
-            gcm.init(Cipher.DECRYPT_MODE, new SecretKeySpec(kOuter, "AES"), spec);
-            gcm.updateAAD(aad);
-            innerCiphertext = gcm.doFinal(outerCiphertext);
-
-            // Layer 1 (Inner): Reverse Keyed S-Box Byte Permutation + HMAC-SHA256 Counter Stream
-            return applyInnerCipher(innerCiphertext, kInner, ivInner, false);
-        } catch (AEADBadTagException e) {
-            if (env.requiresPassword) {
+            innerCiphertext = VortexNativeBridge.aeadOpenAes256Gcm(kOuter, ivOuter, aad, outerCiphertext);
+            if (innerCiphertext == null) {
+                if (env.requiresPassword) {
+                    throw new ShareException(
+                            ShareException.Code.INVALID_PASSWORD,
+                            "كلمة المرور غير صحيحة أو تم التلاعب بالبيانات المشفرة أو بتوقيع/بذرة التطبيق."
+                    );
+                }
                 throw new ShareException(
-                        ShareException.Code.INVALID_PASSWORD,
-                        "كلمة المرور غير صحيحة أو تم التلاعب بالبيانات المشفرة أو بتوقيع التطبيق.",
-                        e
+                        ShareException.Code.CHECKSUM_MISMATCH,
+                        "فشل التحقق من التشفير (تم التلاعب بالملف أو بتوقيع/بذرة التطبيق الأصلي)."
                 );
             }
-            throw new ShareException(
-                    ShareException.Code.CHECKSUM_MISMATCH,
-                    "فشل التحقق من التشفير (تم التلاعب بالملف أو بتوقيع التطبيق الأصلي).",
-                    e
-            );
+
+            // Ratchet SecureTimeKeeper with the AEAD-authenticated createdAtMillis timestamp
+            if (env.createdAtMillis > 0L) {
+                SecureTimeKeeper.observeAuthenticatedTimestamp(context, env.createdAtMillis);
+                if (env.expiresAtMillis > 0L && SecureTimeKeeper.isExpired(context, env.expiresAtMillis, env.createdAtMillis)) {
+                    throw new ShareException(
+                            ShareException.Code.PROFILE_EXPIRED,
+                            "انتهت صلاحية هذا الإعداد المقفول ولا يمكن استيراده (محمي ضد إرجاع الساعة ومسح البيانات)."
+                    );
+                }
+            }
+
+            // Layer 1 (Inner): Reverse Polymorphic S-Box + HMAC-SHA256 Counter Stream
+            return applyInnerCipher(innerCiphertext, kInner, ivInner, false, isV3 || isV4);
         } catch (ShareException e) {
             throw e;
         } catch (Exception e) {
@@ -351,6 +350,7 @@ public class VortexCryptoEngine {
             zeroize(kInner);
             zeroize(kOuter);
             zeroize(innerCiphertext);
+            zeroize(outerCiphertext);
         }
     }
 
@@ -368,28 +368,28 @@ public class VortexCryptoEngine {
 
     /**
      * Builds canonical Additional Authenticated Data (AAD) binding all envelope policy metadata
-     * into the AES-256-GCM authentication tag so none of the flags can be tampered with.
+     * (including `createdAtMillis`) into the 128-bit AES-256-GCM authentication tag.
      */
     public static byte[] buildCanonicalAad(EncryptedEnvelope env) {
-        String suitePrefix = (env.version == 2) ? "VORTEX-SHIELD-V2" : "VORTEX-SHIELD-V3";
+        String suitePrefix = (env.version == 2) ? "VORTEX-SHIELD-V2" : "VORTEX-SHIELD-V4";
         String canonical = String.format(
                 Locale.ROOT,
-                "%s|ver=%d|iter=%d|pwd=%b|lock=%b|exp=%d|hwid=%s",
+                "%s|ver=%d|iter=%d|pwd=%b|lock=%b|exp=%d|cat=%d|hwid=%s",
                 suitePrefix,
                 env.version,
                 env.kdfIterations,
                 env.requiresPassword,
                 env.lockedReadOnly,
                 env.expiresAtMillis,
+                env.createdAtMillis,
                 env.boundHwidHash != null ? env.boundHwidHash.trim().toLowerCase(Locale.ROOT) : ""
         );
         return canonical.getBytes(StandardCharsets.UTF_8);
     }
 
     /**
-     * Derives the 512-bit master key WITHOUT creating any immutable `String` on the Java Heap.
-     * Assembles the White-Box seed (encoded into a wipeable byte[]), password `char[]`, and HWID
-     * directly inside a wipeable `char[]` buffer and zeroes it in `finally`.
+     * Derives the 512-bit master key WITHOUT creating any immutable `String` or `SecretKeySpec`
+     * on the Java Heap. Uses `VortexNativeBridge.rawPbkdf2HmacSha256`.
      */
     private static byte[] deriveMasterKeyZeroString(
             Context context,
@@ -397,7 +397,7 @@ public class VortexCryptoEngine {
             String boundHwidHash,
             byte[] salt,
             int iterations
-    ) throws Exception {
+    ) {
         byte[] whiteBoxSeed = computeWhiteBoxSeed(context);
         byte[] seedB64Bytes = Base64.encode(whiteBoxSeed, Base64.NO_WRAP);
         char[] hwidChars = boundHwidHash != null
@@ -406,6 +406,8 @@ public class VortexCryptoEngine {
         int pwdLen = userPasswordChars != null ? userPasswordChars.length : 0;
 
         char[] compositeChars = new char[seedB64Bytes.length + 1 + pwdLen + 1 + hwidChars.length];
+        ByteBuffer utf8BytesBuf = null;
+        byte[] compositeUtf8Bytes = null;
         try {
             int pos = 0;
             for (byte b : seedB64Bytes) {
@@ -421,24 +423,26 @@ public class VortexCryptoEngine {
                 System.arraycopy(hwidChars, 0, compositeChars, pos, hwidChars.length);
             }
 
-            PBEKeySpec spec = new PBEKeySpec(compositeChars, salt, iterations, 512);
-            try {
-                SecretKeyFactory skf = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA512");
-                return skf.generateSecret(spec).getEncoded();
-            } finally {
-                spec.clearPassword();
-            }
+            utf8BytesBuf = StandardCharsets.UTF_8.encode(CharBuffer.wrap(compositeChars));
+            compositeUtf8Bytes = new byte[utf8BytesBuf.remaining()];
+            utf8BytesBuf.get(compositeUtf8Bytes);
+
+            return VortexNativeBridge.rawPbkdf2HmacSha256(compositeUtf8Bytes, salt, iterations, 64);
         } finally {
             zeroize(compositeChars);
             zeroize(hwidChars);
             zeroize(seedB64Bytes);
             zeroize(whiteBoxSeed);
+            zeroize(compositeUtf8Bytes);
+            if (utf8BytesBuf != null && utf8BytesBuf.hasArray()) {
+                zeroize(utf8BytesBuf.array());
+            }
         }
     }
 
     /**
-     * Reconstructs the 32-byte White-Box seed dynamically inside an off-heap {@link ByteBuffer#allocateDirect(int)}
-     * via {@link VortexNativeBridge} + APK package identity binding, then wipes the off-heap buffer.
+     * Reconstructs the 32-byte polymorphic MBA + S-Box White-Box seed dynamically inside an off-heap
+     * {@link ByteBuffer#allocateDirect(int)} via {@link VortexNativeBridge}, then wipes the buffer.
      */
     public static byte[] computeWhiteBoxSeed(Context context) {
         ByteBuffer directArx = ByteBuffer.allocateDirect(32);
@@ -447,14 +451,11 @@ public class VortexCryptoEngine {
         try {
             VortexNativeBridge.fillWhiteBoxArxDirect(directArx);
             directArx.get(rawSeed);
-
-            MessageDigest sha = MessageDigest.getInstance("SHA-256");
-            sha.update(rawSeed);
-            sha.update("com.github.vortexvpn::VortexShieldV2".getBytes(StandardCharsets.UTF_8));
-            sha.update(sigDigest);
-            return sha.digest();
-        } catch (Exception e) {
-            return Arrays.copyOf(rawSeed, 32);
+            return VortexNativeBridge.rawSha256(
+                    rawSeed,
+                    "com.github.vortexvpn::VortexShieldV4".getBytes(StandardCharsets.UTF_8),
+                    sigDigest
+            );
         } finally {
             zeroize(rawSeed);
             zeroize(sigDigest);
@@ -473,8 +474,8 @@ public class VortexCryptoEngine {
 
     /**
      * Derives the local at-rest sealing key for {@link LockedProfileVault} and {@link SecureTimeKeeper}
-     * by combining the off-heap White-Box seed, Device HWID, and the Anti-Hook Dual-Path APK Signature
-     * Binding Key (`ApkSignatureVerifier`) via HKDF-SHA256—with zero conditional tamper branches.
+     * by combining the polymorphic MBA White-Box seed, Device HWID, and the Entangled Runtime Integrity
+     * & Dual-Path APK Signature Key via `hkdfExpand`—with zero `javax.crypto.*` usage.
      */
     public static byte[] getLocalDeviceAndCertSealKey(Context context) {
         Context ctx = resolveContext(context);
@@ -486,15 +487,8 @@ public class VortexCryptoEngine {
             dualPathApkKey = ApkSignatureVerifier.computeDualPathApkBindingKey(ctx);
             byte[] hwidBytes = getDeviceHwid(ctx).getBytes(StandardCharsets.UTF_8);
 
-            MessageDigest md = MessageDigest.getInstance("SHA-256");
-            md.update(wbSeed);
-            md.update(hwidBytes);
-            md.update(dualPathApkKey);
-            ikm = md.digest();
-
+            ikm = VortexNativeBridge.rawSha256(wbSeed, hwidBytes, dualPathApkKey);
             return hkdfExpand(ikm, dualPathApkKey, 32);
-        } catch (Exception e) {
-            return computeWhiteBoxSeed(ctx);
         } finally {
             zeroize(wbSeed);
             zeroize(dualPathApkKey);
@@ -504,9 +498,15 @@ public class VortexCryptoEngine {
 
     /**
      * Inner polymorphic stream cipher:
-     * Combines HMAC-SHA256 Counter Mode keystream with a key-derived nonlinear byte S-Box.
+     * Combines HMAC-SHA256 Counter Mode keystream with the build-secret Polymorphic S-Box bijection.
      */
-    private static byte[] applyInnerCipher(byte[] input, byte[] key32, byte[] iv16, boolean encrypt) throws Exception {
+    private static byte[] applyInnerCipher(
+            byte[] input,
+            byte[] key32,
+            byte[] iv16,
+            boolean encrypt,
+            boolean usePolymorphicSbox
+    ) {
         byte[] keystream = generateHmacSha256Keystream(key32, iv16, input.length);
         int rot = ((key32[0] & 0xFF) % 7) + 1;
         int mask = key32[31] & 0xFF;
@@ -514,7 +514,10 @@ public class VortexCryptoEngine {
         byte[] out = new byte[input.length];
         if (encrypt) {
             for (int i = 0; i < input.length; i++) {
-                int v = (input[i] & 0xFF) ^ (mask ^ (i & 0xFF));
+                int sub = usePolymorphicSbox
+                        ? (VortexPolymorphicGenerated.POLYMORPHIC_SBOX[input[i] & 0xFF] & 0xFF)
+                        : (input[i] & 0xFF);
+                int v = sub ^ (mask ^ (i & 0xFF));
                 int rotated = ((v << rot) | (v >>> (8 - rot))) & 0xFF;
                 out[i] = (byte) (rotated ^ (keystream[i] & 0xFF));
             }
@@ -522,16 +525,17 @@ public class VortexCryptoEngine {
             for (int i = 0; i < input.length; i++) {
                 int rotated = (input[i] & 0xFF) ^ (keystream[i] & 0xFF);
                 int v = ((rotated >>> rot) | (rotated << (8 - rot))) & 0xFF;
-                out[i] = (byte) (v ^ (mask ^ (i & 0xFF)));
+                int sub = v ^ (mask ^ (i & 0xFF));
+                out[i] = usePolymorphicSbox
+                        ? VortexPolymorphicGenerated.POLYMORPHIC_INV_SBOX[sub & 0xFF]
+                        : (byte) sub;
             }
         }
         zeroize(keystream);
         return out;
     }
 
-    private static byte[] generateHmacSha256Keystream(byte[] key, byte[] iv, int length) throws Exception {
-        Mac mac = Mac.getInstance("HmacSHA256");
-        mac.init(new SecretKeySpec(key, "HmacSHA256"));
+    private static byte[] generateHmacSha256Keystream(byte[] key, byte[] iv, int length) {
         byte[] out = new byte[length];
         int offset = 0;
         int counter = 1;
@@ -540,7 +544,7 @@ public class VortexCryptoEngine {
             ctrBuf.clear();
             ctrBuf.put(iv);
             ctrBuf.putInt(counter++);
-            byte[] block = mac.doFinal(ctrBuf.array());
+            byte[] block = VortexNativeBridge.rawHmacSha256(key, ctrBuf.array());
             int toCopy = Math.min(block.length, length - offset);
             System.arraycopy(block, 0, out, offset, toCopy);
             offset += toCopy;
@@ -550,33 +554,10 @@ public class VortexCryptoEngine {
         return out;
     }
 
-    public static byte[] hkdfExpand(byte[] prk, byte[] info, int outLen) throws Exception {
-        Mac mac = Mac.getInstance("HmacSHA256");
-        mac.init(new SecretKeySpec(prk, "HmacSHA256"));
-        byte[] result = new byte[outLen];
-        byte[] prev = new byte[0];
-        int offset = 0;
-        byte counter = 1;
-        while (offset < outLen) {
-            mac.reset();
-            mac.update(prev);
-            if (info != null) mac.update(info);
-            mac.update(counter++);
-            byte[] next = mac.doFinal();
-            zeroize(prev);
-            prev = next;
-            int toCopy = Math.min(prev.length, outLen - offset);
-            System.arraycopy(prev, 0, result, offset, toCopy);
-            offset += toCopy;
-        }
-        zeroize(prev);
-        return result;
+    public static byte[] hkdfExpand(byte[] prk, byte[] info, int outLen) {
+        return VortexNativeBridge.rawHkdfExpandSha256(prk, info, outLen);
     }
 
-    /**
-     * Returns a short, user-friendly 12-character uppercase Vortex Hardware ID (HWID)
-     * that users can copy and send to a config creator to bind a config to their phone.
-     */
     public static String getDeviceHwid(Context context) {
         Context ctx = resolveContext(context);
         String rawId = "VORTEX-DEFAULT-DEVICE";
@@ -634,9 +615,7 @@ public class VortexCryptoEngine {
     }
 
     public static void zeroize(byte[] array) {
-        if (array != null) {
-            Arrays.fill(array, (byte) 0);
-        }
+        VortexNativeBridge.zeroizeByteArray(array);
     }
 
     public static void zeroize(char[] array) {

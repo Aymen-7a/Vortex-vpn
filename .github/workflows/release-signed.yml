@@ -161,6 +161,7 @@ jobs:
         env:
           STORE_PASSWORD: ${{ secrets.VORTEX_STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.VORTEX_KEY_PASSWORD }}
+          CUSTOM_BUILD_SECRET: ${{ secrets.VORTEX_BUILD_SECRET_HEX }}
           GH_RUN_NUMBER: ${{ github.run_number }}
         run: |
           set -euo pipefail
@@ -175,7 +176,17 @@ jobs:
             exit 1
           fi
           echo "VORTEX_VERSION_CODE=$VORTEX_VERSION_CODE" >> "$GITHUB_ENV"
-          echo "Building permanently signed Vortex VPN with versionCode=$VORTEX_VERSION_CODE"
+
+          # Vortex Shield V4: Inject polymorphic build-time secret (from VORTEX_BUILD_SECRET_HEX secret
+          # or derived via HMAC-SHA256 from the private signing secrets so public repo readers cannot reproduce it).
+          if [[ -n "${CUSTOM_BUILD_SECRET:-}" ]]; then
+            export VORTEX_BUILD_SECRET_HEX="$(printf '%s' "$CUSTOM_BUILD_SECRET" | sha256sum | cut -d' ' -f1)"
+          else
+            export VORTEX_BUILD_SECRET_HEX="$(printf '%s:%s:VORTEX-SHIELD-V4-CI' "$STORE_PASSWORD" "$KEY_PASSWORD" | sha256sum | cut -d' ' -f1)"
+          fi
+          export VORTEX_BUILD_TIMESTAMP_MS="$(($(date +%s) * 1000))"
+
+          echo "Building permanently signed Vortex VPN with versionCode=$VORTEX_VERSION_CODE (Vortex Shield V4 Polymorphic Seed Active)"
           chmod +x gradlew
           if [[ -f .env.example && ! -f .env ]]; then cp .env.example .env; fi
           # Run unit, protocol, and concurrency stress tests prior to assembling the signed Release APK.

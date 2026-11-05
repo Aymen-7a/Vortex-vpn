@@ -1083,17 +1083,19 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         }
 
         Gson gson = new GsonBuilder().setPrettyPrinting().create();
-        String xrayConfig = gson.toJson(config);
-        Log.i(TAG, "xray config: " + xrayConfig);
-
-        try {
-            FileOutputStream configStream = new FileOutputStream(new File(getFilesDir(), "config.json"));
-            configStream.write(xrayConfig.getBytes(StandardCharsets.UTF_8));
-            configStream.close();
+        File configFile = new File(getFilesDir(), "config.json");
+        try (java.io.OutputStreamWriter writer = new java.io.OutputStreamWriter(
+                new FileOutputStream(configFile), StandardCharsets.UTF_8)) {
+            gson.toJson(config, writer);
+            writer.flush();
+            configFile.setReadable(false, false);
+            configFile.setReadable(true, true);
         } catch (IOException e) {
             Log.e(TAG, "write xray config", e);
             sendMessage("Error: Write xray config to file: " + e.getMessage());
             return false;
+        } finally {
+            com.github.vortexvpn.service.sharing.ZeroStringFieldSanitizer.sanitizeOutboundSecrets(config);
         }
 
         String ipcPath = new File(getCacheDir(), "ipcsock").getAbsolutePath();
@@ -1843,6 +1845,27 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 configJson,
                 type
         );
+    }
+
+    /**
+     * Unseals, parses, passes the {@link Outbound} to {@code consumer}, and deterministically
+     * scrubs all sensitive `String`, `byte[]`, and `char[]` fields in-place inside a `finally` block
+     * via {@link com.github.vortexvpn.service.sharing.ZeroStringFieldSanitizer#sanitizeOutboundSecrets(Object)}.
+     */
+    public static void parseAndSanitizeTypedOutbound(
+            Gson gson,
+            String protocol,
+            String configJson,
+            java.util.function.Consumer<Outbound<?>> consumer
+    ) {
+        Outbound<?> outbound = parseTypedOutbound(gson, protocol, configJson);
+        try {
+            if (consumer != null) {
+                consumer.accept(outbound);
+            }
+        } finally {
+            com.github.vortexvpn.service.sharing.ZeroStringFieldSanitizer.sanitizeOutboundSecrets(outbound);
+        }
     }
 
     @SuppressWarnings("unchecked")

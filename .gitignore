@@ -24,3 +24,9 @@ local.properties
 *.keystore.base64
 *.apk
 *.aab
+
+# Vortex Shield V4 polymorphic build-time generated files (never tracked in Git)
+app/src/main/cpp/vortex_generated_polymorphic.h
+app/src/main/java/com/github/vortexvpn/service/sharing/VortexPolymorphicGenerated.java
+app/src/test/jniLibs/
+
