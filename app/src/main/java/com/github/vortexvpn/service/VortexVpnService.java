@@ -1837,7 +1837,12 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 type = Outbound.class;
                 break;
         }
-        return gson.fromJson(configJson, type);
+        return com.github.vortexvpn.service.sharing.LockedProfileVault.unsealAndParseWithGson(
+                null,
+                gson,
+                configJson,
+                type
+        );
     }
 
     @SuppressWarnings("unchecked")

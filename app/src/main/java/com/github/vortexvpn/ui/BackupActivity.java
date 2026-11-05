@@ -203,8 +203,8 @@ public class BackupActivity extends AppCompatActivity {
                 if (inputStream == null) {
                     throw new IllegalStateException("Could not open archive stream");
                 }
-                ImportPreview preview = ShareEngine.inspectArchiveStreamAgainstDatabase(inputStream);
-                ShareUiHelper.showImportPreviewDialog(this, preview, null);
+                byte[] archiveBytes = org.apache.commons.io.IOUtils.toByteArray(inputStream);
+                ShareUiHelper.inspectAndShowArchiveImport(this, archiveBytes, null, null);
             } catch (Exception e) {
                 Log.e(TAG, "restore error", e);
                 new AlertDialog.Builder(this)

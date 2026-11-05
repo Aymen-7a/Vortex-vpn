@@ -1,5 +1,7 @@
 package com.github.vortexvpn.service.sharing;
 
+import android.content.Context;
+
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
@@ -34,12 +36,16 @@ import com.github.vortexvpn.database.Subscription;
  * Encoder and hardened decoder for Vortex ".vtx" files (and legacy ".zip" backups).
  *
  * Internal .vtx ZIP structure (DEFLATE compressed):
- * - manifest.json
- * - profiles.json
- * - subscriptions.json (optional)
- * - rules.json (optional)
- * - dns.json (optional)
- * - attachments/profile_<index>.ovpn (optional)
+ * - Unencrypted:
+ *   - manifest.json (encryption: "none")
+ *   - profiles.json
+ *   - subscriptions.json (optional)
+ *   - rules.json (optional)
+ *   - dns.json (optional)
+ *   - attachments/profile_<index>.ovpn (optional)
+ * - Encrypted (Vortex Shield V2):
+ *   - manifest.json (encryption: "vortex-shield-v2")
+ *   - envelope.json (Dual-layer encrypted + AEAD authenticated SharePayload)
  */
 public class VortexFileCodec {
 
@@ -57,6 +63,7 @@ public class VortexFileCodec {
 
     private static final Set<String> ALLOWED_ROOT_FILES = Set.of(
             "manifest.json",
+            "envelope.json",
             "profiles.json",
             "proxies.json",
             "subscriptions.json",
@@ -91,6 +98,15 @@ public class VortexFileCodec {
         public String encryption = "none";
 
         @Expose
+        public boolean requiresPassword = false;
+
+        @Expose
+        public boolean lockedReadOnly = false;
+
+        @Expose
+        public long expiresAtMillis = 0L;
+
+        @Expose
         public Map<String, FileDigestEntry> files = new LinkedHashMap<>();
     }
 
@@ -111,55 +127,40 @@ public class VortexFileCodec {
     }
 
     public static byte[] encodeToBytes(SharePayload payload) throws ShareException {
+        return encodeToBytes(null, payload, null);
+    }
+
+    public static byte[] encodeToBytes(
+            Context context,
+            SharePayload payload,
+            VortexCryptoEngine.SecurityPolicy policy
+    ) throws ShareException {
         ByteArrayOutputStream baos = new ByteArrayOutputStream(4096);
-        encodeToStream(payload, baos);
+        encodeToStream(context, payload, policy, baos);
         return baos.toByteArray();
     }
 
     public static void encodeToStream(SharePayload payload, OutputStream out) throws ShareException {
+        encodeToStream(null, payload, null, out);
+    }
+
+    public static void encodeToStream(
+            Context context,
+            SharePayload payload,
+            VortexCryptoEngine.SecurityPolicy policy,
+            OutputStream out
+    ) throws ShareException {
+        if (policy != null && policy.isEncryptionRequired()) {
+            payload.lockedReadOnly = policy.lockConfigReadOnly;
+            payload.expiresAtMillis = Math.max(0L, policy.expiresAtMillis);
+        }
         ShareValidator.validatePayload(payload);
+        if (payload.checksumSha256 == null || payload.checksumSha256.isEmpty()) {
+            payload.checksumSha256 = ShareValidator.computeProfilesChecksum(payload.profiles);
+        }
 
         Gson gson = new GsonBuilder().excludeFieldsWithoutExposeAnnotation().setPrettyPrinting().disableHtmlEscaping().create();
         Map<String, byte[]> entriesToWrite = new LinkedHashMap<>();
-
-        // Extract OpenVPN attachments into attachments/profile_<i>.ovpn while keeping profile config intact
-        for (int i = 0; i < payload.profiles.size(); i++) {
-            SharePayload.ProfileEntry profile = payload.profiles.get(i);
-            if ("openvpn".equalsIgnoreCase(profile.protocol)
-                    && profile.outboundConfig != null
-                    && profile.outboundConfig.has("settings")
-                    && profile.outboundConfig.get("settings").isJsonObject()) {
-                JsonObject settings = profile.outboundConfig.getAsJsonObject("settings");
-                if (settings.has("ovpnConfig") && !settings.get("ovpnConfig").isJsonNull()) {
-                    String ovpnText = settings.get("ovpnConfig").getAsString();
-                    if (!ovpnText.trim().isEmpty()) {
-                        String attachmentPath = "attachments/profile_" + i + ".ovpn";
-                        byte[] ovpnBytes = ovpnText.getBytes(StandardCharsets.UTF_8);
-                        entriesToWrite.put(attachmentPath, ovpnBytes);
-                        if (profile.attachments == null) {
-                            profile.attachments = new LinkedHashMap<>();
-                        }
-                        profile.attachments.put("ovpnConfig", attachmentPath);
-                    }
-                }
-            }
-        }
-
-        byte[] profilesBytes = gson.toJson(payload.profiles).getBytes(StandardCharsets.UTF_8);
-        entriesToWrite.put("profiles.json", profilesBytes);
-
-        if (payload.subscriptions != null && !payload.subscriptions.isEmpty()) {
-            byte[] subsBytes = gson.toJson(payload.subscriptions).getBytes(StandardCharsets.UTF_8);
-            entriesToWrite.put("subscriptions.json", subsBytes);
-        }
-
-        if (payload.rulesJson != null && !payload.rulesJson.trim().isEmpty()) {
-            entriesToWrite.put("rules.json", payload.rulesJson.getBytes(StandardCharsets.UTF_8));
-        }
-
-        if (payload.dnsJson != null && !payload.dnsJson.trim().isEmpty()) {
-            entriesToWrite.put("dns.json", payload.dnsJson.getBytes(StandardCharsets.UTF_8));
-        }
 
         VtxManifest manifest = new VtxManifest();
         manifest.format = FORMAT_VORTEX_BACKUP;
@@ -169,7 +170,61 @@ public class VortexFileCodec {
         manifest.appVersion = payload.appVersion != null ? payload.appVersion : BuildConfig.VERSION_NAME;
         manifest.profileCount = payload.profiles.size();
         manifest.includesCredentials = payload.includesCredentials;
-        manifest.encryption = "none";
+
+        if (policy != null && policy.isEncryptionRequired()) {
+            Gson compactGson = new GsonBuilder().excludeFieldsWithoutExposeAnnotation().disableHtmlEscaping().create();
+            byte[] payloadUtf8 = compactGson.toJson(payload).getBytes(StandardCharsets.UTF_8);
+            byte[] compressedPayload = VortexLinkCodec.deflateRaw(payloadUtf8);
+            VortexCryptoEngine.EncryptedEnvelope env = VortexCryptoEngine.encrypt(context, compressedPayload, policy);
+            byte[] envBytes = gson.toJson(env).getBytes(StandardCharsets.UTF_8);
+
+            entriesToWrite.put("envelope.json", envBytes);
+            manifest.encryption = VortexCryptoEngine.ENCRYPTION_SHIELD_V3;
+            manifest.requiresPassword = env.requiresPassword;
+            manifest.lockedReadOnly = env.lockedReadOnly;
+            manifest.expiresAtMillis = env.expiresAtMillis;
+        } else {
+            // Extract OpenVPN attachments into attachments/profile_<i>.ovpn while keeping profile config intact
+            for (int i = 0; i < payload.profiles.size(); i++) {
+                SharePayload.ProfileEntry profile = payload.profiles.get(i);
+                if ("openvpn".equalsIgnoreCase(profile.protocol)
+                        && profile.outboundConfig != null
+                        && profile.outboundConfig.has("settings")
+                        && profile.outboundConfig.get("settings").isJsonObject()) {
+                    JsonObject settings = profile.outboundConfig.getAsJsonObject("settings");
+                    if (settings.has("ovpnConfig") && !settings.get("ovpnConfig").isJsonNull()) {
+                        String ovpnText = settings.get("ovpnConfig").getAsString();
+                        if (!ovpnText.trim().isEmpty()) {
+                            String attachmentPath = "attachments/profile_" + i + ".ovpn";
+                            byte[] ovpnBytes = ovpnText.getBytes(StandardCharsets.UTF_8);
+                            entriesToWrite.put(attachmentPath, ovpnBytes);
+                            if (profile.attachments == null) {
+                                profile.attachments = new LinkedHashMap<>();
+                            }
+                            profile.attachments.put("ovpnConfig", attachmentPath);
+                        }
+                    }
+                }
+            }
+
+            byte[] profilesBytes = gson.toJson(payload.profiles).getBytes(StandardCharsets.UTF_8);
+            entriesToWrite.put("profiles.json", profilesBytes);
+
+            if (payload.subscriptions != null && !payload.subscriptions.isEmpty()) {
+                byte[] subsBytes = gson.toJson(payload.subscriptions).getBytes(StandardCharsets.UTF_8);
+                entriesToWrite.put("subscriptions.json", subsBytes);
+            }
+
+            if (payload.rulesJson != null && !payload.rulesJson.trim().isEmpty()) {
+                entriesToWrite.put("rules.json", payload.rulesJson.getBytes(StandardCharsets.UTF_8));
+            }
+
+            if (payload.dnsJson != null && !payload.dnsJson.trim().isEmpty()) {
+                entriesToWrite.put("dns.json", payload.dnsJson.getBytes(StandardCharsets.UTF_8));
+            }
+
+            manifest.encryption = VortexCryptoEngine.ENCRYPTION_NONE;
+        }
 
         for (Map.Entry<String, byte[]> entry : entriesToWrite.entrySet()) {
             byte[] content = entry.getValue();
@@ -204,6 +259,10 @@ public class VortexFileCodec {
      * Safely decodes either a modern ".vtx" archive or a legacy ".zip" backup from a byte array.
      */
     public static SharePayload decodeFromBytes(byte[] archiveBytes) throws ShareException {
+        return decodeFromBytes(null, archiveBytes, null);
+    }
+
+    public static SharePayload decodeFromBytes(Context context, byte[] archiveBytes, String password) throws ShareException {
         if (archiveBytes == null || archiveBytes.length == 0) {
             throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Archive file is empty");
         }
@@ -213,7 +272,7 @@ public class VortexFileCodec {
                     "Archive file exceeds maximum allowed size (" + archiveBytes.length + " bytes)"
             );
         }
-        return decodeFromStream(new ByteArrayInputStream(archiveBytes));
+        return decodeFromStream(context, new ByteArrayInputStream(archiveBytes), password);
     }
 
     /**
@@ -221,6 +280,10 @@ public class VortexFileCodec {
      * Enforces strict Zip Slip, Zip Bomb, entry count, uncompressed size, and SHA-256 checks.
      */
     public static SharePayload decodeFromStream(InputStream rawInputStream) throws ShareException {
+        return decodeFromStream(null, rawInputStream, null);
+    }
+
+    public static SharePayload decodeFromStream(Context context, InputStream rawInputStream, String password) throws ShareException {
         if (rawInputStream == null) {
             throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Input stream is null");
         }
@@ -275,7 +338,7 @@ public class VortexFileCodec {
         }
 
         if (extractedEntries.containsKey("manifest.json")) {
-            return parseVtxEntries(extractedEntries);
+            return parseVtxEntries(context, extractedEntries, password);
         } else if (extractedEntries.containsKey("proxies.json") || extractedEntries.containsKey("version.txt")) {
             return parseLegacyZipEntries(extractedEntries);
         } else {
@@ -336,7 +399,7 @@ public class VortexFileCodec {
         return baos.toByteArray();
     }
 
-    private static SharePayload parseVtxEntries(Map<String, byte[]> entries) throws ShareException {
+    private static SharePayload parseVtxEntries(Context context, Map<String, byte[]> entries, String password) throws ShareException {
         Gson gson = new GsonBuilder().excludeFieldsWithoutExposeAnnotation().create();
         String manifestJson = new String(entries.get("manifest.json"), StandardCharsets.UTF_8);
         VtxManifest manifest;
@@ -399,6 +462,44 @@ public class VortexFileCodec {
                         "Undeclared file in .vtx archive: " + presentFile
                 );
             }
+        }
+
+        if (VortexCryptoEngine.ENCRYPTION_SHIELD_V3.equalsIgnoreCase(manifest.encryption)
+                || VortexCryptoEngine.ENCRYPTION_SHIELD_V2.equalsIgnoreCase(manifest.encryption)) {
+            byte[] envBytes = entries.get("envelope.json");
+            if (envBytes == null) {
+                throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Missing envelope.json in encrypted .vtx archive");
+            }
+            String envJson = new String(envBytes, StandardCharsets.UTF_8);
+            VortexCryptoEngine.EncryptedEnvelope env = VortexCryptoEngine.envelopeFromJson(envJson);
+            byte[] decryptedCompressed = null;
+            byte[] plainUtf8 = null;
+            try {
+                decryptedCompressed = VortexCryptoEngine.decrypt(context, env, password);
+                plainUtf8 = VortexLinkCodec.inflateBounded(decryptedCompressed, (int) MAX_TOTAL_UNCOMPRESSED_BYTES);
+                SharePayload decryptedPayload;
+                try (VortexNativeBridge.WipeableUtf8Reader reader = new VortexNativeBridge.WipeableUtf8Reader(plainUtf8)) {
+                    decryptedPayload = gson.fromJson(reader, SharePayload.class);
+                } catch (Exception e) {
+                    throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Malformed decrypted SharePayload in .vtx", e);
+                }
+                if (decryptedPayload != null) {
+                    decryptedPayload.lockedReadOnly = env.lockedReadOnly || decryptedPayload.lockedReadOnly;
+                    if (env.expiresAtMillis > 0L) {
+                        decryptedPayload.expiresAtMillis = env.expiresAtMillis;
+                    }
+                    SecureTimeKeeper.observeAuthenticatedTimestamp(context, decryptedPayload.createdAt);
+                }
+                ShareValidator.validatePayload(decryptedPayload);
+                return decryptedPayload;
+            } finally {
+                VortexCryptoEngine.zeroize(decryptedCompressed);
+                VortexCryptoEngine.zeroize(plainUtf8);
+            }
+        } else if (manifest.encryption != null
+                && !manifest.encryption.isEmpty()
+                && !VortexCryptoEngine.ENCRYPTION_NONE.equalsIgnoreCase(manifest.encryption)) {
+            throw new ShareException(ShareException.Code.UNSUPPORTED_VERSION, "Unsupported .vtx encryption scheme: " + manifest.encryption);
         }
 
         SharePayload payload = new SharePayload();

@@ -77,7 +77,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import com.github.vortexvpn.database.Rules
 import com.github.vortexvpn.service.VortexVpnService
 import com.github.vortexvpn.service.sharing.ImportPreview
+import com.github.vortexvpn.service.sharing.LockedProfileVault
 import com.github.vortexvpn.service.sharing.ShareEngine
+import com.github.vortexvpn.service.sharing.VortexCryptoEngine
 import com.github.vortexvpn.tunnel.OvpnParser
 import com.github.vortexvpn.ui.LogActivity
 import com.github.vortexvpn.ui.QRScanActivity
@@ -102,6 +104,7 @@ class ProxiesFragment2 : Fragment() {
 
     private var pendingExportProxy: Proxy? = null
     private var pendingExportIncludeCredentials: Boolean = true
+    private var pendingExportPolicy: VortexCryptoEngine.SecurityPolicy? = null
 
     private val exportVtxLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream")
@@ -110,8 +113,10 @@ class ProxiesFragment2 : Fragment() {
         if (uri != null && proxy != null) {
             try {
                 val bytes = ShareEngine.exportVtxBytes(
+                    requireContext(),
                     Collections.singletonList(proxy),
-                    pendingExportIncludeCredentials
+                    pendingExportIncludeCredentials,
+                    pendingExportPolicy
                 )
                 requireContext().contentResolver.openOutputStream(uri)?.use { out ->
                     out.write(bytes)
@@ -152,14 +157,11 @@ class ProxiesFragment2 : Fragment() {
                 val isZipOrVtx = rawBytes.size >= 4 &&
                         rawBytes[0] == 0x50.toByte() &&
                         rawBytes[1] == 0x4B.toByte()
-                val preview: ImportPreview = if (isZipOrVtx) {
-                    ShareEngine.inspectArchiveStreamAgainstDatabase(ByteArrayInputStream(rawBytes))
+                if (isZipOrVtx) {
+                    ShareUiHelper.inspectAndShowArchiveImport(requireContext(), rawBytes, { refresh() }, null)
                 } else {
                     val text = String(rawBytes, StandardCharsets.UTF_8)
-                    ShareEngine.inspectTextAgainstDatabase(text)
-                }
-                ShareUiHelper.showImportPreviewDialog(requireContext(), preview) {
-                    refresh()
+                    ShareUiHelper.inspectAndShowTextImport(requireContext(), text, { refresh() }, null)
                 }
             } catch (e: Exception) {
                 AlertDialog.Builder(requireContext())
@@ -276,13 +278,21 @@ class ProxiesFragment2 : Fragment() {
                                         .fillMaxSize()
                                 ) {
                                     Column(modifier = Modifier.padding(6.dp)) {
+                                        val isLocked = LockedProfileVault.isLockedConfig(p.config)
                                         if (p.protocol == "freedom" && p.subscription == "none") {
                                             Text("Direct", maxLines = 1, style = MaterialTheme.typography.bodyLarge)
                                         } else {
-                                            Text(p.label, maxLines = 1, style = MaterialTheme.typography.bodyLarge)
+                                            Text(
+                                                if (isLocked) "🔒 ${p.label}" else p.label,
+                                                maxLines = 1,
+                                                style = MaterialTheme.typography.bodyLarge
+                                            )
                                         }
 
-                                        Text(p.protocol.lowercase(), style = MaterialTheme.typography.bodySmall)
+                                        Text(
+                                            if (isLocked) "${p.protocol.lowercase()} • مقفول" else p.protocol.lowercase(),
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
                                     }
                                 }
 
@@ -359,6 +369,15 @@ class ProxiesFragment2 : Fragment() {
     }
 
     private fun onEditProxy(p: Proxy) {
+        val fresh = AppDatabase.getInstance().proxyDao().find(p.label, p.subscription) ?: p
+        if (LockedProfileVault.isLockedConfig(fresh.config)) {
+            AlertDialog.Builder(requireContext())
+                .setTitle("🔒 إعداد مقفول (Vortex Shield V2)")
+                .setMessage("هذا الإعداد مقفول للقراءة فقط ومشفر داخل قاعدة البيانات. يمكنك الاتصال به مباشرة، لكن لا يمكن عرض أو تعديل بيانات السيرفر والبايلود.")
+                .setPositiveButton(R.string.ok, null)
+                .show()
+            return
+        }
         var cls: Class<out AppCompatActivity?>? = null
         when (p.protocol) {
             "shadowsocks" -> cls = ShadowsocksActivity::class.java
@@ -376,7 +395,6 @@ class ProxiesFragment2 : Fragment() {
         }
 
         if (cls != null) {
-            val fresh = AppDatabase.getInstance().proxyDao().find(p.label, p.subscription) ?: p
             val intent = Intent(requireContext(), cls)
             intent.putExtra("LABEL", fresh.label)
             intent.putExtra("SUBSCRIPTION", fresh.subscription)
@@ -390,10 +408,21 @@ class ProxiesFragment2 : Fragment() {
         ShareUiHelper.showShareProfileDialog(
             requireContext(),
             fresh,
-            { proxyToExport, includeCreds ->
-                pendingExportProxy = proxyToExport
-                pendingExportIncludeCredentials = includeCreds
-                exportVtxLauncher.launch(ShareUiHelper.sanitizeFilename(proxyToExport.label, ".vtx"))
+            object : ShareUiHelper.VtxExportHandler {
+                override fun onRequestExportVtx(proxyToExport: Proxy, includeCreds: Boolean) {
+                    onRequestExportVtxWithPolicy(proxyToExport, includeCreds, null)
+                }
+
+                override fun onRequestExportVtxWithPolicy(
+                    proxyToExport: Proxy,
+                    includeCreds: Boolean,
+                    policy: VortexCryptoEngine.SecurityPolicy?
+                ) {
+                    pendingExportProxy = proxyToExport
+                    pendingExportIncludeCredentials = includeCreds
+                    pendingExportPolicy = policy
+                    exportVtxLauncher.launch(ShareUiHelper.sanitizeFilename(proxyToExport.label, ".vtx"))
+                }
             },
             { ovpnProxy, includeCreds ->
                 pendingExportProxy = ovpnProxy
@@ -438,20 +467,12 @@ class ProxiesFragment2 : Fragment() {
                             return@setPositiveButton
                         }
 
-                        try {
-                            val preview = ShareEngine.inspectTextAgainstDatabase(s)
-                            ShareUiHelper.showImportPreviewDialog(requireContext(), preview) {
-                                refresh()
-                            }
-                        } catch (e: Exception) {
-                            Log.e("ProxiesFragment", "parse line", e)
-
-                            AlertDialog.Builder(requireContext())
-                                .setTitle(R.string.invalid_link)
-                                .setMessage(e.message)
-                                .setPositiveButton(R.string.ok, null)
-                                .show()
-                        }
+                        ShareUiHelper.inspectAndShowTextImport(
+                            requireContext(),
+                            s,
+                            { refresh() },
+                            null
+                        )
 
                     }.show()
 

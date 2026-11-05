@@ -104,25 +104,32 @@ public class MainActivity extends AppCompatActivity {
         String scheme = uri.getScheme();
         try {
             if ("vortexvpn".equalsIgnoreCase(scheme)) {
-                com.github.vortexvpn.service.sharing.ImportPreview preview =
-                        com.github.vortexvpn.service.sharing.ShareEngine.inspectTextAgainstDatabase(uri.toString());
-                com.github.vortexvpn.ui.ShareUiHelper.showImportPreviewDialog(this, preview, null);
+                com.github.vortexvpn.ui.ShareUiHelper.inspectAndShowTextImport(
+                        this,
+                        uri.toString(),
+                        null,
+                        null
+                );
             } else if ("content".equalsIgnoreCase(scheme) || "file".equalsIgnoreCase(scheme)) {
                 try (java.io.InputStream is = getContentResolver().openInputStream(uri)) {
                     if (is != null) {
                         byte[] rawBytes = org.apache.commons.io.IOUtils.toByteArray(is);
                         boolean isZipOrVtx = rawBytes.length >= 4 && rawBytes[0] == 0x50 && rawBytes[1] == 0x4B;
-                        com.github.vortexvpn.service.sharing.ImportPreview preview;
                         if (isZipOrVtx) {
-                            preview = com.github.vortexvpn.service.sharing.ShareEngine.inspectArchiveStreamAgainstDatabase(
-                                    new java.io.ByteArrayInputStream(rawBytes)
+                            com.github.vortexvpn.ui.ShareUiHelper.inspectAndShowArchiveImport(
+                                    this,
+                                    rawBytes,
+                                    null,
+                                    null
                             );
                         } else {
-                            preview = com.github.vortexvpn.service.sharing.ShareEngine.inspectTextAgainstDatabase(
-                                    new String(rawBytes, java.nio.charset.StandardCharsets.UTF_8)
+                            com.github.vortexvpn.ui.ShareUiHelper.inspectAndShowTextImport(
+                                    this,
+                                    new String(rawBytes, java.nio.charset.StandardCharsets.UTF_8),
+                                    null,
+                                    null
                             );
                         }
-                        com.github.vortexvpn.ui.ShareUiHelper.showImportPreviewDialog(this, preview, null);
                     }
                 }
             }

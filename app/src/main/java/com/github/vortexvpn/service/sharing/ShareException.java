@@ -12,7 +12,12 @@ public class ShareException extends Exception {
         PATH_TRAVERSAL_DETECTED,
         UNEXPECTED_ARCHIVE_ENTRY,
         SCHEMA_VALIDATION_FAILED,
-        QR_PAYLOAD_TOO_LARGE
+        QR_PAYLOAD_TOO_LARGE,
+        PASSWORD_REQUIRED,
+        INVALID_PASSWORD,
+        PROFILE_EXPIRED,
+        HWID_MISMATCH,
+        PROFILE_LOCKED
     }
 
     private final Code code;

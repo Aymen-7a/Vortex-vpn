@@ -150,24 +150,12 @@ public class QRScanActivity extends AppCompatActivity {
                 cameraProvider.unbind(preview);
                 cameraProvider.unbind(imageAnalysis);
 
-                try {
-                    com.github.vortexvpn.service.sharing.ImportPreview importPreview =
-                            com.github.vortexvpn.service.sharing.ShareEngine.inspectTextAgainstDatabase(text);
-                    ShareUiHelper.showImportPreviewDialog(
-                            QRScanActivity.this,
-                            importPreview,
-                            QRScanActivity.this::finish,
-                            QRScanActivity.this::finish
-                    );
-                } catch (Exception e) {
-                    Log.e(TAG, "parse qr content", e);
-                    new AlertDialog.Builder(this)
-                            .setTitle(R.string.error)
-                            .setMessage(getString(R.string.invalid_link) + "\n\n" + e.getMessage())
-                            .setPositiveButton(R.string.ok, (d, w) -> finish())
-                            .setOnCancelListener(d -> finish())
-                            .show();
-                }
+                ShareUiHelper.inspectAndShowTextImport(
+                        QRScanActivity.this,
+                        text,
+                        QRScanActivity.this::finish,
+                        QRScanActivity.this::finish
+                );
 
             } catch (FormatException | ChecksumException | NotFoundException e) {
                 // ignored

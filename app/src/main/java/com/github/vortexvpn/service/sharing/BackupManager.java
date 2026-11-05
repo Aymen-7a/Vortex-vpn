@@ -24,6 +24,7 @@ public class BackupManager {
         public boolean includeSubscriptions = true;
         public boolean includeRules = true;
         public boolean includeDns = true;
+        public VortexCryptoEngine.SecurityPolicy securityPolicy = new VortexCryptoEngine.SecurityPolicy();
     }
 
     public static SharePayload buildBackupPayload(
@@ -38,7 +39,7 @@ public class BackupManager {
         List<Proxy> proxiesToExport = new ArrayList<>();
         if (selectedProxies != null) {
             for (Proxy p : selectedProxies) {
-                if (p != null && !SharePayload.isInternalOutbound(p)) {
+                if (p != null && !SharePayload.isInternalOutbound(p) && !LockedProfileVault.isLockedConfig(p.config)) {
                     proxiesToExport.add(p);
                 }
             }
@@ -98,6 +99,11 @@ public class BackupManager {
             OutputStream outputStream
     ) throws ShareException {
         SharePayload payload = buildBackupPayload(context, selectedProxies, options);
-        VortexFileCodec.encodeToStream(payload, outputStream);
+        VortexFileCodec.encodeToStream(
+                context,
+                payload,
+                options != null ? options.securityPolicy : null,
+                outputStream
+        );
     }
 }

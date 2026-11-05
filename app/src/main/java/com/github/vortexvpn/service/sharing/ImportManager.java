@@ -87,6 +87,8 @@ public class ImportManager {
                 payload.schemaVersion,
                 payload.kind,
                 payload.includesCredentials,
+                payload.lockedReadOnly,
+                payload.expiresAtMillis,
                 items,
                 subs,
                 payload.rulesJson,
@@ -130,6 +132,17 @@ public class ImportManager {
             candidate.id = 0; // Never trust external Room ID
             if (candidate.subscription == null || candidate.subscription.trim().isEmpty()) {
                 candidate.subscription = "none";
+            }
+            if (preview.lockedReadOnly || preview.expiresAtMillis > 0L) {
+                try {
+                    candidate.config = LockedProfileVault.sealConfigForAtRestStorage(
+                            null,
+                            candidate.protocol,
+                            candidate.config,
+                            preview.expiresAtMillis
+                    );
+                } catch (ShareException ignored) {
+                }
             }
 
             String key = makeProfileKey(candidate.label, candidate.subscription);
@@ -227,6 +240,18 @@ public class ImportManager {
                     }
                     if (SharePayload.isInternalOutbound(incoming)) {
                         continue;
+                    }
+                    if (preview.lockedReadOnly || preview.expiresAtMillis > 0L) {
+                        try {
+                            incoming.config = LockedProfileVault.sealConfigForAtRestStorage(
+                                    context,
+                                    incoming.protocol,
+                                    incoming.config,
+                                    preview.expiresAtMillis
+                            );
+                        } catch (ShareException e) {
+                            throw new RuntimeException(e);
+                        }
                     }
 
                     boolean exists = proxyDao.exists(incoming.label, incoming.subscription) > 0;

@@ -6,12 +6,14 @@ import android.content.Context;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Typeface;
+import android.text.InputType;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.CheckBox;
+import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.RadioButton;
@@ -25,25 +27,38 @@ import androidx.appcompat.app.AlertDialog;
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 
+import java.io.ByteArrayInputStream;
+import java.text.SimpleDateFormat;
+import java.util.Date;
 import java.util.Locale;
 
 import com.github.vortexvpn.R;
 import com.github.vortexvpn.database.Proxy;
 import com.github.vortexvpn.service.sharing.ImportManager;
 import com.github.vortexvpn.service.sharing.ImportPreview;
+import com.github.vortexvpn.service.sharing.LockedProfileVault;
 import com.github.vortexvpn.service.sharing.ShareEngine;
 import com.github.vortexvpn.service.sharing.ShareException;
 import com.github.vortexvpn.service.sharing.ShareFormatDetector;
 import com.github.vortexvpn.service.sharing.SharePayload;
+import com.github.vortexvpn.service.sharing.VortexCryptoEngine;
 
 /**
- * Unified UI helper for sharing profiles (URL, QR Code, Android Sharesheet, .vtx, .ovpn)
- * and previewing/confirming imports with conflict resolution policies.
+ * Unified UI helper for sharing profiles (URL, QR Code, Android Sharesheet, .vtx, .ovpn),
+ * configuring Vortex Shield V2 encryption/locking policies, and previewing/confirming imports.
  */
 public class ShareUiHelper {
 
     public interface VtxExportHandler {
         void onRequestExportVtx(Proxy proxy, boolean includeCredentials);
+
+        default void onRequestExportVtxWithPolicy(
+                Proxy proxy,
+                boolean includeCredentials,
+                VortexCryptoEngine.SecurityPolicy policy
+        ) {
+            onRequestExportVtx(proxy, includeCredentials);
+        }
     }
 
     public interface OvpnExportHandler {
@@ -57,6 +72,15 @@ public class ShareUiHelper {
             OvpnExportHandler ovpnExportHandler
     ) {
         if (context == null || proxy == null) return;
+
+        if (LockedProfileVault.isLockedConfig(proxy.config)) {
+            new MaterialAlertDialogBuilder(context)
+                    .setTitle("🔒 إعداد مقفول (Vortex Shield V2)")
+                    .setMessage("هذا الإعداد محمي ومقفول للقراءة فقط من قِبل منشئ الإعداد ولا يمكن عرضه أو تعديله أو إعادة مشاركته.")
+                    .setPositiveButton(R.string.ok, null)
+                    .show();
+            return;
+        }
 
         int pad = dp(context, 16);
         int spacing = dp(context, 8);
@@ -95,18 +119,121 @@ public class ShareUiHelper {
             container.addView(warningTv);
         }
 
+        // --- Vortex Shield V2 Security & Encryption Panel ---
+        final CheckBox enableShieldCheck = new CheckBox(context);
+        LinearLayout.LayoutParams shieldCheckLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        shieldCheckLp.topMargin = spacing;
+        enableShieldCheck.setLayoutParams(shieldCheckLp);
+        enableShieldCheck.setText("🛡️ تفعيل التشفير الأسطوري وقفل الإعداد (Vortex Shield V2)");
+        enableShieldCheck.setTypeface(enableShieldCheck.getTypeface(), Typeface.BOLD);
+        container.addView(enableShieldCheck);
+
+        final LinearLayout shieldPanel = new LinearLayout(context);
+        shieldPanel.setOrientation(LinearLayout.VERTICAL);
+        shieldPanel.setPadding(dp(context, 10), dp(context, 6), dp(context, 10), dp(context, 6));
+        shieldPanel.setVisibility(View.GONE);
+        container.addView(shieldPanel);
+
+        final CheckBox lockReadOnlyCheck = new CheckBox(context);
+        lockReadOnlyCheck.setText("🔒 قفل الإعداد للقراءة فقط (إخفاء السيرفر والبايلود ومنع التعديل)");
+        lockReadOnlyCheck.setChecked(true);
+        shieldPanel.addView(lockReadOnlyCheck);
+
+        final EditText passwordInput = new EditText(context);
+        passwordInput.setHint("🔑 كلمة مرور التشفير (اختياري - AES-256-GCM)");
+        passwordInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        shieldPanel.addView(passwordInput);
+
+        final EditText hwidInput = new EditText(context);
+        hwidInput.setHint("📱 قفل بمعرّف جهاز المستلم HWID (اختياري: VTX-XXXX-...)");
+        hwidInput.setSingleLine(true);
+        shieldPanel.addView(hwidInput);
+
+        String myHwid = VortexCryptoEngine.getDeviceHwid(context);
+        TextView myHwidTv = new TextView(context);
+        myHwidTv.setText("معرّف جهازك الحالي (اضغط للنسخ): " + myHwid);
+        myHwidTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        myHwidTv.setOnClickListener(v -> {
+            copyToClipboard(context, "Vortex HWID", myHwid);
+            Toast.makeText(context, "تم نسخ معرّف الجهاز: " + myHwid, Toast.LENGTH_SHORT).show();
+        });
+        shieldPanel.addView(myHwidTv);
+
+        TextView expiryTitle = new TextView(context);
+        expiryTitle.setText("⏳ صلاحية الإعداد المقفول:");
+        expiryTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        expiryTitle.setPadding(0, dp(context, 6), 0, 0);
+        shieldPanel.addView(expiryTitle);
+
+        final RadioGroup expiryGroup = new RadioGroup(context);
+        expiryGroup.setOrientation(RadioGroup.VERTICAL);
+        final int ID_EXP_NONE = 2001;
+        final int ID_EXP_24H = 2002;
+        final int ID_EXP_7D = 2003;
+        final int ID_EXP_30D = 2004;
+
+        RadioButton rbExpNone = new RadioButton(context);
+        rbExpNone.setId(ID_EXP_NONE);
+        rbExpNone.setText("بدون تاريخ انتهاء");
+        expiryGroup.addView(rbExpNone);
+
+        RadioButton rbExp24h = new RadioButton(context);
+        rbExp24h.setId(ID_EXP_24H);
+        rbExp24h.setText("صالح لمدة 24 ساعة");
+        expiryGroup.addView(rbExp24h);
+
+        RadioButton rbExp7d = new RadioButton(context);
+        rbExp7d.setId(ID_EXP_7D);
+        rbExp7d.setText("صالح لمدة 7 أيام");
+        expiryGroup.addView(rbExp7d);
+
+        RadioButton rbExp30d = new RadioButton(context);
+        rbExp30d.setId(ID_EXP_30D);
+        rbExp30d.setText("صالح لمدة 30 يومًا");
+        expiryGroup.addView(rbExp30d);
+
+        expiryGroup.check(ID_EXP_NONE);
+        shieldPanel.addView(expiryGroup);
+
+        enableShieldCheck.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            shieldPanel.setVisibility(isChecked ? View.VISIBLE : View.GONE);
+        });
+
         AlertDialog dialog = new MaterialAlertDialogBuilder(context)
                 .setTitle(R.string.share_profile)
                 .setView(scrollView)
                 .setNegativeButton(R.string.cancel, null)
                 .create();
 
+        // Helper to build SecurityPolicy from current UI selections
+        java.util.function.Supplier<VortexCryptoEngine.SecurityPolicy> buildPolicy = () -> {
+            VortexCryptoEngine.SecurityPolicy policy = new VortexCryptoEngine.SecurityPolicy();
+            if (enableShieldCheck.isChecked()) {
+                policy.encrypt = true;
+                policy.lockConfigReadOnly = lockReadOnlyCheck.isChecked();
+                policy.password = passwordInput.getText() != null ? passwordInput.getText().toString() : "";
+                policy.targetHwid = hwidInput.getText() != null ? hwidInput.getText().toString().trim() : "";
+                int expId = expiryGroup.getCheckedRadioButtonId();
+                long now = System.currentTimeMillis();
+                if (expId == ID_EXP_24H) {
+                    policy.expiresAtMillis = now + 24L * 3600L * 1000L;
+                } else if (expId == ID_EXP_7D) {
+                    policy.expiresAtMillis = now + 7L * 24L * 3600L * 1000L;
+                } else if (expId == ID_EXP_30D) {
+                    policy.expiresAtMillis = now + 30L * 24L * 3600L * 1000L;
+                }
+            }
+            return policy;
+        };
+
         // 1. Copy Smart Link
         MaterialButton btnSmartLink = createActionButton(context, context.getString(R.string.share_copy_smart_link));
         btnSmartLink.setOnClickListener(v -> {
             try {
                 boolean inc = !hasSecrets || includeCredentialsCheck.isChecked();
-                ShareEngine.SmartShareLinkResult res = ShareEngine.exportSmartLink(proxy, inc);
+                VortexCryptoEngine.SecurityPolicy policy = buildPolicy.get();
+                ShareEngine.SmartShareLinkResult res = ShareEngine.exportSmartLink(context, proxy, inc, policy);
                 copyToClipboard(context, "Vortex Share Link", res.link);
                 Toast.makeText(context, R.string.copied_to_clipboard, Toast.LENGTH_SHORT).show();
                 dialog.dismiss();
@@ -122,7 +249,8 @@ public class ShareUiHelper {
             btnVortexLink.setOnClickListener(v -> {
                 try {
                     boolean inc = !hasSecrets || includeCredentialsCheck.isChecked();
-                    String url = ShareEngine.exportVortexLink(proxy, inc).url;
+                    VortexCryptoEngine.SecurityPolicy policy = buildPolicy.get();
+                    String url = ShareEngine.exportVortexLink(context, proxy, inc, policy).url;
                     copyToClipboard(context, "Vortex Share Link", url);
                     Toast.makeText(context, R.string.copied_to_clipboard, Toast.LENGTH_SHORT).show();
                     dialog.dismiss();
@@ -138,7 +266,8 @@ public class ShareUiHelper {
         btnQr.setOnClickListener(v -> {
             try {
                 boolean inc = !hasSecrets || includeCredentialsCheck.isChecked();
-                ShareEngine.SmartShareLinkResult res = ShareEngine.exportSmartLink(proxy, inc);
+                VortexCryptoEngine.SecurityPolicy policy = buildPolicy.get();
+                ShareEngine.SmartShareLinkResult res = ShareEngine.exportSmartLink(context, proxy, inc, policy);
                 if (!res.fitsInQrCode) {
                     dialog.dismiss();
                     new MaterialAlertDialogBuilder(context)
@@ -146,7 +275,7 @@ public class ShareUiHelper {
                             .setMessage(context.getString(R.string.share_qr_too_large, res.encodedLength))
                             .setPositiveButton(R.string.share_export_vtx_file, (d, w) -> {
                                 if (vtxExportHandler != null) {
-                                    vtxExportHandler.onRequestExportVtx(proxy, inc);
+                                    vtxExportHandler.onRequestExportVtxWithPolicy(proxy, inc, policy);
                                 }
                             })
                             .setNegativeButton(R.string.cancel, null)
@@ -166,7 +295,8 @@ public class ShareUiHelper {
         btnShareSheet.setOnClickListener(v -> {
             try {
                 boolean inc = !hasSecrets || includeCredentialsCheck.isChecked();
-                ShareEngine.SmartShareLinkResult res = ShareEngine.exportSmartLink(proxy, inc);
+                VortexCryptoEngine.SecurityPolicy policy = buildPolicy.get();
+                ShareEngine.SmartShareLinkResult res = ShareEngine.exportSmartLink(context, proxy, inc, policy);
                 Intent sendIntent = new Intent(Intent.ACTION_SEND);
                 sendIntent.setType("text/plain");
                 sendIntent.putExtra(Intent.EXTRA_SUBJECT, proxy.label);
@@ -184,8 +314,9 @@ public class ShareUiHelper {
             MaterialButton btnExportVtx = createActionButton(context, context.getString(R.string.share_export_vtx_file));
             btnExportVtx.setOnClickListener(v -> {
                 boolean inc = !hasSecrets || includeCredentialsCheck.isChecked();
+                VortexCryptoEngine.SecurityPolicy policy = buildPolicy.get();
                 dialog.dismiss();
-                vtxExportHandler.onRequestExportVtx(proxy, inc);
+                vtxExportHandler.onRequestExportVtxWithPolicy(proxy, inc, policy);
             });
             container.addView(btnExportVtx);
         }
@@ -202,6 +333,149 @@ public class ShareUiHelper {
         }
 
         dialog.show();
+    }
+
+    /**
+     * Inspects text (URL / QR / clipboard) and automatically prompts for a password if encrypted with a password.
+     */
+    public static void inspectAndShowTextImport(
+            Context context,
+            String inputText,
+            Runnable onImportCommitted,
+            Runnable onCancelled
+    ) {
+        inspectAndShowTextImportWithPassword(context, inputText, null, onImportCommitted, onCancelled);
+    }
+
+    private static void inspectAndShowTextImportWithPassword(
+            Context context,
+            String inputText,
+            String password,
+            Runnable onImportCommitted,
+            Runnable onCancelled
+    ) {
+        try {
+            ImportPreview preview = ShareEngine.inspectTextAgainstDatabase(context, inputText, password);
+            showImportPreviewDialog(context, preview, onImportCommitted, onCancelled);
+        } catch (ShareException e) {
+            if (e.getCode() == ShareException.Code.PASSWORD_REQUIRED
+                    || (e.getCode() == ShareException.Code.INVALID_PASSWORD && password != null)) {
+                showPasswordPromptDialog(
+                        context,
+                        e.getCode() == ShareException.Code.INVALID_PASSWORD ? e.getMessage() : null,
+                        enteredPassword -> inspectAndShowTextImportWithPassword(
+                                context, inputText, enteredPassword, onImportCommitted, onCancelled
+                        ),
+                        onCancelled
+                );
+            } else {
+                new MaterialAlertDialogBuilder(context)
+                        .setTitle(R.string.error)
+                        .setMessage(e.getMessage())
+                        .setPositiveButton(R.string.ok, (d, w) -> {
+                            if (onCancelled != null) onCancelled.run();
+                        })
+                        .setOnCancelListener(d -> {
+                            if (onCancelled != null) onCancelled.run();
+                        })
+                        .show();
+            }
+        }
+    }
+
+    /**
+     * Inspects a .vtx or .zip archive byte array and automatically prompts for a password if encrypted.
+     */
+    public static void inspectAndShowArchiveImport(
+            Context context,
+            byte[] archiveBytes,
+            Runnable onImportCommitted,
+            Runnable onCancelled
+    ) {
+        inspectAndShowArchiveImportWithPassword(context, archiveBytes, null, onImportCommitted, onCancelled);
+    }
+
+    private static void inspectAndShowArchiveImportWithPassword(
+            Context context,
+            byte[] archiveBytes,
+            String password,
+            Runnable onImportCommitted,
+            Runnable onCancelled
+    ) {
+        try {
+            ImportPreview preview = ShareEngine.inspectArchiveStreamAgainstDatabase(
+                    context,
+                    new ByteArrayInputStream(archiveBytes),
+                    password
+            );
+            showImportPreviewDialog(context, preview, onImportCommitted, onCancelled);
+        } catch (ShareException e) {
+            if (e.getCode() == ShareException.Code.PASSWORD_REQUIRED
+                    || (e.getCode() == ShareException.Code.INVALID_PASSWORD && password != null)) {
+                showPasswordPromptDialog(
+                        context,
+                        e.getCode() == ShareException.Code.INVALID_PASSWORD ? e.getMessage() : null,
+                        enteredPassword -> inspectAndShowArchiveImportWithPassword(
+                                context, archiveBytes, enteredPassword, onImportCommitted, onCancelled
+                        ),
+                        onCancelled
+                );
+            } else {
+                new MaterialAlertDialogBuilder(context)
+                        .setTitle(R.string.error)
+                        .setMessage(e.getMessage())
+                        .setPositiveButton(R.string.ok, (d, w) -> {
+                            if (onCancelled != null) onCancelled.run();
+                        })
+                        .setOnCancelListener(d -> {
+                            if (onCancelled != null) onCancelled.run();
+                        })
+                        .show();
+            }
+        }
+    }
+
+    private interface PasswordCallback {
+        void onPasswordEntered(String password);
+    }
+
+    private static void showPasswordPromptDialog(
+            Context context,
+            String errorMessage,
+            PasswordCallback callback,
+            Runnable onCancelled
+    ) {
+        int pad = dp(context, 16);
+        LinearLayout layout = new LinearLayout(context);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        layout.setPadding(pad, pad, pad, pad);
+
+        TextView msgTv = new TextView(context);
+        msgTv.setText(errorMessage != null
+                ? errorMessage + "\n\nيرجى إدخال كلمة المرور الصحيحة لفك تشفير Vortex Shield V2:"
+                : "هذا الإعداد مشفر ومحمي بكلمة مرور (Vortex Shield V2).\nيرجى إدخال كلمة المرور للمتابعة:");
+        msgTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        layout.addView(msgTv);
+
+        final EditText input = new EditText(context);
+        input.setHint("كلمة المرور");
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        layout.addView(input);
+
+        new MaterialAlertDialogBuilder(context)
+                .setTitle("🔐 فك تشفير الإعداد المحمي")
+                .setView(layout)
+                .setPositiveButton(R.string.ok, (d, w) -> {
+                    String pwd = input.getText() != null ? input.getText().toString() : "";
+                    callback.onPasswordEntered(pwd);
+                })
+                .setNegativeButton(R.string.cancel, (d, w) -> {
+                    if (onCancelled != null) onCancelled.run();
+                })
+                .setOnCancelListener(d -> {
+                    if (onCancelled != null) onCancelled.run();
+                })
+                .show();
     }
 
     public static void showQrCodeDialog(Context context, String title, String shareLink) {
@@ -225,9 +499,11 @@ public class ShareUiHelper {
             TextView caption = new TextView(context);
             caption.setGravity(Gravity.CENTER);
             caption.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-            caption.setText(shareLink.startsWith("vortexvpn://")
+            caption.setText(shareLink.startsWith("vortexvpn://import/v1e/")
+                    ? "🛡️ رمز QR مشفر بـ Vortex Shield V2"
+                    : (shareLink.startsWith("vortexvpn://")
                     ? "رمز QR بصيغة Vortex الموحّدة (شامل جميع الإعدادات)"
-                    : "رمز QR قياسي متوافق");
+                    : "رمز QR قياسي متوافق"));
             LinearLayout.LayoutParams capLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             capLp.topMargin = dp(context, 8);
@@ -287,6 +563,13 @@ public class ShareUiHelper {
                 .append(" | مكرر: ").append(preview.identicalDuplicateCount)
                 .append(" | متعارض بالاسم: ").append(preview.modifiedConflictCount).append(")");
 
+        if (preview.lockedReadOnly) {
+            summary.append("\n🔒 وضع الحماية: إعداد مقفول (Read-Only) محمي بـ Vortex Shield V2");
+        }
+        if (preview.expiresAtMillis > 0L) {
+            SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault());
+            summary.append("\n⏳ صالح حتى: ").append(sdf.format(new Date(preview.expiresAtMillis)));
+        }
         if (preview.hasSubscriptions()) {
             summary.append("\nالاشتراكات المرفقة: ").append(preview.subscriptions.size());
         }
@@ -322,6 +605,7 @@ public class ShareUiHelper {
                     statusBadge = "تعارض بالاسم";
                 }
                 listSb.append("• ").append(item.incomingProxy.label)
+                        .append(preview.lockedReadOnly ? " 🔒" : "")
                         .append(" [").append(proto).append(" - ").append(statusBadge).append("]\n");
             }
             if (preview.items.size() > maxShow) {
@@ -480,7 +764,7 @@ public class ShareUiHelper {
         if (formatType == null) return "Vortex Share";
         switch (formatType) {
             case VORTEX_URL:
-                return "رابط Vortex الموحّد (v1)";
+                return "رابط Vortex الموحّد (v1 / v1e)";
             case STANDARD_VLESS:
                 return "رابط VLESS قياسي";
             case STANDARD_VMESS:

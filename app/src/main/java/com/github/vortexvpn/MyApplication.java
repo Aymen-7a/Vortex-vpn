@@ -45,6 +45,7 @@ public class MyApplication extends Application {
     @Override
     public void onCreate() {
         super.onCreate();
+        com.github.vortexvpn.service.sharing.VortexCryptoEngine.init(getApplicationContext());
 
         // crash
         Thread.setDefaultUncaughtExceptionHandler((thread, throwable) -> {

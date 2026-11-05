@@ -728,4 +728,326 @@ public class UniversalShareBackupTest {
             assertTrue(ShareValidator.areProxiesEquivalent(p2, existingBeforeFailure.get(1)));
         }
     }
+
+    // =========================================================================
+    // 8. Vortex Shield V2 Cryptographic & Policy Protection Suite
+    // =========================================================================
+
+    @Test
+    public void testSuite8_VortexShieldV2EncryptedLinksFilesTamperAndAtRestVault() throws Exception {
+        Proxy original = createSshFullTunnelProxy("SSH Shield Test");
+        String localHwid = com.github.vortexvpn.service.sharing.VortexCryptoEngine.getDeviceHwid(null);
+        assertTrue(localHwid.startsWith("VTX-"));
+
+        // 1. Encrypted v1e Link Round-Trip with Password + Locked Read-Only + HWID + Expiration
+        com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy policy =
+                new com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy();
+        policy.encrypt = true;
+        policy.password = "Vortex#SuperSecret2026";
+        policy.lockConfigReadOnly = true;
+        policy.targetHwid = localHwid;
+        policy.expiresAtMillis = System.currentTimeMillis() + 3600_000L; // +1 hour
+
+        ShareEngine.SmartShareLinkResult encLinkRes = ShareEngine.exportSmartLink(null, original, true, policy);
+        assertFalse(encLinkRes.isStandardProtocolUri);
+        assertTrue(encLinkRes.link.startsWith(VortexLinkCodec.V1_ENCRYPTED_PREFIX));
+
+        // Missing password must fail with PASSWORD_REQUIRED
+        try {
+            ShareEngine.parseAnyText(null, encLinkRes.link, null);
+            fail("Expected PASSWORD_REQUIRED when password is omitted");
+        } catch (ShareException e) {
+            assertEquals(ShareException.Code.PASSWORD_REQUIRED, e.getCode());
+        }
+
+        // Wrong password must fail with INVALID_PASSWORD (AEAD tag mismatch)
+        try {
+            ShareEngine.parseAnyText(null, encLinkRes.link, "WrongPassword123");
+            fail("Expected INVALID_PASSWORD when wrong password is supplied");
+        } catch (ShareException e) {
+            assertEquals(ShareException.Code.INVALID_PASSWORD, e.getCode());
+        }
+
+        // Correct password must succeed and preserve lockedReadOnly + expiresAtMillis + 100% of fields
+        SharePayload decodedFromLink = ShareEngine.parseAnyText(null, encLinkRes.link, "Vortex#SuperSecret2026");
+        assertTrue(decodedFromLink.lockedReadOnly);
+        assertEquals(policy.expiresAtMillis, decodedFromLink.expiresAtMillis);
+        assertEquals(1, decodedFromLink.profiles.size());
+        assertTrue(ShareValidator.areProxiesEquivalent(original, decodedFromLink.toProxies().get(0)));
+
+        // 2. Encrypted .vtx Archive Round-Trip
+        byte[] encryptedVtxBytes = ShareEngine.exportVtxBytes(
+                null,
+                Collections.singletonList(original),
+                true,
+                policy
+        );
+        try {
+            VortexFileCodec.decodeFromBytes(null, encryptedVtxBytes, "");
+            fail("Expected PASSWORD_REQUIRED for encrypted .vtx without password");
+        } catch (ShareException e) {
+            assertEquals(ShareException.Code.PASSWORD_REQUIRED, e.getCode());
+        }
+
+        SharePayload decodedFromVtx = VortexFileCodec.decodeFromBytes(null, encryptedVtxBytes, "Vortex#SuperSecret2026");
+        assertTrue(decodedFromVtx.lockedReadOnly);
+        assertEquals(policy.expiresAtMillis, decodedFromVtx.expiresAtMillis);
+        assertTrue(ShareValidator.areProxiesEquivalent(original, decodedFromVtx.toProxies().get(0)));
+
+        // 3. AEAD Additional Authenticated Data (AAD) Policy Tampering Detection
+        byte[] plainBytes = "SensitiveVortexConfigPayload".getBytes(StandardCharsets.UTF_8);
+        com.github.vortexvpn.service.sharing.VortexCryptoEngine.EncryptedEnvelope env =
+                com.github.vortexvpn.service.sharing.VortexCryptoEngine.encrypt(null, plainBytes, policy);
+
+        // Attempt to bypass Read-Only lock by flipping env.lockedReadOnly = false
+        String validEnvJson = com.github.vortexvpn.service.sharing.VortexCryptoEngine.envelopeToJson(env);
+        com.github.vortexvpn.service.sharing.VortexCryptoEngine.EncryptedEnvelope tamperedLockEnv =
+                com.github.vortexvpn.service.sharing.VortexCryptoEngine.envelopeFromJson(validEnvJson);
+        tamperedLockEnv.lockedReadOnly = false;
+        try {
+            com.github.vortexvpn.service.sharing.VortexCryptoEngine.decrypt(null, tamperedLockEnv, "Vortex#SuperSecret2026");
+            fail("Expected AEAD authentication failure when lockedReadOnly flag is tampered");
+        } catch (ShareException e) {
+            assertEquals(ShareException.Code.INVALID_PASSWORD, e.getCode());
+        }
+
+        // Attempt to extend expiration timestamp by modifying env.expiresAtMillis
+        com.github.vortexvpn.service.sharing.VortexCryptoEngine.EncryptedEnvelope tamperedExpEnv =
+                com.github.vortexvpn.service.sharing.VortexCryptoEngine.envelopeFromJson(validEnvJson);
+        tamperedExpEnv.expiresAtMillis += 999999999L;
+        try {
+            com.github.vortexvpn.service.sharing.VortexCryptoEngine.decrypt(null, tamperedExpEnv, "Vortex#SuperSecret2026");
+            fail("Expected AEAD authentication failure when expiresAtMillis is tampered");
+        } catch (ShareException e) {
+            assertEquals(ShareException.Code.INVALID_PASSWORD, e.getCode());
+        }
+
+        // 4. Expired Profile Rejection & Wrong HWID Rejection
+        com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy expiredPolicy =
+                new com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy();
+        expiredPolicy.encrypt = true;
+        expiredPolicy.expiresAtMillis = System.currentTimeMillis() - 10_000L; // already expired
+        com.github.vortexvpn.service.sharing.VortexCryptoEngine.EncryptedEnvelope expiredEnv =
+                com.github.vortexvpn.service.sharing.VortexCryptoEngine.encrypt(null, plainBytes, expiredPolicy);
+        try {
+            com.github.vortexvpn.service.sharing.VortexCryptoEngine.decrypt(null, expiredEnv, null);
+            fail("Expected PROFILE_EXPIRED");
+        } catch (ShareException e) {
+            assertEquals(ShareException.Code.PROFILE_EXPIRED, e.getCode());
+        }
+
+        com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy wrongHwidPolicy =
+                new com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy();
+        wrongHwidPolicy.encrypt = true;
+        wrongHwidPolicy.targetHwid = "VTX-FFFF-FFFF-FFFF";
+        com.github.vortexvpn.service.sharing.VortexCryptoEngine.EncryptedEnvelope wrongHwidEnv =
+                com.github.vortexvpn.service.sharing.VortexCryptoEngine.encrypt(null, plainBytes, wrongHwidPolicy);
+        try {
+            com.github.vortexvpn.service.sharing.VortexCryptoEngine.decrypt(null, wrongHwidEnv, null);
+            fail("Expected HWID_MISMATCH");
+        } catch (ShareException e) {
+            assertEquals(ShareException.Code.HWID_MISMATCH, e.getCode());
+        }
+
+        // 5. LockedProfileVault At-Rest SQLite Sealing, Runtime Unsealing, and Re-Export Blocking
+        ImportPreview preview = ShareEngine.inspectText(null, encLinkRes.link, "Vortex#SuperSecret2026", Collections.emptyList());
+        assertTrue(preview.lockedReadOnly);
+        ImportManager.ImportCommitResult commitRes = ImportManager.applyToMemoryList(
+                preview,
+                ImportPreview.ConflictResolutionPolicy.ADD_AND_RENAME_CONFLICTS,
+                Collections.emptyList()
+        );
+        assertEquals(1, commitRes.finalProxies.size());
+        Proxy storedInDb = commitRes.finalProxies.get(0);
+
+        // Verify the config stored in SQLite is sealed and does NOT contain plaintext server/password/payload
+        assertTrue(com.github.vortexvpn.service.sharing.LockedProfileVault.isLockedConfig(storedInDb.config));
+        assertFalse(storedInDb.config.contains("ssh.vortex-test.example.com"));
+        assertFalse(storedInDb.config.contains("P@ss+w0rd#2026!%"));
+
+        // Verify re-exporting a locked profile is strictly blocked with PROFILE_LOCKED
+        try {
+            ShareEngine.exportSmartLink(storedInDb, true);
+            fail("Expected PROFILE_LOCKED when attempting to re-share a locked profile");
+        } catch (ShareException e) {
+            assertEquals(ShareException.Code.PROFILE_LOCKED, e.getCode());
+        }
+
+        // Verify VortexVpnService.parseTypedOutbound unseals the locked config in volatile memory at connection time
+        Outbound<?> runtimeOutbound = com.github.vortexvpn.service.VortexVpnService.parseTypedOutbound(
+                GSON,
+                storedInDb.protocol,
+                storedInDb.config
+        );
+        assertNotNull(runtimeOutbound);
+        assertNotNull(runtimeOutbound.vortexTunnel);
+        assertEquals("cdn.bug-host.example.com", runtimeOutbound.vortexTunnel.sni);
+        assertEquals("proxy.isp-gateway.example.com:8080", runtimeOutbound.vortexTunnel.remoteProxy);
+    }
+
+    // =========================================================================
+    // 9. Vortex Shield V3 Hardened Architecture Suite
+    //    - Binary APK Signing Block V2 (0x7109871a) & V3 (0xf05368c0) Extraction
+    //    - Anti-Hook Dual-Path HKDF Binding (No conditional if-isTampered branch)
+    //    - Anti-Rollback Monotonic Time Guard (High-Water Mark + SystemClock delta)
+    //    - Zero-String Exposure & WipeableUtf8Reader + DirectByteBuffer Zeroization
+    // =========================================================================
+
+    @Test
+    public void testSuite9_VortexShieldV3HardenedAntiHookZeroStringAndAntiRollback() throws Exception {
+        // 1. Binary ZIP EOCD & APK Signing Block V2 (0x7109871a) / V3 (0xf05368c0) Byte-Level Extraction
+        byte[] fakeX509CertV2 = "VORTEX-OFFICIAL-RELEASE-CERT-V2-BYTES-2026-X509-DER".getBytes(StandardCharsets.UTF_8);
+        byte[] syntheticApkV2 = com.github.vortexvpn.service.sharing.ApkSignatureVerifier.buildSyntheticSignedApkBytes(
+                fakeX509CertV2,
+                com.github.vortexvpn.service.sharing.ApkSignatureVerifier.APK_SIG_SCHEME_V2_ID
+        );
+        byte[] extractedCertV2 = com.github.vortexvpn.service.sharing.ApkSignatureVerifier.extractSignerCertFromApkBytes(syntheticApkV2);
+        assertNotNull("Must extract X.509 certificate from raw V2 APK Signing Block", extractedCertV2);
+        org.junit.Assert.assertArrayEquals(fakeX509CertV2, extractedCertV2);
+
+        byte[] fakeX509CertV3 = "VORTEX-OFFICIAL-RELEASE-CERT-V3-BYTES-2026-X509-DER".getBytes(StandardCharsets.UTF_8);
+        byte[] syntheticApkV3 = com.github.vortexvpn.service.sharing.ApkSignatureVerifier.buildSyntheticSignedApkBytes(
+                fakeX509CertV3,
+                com.github.vortexvpn.service.sharing.ApkSignatureVerifier.APK_SIG_SCHEME_V3_ID
+        );
+        byte[] extractedCertV3 = com.github.vortexvpn.service.sharing.ApkSignatureVerifier.extractSignerCertFromApkBytes(syntheticApkV3);
+        assertNotNull("Must extract X.509 certificate from raw V3 APK Signing Block", extractedCertV3);
+        org.junit.Assert.assertArrayEquals(fakeX509CertV3, extractedCertV3);
+
+        // 2. Anti-Hook Dual-Path Signature Mixing into HKDF (Defeating Frida/Xposed PackageManager Spoofing)
+        byte[] genuineDigest = java.security.MessageDigest.getInstance("SHA-256").digest(fakeX509CertV3);
+        byte[] repackagedDigest = java.security.MessageDigest.getInstance("SHA-256")
+                .digest("ATTACKER-REPACKAGED-DEBUG-KEYSTORE-CERT".getBytes(StandardCharsets.UTF_8));
+
+        try {
+            // Simulate genuine environment where raw APK Signing Block and PackageManager both match genuineDigest
+            com.github.vortexvpn.service.sharing.ApkSignatureVerifier.setSimulatedDualPathDigestsForTest(
+                    genuineDigest, genuineDigest
+            );
+
+            Proxy sshProxy = createSshFullTunnelProxy("V3-AntiHook-SSH");
+            com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy v3Policy =
+                    new com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy();
+            v3Policy.encrypt = true;
+            v3Policy.password = "V3#HardenedKey2026";
+            v3Policy.lockConfigReadOnly = true;
+
+            byte[] secretPayload = sshProxy.config.getBytes(StandardCharsets.UTF_8);
+            com.github.vortexvpn.service.sharing.VortexCryptoEngine.EncryptedEnvelope v3Env =
+                    com.github.vortexvpn.service.sharing.VortexCryptoEngine.encrypt(null, secretPayload, v3Policy);
+            assertEquals(3, v3Env.version);
+
+            String sealedVaultConfig = com.github.vortexvpn.service.sharing.LockedProfileVault.sealConfigForAtRestStorage(
+                    null, sshProxy.protocol, sshProxy.config, 0L
+            );
+
+            // Now simulate an attacker who repackaged the APK (so raw /proc/self/maps APK Signing Block has repackagedDigest)
+            // AND hooked PackageManager.GET_SIGNING_CERTIFICATES via Frida/Xposed to return genuineDigest!
+            com.github.vortexvpn.service.sharing.ApkSignatureVerifier.setSimulatedDualPathDigestsForTest(
+                    repackagedDigest, genuineDigest
+            );
+
+            // Because Dual-Path mixing feeds directly into HKDF (K_inner, K_outer, and LocalSealKey),
+            // decryption fails cryptographically inside AES-256-GCM without any patchable `if (isTampered)` branch!
+            try {
+                com.github.vortexvpn.service.sharing.VortexCryptoEngine.decrypt(null, v3Env, "V3#HardenedKey2026");
+                fail("Expected AES-256-GCM tag failure when APK is repackaged even if PackageManager is hooked");
+            } catch (ShareException expectedHookDefeat) {
+                assertEquals(ShareException.Code.INVALID_PASSWORD, expectedHookDefeat.getCode());
+            }
+
+            try {
+                com.github.vortexvpn.service.sharing.LockedProfileVault.unsealToWipeableBytes(null, sealedVaultConfig);
+                fail("Expected LockedProfileVault unseal failure when APK is repackaged even if PackageManager is hooked");
+            } catch (IllegalStateException expectedVaultHookDefeat) {
+                assertTrue(expectedVaultHookDefeat.getMessage().contains("توقيع التطبيق"));
+            }
+
+            // Restore genuine unhooked state and verify decryption succeeds
+            com.github.vortexvpn.service.sharing.ApkSignatureVerifier.setSimulatedDualPathDigestsForTest(
+                    genuineDigest, genuineDigest
+            );
+            byte[] decryptedGenuine = com.github.vortexvpn.service.sharing.VortexCryptoEngine.decrypt(
+                    null, v3Env, "V3#HardenedKey2026"
+            );
+            org.junit.Assert.assertArrayEquals(secretPayload, decryptedGenuine);
+        } finally {
+            com.github.vortexvpn.service.sharing.ApkSignatureVerifier.clearSimulatedDualPathDigestsForTest();
+        }
+
+        // 3. Anti-Rollback Monotonic Time Guard (Defeating System Clock Rollback)
+        try {
+            com.github.vortexvpn.service.sharing.SecureTimeKeeper.resetForTest(null);
+            long realNow = System.currentTimeMillis();
+
+            // Create a profile that expires at realNow + 60 seconds (so wall-clock System.currentTimeMillis() says NOT expired!)
+            long expiresAt = realNow + 60_000L;
+            com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy timePolicy =
+                    new com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy();
+            timePolicy.encrypt = true;
+            timePolicy.password = "TimeGuardPass";
+            timePolicy.expiresAtMillis = expiresAt;
+
+            byte[] rawConfigBytes = createSshFullTunnelProxy("TimeBound-SSH").config.getBytes(StandardCharsets.UTF_8);
+            com.github.vortexvpn.service.sharing.VortexCryptoEngine.EncryptedEnvelope timeEnv =
+                    com.github.vortexvpn.service.sharing.VortexCryptoEngine.encrypt(null, rawConfigBytes, timePolicy);
+
+            String timeSealedVault = com.github.vortexvpn.service.sharing.LockedProfileVault.sealConfigForAtRestStorage(
+                    null, "ssh", new String(rawConfigBytes, StandardCharsets.UTF_8), expiresAt
+            );
+
+            // Simulate that the device previously reached realNow + 300 seconds (5 minutes after realNow),
+            // and the user rolled the phone's system clock back to `realNow` to revive the expired profile!
+            com.github.vortexvpn.service.sharing.SecureTimeKeeper.simulateFutureHighWaterMarkForTest(
+                    null, realNow + 300_000L
+            );
+            assertTrue("SecureTimeKeeper must detect system clock rollback",
+                    com.github.vortexvpn.service.sharing.SecureTimeKeeper.isClockRolledBack(null));
+
+            try {
+                com.github.vortexvpn.service.sharing.VortexCryptoEngine.decrypt(null, timeEnv, "TimeGuardPass");
+                fail("Expected PROFILE_EXPIRED when system clock was rolled back behind High-Water Mark");
+            } catch (ShareException expectedExpired) {
+                assertEquals(ShareException.Code.PROFILE_EXPIRED, expectedExpired.getCode());
+            }
+
+            try {
+                com.github.vortexvpn.service.sharing.LockedProfileVault.unsealAndParseWithGson(
+                        null, GSON, timeSealedVault, com.google.gson.JsonObject.class
+                );
+                fail("Expected LockedProfileVault expiration rejection when system clock was rolled back");
+            } catch (IllegalStateException expectedVaultExpired) {
+                assertTrue(expectedVaultExpired.getMessage().contains("Expired"));
+            }
+        } finally {
+            com.github.vortexvpn.service.sharing.SecureTimeKeeper.resetForTest(null);
+        }
+
+        // 4. Zero-String Exposure & WipeableUtf8Reader + DirectByteBuffer Deterministic Zeroization
+        Proxy zeroStringProxy = createSshFullTunnelProxy("Zero-String-SSH");
+        String sealedZeroString = com.github.vortexvpn.service.sharing.LockedProfileVault.sealConfigForAtRestStorage(
+                null, zeroStringProxy.protocol, zeroStringProxy.config, 0L
+        );
+        byte[] wipeableBytes = com.github.vortexvpn.service.sharing.LockedProfileVault.unsealToWipeableBytes(
+                null, sealedZeroString
+        );
+        assertTrue("Unsealed wipeable bytes must contain config before reader closes", wipeableBytes.length > 32);
+
+        com.google.gson.JsonObject parsedObj;
+        try (com.github.vortexvpn.service.sharing.VortexNativeBridge.WipeableUtf8Reader reader =
+                     new com.github.vortexvpn.service.sharing.VortexNativeBridge.WipeableUtf8Reader(wipeableBytes)) {
+            parsedObj = GSON.fromJson(reader, com.google.gson.JsonObject.class);
+        }
+        assertNotNull(parsedObj);
+        assertEquals("cdn.bug-host.example.com",
+                parsedObj.getAsJsonObject("vortexTunnel").get("sni").getAsString());
+
+        // Verify that closing WipeableUtf8Reader deterministically wiped every single byte in wipeableBytes to 0!
+        for (int i = 0; i < wipeableBytes.length; i++) {
+            assertEquals("Byte at index " + i + " must be zeroized after WipeableUtf8Reader.close()",
+                    (byte) 0, wipeableBytes[i]);
+        }
+    }
 }
+
+

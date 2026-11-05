@@ -1,5 +1,6 @@
 package com.github.vortexvpn.service.sharing;
 
+import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 
@@ -32,10 +33,10 @@ import com.github.vortexvpn.xrayconfig.Outbound;
  * Central Universal Share Engine for Vortex VPN.
  * Coordinates lossless encoding/decoding across:
  * 1. Standard protocol links (vless://, vmess://, trojan://, ss://) when 100% lossless
- * 2. Vortex universal URLs (vortexvpn://import/v1/<encoded-data>)
+ * 2. Vortex universal URLs (vortexvpn://import/v1/<encoded-data> and vortexvpn://import/v1e/<encrypted>)
  * 3. QR Codes (encode & decode with automatic size enforcement)
  * 4. Standalone .ovpn files (when OpenVPN config has no extra Vortex tunnel options)
- * 5. Vortex ".vtx" archives and legacy ".zip" backups
+ * 5. Vortex ".vtx" archives (unencrypted or Vortex Shield V2 encrypted) and legacy ".zip" backups
  */
 public class ShareEngine {
 
@@ -64,19 +65,39 @@ public class ShareEngine {
         }
     }
 
+    private static void ensureNotLocked(Proxy proxy) throws ShareException {
+        if (proxy != null && LockedProfileVault.isLockedConfig(proxy.config)) {
+            throw new ShareException(
+                    ShareException.Code.PROFILE_LOCKED,
+                    "هذا الإعداد مقفول للقراءة فقط ولا يمكن إعادة تصديره أو مشاركته."
+            );
+        }
+    }
+
     /**
      * Generates the optimal lossless share link for a single Proxy:
-     * - Uses standard URI (vless://, vmess://, trojan://, ss://) ONLY when 100% of active and disabled fields are preserved
-     *   and includeCredentials is true.
-     * - Automatically switches to "vortexvpn://import/v1/<encoded-data>" whenever any Vortex option, SSH, OpenVPN,
-     *   disabled draft field, Mux, or credential stripping is present.
+     * - Uses standard URI (vless://, vmess://, trojan://, ss://) ONLY when 100% of active and disabled fields are preserved,
+     *   includeCredentials is true, and encryption/locking is not enabled.
+     * - Automatically switches to "vortexvpn://import/v1/" or "vortexvpn://import/v1e/" whenever any Vortex option,
+     *   SSH, OpenVPN, disabled draft field, Mux, credential stripping, or Vortex Shield V2 security policy is active.
      */
     public static SmartShareLinkResult exportSmartLink(Proxy proxy, boolean includeCredentials) throws ShareException {
+        return exportSmartLink(null, proxy, includeCredentials, null);
+    }
+
+    public static SmartShareLinkResult exportSmartLink(
+            Context context,
+            Proxy proxy,
+            boolean includeCredentials,
+            VortexCryptoEngine.SecurityPolicy policy
+    ) throws ShareException {
         if (proxy == null) {
             throw new ShareException(ShareException.Code.SCHEMA_VALIDATION_FAILED, "Proxy is null");
         }
+        ensureNotLocked(proxy);
 
-        if (includeCredentials && ShareFormatDetector.canExportAsStandardUri(proxy)) {
+        boolean encryptionRequested = policy != null && policy.isEncryptionRequired();
+        if (!encryptionRequested && includeCredentials && ShareFormatDetector.canExportAsStandardUri(proxy)) {
             try {
                 String stdUri = ShareFormatDetector.marshalStandardOnly(proxy);
                 int len = stdUri.length();
@@ -94,7 +115,7 @@ public class ShareEngine {
         }
 
         SharePayload payload = SharePayload.fromSingleProxy(proxy, includeCredentials);
-        VortexLinkCodec.EncodedLinkResult encoded = VortexLinkCodec.encodeWithStats(payload);
+        VortexLinkCodec.EncodedLinkResult encoded = VortexLinkCodec.encodeWithStats(context, payload, policy);
         return new SmartShareLinkResult(
                 encoded.url,
                 false,
@@ -110,19 +131,43 @@ public class ShareEngine {
     }
 
     /**
-     * Always exports a Proxy using the Vortex universal URL scheme: vortexvpn://import/v1/<encoded-data>.
+     * Always exports a Proxy using the Vortex universal URL scheme: vortexvpn://import/v1/ or v1e/.
      */
     public static VortexLinkCodec.EncodedLinkResult exportVortexLink(Proxy proxy, boolean includeCredentials) throws ShareException {
+        return exportVortexLink(null, proxy, includeCredentials, null);
+    }
+
+    public static VortexLinkCodec.EncodedLinkResult exportVortexLink(
+            Context context,
+            Proxy proxy,
+            boolean includeCredentials,
+            VortexCryptoEngine.SecurityPolicy policy
+    ) throws ShareException {
+        ensureNotLocked(proxy);
         SharePayload payload = SharePayload.fromSingleProxy(proxy, includeCredentials);
-        return VortexLinkCodec.encodeWithStats(payload);
+        return VortexLinkCodec.encodeWithStats(context, payload, policy);
     }
 
     /**
-     * Exports multiple proxies into a single vortexvpn://import/v1/<encoded-data> link.
+     * Exports multiple proxies into a single vortexvpn://import/v1/ or v1e/ link.
      */
     public static VortexLinkCodec.EncodedLinkResult exportVortexCollectionLink(List<Proxy> proxies, boolean includeCredentials) throws ShareException {
+        return exportVortexCollectionLink(null, proxies, includeCredentials, null);
+    }
+
+    public static VortexLinkCodec.EncodedLinkResult exportVortexCollectionLink(
+            Context context,
+            List<Proxy> proxies,
+            boolean includeCredentials,
+            VortexCryptoEngine.SecurityPolicy policy
+    ) throws ShareException {
+        if (proxies != null) {
+            for (Proxy p : proxies) {
+                ensureNotLocked(p);
+            }
+        }
         SharePayload payload = SharePayload.fromProxies(proxies, includeCredentials, SharePayload.KIND_COLLECTION);
-        return VortexLinkCodec.encodeWithStats(payload);
+        return VortexLinkCodec.encodeWithStats(context, payload, policy);
     }
 
     /**
@@ -132,6 +177,7 @@ public class ShareEngine {
         if (proxy == null || !"openvpn".equalsIgnoreCase(proxy.protocol) || proxy.config == null) {
             throw new ShareException(ShareException.Code.UNSUPPORTED_FORMAT, "Profile is not an OpenVPN configuration");
         }
+        ensureNotLocked(proxy);
         try {
             JsonObject root = JsonParser.parseString(proxy.config).getAsJsonObject();
             JsonObject settings = root.has("settings") && root.get("settings").isJsonObject()
@@ -157,9 +203,23 @@ public class ShareEngine {
      * Exports one or more profiles to a ".vtx" byte array.
      */
     public static byte[] exportVtxBytes(List<Proxy> proxies, boolean includeCredentials) throws ShareException {
+        return exportVtxBytes(null, proxies, includeCredentials, null);
+    }
+
+    public static byte[] exportVtxBytes(
+            Context context,
+            List<Proxy> proxies,
+            boolean includeCredentials,
+            VortexCryptoEngine.SecurityPolicy policy
+    ) throws ShareException {
+        if (proxies != null) {
+            for (Proxy p : proxies) {
+                ensureNotLocked(p);
+            }
+        }
         String kind = (proxies != null && proxies.size() == 1) ? SharePayload.KIND_PROFILE : SharePayload.KIND_COLLECTION;
         SharePayload payload = SharePayload.fromProxies(proxies, includeCredentials, kind);
-        return VortexFileCodec.encodeToBytes(payload);
+        return VortexFileCodec.encodeToBytes(context, payload, policy);
     }
 
     /**
@@ -167,6 +227,10 @@ public class ShareEngine {
      * multi-line share links, or raw .ovpn config) into a validated {@link SharePayload}.
      */
     public static SharePayload parseAnyText(String inputText) throws ShareException {
+        return parseAnyText(null, inputText, null);
+    }
+
+    public static SharePayload parseAnyText(Context context, String inputText, String password) throws ShareException {
         if (inputText == null || inputText.trim().isEmpty()) {
             throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Input text is empty");
         }
@@ -175,7 +239,7 @@ public class ShareEngine {
 
         switch (format) {
             case VORTEX_URL:
-                return VortexLinkCodec.decode(trimmed);
+                return VortexLinkCodec.decode(context, trimmed, password);
 
             case OVPN_RAW: {
                 OvpnParser.ParsedOvpn parsed = OvpnParser.parse(trimmed);
@@ -198,11 +262,17 @@ public class ShareEngine {
             case MULTI_LINE_LINKS: {
                 String[] lines = trimmed.split("\\r?\\n");
                 List<Proxy> proxies = new ArrayList<>();
+                boolean anyLocked = false;
+                long minExpiry = 0L;
                 for (String line : lines) {
                     String l = line.trim();
                     if (l.isEmpty()) continue;
                     if (l.toLowerCase(Locale.ROOT).startsWith("vortexvpn://")) {
-                        SharePayload subPayload = VortexLinkCodec.decode(l);
+                        SharePayload subPayload = VortexLinkCodec.decode(context, l, password);
+                        if (subPayload.lockedReadOnly) anyLocked = true;
+                        if (subPayload.expiresAtMillis > 0L) {
+                            minExpiry = minExpiry == 0L ? subPayload.expiresAtMillis : Math.min(minExpiry, subPayload.expiresAtMillis);
+                        }
                         for (SharePayload.ProfileEntry pe : subPayload.profiles) {
                             proxies.add(SharePayload.entryToProxy(pe));
                         }
@@ -220,7 +290,10 @@ public class ShareEngine {
                 if (proxies.isEmpty()) {
                     throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "No valid share links found");
                 }
-                return SharePayload.fromProxies(proxies, true, SharePayload.KIND_COLLECTION);
+                SharePayload multiPayload = SharePayload.fromProxies(proxies, true, SharePayload.KIND_COLLECTION);
+                multiPayload.lockedReadOnly = anyLocked;
+                multiPayload.expiresAtMillis = minExpiry;
+                return multiPayload;
             }
 
             case STANDARD_VLESS:
@@ -252,14 +325,31 @@ public class ShareEngine {
      * without modifying existing user configurations.
      */
     public static ImportPreview inspectText(String inputText, List<Proxy> existingProxies) throws ShareException {
+        return inspectText(null, inputText, null, existingProxies);
+    }
+
+    public static ImportPreview inspectText(
+            Context context,
+            String inputText,
+            String password,
+            List<Proxy> existingProxies
+    ) throws ShareException {
         ShareFormatDetector.FormatType format = ShareFormatDetector.detectTextFormat(inputText);
-        SharePayload payload = parseAnyText(inputText);
+        SharePayload payload = parseAnyText(context, inputText, password);
         return ImportManager.buildPreview(payload, format, existingProxies);
     }
 
     public static ImportPreview inspectTextAgainstDatabase(String inputText) throws ShareException {
+        return inspectTextAgainstDatabase(null, inputText, null);
+    }
+
+    public static ImportPreview inspectTextAgainstDatabase(
+            Context context,
+            String inputText,
+            String password
+    ) throws ShareException {
         ShareFormatDetector.FormatType format = ShareFormatDetector.detectTextFormat(inputText);
-        SharePayload payload = parseAnyText(inputText);
+        SharePayload payload = parseAnyText(context, inputText, password);
         return ImportManager.buildPreviewFromDatabase(payload, format);
     }
 
@@ -268,12 +358,29 @@ public class ShareEngine {
      * without modifying existing user configurations.
      */
     public static ImportPreview inspectArchiveStream(InputStream inputStream, List<Proxy> existingProxies) throws ShareException {
-        SharePayload payload = VortexFileCodec.decodeFromStream(inputStream);
+        return inspectArchiveStream(null, inputStream, null, existingProxies);
+    }
+
+    public static ImportPreview inspectArchiveStream(
+            Context context,
+            InputStream inputStream,
+            String password,
+            List<Proxy> existingProxies
+    ) throws ShareException {
+        SharePayload payload = VortexFileCodec.decodeFromStream(context, inputStream, password);
         return ImportManager.buildPreview(payload, ShareFormatDetector.FormatType.VORTEX_FILE_VTX, existingProxies);
     }
 
     public static ImportPreview inspectArchiveStreamAgainstDatabase(InputStream inputStream) throws ShareException {
-        SharePayload payload = VortexFileCodec.decodeFromStream(inputStream);
+        return inspectArchiveStreamAgainstDatabase(null, inputStream, null);
+    }
+
+    public static ImportPreview inspectArchiveStreamAgainstDatabase(
+            Context context,
+            InputStream inputStream,
+            String password
+    ) throws ShareException {
+        SharePayload payload = VortexFileCodec.decodeFromStream(context, inputStream, password);
         return ImportManager.buildPreviewFromDatabase(payload, ShareFormatDetector.FormatType.VORTEX_FILE_VTX);
     }
 

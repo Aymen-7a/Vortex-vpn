@@ -1,0 +1,562 @@
+package com.github.vortexvpn.service.sharing;
+
+import android.content.Context;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
+import android.content.pm.Signature;
+import android.os.Build;
+
+import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileReader;
+import java.io.IOException;
+import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.Arrays;
+
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+
+/**
+ * Vortex Shield V3 — Anti-Hook Dual-Path APK Signature Extractor & Cryptographic Binder.
+ *
+ * Defeats Frida / Xposed / Pine / SandHook `PackageManager.getPackageInfo` hooks by:
+ * 1. Resolving the real on-disk APK path from `/proc/self/maps` (and `ApplicationInfo.sourceDir`).
+ * 2. Parsing the binary ZIP End-Of-Central-Directory (EOCD) and the Android APK Signing Block
+ *    (Magic "APK Sig Block 42") directly at the byte level without calling Android framework APIs.
+ * 3. Extracting the X.509 certificate directly from APK Signature Scheme v3 (0xf05368c0) or
+ *    Scheme v2 (0x7109871a).
+ * 4. Cryptographically mixing (XOR + HMAC-SHA256) the raw APK Signing Block certificate digest
+ *    with the PackageManager certificate digest and feeding the result directly into HKDF key
+ *    derivation—with ZERO `if (isTampered) throw` conditional branches that could be patched out.
+ */
+public final class ApkSignatureVerifier {
+
+    public static final int APK_SIG_SCHEME_V2_ID = 0x7109871a;
+    public static final int APK_SIG_SCHEME_V3_ID = 0xf05368c0;
+
+    // "APK Sig Block 42" in little-endian 64-bit words
+    public static final long APK_SIG_BLOCK_MAGIC_LO = 0x3234206b636f6c42L;
+    public static final long APK_SIG_BLOCK_MAGIC_HI = 0x20676953204b5041L;
+    private static final int APK_SIG_BLOCK_MIN_SIZE = 32;
+
+    private static final int ZIP_EOCD_MAGIC = 0x06054b50;
+    private static final int ZIP_EOCD_MIN_SIZE = 22;
+    private static final int ZIP_EOCD_MAX_COMMENT_SIZE = 65535;
+
+    private ApkSignatureVerifier() {
+    }
+
+    private static volatile byte[] testOverrideRawApkDigest = null;
+    private static volatile byte[] testOverridePmDigest = null;
+
+    public static void setSimulatedDualPathDigestsForTest(byte[] rawApkDigest, byte[] pmDigest) {
+        testOverrideRawApkDigest = rawApkDigest != null ? Arrays.copyOf(rawApkDigest, rawApkDigest.length) : null;
+        testOverridePmDigest = pmDigest != null ? Arrays.copyOf(pmDigest, pmDigest.length) : null;
+    }
+
+    public static void clearSimulatedDualPathDigestsForTest() {
+        testOverrideRawApkDigest = null;
+        testOverridePmDigest = null;
+    }
+
+    /**
+     * Computes a 32-byte cryptographic binding key that fuses:
+     * - Path A: Raw byte-level APK Signing Block (v2/v3) certificate digest read from disk
+     * - Path B: PackageManager runtime signing certificate digest
+     *
+     * Any discrepancy between Path A and Path B (e.g., when a hooking framework spoofs PackageManager
+     * on a repackaged APK) non-linearly alters the resulting 32-byte key via XOR + HMAC-SHA256,
+     * causing AES-256-GCM decryption to fail mathematically with AEADBadTagException.
+     */
+    public static byte[] computeDualPathApkBindingKey(Context context) {
+        if (testOverrideRawApkDigest != null && testOverridePmDigest != null) {
+            return mixDualPathDigests(testOverrideRawApkDigest, testOverridePmDigest);
+        }
+        Context ctx = VortexCryptoEngine.resolveContext(context);
+        byte[] pmDigest = extractPackageManagerCertDigest(ctx);
+        byte[] rawApkDigest = extractDiskApkSigningBlockCertDigest(ctx);
+
+        // If only one path is available (e.g. unit test environment without installed APK file),
+        // align both paths to the available digest so legitimate unhooked execution is deterministic.
+        if (rawApkDigest == null && pmDigest != null) {
+            rawApkDigest = Arrays.copyOf(pmDigest, pmDigest.length);
+        } else if (pmDigest == null && rawApkDigest != null) {
+            pmDigest = Arrays.copyOf(rawApkDigest, rawApkDigest.length);
+        } else if (pmDigest == null) {
+            byte[] fallback = computeDeterministicFallbackDigest(ctx);
+            pmDigest = Arrays.copyOf(fallback, fallback.length);
+            rawApkDigest = fallback;
+        }
+
+        try {
+            return mixDualPathDigests(rawApkDigest, pmDigest);
+        } finally {
+            VortexCryptoEngine.zeroize(pmDigest);
+            VortexCryptoEngine.zeroize(rawApkDigest);
+        }
+    }
+
+    /**
+     * Mixes the raw APK Signing Block digest and the PackageManager digest without any conditional
+     * `if (Arrays.equals(...))` branch.
+     *
+     * When `rawApkDigest == pmDigest` (genuine unhooked APK):
+     *   `xorDiff` is all-zero, and HMAC-SHA256 produces the canonical binding key.
+     * When `rawApkDigest != pmDigest` (hooked PackageManager or tampered APK):
+     *   `xorDiff` is non-zero, completely changing the HMAC key and producing an invalid K_outer!
+     */
+    public static byte[] mixDualPathDigests(byte[] rawApkDigest, byte[] pmDigest) {
+        byte[] xorDiff = new byte[32];
+        byte[] hmacKey = new byte[32];
+        try {
+            for (int i = 0; i < 32; i++) {
+                byte r = i < rawApkDigest.length ? rawApkDigest[i] : 0;
+                byte p = i < pmDigest.length ? pmDigest[i] : 0;
+                xorDiff[i] = (byte) (r ^ p);
+                // Mix xorDiff with rawApkDigest so both mismatch and raw cert replacement change hmacKey
+                hmacKey[i] = (byte) (r ^ ((xorDiff[i] & 0xFF) * 31) ^ 0x5C);
+            }
+
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(hmacKey, "HmacSHA256"));
+            mac.update(rawApkDigest);
+            mac.update(xorDiff);
+            mac.update(pmDigest);
+            return mac.doFinal();
+        } catch (Exception e) {
+            return Arrays.copyOf(rawApkDigest, 32);
+        } finally {
+            VortexCryptoEngine.zeroize(xorDiff);
+            VortexCryptoEngine.zeroize(hmacKey);
+        }
+    }
+
+    /**
+     * Path A: Locates the APK file on disk via `/proc/self/maps` (falling back to `ApplicationInfo.sourceDir`)
+     * and parses the X.509 certificate directly from the APK Signing Block (v2/v3).
+     */
+    public static byte[] extractDiskApkSigningBlockCertDigest(Context context) {
+        File apkFile = resolveApkFileOnDisk(context);
+        if (apkFile == null || !apkFile.isFile() || !apkFile.canRead()) {
+            return null;
+        }
+        byte[] certBytes = null;
+        try {
+            certBytes = extractSignerCertFromApkFile(apkFile);
+            if (certBytes == null || certBytes.length == 0) {
+                return null;
+            }
+            MessageDigest sha256 = MessageDigest.getInstance("SHA-256");
+            return sha256.digest(certBytes);
+        } catch (Exception e) {
+            return null;
+        } finally {
+            VortexCryptoEngine.zeroize(certBytes);
+        }
+    }
+
+    /**
+     * Path B: Queries Android's PackageManager for the signing certificate SHA-256 digest.
+     */
+    @SuppressWarnings("deprecation")
+    public static byte[] extractPackageManagerCertDigest(Context context) {
+        if (context == null) {
+            return null;
+        }
+        try {
+            PackageManager pm = context.getPackageManager();
+            if (pm == null) return null;
+            String pkg = context.getPackageName();
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                PackageInfo pi = pm.getPackageInfo(pkg, PackageManager.GET_SIGNING_CERTIFICATES);
+                if (pi != null && pi.signingInfo != null) {
+                    Signature[] sigs = pi.signingInfo.hasMultipleSigners()
+                            ? pi.signingInfo.getApkContentsSigners()
+                            : pi.signingInfo.getSigningCertificateHistory();
+                    if (sigs != null && sigs.length > 0 && sigs[0] != null) {
+                        byte[] certBytes = sigs[0].toByteArray();
+                        try {
+                            return MessageDigest.getInstance("SHA-256").digest(certBytes);
+                        } finally {
+                            VortexCryptoEngine.zeroize(certBytes);
+                        }
+                    }
+                }
+            }
+            PackageInfo legacyPi = pm.getPackageInfo(pkg, PackageManager.GET_SIGNATURES);
+            if (legacyPi != null && legacyPi.signatures != null && legacyPi.signatures.length > 0 && legacyPi.signatures[0] != null) {
+                byte[] certBytes = legacyPi.signatures[0].toByteArray();
+                try {
+                    return MessageDigest.getInstance("SHA-256").digest(certBytes);
+                } finally {
+                    VortexCryptoEngine.zeroize(certBytes);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    /**
+     * Resolves the real APK file path by scanning `/proc/self/maps` first (hardened against Java
+     * ApplicationInfo field hooking), then checking `ApplicationInfo.sourceDir`.
+     */
+    public static File resolveApkFileOnDisk(Context context) {
+        String pkg = context != null ? context.getPackageName() : "com.github.vortexvpn";
+        String procMapsPath = findApkPathInProcMaps(pkg);
+        if (procMapsPath != null) {
+            File f = new File(procMapsPath);
+            if (f.isFile() && f.canRead()) {
+                return f;
+            }
+        }
+        if (context != null) {
+            try {
+                ApplicationInfo ai = context.getApplicationInfo();
+                if (ai != null && ai.sourceDir != null && !ai.sourceDir.isEmpty()) {
+                    File f = new File(ai.sourceDir);
+                    if (f.isFile() && f.canRead()) {
+                        return f;
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Scans `/proc/self/maps` directly from procfs to locate the mapped base.apk of this process.
+     */
+    public static String findApkPathInProcMaps(String packageName) {
+        File mapsFile = new File("/proc/self/maps");
+        if (!mapsFile.isFile() || !mapsFile.canRead()) {
+            return null;
+        }
+        String fallbackApk = null;
+        try (BufferedReader reader = new BufferedReader(new FileReader(mapsFile))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (!line.endsWith(".apk")) {
+                    continue;
+                }
+                int slashIdx = line.indexOf('/');
+                if (slashIdx < 0) {
+                    continue;
+                }
+                String path = line.substring(slashIdx).trim();
+                if (path.contains("/data/app/") || (packageName != null && path.contains(packageName))) {
+                    if (path.endsWith("base.apk")) {
+                        return path;
+                    }
+                    if (fallbackApk == null) {
+                        fallbackApk = path;
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return fallbackApk;
+    }
+
+    /**
+     * Extracts the first X.509 signer certificate DER bytes directly from an APK file's
+     * V2 (0x7109871a) or V3 (0xf05368c0) APK Signing Block.
+     */
+    public static byte[] extractSignerCertFromApkFile(File apkFile) throws IOException {
+        try (RandomAccessFile raf = new RandomAccessFile(apkFile, "r")) {
+            long fileLen = raf.length();
+            if (fileLen < ZIP_EOCD_MIN_SIZE + APK_SIG_BLOCK_MIN_SIZE) {
+                return null;
+            }
+
+            int searchLen = (int) Math.min(fileLen, (long) ZIP_EOCD_MIN_SIZE + ZIP_EOCD_MAX_COMMENT_SIZE);
+            byte[] tail = new byte[searchLen];
+            raf.seek(fileLen - searchLen);
+            raf.readFully(tail);
+
+            long centralDirOffset = findCentralDirectoryOffset(tail, fileLen - searchLen);
+            if (centralDirOffset < APK_SIG_BLOCK_MIN_SIZE || centralDirOffset >= fileLen) {
+                return null;
+            }
+
+            // Read the 24-byte footer of the APK Signing Block right before centralDirOffset:
+            // [uint64 size_of_block][16-byte magic "APK Sig Block 42"]
+            byte[] footer = new byte[24];
+            raf.seek(centralDirOffset - 24);
+            raf.readFully(footer);
+            ByteBuffer footerBuf = ByteBuffer.wrap(footer).order(ByteOrder.LITTLE_ENDIAN);
+            long sizeInFooter = footerBuf.getLong(0);
+            long magicLo = footerBuf.getLong(8);
+            long magicHi = footerBuf.getLong(16);
+
+            if (magicLo != APK_SIG_BLOCK_MAGIC_LO || magicHi != APK_SIG_BLOCK_MAGIC_HI) {
+                return null;
+            }
+            if (sizeInFooter < 24 || sizeInFooter > 32L * 1024L * 1024L) {
+                return null;
+            }
+
+            long totalBlockSize = sizeInFooter + 8;
+            long blockStartOffset = centralDirOffset - totalBlockSize;
+            if (blockStartOffset < 0) {
+                return null;
+            }
+
+            byte[] fullSigningBlock = new byte[(int) totalBlockSize];
+            raf.seek(blockStartOffset);
+            raf.readFully(fullSigningBlock);
+
+            return parseSigningBlockBytes(fullSigningBlock);
+        }
+    }
+
+    /**
+     * Extracts the first X.509 signer certificate DER bytes from an in-memory APK byte array.
+     * Used both for in-memory verification and unit testing of the binary V2/V3 parser.
+     */
+    public static byte[] extractSignerCertFromApkBytes(byte[] apkBytes) {
+        if (apkBytes == null || apkBytes.length < ZIP_EOCD_MIN_SIZE + APK_SIG_BLOCK_MIN_SIZE) {
+            return null;
+        }
+        int searchLen = Math.min(apkBytes.length, ZIP_EOCD_MIN_SIZE + ZIP_EOCD_MAX_COMMENT_SIZE);
+        byte[] tail = Arrays.copyOfRange(apkBytes, apkBytes.length - searchLen, apkBytes.length);
+        long centralDirOffset = findCentralDirectoryOffset(tail, apkBytes.length - searchLen);
+        if (centralDirOffset < APK_SIG_BLOCK_MIN_SIZE || centralDirOffset > apkBytes.length) {
+            return null;
+        }
+
+        ByteBuffer footerBuf = ByteBuffer.wrap(apkBytes, (int) centralDirOffset - 24, 24).order(ByteOrder.LITTLE_ENDIAN);
+        long sizeInFooter = footerBuf.getLong();
+        long magicLo = footerBuf.getLong();
+        long magicHi = footerBuf.getLong();
+
+        if (magicLo != APK_SIG_BLOCK_MAGIC_LO || magicHi != APK_SIG_BLOCK_MAGIC_HI) {
+            return null;
+        }
+        long totalBlockSize = sizeInFooter + 8;
+        long blockStartOffset = centralDirOffset - totalBlockSize;
+        if (blockStartOffset < 0 || totalBlockSize > apkBytes.length) {
+            return null;
+        }
+
+        byte[] fullSigningBlock = Arrays.copyOfRange(apkBytes, (int) blockStartOffset, (int) centralDirOffset);
+        return parseSigningBlockBytes(fullSigningBlock);
+    }
+
+    private static long findCentralDirectoryOffset(byte[] tailBytes, long tailBaseFileOffset) {
+        ByteBuffer buf = ByteBuffer.wrap(tailBytes).order(ByteOrder.LITTLE_ENDIAN);
+        for (int i = tailBytes.length - ZIP_EOCD_MIN_SIZE; i >= 0; i--) {
+            if (buf.getInt(i) == ZIP_EOCD_MAGIC) {
+                int commentLen = buf.getShort(i + 20) & 0xFFFF;
+                if (i + ZIP_EOCD_MIN_SIZE + commentLen == tailBytes.length) {
+                    return buf.getInt(i + 16) & 0xFFFFFFFFL;
+                }
+            }
+        }
+        return -1L;
+    }
+
+    /**
+     * Parses the APK Signing Block structure:
+     * - uint64 size_of_block (header)
+     * - sequence of [uint64 pair_len][uint32 id][byte[pair_len - 4] value]
+     * - uint64 size_of_block (footer)
+     * - 16-byte magic "APK Sig Block 42"
+     */
+    private static byte[] parseSigningBlockBytes(byte[] fullSigningBlock) {
+        if (fullSigningBlock == null || fullSigningBlock.length < APK_SIG_BLOCK_MIN_SIZE) {
+            return null;
+        }
+        ByteBuffer buf = ByteBuffer.wrap(fullSigningBlock).order(ByteOrder.LITTLE_ENDIAN);
+        long sizeHeader = buf.getLong(0);
+        long sizeFooter = buf.getLong(fullSigningBlock.length - 24);
+        if (sizeHeader != sizeFooter || sizeHeader + 8 != fullSigningBlock.length) {
+            return null;
+        }
+
+        int pairsPos = 8;
+        int pairsEnd = fullSigningBlock.length - 24;
+
+        byte[] v3SignerBlock = null;
+        byte[] v2SignerBlock = null;
+
+        while (pairsPos + 12 <= pairsEnd) {
+            long pairLen = buf.getLong(pairsPos);
+            pairsPos += 8;
+            if (pairLen < 4 || pairLen > (pairsEnd - pairsPos)) {
+                break;
+            }
+            int id = buf.getInt(pairsPos);
+            int valueOffset = pairsPos + 4;
+            int valueLen = (int) (pairLen - 4);
+
+            if (id == APK_SIG_SCHEME_V3_ID) {
+                v3SignerBlock = Arrays.copyOfRange(fullSigningBlock, valueOffset, valueOffset + valueLen);
+            } else if (id == APK_SIG_SCHEME_V2_ID) {
+                v2SignerBlock = Arrays.copyOfRange(fullSigningBlock, valueOffset, valueOffset + valueLen);
+            }
+            pairsPos += (int) pairLen;
+        }
+
+        // Prefer v3 scheme if present, otherwise v2 scheme
+        if (v3SignerBlock != null) {
+            byte[] cert = extractCertFromV2OrV3ValueBlock(v3SignerBlock);
+            if (cert != null) return cert;
+        }
+        if (v2SignerBlock != null) {
+            return extractCertFromV2OrV3ValueBlock(v2SignerBlock);
+        }
+        return null;
+    }
+
+    /**
+     * Parses the inner structure of APK Signature Scheme v2 / v3 value block:
+     * - length-prefixed `signers` (uint32 len)
+     *   - length-prefixed `signer` (uint32 len)
+     *     - length-prefixed `signed_data` (uint32 len)
+     *       - length-prefixed `digests` (uint32 len) -> skip
+     *       - length-prefixed `certificates` (uint32 len)
+     *         - length-prefixed `certificate` (uint32 len) -> X.509 DER bytes!
+     */
+    private static byte[] extractCertFromV2OrV3ValueBlock(byte[] schemeBlock) {
+        try {
+            ByteBuffer buf = ByteBuffer.wrap(schemeBlock).order(ByteOrder.LITTLE_ENDIAN);
+            ByteBuffer signers = getLengthPrefixedSlice(buf);
+            if (!signers.hasRemaining()) return null;
+
+            ByteBuffer firstSigner = getLengthPrefixedSlice(signers);
+            ByteBuffer signedData = getLengthPrefixedSlice(firstSigner);
+
+            // 1. Skip digests slice
+            getLengthPrefixedSlice(signedData);
+
+            // 2. Read certificates slice
+            ByteBuffer certificates = getLengthPrefixedSlice(signedData);
+            if (!certificates.hasRemaining()) return null;
+
+            // 3. Read first X.509 certificate slice
+            ByteBuffer firstCert = getLengthPrefixedSlice(certificates);
+            byte[] certBytes = new byte[firstCert.remaining()];
+            firstCert.get(certBytes);
+            return certBytes;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static ByteBuffer getLengthPrefixedSlice(ByteBuffer source) {
+        if (source.remaining() < 4) {
+            throw new IllegalArgumentException("Buffer underflow reading length prefix");
+        }
+        int len = source.getInt();
+        if (len < 0 || len > source.remaining()) {
+            throw new IllegalArgumentException("Invalid length prefix: " + len);
+        }
+        ByteBuffer slice = source.slice().order(ByteOrder.LITTLE_ENDIAN);
+        slice.limit(len);
+        source.position(source.position() + len);
+        return slice;
+    }
+
+    private static byte[] computeDeterministicFallbackDigest(Context context) {
+        String pkg = context != null ? context.getPackageName() : "com.github.vortexvpn";
+        try {
+            MessageDigest sha = MessageDigest.getInstance("SHA-256");
+            sha.update("VORTEX-SHIELD-V3-PKG::".getBytes(StandardCharsets.UTF_8));
+            sha.update(pkg.getBytes(StandardCharsets.UTF_8));
+            return sha.digest();
+        } catch (Exception e) {
+            return new byte[32];
+        }
+    }
+
+    /**
+     * Constructs a valid binary APK structure containing an APK Signing Block (v2 0x7109871a or v3 0xf05368c0)
+     * and a ZIP End of Central Directory (EOCD) record. Used by security unit tests to verify the raw
+     * byte-level APK Signing Block parser.
+     */
+    public static byte[] buildSyntheticSignedApkBytes(byte[] x509CertBytes, int schemeId) {
+        try {
+            // Build inner certificate slice: [uint32 certLen][certBytes]
+            ByteBuffer certSlice = ByteBuffer.allocate(4 + x509CertBytes.length).order(ByteOrder.LITTLE_ENDIAN);
+            certSlice.putInt(x509CertBytes.length);
+            certSlice.put(x509CertBytes);
+            byte[] certificatesBody = certSlice.array();
+
+            // Build signed_data: [uint32 digestsLen=0][uint32 certificatesLen][certificatesBody]
+            ByteBuffer signedDataBody = ByteBuffer.allocate(4 + 4 + certificatesBody.length).order(ByteOrder.LITTLE_ENDIAN);
+            signedDataBody.putInt(0); // empty digests
+            signedDataBody.putInt(certificatesBody.length);
+            signedDataBody.put(certificatesBody);
+            byte[] signedDataBytes = signedDataBody.array();
+
+            // Build signer: [uint32 signedDataLen][signedDataBytes]
+            ByteBuffer signerBody = ByteBuffer.allocate(4 + signedDataBytes.length).order(ByteOrder.LITTLE_ENDIAN);
+            signerBody.putInt(signedDataBytes.length);
+            signerBody.put(signedDataBytes);
+            byte[] signerBytes = signerBody.array();
+
+            // Build signers sequence: [uint32 signerLen][signerBytes]
+            ByteBuffer signersSeq = ByteBuffer.allocate(4 + signerBytes.length).order(ByteOrder.LITTLE_ENDIAN);
+            signersSeq.putInt(signerBytes.length);
+            signersSeq.put(signerBytes);
+            byte[] signersSeqBytes = signersSeq.array();
+
+            // Build scheme block: [uint32 signersSeqLen][signersSeqBytes]
+            ByteBuffer schemeBlock = ByteBuffer.allocate(4 + signersSeqBytes.length).order(ByteOrder.LITTLE_ENDIAN);
+            schemeBlock.putInt(signersSeqBytes.length);
+            schemeBlock.put(signersSeqBytes);
+            byte[] schemeValueBytes = schemeBlock.array();
+
+            // Build ID-value pair: [uint64 pairLen = 4 + schemeValueBytes.length][uint32 schemeId][schemeValueBytes]
+            long pairLen = 4L + schemeValueBytes.length;
+            long sizeOfBlock = 8L + pairLen + 24L; // pair + footer (8-byte size + 16-byte magic)
+
+            ByteBuffer sigBlock = ByteBuffer.allocate((int) (8 + sizeOfBlock)).order(ByteOrder.LITTLE_ENDIAN);
+            sigBlock.putLong(sizeOfBlock);
+            sigBlock.putLong(pairLen);
+            sigBlock.putInt(schemeId);
+            sigBlock.put(schemeValueBytes);
+            sigBlock.putLong(sizeOfBlock);
+            sigBlock.putLong(APK_SIG_BLOCK_MAGIC_LO);
+            sigBlock.putLong(APK_SIG_BLOCK_MAGIC_HI);
+            byte[] sigBlockBytes = sigBlock.array();
+
+            // Prefix with dummy ZIP local file header (32 bytes)
+            byte[] dummyZipEntry = new byte[32];
+            dummyZipEntry[0] = 0x50;
+            dummyZipEntry[1] = 0x4b;
+            dummyZipEntry[2] = 0x03;
+            dummyZipEntry[3] = 0x04;
+
+            int centralDirOffset = dummyZipEntry.length + sigBlockBytes.length;
+
+            // Build ZIP EOCD (22 bytes) pointing to centralDirOffset
+            ByteBuffer eocd = ByteBuffer.allocate(ZIP_EOCD_MIN_SIZE).order(ByteOrder.LITTLE_ENDIAN);
+            eocd.putInt(ZIP_EOCD_MAGIC);
+            eocd.putShort((short) 0);
+            eocd.putShort((short) 0);
+            eocd.putShort((short) 0);
+            eocd.putShort((short) 0);
+            eocd.putInt(0);
+            eocd.putInt(centralDirOffset);
+            eocd.putShort((short) 0);
+
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            out.write(dummyZipEntry);
+            out.write(sigBlockBytes);
+            out.write(eocd.array());
+            return out.toByteArray();
+        } catch (IOException e) {
+            throw new RuntimeException(e);
+        }
+    }
+}

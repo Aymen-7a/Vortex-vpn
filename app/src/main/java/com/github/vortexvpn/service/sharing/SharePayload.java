@@ -52,6 +52,12 @@ public class SharePayload {
     public boolean includesCredentials = true;
 
     @Expose
+    public boolean lockedReadOnly = false;
+
+    @Expose
+    public long expiresAtMillis = 0L;
+
+    @Expose
     public String checksumSha256 = "";
 
     @Expose
