@@ -317,4 +317,10 @@
     <string name="dns_octet_hint" translatable="false">123</string>
     <string name="dns_invalid_custom_ip">Please enter a valid IPv4 address (0–255 in each field) for DNS 1</string>
     <string name="dns_saved_success">DNS settings saved</string>
+
+    <!-- App Language Switcher -->
+    <string name="app_language">App Language</string>
+    <string name="language_system_default">System Default</string>
+    <string name="language_arabic" translatable="false">العربية (Arabic)</string>
+    <string name="language_english" translatable="false">English (الإنجليزية)</string>
 </resources>

@@ -38,14 +38,41 @@ public class MyApplication extends Application {
 
     private static final String TAG = "MyApplication";
     public static final String PREFS_NAME = "VORTEX_VPN";
+    public static final String PREF_APP_LANGUAGE = "VORTEX_APP_LANGUAGE";
     public static final String LEGACY_PREFS_NAME = "XIVPN";
     public static final String DB_NAME = "vortexvpn";
     public static final String LEGACY_DB_NAME = "xivpn";
+
+    public static String getAppLanguage(Context context) {
+        if (context == null) return "";
+        SharedPreferences sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        return sp.getString(PREF_APP_LANGUAGE, "");
+    }
+
+    public static void setAppLanguage(Context context, String langTag) {
+        String normalized = langTag != null ? langTag.trim() : "";
+        if (context != null) {
+            SharedPreferences sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            sp.edit().putString(PREF_APP_LANGUAGE, normalized).apply();
+        }
+        androidx.core.os.LocaleListCompat locales = normalized.isEmpty()
+                ? androidx.core.os.LocaleListCompat.getEmptyLocaleList()
+                : androidx.core.os.LocaleListCompat.forLanguageTags(normalized);
+        androidx.appcompat.app.AppCompatDelegate.setApplicationLocales(locales);
+    }
 
     @Override
     public void onCreate() {
         super.onCreate();
         com.github.vortexvpn.service.sharing.VortexCryptoEngine.init(getApplicationContext());
+
+        // Apply saved in-app language override (if chosen by the user)
+        String savedLang = getAppLanguage(this);
+        if (!savedLang.isEmpty()) {
+            androidx.appcompat.app.AppCompatDelegate.setApplicationLocales(
+                    androidx.core.os.LocaleListCompat.forLanguageTags(savedLang)
+            );
+        }
 
         // crash
         Thread.setDefaultUncaughtExceptionHandler((thread, throwable) -> {

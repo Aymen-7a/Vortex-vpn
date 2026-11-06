@@ -313,4 +313,8 @@
     <string name="dns_secondary_label">DNS 2</string>
     <string name="dns_invalid_custom_ip">يرجى إدخال عنوان IPv4 صحيح (0–255 في كل خانة) لـ DNS 1</string>
     <string name="dns_saved_success">تم حفظ إعدادات DNS</string>
+
+    <!-- App Language Switcher -->
+    <string name="app_language">لغة التطبيق (Language)</string>
+    <string name="language_system_default">تلقائي (حسب لغة الجهاز)</string>
 </resources>

@@ -196,6 +196,7 @@ class AllSettingsFragment : Fragment() {
 
     private var dnsChecked by mutableStateOf(false)
     private var dnsCheckboxLabel by mutableStateOf("DNS (Default)")
+    private var currentLangSummary by mutableStateOf("")
 
     override fun onCreateView(
         inflater: LayoutInflater, container: ViewGroup?,
@@ -207,6 +208,7 @@ class AllSettingsFragment : Fragment() {
     override fun onResume() {
         super.onResume()
         refreshDnsState()
+        refreshLanguageSummary()
     }
 
     private fun refreshDnsState() {
@@ -215,12 +217,51 @@ class AllSettingsFragment : Fragment() {
         dnsCheckboxLabel = DnsSettingsManager.getCheckboxLabel(ctx)
     }
 
+    private fun refreshLanguageSummary() {
+        val ctx = context ?: return
+        val saved = com.github.vortexvpn.MyApplication.getAppLanguage(ctx)
+        currentLangSummary = when {
+            saved.startsWith("ar", ignoreCase = true) -> getString(R.string.language_arabic)
+            saved.startsWith("en", ignoreCase = true) -> getString(R.string.language_english)
+            else -> getString(R.string.language_system_default)
+        }
+    }
+
+    private fun showLanguageSelectionDialog() {
+        val ctx = context ?: return
+        val options = arrayOf(
+            getString(R.string.language_system_default),
+            getString(R.string.language_arabic),
+            getString(R.string.language_english)
+        )
+        val tags = arrayOf("", "ar", "en")
+        val saved = com.github.vortexvpn.MyApplication.getAppLanguage(ctx)
+        val checkedItem = when {
+            saved.startsWith("ar", ignoreCase = true) -> 1
+            saved.startsWith("en", ignoreCase = true) -> 2
+            else -> 0
+        }
+
+        androidx.appcompat.app.AlertDialog.Builder(ctx)
+            .setTitle(R.string.app_language)
+            .setSingleChoiceItems(options, checkedItem) { dialog, which ->
+                dialog.dismiss()
+                val chosenTag = tags.getOrElse(which) { "" }
+                com.github.vortexvpn.MyApplication.setAppLanguage(ctx, chosenTag)
+                refreshLanguageSummary()
+                activity?.recreate()
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         val composeView = view.findViewById<ComposeView>(R.id.compose_view)
         composeView.setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnLifecycleDestroyed(this))
 
         val deviceHwid = VortexCryptoEngine.getDeviceHwid(requireContext())
         refreshDnsState()
+        refreshLanguageSummary()
 
         composeView.setContent {
             VortexVpnTheme {
@@ -322,6 +363,14 @@ class AllSettingsFragment : Fragment() {
                             .padding(top = 10.dp)
                     ) {
                         Column {
+                            MyListItem(
+                                R.drawable.baseline_settings_24,
+                                getString(R.string.app_language),
+                                supportingText = currentLangSummary
+                            ) {
+                                showLanguageSelectionDialog()
+                            }
+
                             MyListItem(R.drawable.baseline_settings_24, getString(R.string.preferences)) {
                                 startActivity(Intent(requireContext(), PreferenceActivity::class.java))
                             }
