@@ -62,14 +62,14 @@ public class ProxyGroupActivity extends AppCompatActivity {
             return insets;
         });
 
+        label = getIntent().getStringExtra("LABEL");
+        subscription = getIntent().getStringExtra("SUBSCRIPTION");
+
         ActionBar actionBar = getSupportActionBar();
         if (actionBar != null) {
             actionBar.setDisplayHomeAsUpEnabled(true);
-            actionBar.setTitle(R.string.proxy_group);
+            actionBar.setTitle(label != null && !label.isEmpty() ? label : getString(R.string.proxy_group));
         }
-
-        label = getIntent().getStringExtra("LABEL");
-        subscription = getIntent().getStringExtra("SUBSCRIPTION");
 
         // load config
         String config = getIntent().getStringExtra("CONFIG");
@@ -152,6 +152,19 @@ public class ProxyGroupActivity extends AppCompatActivity {
     public boolean onOptionsItemSelected(@NonNull MenuItem item) {
         if (item.getItemId() == android.R.id.home) {
             finish();
+            return true;
+        } else if (item.getItemId() == R.id.rename_profile) {
+            com.github.vortexvpn.database.ProfileRenameHelper.showRenameDialog(
+                    this,
+                    label,
+                    subscription,
+                    newName -> {
+                        label = newName;
+                        if (getSupportActionBar() != null) {
+                            getSupportActionBar().setTitle(label);
+                        }
+                    }
+            );
             return true;
         } else if (item.getItemId() == R.id.save) {
 

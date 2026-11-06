@@ -1228,7 +1228,95 @@ public class UniversalShareBackupTest {
             com.github.vortexvpn.service.sharing.SecureTimeKeeper.resetForTest(null);
         }
     }
+
+    // =========================================================================
+    // 11. UI/UX Overhaul, Dedicated 5-Mode DNS Engine & Live Notification Chronometer
+    // =========================================================================
+
+    @Test
+    public void testSuite11_UiOverhaulDnsManagerLiveChronometerAndExpiredProfileDetection() throws Exception {
+        android.content.Context ctx = androidx.test.core.app.ApplicationProvider.getApplicationContext();
+
+        // 1. Verify DnsSettingsManager 5 modes & 4-octet validation
+        assertTrue(com.github.vortexvpn.database.DnsSettingsManager.isValidIpv4("8.8.8.8"));
+        assertTrue(com.github.vortexvpn.database.DnsSettingsManager.isValidIpv4("223.5.5.5"));
+        assertFalse(com.github.vortexvpn.database.DnsSettingsManager.isValidIpv4("256.1.1.1"));
+        assertFalse(com.github.vortexvpn.database.DnsSettingsManager.isValidIpv4("1.1.1"));
+        org.junit.Assert.assertArrayEquals(
+                new String[]{"9", "9", "9", "9"},
+                com.github.vortexvpn.database.DnsSettingsManager.splitIpv4ToOctets("9.9.9.9")
+        );
+
+        // Mode 1: DEFAULT
+        com.github.vortexvpn.database.DnsSettingsManager.saveDnsConfiguration(
+                ctx, com.github.vortexvpn.database.DnsSettingsManager.DnsMode.DEFAULT, "", ""
+        );
+        assertFalse(com.github.vortexvpn.database.DnsSettingsManager.isQuickDnsEnabled(ctx));
+        assertTrue(com.github.vortexvpn.database.DnsSettingsManager.getEffectiveServers(ctx).isEmpty());
+
+        // Mode 2: GOOGLE
+        com.github.vortexvpn.database.DnsSettingsManager.saveDnsConfiguration(
+                ctx, com.github.vortexvpn.database.DnsSettingsManager.DnsMode.GOOGLE, "", ""
+        );
+        assertTrue(com.github.vortexvpn.database.DnsSettingsManager.isQuickDnsEnabled(ctx));
+        assertEquals(Arrays.asList("8.8.8.8", "8.8.4.4"),
+                com.github.vortexvpn.database.DnsSettingsManager.getEffectiveServers(ctx));
+
+        // Mode 3: CLOUDFLARE
+        com.github.vortexvpn.database.DnsSettingsManager.saveDnsConfiguration(
+                ctx, com.github.vortexvpn.database.DnsSettingsManager.DnsMode.CLOUDFLARE, "", ""
+        );
+        assertEquals(Arrays.asList("1.1.1.1", "1.0.0.1"),
+                com.github.vortexvpn.database.DnsSettingsManager.getEffectiveServers(ctx));
+
+        // Mode 4: ALIBABA
+        com.github.vortexvpn.database.DnsSettingsManager.saveDnsConfiguration(
+                ctx, com.github.vortexvpn.database.DnsSettingsManager.DnsMode.ALIBABA, "", ""
+        );
+        assertEquals(Arrays.asList("223.5.5.5", "223.6.6.6"),
+                com.github.vortexvpn.database.DnsSettingsManager.getEffectiveServers(ctx));
+
+        // Mode 5: CUSTOM (4-octet IPv4 primary & secondary)
+        com.github.vortexvpn.database.DnsSettingsManager.saveDnsConfiguration(
+                ctx, com.github.vortexvpn.database.DnsSettingsManager.DnsMode.CUSTOM, "9.9.9.9", "149.112.112.112"
+        );
+        assertEquals(Arrays.asList("9.9.9.9", "149.112.112.112"),
+                com.github.vortexvpn.database.DnsSettingsManager.getEffectiveServers(ctx));
+
+        // Quick DNS toggle off -> reverts effective servers to default without losing saved custom IP
+        com.github.vortexvpn.database.DnsSettingsManager.setQuickDnsEnabled(ctx, false);
+        assertFalse(com.github.vortexvpn.database.DnsSettingsManager.isQuickDnsEnabled(ctx));
+        assertTrue(com.github.vortexvpn.database.DnsSettingsManager.getEffectiveServers(ctx).isEmpty());
+
+        // 2. Verify Live Notification Chronometer & Side-by-Side Action Buttons (Reconnect + Stop)
+        long startMillis = System.currentTimeMillis() - 125_000L; // 2 minutes 5 seconds ago
+        android.app.Notification notification = VortexVpnService.buildSessionNotification(
+                ctx,
+                "Test-Server-VIP",
+                ctx.getString(R.string.vpn_connected_status),
+                startMillis
+        );
+        assertNotNull(notification);
+        assertEquals(startMillis, notification.when);
+        assertTrue("Notification must enable chronometer so elapsed time counts up instead of showing 'Now'",
+                notification.extras.getBoolean(android.app.Notification.EXTRA_SHOW_CHRONOMETER, false));
+        assertTrue("Notification must show when timestamp",
+                notification.extras.getBoolean(android.app.Notification.EXTRA_SHOW_WHEN, false));
+        assertNotNull(notification.actions);
+        assertEquals("Notification must have 2 action buttons (Reconnect and Stop)", 2, notification.actions.length);
+        assertEquals(ctx.getString(R.string.reconnect_action), notification.actions[0].title.toString());
+        assertEquals(ctx.getString(R.string.stop_action), notification.actions[1].title.toString());
+
+        // 3. Verify Expired Locked Profile Detection for Red Card Rendering
+        Proxy p = createSshFullTunnelProxy("Expired-Card-Test");
+        String expiredSealed = com.github.vortexvpn.service.sharing.LockedProfileVault.sealConfigForAtRestStorage(
+                ctx, p.protocol, p.config, System.currentTimeMillis() - 60_000L
+        );
+        assertTrue(com.github.vortexvpn.service.sharing.LockedProfileVault.isLockedConfig(expiredSealed));
+        assertTrue(com.github.vortexvpn.service.sharing.LockedProfileVault.isExpired(ctx, expiredSealed));
+    }
 }
+
 
 
 

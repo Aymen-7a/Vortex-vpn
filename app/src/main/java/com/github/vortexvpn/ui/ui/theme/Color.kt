@@ -2,10 +2,34 @@ package com.github.vortexvpn.ui.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-val Purple80 = Color(0xFFD0BCFF)
-val PurpleGrey80 = Color(0xFFCCC2DC)
+val VortexPrimaryLight = Color(0xFF1565C0)
+val VortexOnPrimaryLight = Color(0xFFFFFFFF)
+val VortexPrimaryContainerLight = Color(0xFFD6E4FF)
+val VortexOnPrimaryContainerLight = Color(0xFF001B3E)
+val VortexSecondaryLight = Color(0xFF00695C)
+val VortexSecondaryContainerLight = Color(0xFFB2DFDB)
+val VortexSurfaceLight = Color(0xFFF8FAFC)
+val VortexSurfaceContainerLight = Color(0xFFEEF2F7)
+
+val VortexPrimaryDark = Color(0xFF82B1FF)
+val VortexOnPrimaryDark = Color(0xFF003062)
+val VortexPrimaryContainerDark = Color(0xFF00468B)
+val VortexOnPrimaryContainerDark = Color(0xFFD6E4FF)
+val VortexSecondaryDark = Color(0xFF80CBC4)
+val VortexSecondaryContainerDark = Color(0xFF004D40)
+val VortexSurfaceDark = Color(0xFF0F172A)
+val VortexSurfaceContainerDark = Color(0xFF1E293B)
+
+val ExpiredRedBorder = Color(0xFFD32F2F)
+val ExpiredRedTextLight = Color(0xFFB71C1C)
+val ExpiredRedTextDark = Color(0xFFFF8A80)
+val ExpiredRedContainerLight = Color(0xFFFFEBEE)
+val ExpiredRedContainerDark = Color(0xFF421215)
+
+val Purple80 = VortexPrimaryDark
+val PurpleGrey80 = VortexSecondaryDark
 val Pink80 = Color(0xFFEFB8C8)
 
-val Purple40 = Color(0xFF6650a4)
-val PurpleGrey40 = Color(0xFF625b71)
+val Purple40 = VortexPrimaryLight
+val PurpleGrey40 = VortexSecondaryLight
 val Pink40 = Color(0xFF7D5260)

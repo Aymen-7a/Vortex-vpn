@@ -3,16 +3,22 @@
     xmlns:app="http://schemas.android.com/apk/res-auto">
 
     <item
+        android:id="@+id/rename_profile"
+        android:icon="@drawable/edit"
+        android:title="@string/rename_profile"
+        app:showAsAction="ifRoom" />
+
+    <item
         android:id="@+id/import_clipboard"
         android:icon="@drawable/ic_clipboard_paste"
         android:title="@string/import_ovpn_clipboard"
-        app:showAsAction="always" />
+        app:showAsAction="ifRoom" />
 
     <item
         android:id="@+id/raw_ovpn_editor"
         android:icon="@drawable/code"
         android:title="@string/ovpn_general_options"
-        app:showAsAction="always" />
+        app:showAsAction="ifRoom" />
 
     <item
         android:id="@+id/share_profile"

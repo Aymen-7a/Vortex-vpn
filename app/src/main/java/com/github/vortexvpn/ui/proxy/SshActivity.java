@@ -58,6 +58,7 @@ public class SshActivity extends AppCompatActivity {
     private AutoCompleteTextView spinnerTlsVersion;
     private MaterialSwitch switchAllowInsecure;
 
+    private TextInputEditText editProfileLabel;
     private TextInputEditText editSshHostPort;
     private TextInputEditText editSshUsername;
     private TextInputEditText editSshPassword;
@@ -113,6 +114,15 @@ public class SshActivity extends AppCompatActivity {
             switchAllowInsecure.setVisibility(View.VISIBLE);
         }
 
+        editProfileLabel = findViewById(R.id.edit_profile_label);
+        if (editProfileLabel != null) {
+            if (inline) {
+                View layoutLabel = findViewById(R.id.layout_profile_label);
+                if (layoutLabel != null) layoutLabel.setVisibility(View.GONE);
+            } else {
+                editProfileLabel.setText(label != null ? label : "SSH");
+            }
+        }
         editSshHostPort = findViewById(R.id.edit_ssh_host_port);
         editSshUsername = findViewById(R.id.edit_ssh_username);
         editSshPassword = findViewById(R.id.edit_ssh_password);
@@ -181,6 +191,24 @@ public class SshActivity extends AppCompatActivity {
     public boolean onOptionsItemSelected(@NonNull MenuItem item) {
         if (item.getItemId() == android.R.id.home) {
             finish();
+            return true;
+        } else if (item.getItemId() == R.id.rename_profile) {
+            if (!inline) {
+                com.github.vortexvpn.database.ProfileRenameHelper.showRenameDialog(
+                        this,
+                        label,
+                        subscription,
+                        newName -> {
+                            label = newName;
+                            if (getSupportActionBar() != null) {
+                                getSupportActionBar().setTitle(label);
+                            }
+                            if (editProfileLabel != null) {
+                                editProfileLabel.setText(label);
+                            }
+                        }
+                );
+            }
             return true;
         } else if (item.getItemId() == R.id.save) {
             saveConfig();
@@ -286,6 +314,26 @@ public class SshActivity extends AppCompatActivity {
     }
 
     private void saveConfig() {
+        if (!inline && editProfileLabel != null && editProfileLabel.getText() != null) {
+            String newLabel = editProfileLabel.getText().toString().trim();
+            if (newLabel.isEmpty()) {
+                editProfileLabel.setError(getString(R.string.conflict_label));
+                return;
+            }
+            if (!newLabel.equals(label)) {
+                boolean ok = com.github.vortexvpn.database.ProfileRenameHelper.renameProfile(
+                        this, label, newLabel, subscription
+                );
+                if (!ok) {
+                    editProfileLabel.setError(getString(R.string.conflict_label));
+                    Toast.makeText(this, R.string.conflict_label, Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                label = newLabel;
+            }
+            editProfileLabel.setError(null);
+        }
+
         Proxy snapshot = buildSshProxySnapshot();
         if (snapshot == null) return;
         String json = snapshot.config;

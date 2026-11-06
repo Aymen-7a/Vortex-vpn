@@ -1,42 +1,55 @@
 package com.github.vortexvpn.ui.ui.theme
 
-import android.app.Activity
 import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 
 private val DarkColorScheme = darkColorScheme(
-    primary = Purple80,
-    secondary = PurpleGrey80,
-    tertiary = Pink80
+    primary = VortexPrimaryDark,
+    onPrimary = VortexOnPrimaryDark,
+    primaryContainer = VortexPrimaryContainerDark,
+    onPrimaryContainer = VortexOnPrimaryContainerDark,
+    secondary = VortexSecondaryDark,
+    secondaryContainer = VortexSecondaryContainerDark,
+    background = VortexSurfaceDark,
+    surface = VortexSurfaceDark,
+    surfaceContainer = VortexSurfaceContainerDark,
+    surfaceContainerHigh = VortexSurfaceContainerDark,
+    error = ExpiredRedBorder
 )
 
 private val LightColorScheme = lightColorScheme(
-    primary = Purple40,
-    secondary = PurpleGrey40,
-    tertiary = Pink40
+    primary = VortexPrimaryLight,
+    onPrimary = VortexOnPrimaryLight,
+    primaryContainer = VortexPrimaryContainerLight,
+    onPrimaryContainer = VortexOnPrimaryContainerLight,
+    secondary = VortexSecondaryLight,
+    secondaryContainer = VortexSecondaryContainerLight,
+    background = VortexSurfaceLight,
+    surface = VortexSurfaceLight,
+    surfaceContainer = VortexSurfaceContainerLight,
+    surfaceContainerHigh = VortexSurfaceContainerLight,
+    error = ExpiredRedBorder
+)
 
-    /* Other default colors to override
-    background = Color(0xFFFFFBFE),
-    surface = Color(0xFFFFFBFE),
-    onPrimary = Color.White,
-    onSecondary = Color.White,
-    onTertiary = Color.White,
-    onBackground = Color(0xFF1C1B1F),
-    onSurface = Color(0xFF1C1B1F),
-    */
+val VortexShapes = Shapes(
+    small = RoundedCornerShape(10.dp),
+    medium = RoundedCornerShape(14.dp),
+    large = RoundedCornerShape(18.dp)
 )
 
 @Composable
 fun VortexVpnTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
-    // Dynamic color is available on Android 12+
     dynamicColor: Boolean = true,
     content: @Composable () -> Unit
 ) {
@@ -45,7 +58,6 @@ fun VortexVpnTheme(
             val context = LocalContext.current
             if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
         }
-
         darkTheme -> DarkColorScheme
         else -> LightColorScheme
     }
@@ -53,6 +65,7 @@ fun VortexVpnTheme(
     MaterialTheme(
         colorScheme = colorScheme,
         typography = Typography,
+        shapes = VortexShapes,
         content = content
     )
 }

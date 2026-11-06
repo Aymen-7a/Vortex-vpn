@@ -1,13 +1,13 @@
 package com.github.vortexvpn.ui.home
 
-import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.graphics.Bitmap
-import android.graphics.Color
+import android.graphics.Typeface
 import android.os.Bundle
 import android.util.Log
+import android.util.TypedValue
+import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.Menu
 import android.view.MenuInflater
@@ -15,29 +15,38 @@ import android.view.MenuItem
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.PrimaryScrollableTabRow
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -47,15 +56,23 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.ViewModelProvider
 import com.github.vortexvpn.MyApplication
 import com.github.vortexvpn.R
 import com.github.vortexvpn.database.AppDatabase
+import com.github.vortexvpn.database.ProfileRenameHelper
 import com.github.vortexvpn.database.Proxy
-import com.github.vortexvpn.service.SubscriptionWork
-import com.github.vortexvpn.service.sharelink.MarshalProxyException
+import com.github.vortexvpn.database.Rules
+import com.github.vortexvpn.service.VortexVpnService
+import com.github.vortexvpn.service.sharing.LockedProfileVault
+import com.github.vortexvpn.service.sharing.ShareEngine
+import com.github.vortexvpn.service.sharing.VortexCryptoEngine
+import com.github.vortexvpn.ui.QRScanActivity
+import com.github.vortexvpn.ui.ShareUiHelper
 import com.github.vortexvpn.ui.proxy.HttpActivity
 import com.github.vortexvpn.ui.proxy.HysteriaActivity
 import com.github.vortexvpn.ui.proxy.OpenVpnActivity
@@ -68,33 +85,18 @@ import com.github.vortexvpn.ui.proxy.TrojanActivity
 import com.github.vortexvpn.ui.proxy.VlessActivity
 import com.github.vortexvpn.ui.proxy.VmessActivity
 import com.github.vortexvpn.ui.proxy.WireguardActivity
-import com.google.zxing.BarcodeFormat
-import com.google.zxing.WriterException
-import com.google.zxing.qrcode.QRCodeWriter
-import androidx.core.graphics.set
-import androidx.core.graphics.createBitmap
-import androidx.activity.result.contract.ActivityResultContracts
-import com.github.vortexvpn.database.Rules
-import com.github.vortexvpn.service.VortexVpnService
-import com.github.vortexvpn.service.sharing.ImportPreview
-import com.github.vortexvpn.service.sharing.LockedProfileVault
-import com.github.vortexvpn.service.sharing.ShareEngine
-import com.github.vortexvpn.service.sharing.VortexCryptoEngine
-import com.github.vortexvpn.tunnel.OvpnParser
-import com.github.vortexvpn.ui.LogActivity
-import com.github.vortexvpn.ui.QRScanActivity
-import com.github.vortexvpn.ui.ShareUiHelper
+import com.github.vortexvpn.ui.ui.theme.ExpiredRedBorder
+import com.github.vortexvpn.ui.ui.theme.ExpiredRedContainerDark
+import com.github.vortexvpn.ui.ui.theme.ExpiredRedContainerLight
+import com.github.vortexvpn.ui.ui.theme.ExpiredRedTextDark
+import com.github.vortexvpn.ui.ui.theme.ExpiredRedTextLight
 import com.github.vortexvpn.ui.ui.theme.VortexVpnTheme
-import com.github.vortexvpn.xrayconfig.OpenVpnSettings
-import com.github.vortexvpn.xrayconfig.Outbound
+import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.textfield.TextInputEditText
-import com.google.gson.GsonBuilder
 import okio.IOException
-import java.io.ByteArrayInputStream
 import java.nio.charset.StandardCharsets
 import java.util.Collections
 import java.util.Objects
-
 
 class ProxiesFragment2 : Fragment() {
 
@@ -173,7 +175,6 @@ class ProxiesFragment2 : Fragment() {
         }
     }
 
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setHasOptionsMenu(true)
@@ -186,9 +187,8 @@ class ProxiesFragment2 : Fragment() {
         return inflater.inflate(R.layout.fragment_proxies2, container, false)
     }
 
-    @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
+    @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
-
         val sp = requireContext().getSharedPreferences(MyApplication.PREFS_NAME, Context.MODE_PRIVATE)
         refresh()
 
@@ -196,7 +196,7 @@ class ProxiesFragment2 : Fragment() {
         composeView.setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnLifecycleDestroyed(this))
         composeView.setContent {
             VortexVpnTheme {
-
+                val darkTheme = isSystemInDarkTheme()
                 var selectedIndex by remember { mutableIntStateOf(0) }
 
                 val subscriptions = viewModel.allProxies
@@ -216,22 +216,29 @@ class ProxiesFragment2 : Fragment() {
                         .fillMaxSize()
                         .background(MaterialTheme.colorScheme.background),
                 ) {
-
-                    // tabs
-
-                    PrimaryScrollableTabRow (
+                    PrimaryScrollableTabRow(
                         selectedIndex,
                         edgePadding = 0.dp,
                     ) {
-                        Tab(selected = selectedIndex == 0, onClick = { selectedIndex = 0 }, text = { Text(getString(R.string.all)) })
-                        Tab(selected = selectedIndex == 1, onClick = { selectedIndex = 1 }, text = { Text(getString(R.string.default_)) })
+                        Tab(
+                            selected = selectedIndex == 0,
+                            onClick = { selectedIndex = 0 },
+                            text = { Text(getString(R.string.all)) }
+                        )
+                        Tab(
+                            selected = selectedIndex == 1,
+                            onClick = { selectedIndex = 1 },
+                            text = { Text(getString(R.string.default_)) }
+                        )
 
                         for ((idx, s) in subscriptions.withIndex()) {
-                            Tab(selected = selectedIndex == idx + 2, onClick = { selectedIndex = idx + 2 }, text = { Text(s) })
+                            Tab(
+                                selected = selectedIndex == idx + 2,
+                                onClick = { selectedIndex = idx + 2 },
+                                text = { Text(s) }
+                            )
                         }
                     }
-
-                    // proxies
 
                     var selectedSub = ""
                     if (selectedIndex == 1) {
@@ -240,31 +247,48 @@ class ProxiesFragment2 : Fragment() {
                         selectedSub = subscriptions[selectedIndex - 2]
                     }
 
-                    val filteredProxies = viewModel.allProxies.filter { p -> selectedSub == "" || selectedSub == p.subscription }.filter { p -> p.protocol != "dns" }.toMutableList()
+                    val filteredProxies = viewModel.allProxies
+                        .filter { p -> selectedSub == "" || selectedSub == p.subscription }
+                        .filter { p -> p.protocol != "dns" }
+                        .toMutableList()
 
                     LazyVerticalGrid(
-                        modifier = Modifier.padding(6.dp),
+                        modifier = Modifier.padding(10.dp),
                         columns = GridCells.Adaptive(minSize = 160.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-
                         items(
                             count = filteredProxies.size,
                             key = { i -> "${filteredProxies[i].id}_${filteredProxies[i].label}_${filteredProxies[i].subscription}_${filteredProxies[i].config.hashCode()}" }
                         ) { i ->
                             val p = filteredProxies[i]
                             val highlighted = p.subscription == viewModel.currentSub && p.label == viewModel.currentLabel
+                            val isLocked = LockedProfileVault.isLockedConfig(p.config)
+                            val isExpired = LockedProfileVault.isExpired(requireContext(), p.config)
+                            val isBuiltInBypass = (p.protocol == "freedom" || p.protocol == "blackhole") && p.subscription == "none"
                             var menuExpanded by remember { mutableStateOf(false) }
 
-                            Box(
-                                modifier = Modifier.fillMaxSize()
-                            ) {
-                                // card
+                            val cardContainerColor = when {
+                                isExpired -> if (darkTheme) ExpiredRedContainerDark else ExpiredRedContainerLight
+                                highlighted -> MaterialTheme.colorScheme.primaryContainer
+                                else -> MaterialTheme.colorScheme.surfaceContainer
+                            }
 
+                            val cardBorder = when {
+                                isExpired -> BorderStroke(1.5.dp, ExpiredRedBorder)
+                                highlighted -> BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
+                                else -> null
+                            }
+
+                            val expiredTextColor = if (darkTheme) ExpiredRedTextDark else ExpiredRedTextLight
+
+                            Box(modifier = Modifier.fillMaxSize()) {
                                 Card(
-                                    colors = CardDefaults.cardColors().copy(
-                                        containerColor = if (highlighted) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer
+                                    shape = RoundedCornerShape(14.dp),
+                                    border = cardBorder,
+                                    colors = CardDefaults.cardColors(
+                                        containerColor = cardContainerColor
                                     ),
                                     modifier = Modifier
                                         .combinedClickable(
@@ -275,61 +299,94 @@ class ProxiesFragment2 : Fragment() {
                                             },
                                             onLongClick = { menuExpanded = true }
                                         )
-                                        .fillMaxSize()
+                                        .fillMaxWidth()
                                 ) {
-                                    Column(modifier = Modifier.padding(6.dp)) {
-                                        val isLocked = LockedProfileVault.isLockedConfig(p.config)
-                                        if (p.protocol == "freedom" && p.subscription == "none") {
-                                            Text("Direct", maxLines = 1, style = MaterialTheme.typography.bodyLarge)
+                                    Column(modifier = Modifier.padding(12.dp)) {
+                                        val displayLabel = if (p.protocol == "freedom" && p.subscription == "none") {
+                                            "Direct"
                                         } else {
-                                            Text(
-                                                if (isLocked) "🔒 ${p.label}" else p.label,
-                                                maxLines = 1,
-                                                style = MaterialTheme.typography.bodyLarge
-                                            )
+                                            p.label
                                         }
 
                                         Text(
-                                            if (isLocked) "${p.protocol.lowercase()} • مقفول" else p.protocol.lowercase(),
-                                            style = MaterialTheme.typography.bodySmall
+                                            text = displayLabel,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            fontWeight = if (highlighted) FontWeight.SemiBold else FontWeight.Medium,
+                                            color = if (isExpired) expiredTextColor else MaterialTheme.colorScheme.onSurface
+                                        )
+
+                                        if (isLocked) {
+                                            Spacer(modifier = Modifier.height(2.dp))
+                                            Text(
+                                                text = getString(R.string.profile_locked_badge),
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.Medium,
+                                                color = if (isExpired) expiredTextColor else MaterialTheme.colorScheme.primary
+                                            )
+                                        }
+
+                                        if (isExpired) {
+                                            Spacer(modifier = Modifier.height(2.dp))
+                                            Text(
+                                                text = getString(R.string.profile_expired_badge),
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.Bold,
+                                                color = expiredTextColor
+                                            )
+                                        }
+
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                        Text(
+                                            text = p.protocol.uppercase(),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = if (isExpired) expiredTextColor.copy(alpha = 0.85f) else MaterialTheme.colorScheme.onSurfaceVariant
                                         )
                                     }
                                 }
-
-                                // dropdown menu
 
                                 DropdownMenu(
                                     expanded = menuExpanded,
                                     onDismissRequest = { menuExpanded = false }
                                 ) {
-
-                                    // edit
-
+                                    if (!isBuiltInBypass) {
+                                        DropdownMenuItem(
+                                            text = { Text(getString(R.string.rename)) },
+                                            onClick = {
+                                                menuExpanded = false
+                                                onRenameProxy(p)
+                                            }
+                                        )
+                                    }
                                     DropdownMenuItem(
                                         text = { Text(getString(R.string.edit)) },
-                                        onClick = { menuExpanded = false; onEditProxy(p) }
+                                        onClick = {
+                                            menuExpanded = false
+                                            onEditProxy(p)
+                                        }
                                     )
                                     DropdownMenuItem(
                                         text = { Text(getString(R.string.share)) },
-                                        onClick = { menuExpanded = false; onShareProxy(p) }
+                                        onClick = {
+                                            menuExpanded = false
+                                            onShareProxy(p)
+                                        }
                                     )
                                     DropdownMenuItem(
                                         text = { Text(getString(R.string.delete)) },
-                                        onClick = { menuExpanded = false; onDeleteProxy(p) }
+                                        onClick = {
+                                            menuExpanded = false
+                                            onDeleteProxy(p)
+                                        }
                                     )
                                 }
-
                             }
                         }
-
                     }
-
                 }
-
-
             }
         }
-
     }
 
     override fun onResume() {
@@ -346,36 +403,42 @@ class ProxiesFragment2 : Fragment() {
         )
     }
 
+    private fun onRenameProxy(p: Proxy) {
+        val fresh = AppDatabase.getInstance().proxyDao().find(p.label, p.subscription) ?: p
+        if (LockedProfileVault.isLockedConfig(fresh.config)) {
+            ShareUiHelper.showLockedProfileSnackbar(requireView(), requireContext())
+            return
+        }
+        ProfileRenameHelper.showRenameDialog(requireContext(), fresh.label, fresh.subscription) {
+            refresh()
+        }
+    }
+
     private fun onDeleteProxy(p: Proxy) {
         AlertDialog.Builder(requireContext())
             .setTitle(R.string.warning)
             .setMessage(R.string.delete_confirm)
-            .setPositiveButton(R.string.ok) { dialog, which ->
-
-                AppDatabase.getInstance().proxyDao().delete(p.label, p.subscription);
-
+            .setPositiveButton(R.string.ok) { _, _ ->
+                AppDatabase.getInstance().proxyDao().delete(p.label, p.subscription)
                 try {
-                    Rules.resetDeletedProxies(requireContext().getSharedPreferences(MyApplication.PREFS_NAME, Context.MODE_PRIVATE), requireContext().getFilesDir());
+                    Rules.resetDeletedProxies(
+                        requireContext().getSharedPreferences(MyApplication.PREFS_NAME, Context.MODE_PRIVATE),
+                        requireContext().filesDir
+                    )
                 } catch (e: IOException) {
-                    Log.e("ProxiesFragment", "reset deleted proxies", e);
+                    Log.e("ProxiesFragment", "reset deleted proxies", e)
                 }
-
-                VortexVpnService.markConfigStale(requireContext());
-
-                refresh();
+                VortexVpnService.markConfigStale(requireContext())
+                refresh()
             }
             .setNegativeButton(R.string.cancel, null)
-            .show();
+            .show()
     }
 
     private fun onEditProxy(p: Proxy) {
         val fresh = AppDatabase.getInstance().proxyDao().find(p.label, p.subscription) ?: p
         if (LockedProfileVault.isLockedConfig(fresh.config)) {
-            AlertDialog.Builder(requireContext())
-                .setTitle("🔒 إعداد مقفول (Vortex Shield V2)")
-                .setMessage("هذا الإعداد مقفول للقراءة فقط ومشفر داخل قاعدة البيانات. يمكنك الاتصال به مباشرة، لكن لا يمكن عرض أو تعديل بيانات السيرفر والبايلود.")
-                .setPositiveButton(R.string.ok, null)
-                .show()
+            ShareUiHelper.showLockedProfileSnackbar(requireView(), requireContext())
             return
         }
         var cls: Class<out AppCompatActivity?>? = null
@@ -433,121 +496,268 @@ class ProxiesFragment2 : Fragment() {
     }
 
     override fun onCreateOptionsMenu(menu: Menu, inflater: MenuInflater) {
-        inflater.inflate(R.menu.proxies_activity, menu);
+        inflater.inflate(R.menu.proxies_activity, menu)
         super.onCreateOptionsMenu(menu, inflater)
     }
 
     override fun onOptionsItemSelected(item: MenuItem): Boolean {
-        val id = item.itemId
-        if (id == R.id.open_logs) {
-            startActivity(Intent(requireContext(), LogActivity::class.java))
-            return true
-        } else if (id == R.id.from_clipboard) {
-
-            val view = LayoutInflater.from(requireContext()).inflate(R.layout.edit_text, null);
-            val editText2: TextInputEditText = view.findViewById(R.id.edit_text);
-
-            // Auto-fill from system clipboard if available
-            val cm = requireContext().getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            if (cm != null && cm.hasPrimaryClip()) {
-                val clipItem = cm.primaryClip?.getItemAt(0)
-                val clipText = clipItem?.coerceToText(requireContext())?.toString()
-                if (!clipText.isNullOrBlank()) {
-                    editText2.setText(clipText)
-                }
+        return when (item.itemId) {
+            R.id.add -> {
+                showModernAddBottomSheet()
+                true
             }
-
-            AlertDialog.Builder(requireContext())
-                    .setTitle(R.string.import_form_clipboard)
-                    .setView(view)
-                    .setPositiveButton(R.string.ok) { _, _ ->
-
-                        val s = Objects.requireNonNull(editText2.getText()).toString()
-                        if (s.isEmpty()) {
-                            return@setPositiveButton
-                        }
-
-                        ShareUiHelper.inspectAndShowTextImport(
-                            requireContext(),
-                            s,
-                            { refresh() },
-                            null
-                        )
-
-                    }.show()
-
-            view.requestFocus()
-
-            return true
-        } else if (id == R.id.import_vtx_file) {
-            importFileLauncher.launch(arrayOf("*/*"))
-            return true
-        } else if (id == R.id.openvpn || id == R.id.ssh || id == R.id.shadowsocks || id == R.id.vmess || id == R.id.socks5 || id == R.id.vless || id == R.id.trojan || id == R.id.wireguard || id == R.id.proxy_chain || id == R.id.proxy_group || id == R.id.http || id == R.id.hysteria) {
-
-            // add
-
-            val view = LayoutInflater.from(requireContext()).inflate(R.layout.label_edit_text, null);
-            val editText: TextInputEditText = view.findViewById(R.id.edit_text);
-
-            AlertDialog.Builder(requireContext())
-                    .setTitle(R.string.label)
-                    .setView(view)
-                    .setPositiveButton(R.string.ok, { dialog, which ->
-
-                        val label = editText.text.toString();
-                        if (label.isEmpty() || AppDatabase.getInstance().proxyDao().exists(label, "none") > 0) {
-                            Toast.makeText(requireContext(), getResources().getText(R.string.conflict_label), Toast.LENGTH_SHORT).show();
-                            return@setPositiveButton;
-                        }
-
-                        var cls: Class<*>? = null;
-                        if (id == R.id.openvpn) {
-                            cls = OpenVpnActivity::class.java;
-                        } else if (id == R.id.ssh) {
-                            cls = SshActivity::class.java;
-                        } else if (id == R.id.shadowsocks) {
-                            cls = ShadowsocksActivity::class.java;
-                        } else if (id == R.id.vmess) {
-                            cls = VmessActivity::class.java;
-                        } else if (id == R.id.vless) {
-                            cls = VlessActivity::class.java;
-                        } else if (id == R.id.trojan) {
-                            cls = TrojanActivity::class.java;
-                        } else if (id == R.id.wireguard) {
-                            cls = WireguardActivity::class.java;
-                        } else if (id == R.id.proxy_chain) {
-                            cls = ProxyChainActivity::class.java;
-                        } else if (id == R.id.proxy_group) {
-                            cls = ProxyGroupActivity::class.java;
-                        } else if (id == R.id.http) {
-                            cls = HttpActivity::class.java;
-                        } else if (id == R.id.socks5) {
-                            cls = Socks5Activity::class.java;
-                        } else if (id == R.id.hysteria) {
-                            cls = HysteriaActivity::class.java;
-                        }
-
-                        val intent = Intent(requireContext(), cls)
-                        intent.putExtra("LABEL", label);
-                        intent.putExtra("SUBSCRIPTION", "none");
-                        startActivity(intent);
-
-                    }).show();
-
-            return true;
-        } else if (id == R.id.help) {
-            AlertDialog.Builder(requireContext())
+            R.id.help -> {
+                AlertDialog.Builder(requireContext())
                     .setTitle(R.string.help)
                     .setMessage(R.string.proxies_help)
                     .setPositiveButton(R.string.ok, null)
-                    .show();
-            return true;
-
-        } else if (id == R.id.qrcode) {
-            startActivity(Intent(requireContext(), QRScanActivity::class.java));
-            return true;
+                    .show()
+                true
+            }
+            else -> super.onOptionsItemSelected(item)
         }
-        return false
     }
 
+    private fun showModernAddBottomSheet() {
+        val ctx = requireContext()
+        val sheet = BottomSheetDialog(ctx)
+        val density = ctx.resources.displayMetrics.density
+        val padH = (20 * density).toInt()
+        val padV = (16 * density).toInt()
+
+        val root = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, padV, 0, padV)
+        }
+
+        val titleView = TextView(ctx).apply {
+            text = getString(R.string.add)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(padH, 0, padH, (10 * density).toInt())
+        }
+        root.addView(titleView)
+
+        // 1. Import from Clipboard (إضافة من الحافظة)
+        root.addView(
+            buildSheetActionRow(
+                ctx = ctx,
+                iconRes = R.drawable.ic_clipboard_paste,
+                title = getString(R.string.import_form_clipboard),
+                showTrailingArrow = false
+            ) {
+                sheet.dismiss()
+                handleClipboardImport()
+            }
+        )
+
+        // 2. Import from File (استرداد من ملف)
+        root.addView(
+            buildSheetActionRow(
+                ctx = ctx,
+                iconRes = R.drawable.article,
+                title = getString(R.string.import_from_file),
+                showTrailingArrow = false
+            ) {
+                sheet.dismiss()
+                importFileLauncher.launch(arrayOf("*/*"))
+            }
+        )
+
+        // 3. Add Manual Configuration (إضافة إعداد يدوي ▸)
+        root.addView(
+            buildSheetActionRow(
+                ctx = ctx,
+                iconRes = R.drawable.build,
+                title = getString(R.string.add_manual_config),
+                showTrailingArrow = true
+            ) {
+                sheet.dismiss()
+                showManualProtocolsBottomSheet()
+            }
+        )
+
+        sheet.setContentView(root)
+        sheet.show()
+    }
+
+    private fun handleClipboardImport() {
+        val ctx = requireContext()
+        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val clipText = if (cm != null && cm.hasPrimaryClip()) {
+            cm.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString()?.trim()
+        } else {
+            null
+        }
+
+        if (!clipText.isNullOrEmpty()) {
+            ShareUiHelper.inspectAndShowTextImport(ctx, clipText, { refresh() }, null)
+            return
+        }
+
+        val view = LayoutInflater.from(ctx).inflate(R.layout.edit_text, null)
+        val editText2: TextInputEditText = view.findViewById(R.id.edit_text)
+        AlertDialog.Builder(ctx)
+            .setTitle(R.string.import_form_clipboard)
+            .setView(view)
+            .setPositiveButton(R.string.ok) { _, _ ->
+                val s = Objects.requireNonNull(editText2.text).toString().trim()
+                if (s.isNotEmpty()) {
+                    ShareUiHelper.inspectAndShowTextImport(ctx, s, { refresh() }, null)
+                }
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun showManualProtocolsBottomSheet() {
+        val ctx = requireContext()
+        val sheet = BottomSheetDialog(ctx)
+        val density = ctx.resources.displayMetrics.density
+        val padH = (20 * density).toInt()
+        val padV = (16 * density).toInt()
+
+        val scroll = ScrollView(ctx)
+        val root = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, padV, 0, padV)
+        }
+
+        val titleView = TextView(ctx).apply {
+            text = getString(R.string.add_manual_config)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(padH, 0, padH, (10 * density).toInt())
+        }
+        root.addView(titleView)
+
+        val protocols = listOf(
+            "SSH" to SshActivity::class.java,
+            "VLESS" to VlessActivity::class.java,
+            "VMess" to VmessActivity::class.java,
+            "Trojan" to TrojanActivity::class.java,
+            "Shadowsocks" to ShadowsocksActivity::class.java,
+            "OpenVPN" to OpenVpnActivity::class.java,
+            "WireGuard" to WireguardActivity::class.java,
+            "HTTP" to HttpActivity::class.java,
+            "Socks5" to Socks5Activity::class.java,
+            "Hysteria" to HysteriaActivity::class.java,
+            getString(R.string.proxy_group) to ProxyGroupActivity::class.java,
+            getString(R.string.proxy_chain) to ProxyChainActivity::class.java
+        )
+
+        for ((protoName, activityClass) in protocols) {
+            root.addView(
+                buildSheetActionRow(
+                    ctx = ctx,
+                    iconRes = R.drawable.build,
+                    title = protoName,
+                    showTrailingArrow = false
+                ) {
+                    sheet.dismiss()
+                    promptNewManualProfile(activityClass)
+                }
+            )
+        }
+
+        // QR Code scanner option inside manual / secondary submenu
+        root.addView(
+            buildSheetActionRow(
+                ctx = ctx,
+                iconRes = R.drawable.share,
+                title = getString(R.string.import_from_qrcode),
+                showTrailingArrow = false
+            ) {
+                sheet.dismiss()
+                startActivity(Intent(ctx, QRScanActivity::class.java))
+            }
+        )
+
+        scroll.addView(root)
+        sheet.setContentView(scroll)
+        sheet.show()
+    }
+
+    private fun promptNewManualProfile(cls: Class<out AppCompatActivity>) {
+        val ctx = requireContext()
+        val view = LayoutInflater.from(ctx).inflate(R.layout.label_edit_text, null)
+        val editText: TextInputEditText = view.findViewById(R.id.edit_text)
+
+        AlertDialog.Builder(ctx)
+            .setTitle(R.string.label)
+            .setView(view)
+            .setPositiveButton(R.string.ok) { _, _ ->
+                val label = editText.text?.toString()?.trim() ?: ""
+                if (label.isEmpty() || AppDatabase.getInstance().proxyDao().exists(label, "none") > 0) {
+                    Toast.makeText(ctx, R.string.conflict_label, Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                val intent = Intent(ctx, cls)
+                intent.putExtra("LABEL", label)
+                intent.putExtra("SUBSCRIPTION", "none")
+                startActivity(intent)
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun buildSheetActionRow(
+        ctx: Context,
+        iconRes: Int,
+        title: String,
+        showTrailingArrow: Boolean,
+        onClick: () -> Unit
+    ): View {
+        val density = ctx.resources.displayMetrics.density
+        val padH = (20 * density).toInt()
+        val padV = (14 * density).toInt()
+        val iconSize = (24 * density).toInt()
+
+        val outValue = TypedValue()
+        ctx.theme.resolveAttribute(android.R.attr.selectableItemBackground, outValue, true)
+
+        val colorValue = TypedValue()
+        val tintColor = if (ctx.theme.resolveAttribute(com.google.android.material.R.attr.colorOnSurface, colorValue, true)) {
+            colorValue.data
+        } else {
+            0xFF888888.toInt()
+        }
+
+        val row = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(padH, padV, padH, padV)
+            setBackgroundResource(outValue.resourceId)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { onClick() }
+        }
+
+        val icon = ImageView(ctx).apply {
+            setImageResource(iconRes)
+            setColorFilter(tintColor)
+            layoutParams = LinearLayout.LayoutParams(iconSize, iconSize).apply {
+                marginEnd = (16 * density).toInt()
+            }
+        }
+        row.addView(icon)
+
+        val textView = TextView(ctx).apply {
+            text = title
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        row.addView(textView)
+
+        if (showTrailingArrow) {
+            val arrow = ImageView(ctx).apply {
+                setImageResource(R.drawable.baseline_chevron_right_24)
+                setColorFilter(tintColor)
+                layoutParams = LinearLayout.LayoutParams(iconSize, iconSize)
+            }
+            row.addView(arrow)
+        }
+
+        return row
+    }
 }

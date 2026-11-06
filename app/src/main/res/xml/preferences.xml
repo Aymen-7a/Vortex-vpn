@@ -60,7 +60,7 @@
             android:defaultValue="Blacklist"
             android:entries="@array/split_tunnel_modes"
             android:entryValues="@array/split_tunnel_modes"
-            android:title="Mode"
+            android:title="@string/split_tunnel_mode_title"
             app:iconSpaceReserved="false"
             app:key="split_tunnel_mode"
             app:summary="@string/split_tunnel_summary" />

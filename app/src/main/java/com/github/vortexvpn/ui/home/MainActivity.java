@@ -53,8 +53,6 @@ public class MainActivity extends AppCompatActivity {
             }
         }
 
-        // drawer
-
         BottomNavigationView navigationView = findViewById(R.id.navView);
         navigationView.setOnItemSelectedListener(item -> {
             Fragment fragment = null;
@@ -65,6 +63,9 @@ public class MainActivity extends AppCompatActivity {
             } else if (item.getItemId() == R.id.proxies) {
                 fragment = new ProxiesFragment2();
                 titleRes = R.string.proxies;
+            } else if (item.getItemId() == R.id.logs) {
+                fragment = new LogsFragment();
+                titleRes = R.string.logs_tab;
             } else if (item.getItemId() == R.id.settings) {
                 fragment = new AllSettingsFragment();
                 titleRes = R.string.settings;
@@ -85,6 +86,13 @@ public class MainActivity extends AppCompatActivity {
         });
         if (savedInstanceState == null) {
             handleIncomingShareIntent(getIntent());
+        }
+    }
+
+    public void openLogsTab() {
+        BottomNavigationView navigationView = findViewById(R.id.navView);
+        if (navigationView != null) {
+            navigationView.setSelectedItemId(R.id.logs);
         }
     }
 
@@ -144,9 +152,6 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     public boolean onOptionsItemSelected(@NonNull MenuItem item) {
-
         return super.onOptionsItemSelected(item);
     }
-
-
 }

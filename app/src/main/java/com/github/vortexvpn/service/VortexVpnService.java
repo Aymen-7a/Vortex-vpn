@@ -245,6 +245,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     private long uplinkCounter = 0;
     private long downLinkCounter = 0;
     private long lastUpdate = 0;
+    private volatile long sessionStartWallMillis = 0L;
     private String connectedProxy = "";
     private Thread notificationThread = null;
     private final BroadcastReceiver screenReceiver = new BroadcastReceiver() {
@@ -946,12 +947,10 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             if (vpnState == VPNState.DISCONNECTED) return;
         }
 
-        Intent intentReload = new Intent(this, VortexVpnService.class);
-        intentReload.setAction(ACTION_RELOAD);
-
         long currentTime = System.currentTimeMillis();
-        float upSpeed = (float) (up - uplinkCounter) / ((currentTime - lastUpdate) / 1000f);
-        float downSpeed = (float) (down - downLinkCounter) / ((currentTime - lastUpdate) / 1000f);
+        float elapsedSec = Math.max(0.001f, (currentTime - lastUpdate) / 1000f);
+        float upSpeed = (float) (up - uplinkCounter) / elapsedSec;
+        float downSpeed = (float) (down - downLinkCounter) / elapsedSec;
 
         if (upSpeed < 0) upSpeed = 0;
         if (downSpeed < 0) downSpeed = 0;
@@ -965,36 +964,89 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         String formatedDown = String.format("%.2f KB/s", (downSpeed / 1024f));
         if (downSpeed >= 1024 * 1024) formatedDown = String.format("%.2f MB/s", (downSpeed / 1024f / 1024f));
 
-        NotificationCompat.Builder builder = new NotificationCompat.Builder(this, "VortexVPNService");
-        builder.setContentTitle(connectedProxy);
-        builder.setContentText("↑ " + formatedUp + " ↓ " + formatedDown);
-        builder.setSmallIcon(R.drawable.baseline_vpn_key_24);
-        builder.setPriority(NotificationCompat.PRIORITY_MAX);
-        builder.setOngoing(true);
-        builder.setContentIntent(PendingIntent.getActivity(this, 20, new Intent(this, MainActivity.class), PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE));
-        builder.addAction(R.drawable.baseline_refresh_24, getString(R.string.restart), PendingIntent.getService(this, 30, intentReload, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE));
+        String title = (connectedProxy != null && !connectedProxy.isEmpty())
+                ? connectedProxy
+                : getString(R.string.app_name);
+        String speedText = "↑ " + formatedUp + "   ↓ " + formatedDown;
+        long startMillis = sessionStartWallMillis > 0L ? sessionStartWallMillis : currentTime;
 
+        Notification notification = buildSessionNotification(this, title, speedText, startMillis);
         NotificationManager notificationManager = getSystemService(NotificationManager.class);
-        notificationManager.notify(notificationID, builder.build());
+        if (notificationManager != null) {
+            notificationManager.notify(notificationID, notification);
+        }
+    }
+
+    public static Notification buildSessionNotification(
+            Context context,
+            String title,
+            String contentText,
+            long sessionStartMillis
+    ) {
+        Intent intentMain = new Intent(context, MainActivity.class);
+        PendingIntent contentPi = PendingIntent.getActivity(
+                context,
+                20,
+                intentMain,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+        );
+
+        Intent intentReload = new Intent(context, VortexVpnService.class);
+        intentReload.setAction(ACTION_RELOAD);
+        PendingIntent reloadPi = PendingIntent.getService(
+                context,
+                30,
+                intentReload,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+        );
+
+        Intent intentStop = new Intent(context, VortexVpnService.class);
+        intentStop.setAction(ACTION_STOP);
+        PendingIntent stopPi = PendingIntent.getService(
+                context,
+                31,
+                intentStop,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+        );
+
+        long whenMillis = sessionStartMillis > 0L ? sessionStartMillis : System.currentTimeMillis();
+
+        NotificationCompat.Builder builder = new NotificationCompat.Builder(context, "VortexVPNService")
+                .setContentTitle(title != null && !title.isEmpty() ? title : context.getString(R.string.app_name))
+                .setContentText(contentText)
+                .setSubText(context.getString(R.string.vpn_connected_status))
+                .setSmallIcon(R.drawable.baseline_vpn_key_24)
+                .setPriority(NotificationCompat.PRIORITY_MAX)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setWhen(whenMillis)
+                .setShowWhen(true)
+                .setUsesChronometer(true)
+                .setContentIntent(contentPi)
+                .addAction(R.drawable.baseline_refresh_24, context.getString(R.string.reconnect_action), reloadPi)
+                .addAction(R.drawable.baseline_stop_24, context.getString(R.string.stop_action), stopPi);
+
+        return builder.build();
     }
 
     private boolean startVPN() {
         Log.i(TAG, "start foreground");
 
+        sessionStartWallMillis = System.currentTimeMillis();
         notificationID = NotificationID.getID();
-        NotificationCompat.Builder builder = new NotificationCompat.Builder(this, "VortexVPNService");
-        builder.setContentTitle("Starting...");
-        builder.setSmallIcon(R.drawable.baseline_vpn_key_24);
-        builder.setPriority(NotificationCompat.PRIORITY_MAX);
-        builder.setOngoing(true);
-        builder.setContentIntent(PendingIntent.getActivity(this, 20, new Intent(this, MainActivity.class), PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE));
-        startForeground(notificationID, builder.build());
+        Notification initialNotification = buildSessionNotification(
+                this,
+                getString(R.string.vpn_starting),
+                "↑ 0.00 KB/s   ↓ 0.00 KB/s",
+                sessionStartWallMillis
+        );
+        startForeground(notificationID, initialNotification);
 
         startNotificationThread();
-        updateNotificationCallback(0, 0);
-        lastUpdate = System.currentTimeMillis();
+        lastUpdate = sessionStartWallMillis;
         uplinkCounter = 0;
         downLinkCounter = 0;
+        updateNotificationCallback(0, 0);
 
         Intent intent = prepare(this);
         if (intent != null) {
@@ -1009,16 +1061,26 @@ public class VortexVpnService extends VpnService implements SocketProtect {
 
         boolean dnsAdded = false;
         try {
-            XrayDNS userDns = DNS.readDNSSettings(getFilesDir());
-            if (userDns != null && userDns.servers != null) {
-                for (DNSServer s : userDns.servers) {
-                    if (s == null || s.address == null) continue;
-                    String addr = s.address.trim();
-                    if (addr.startsWith("tcp://")) addr = addr.substring(6);
-                    else if (addr.startsWith("udp://")) addr = addr.substring(6);
-                    if (addr.matches("^\\d{1,3}(\\.\\d{1,3}){3}$")) {
-                        vpnBuilder.addDnsServer(addr);
-                        dnsAdded = true;
+            List<String> managedDns = com.github.vortexvpn.database.DnsSettingsManager.getEffectiveServers(this);
+            for (String ip : managedDns) {
+                if (ip != null && ip.trim().matches("^\\d{1,3}(\\.\\d{1,3}){3}$")) {
+                    vpnBuilder.addDnsServer(ip.trim());
+                    dnsAdded = true;
+                }
+            }
+            if (!dnsAdded && com.github.vortexvpn.database.DnsSettingsManager.getCurrentMode(this)
+                    != com.github.vortexvpn.database.DnsSettingsManager.DnsMode.DEFAULT) {
+                XrayDNS userDns = DNS.readDNSSettings(getFilesDir());
+                if (userDns != null && userDns.servers != null) {
+                    for (DNSServer s : userDns.servers) {
+                        if (s == null || s.address == null) continue;
+                        String addr = s.address.trim();
+                        if (addr.startsWith("tcp://")) addr = addr.substring(6);
+                        else if (addr.startsWith("udp://")) addr = addr.substring(6);
+                        if (addr.matches("^\\d{1,3}(\\.\\d{1,3}){3}$")) {
+                            vpnBuilder.addDnsServer(addr);
+                            dnsAdded = true;
+                        }
                     }
                 }
             }
@@ -1507,7 +1569,18 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             if (config.dns.hosts == null) {
                 config.dns.hosts = new HashMap<>();
             }
-            if (config.dns.servers == null || config.dns.servers.isEmpty()) {
+            List<String> managedDnsIps = com.github.vortexvpn.database.DnsSettingsManager.getEffectiveServers(this);
+            if (!managedDnsIps.isEmpty()) {
+                config.dns.servers = new ArrayList<>();
+                for (String ip : managedDnsIps) {
+                    if (ip == null || ip.trim().isEmpty()) continue;
+                    DNSServer srv = new DNSServer();
+                    srv.address = useTunnelDns ? ("tcp://" + ip.trim()) : ip.trim();
+                    srv.port = 53;
+                    srv.tag = "dns-out";
+                    config.dns.servers.add(srv);
+                }
+            } else if (config.dns.servers == null || config.dns.servers.isEmpty()) {
                 config.dns.servers = new ArrayList<>();
                 DNSServer defaultDns = new DNSServer();
                 defaultDns.address = useTunnelDns ? "tcp://1.1.1.1" : "1.1.1.1";

@@ -155,6 +155,9 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
         recyclerView.setItemAnimator(null);
 
         // initialize inputs
+        if (!inline) {
+            adapter.addInput("PROFILE_LABEL", getString(R.string.label), label != null ? label : "");
+        }
         adapter.addGroupTitle("GROUP_PROXY", "Proxy settings");
         initializeInputs(adapter);
         if (hasStreamSettings()) {
@@ -295,6 +298,24 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
     public boolean onOptionsItemSelected(@NonNull MenuItem item) {
         if (item.getItemId() == android.R.id.home) {
             finish();
+        } else if (item.getItemId() == R.id.rename_profile) {
+            if (!inline) {
+                com.github.vortexvpn.database.ProfileRenameHelper.showRenameDialog(
+                        this,
+                        label,
+                        subscription,
+                        newName -> {
+                            label = newName;
+                            if (getSupportActionBar() != null) {
+                                getSupportActionBar().setTitle(label);
+                            }
+                            if (adapter != null && adapter.exists("PROFILE_LABEL")) {
+                                adapter.setValue("PROFILE_LABEL", label);
+                            }
+                        }
+                );
+            }
+            return true;
         } else if (item.getItemId() == R.id.save) {
 
             // save
@@ -305,6 +326,15 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                 Log.d(TAG, json);
 
                 if (!inline) {
+                    if (adapter.exists("PROFILE_LABEL")) {
+                        String editedLabel = adapter.getValue("PROFILE_LABEL").trim();
+                        if (!editedLabel.isEmpty() && !editedLabel.equals(label)) {
+                            com.github.vortexvpn.database.ProfileRenameHelper.renameProfile(
+                                    this, label, editedLabel, subscription
+                            );
+                            label = editedLabel;
+                        }
+                    }
                     ProxyDao proxyDao = AppDatabase.getInstance().proxyDao();
                     if (proxyDao.exists(label, subscription) > 0) {
                         // update
@@ -474,6 +504,17 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
     }
 
     protected boolean validateField(String key, String value) {
+        if ("PROFILE_LABEL".equals(key)) {
+            if (value == null || value.trim().isEmpty()) {
+                return false;
+            }
+            String trimmed = value.trim();
+            if (label != null && trimmed.equals(label)) {
+                return true;
+            }
+            String sub = subscription != null ? subscription : "none";
+            return AppDatabase.getInstance().proxyDao().exists(trimmed, sub) == 0;
+        }
         if (key.equals("NETWORK_XHTTP_EXTRA_DOWNLOAD_BTN") && adapter.getValue("NETWORK_XHTTP_EXTRA_SEPARATE_DOWNLOAD").equals("True")) {
             return !xhttpDownload.isEmpty();
         }

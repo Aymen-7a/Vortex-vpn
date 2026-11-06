@@ -1,10 +1,13 @@
 package com.github.vortexvpn.ui;
 
+import android.app.Activity;
+import android.app.DatePickerDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Bitmap;
+import android.graphics.Color;
 import android.graphics.Typeface;
 import android.text.InputType;
 import android.text.TextUtils;
@@ -26,9 +29,11 @@ import androidx.appcompat.app.AlertDialog;
 
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
+import com.google.android.material.snackbar.Snackbar;
 
 import java.io.ByteArrayInputStream;
 import java.text.SimpleDateFormat;
+import java.util.Calendar;
 import java.util.Date;
 import java.util.Locale;
 
@@ -44,8 +49,8 @@ import com.github.vortexvpn.service.sharing.SharePayload;
 import com.github.vortexvpn.service.sharing.VortexCryptoEngine;
 
 /**
- * Unified UI helper for sharing profiles (URL, QR Code, Android Sharesheet, .vtx, .ovpn),
- * configuring Vortex Shield V2 encryption/locking policies, and previewing/confirming imports.
+ * Concise, Material 3 unified UI helper for sharing profiles (Link, QR Code, .vtx, .ovpn),
+ * configuring profile lock/expiration/device-binding/password options, and confirming imports.
  */
 public class ShareUiHelper {
 
@@ -65,6 +70,26 @@ public class ShareUiHelper {
         void onRequestExportOvpn(Proxy proxy, boolean includeCredentials);
     }
 
+    /**
+     * Displays a 1-second (1000ms) red Snackbar informing the user that a locked profile cannot be edited.
+     */
+    public static void showLockedProfileSnackbar(View anchorView, Context context) {
+        if (context == null) return;
+        String msg = context.getString(R.string.locked_profile_edit_denied);
+        View targetView = anchorView;
+        if (targetView == null && context instanceof Activity) {
+            targetView = ((Activity) context).findViewById(android.R.id.content);
+        }
+        if (targetView != null) {
+            Snackbar snackbar = Snackbar.make(targetView, msg, 1000);
+            snackbar.setBackgroundTint(Color.parseColor("#D32F2F"));
+            snackbar.setTextColor(Color.WHITE);
+            snackbar.show();
+        } else {
+            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show();
+        }
+    }
+
     public static void showShareProfileDialog(
             Context context,
             Proxy proxy,
@@ -74,11 +99,7 @@ public class ShareUiHelper {
         if (context == null || proxy == null) return;
 
         if (LockedProfileVault.isLockedConfig(proxy.config)) {
-            new MaterialAlertDialogBuilder(context)
-                    .setTitle("🔒 إعداد مقفول (Vortex Shield V2)")
-                    .setMessage("هذا الإعداد محمي ومقفول للقراءة فقط من قِبل منشئ الإعداد ولا يمكن عرضه أو تعديله أو إعادة مشاركته.")
-                    .setPositiveButton(R.string.ok, null)
-                    .show();
+            showLockedProfileSnackbar(null, context);
             return;
         }
 
@@ -88,17 +109,14 @@ public class ShareUiHelper {
         ScrollView scrollView = new ScrollView(context);
         LinearLayout container = new LinearLayout(context);
         container.setOrientation(LinearLayout.VERTICAL);
-        container.setPadding(pad, pad, pad, pad);
+        container.setPadding(pad, dp(context, 10), pad, pad);
         scrollView.addView(container);
 
         TextView subtitle = new TextView(context);
         String protoUpper = proxy.protocol != null ? proxy.protocol.toUpperCase(Locale.ROOT) : "PROXY";
-        boolean canStandard = ShareFormatDetector.canExportAsStandardUri(proxy);
-        subtitle.setText(proxy.label + " (" + protoUpper + ")\n"
-                + (canStandard
-                ? "الوضع التلقائي: متوافق 100% مع الرابط القياسي ورابط Vortex"
-                : "الوضع التلقائي: رابط Vortex الموحّد (يحفظ جميع إعدادات البايلود والـ TLS والـ SSH/OpenVPN دون فقدان)"));
-        subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        subtitle.setText(proxy.label + " (" + protoUpper + ")");
+        subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
+        subtitle.setTypeface(subtitle.getTypeface(), Typeface.BOLD);
         container.addView(subtitle);
 
         final CheckBox includeCredentialsCheck = new CheckBox(context);
@@ -112,59 +130,43 @@ public class ShareUiHelper {
             checkLp.topMargin = spacing;
             includeCredentialsCheck.setLayoutParams(checkLp);
             container.addView(includeCredentialsCheck);
-
-            TextView warningTv = new TextView(context);
-            warningTv.setText(R.string.share_credentials_warning);
-            warningTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-            container.addView(warningTv);
         }
 
-        // --- Vortex Shield V2 Security & Encryption Panel ---
-        final CheckBox enableShieldCheck = new CheckBox(context);
-        LinearLayout.LayoutParams shieldCheckLp = new LinearLayout.LayoutParams(
+        // Concise Lock Configuration Toggle & Options
+        final CheckBox lockConfigCheck = new CheckBox(context);
+        LinearLayout.LayoutParams lockCheckLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        shieldCheckLp.topMargin = spacing;
-        enableShieldCheck.setLayoutParams(shieldCheckLp);
-        enableShieldCheck.setText("🛡️ تفعيل التشفير الأسطوري وقفل الإعداد (Vortex Shield V2)");
-        enableShieldCheck.setTypeface(enableShieldCheck.getTypeface(), Typeface.BOLD);
-        container.addView(enableShieldCheck);
+        lockCheckLp.topMargin = dp(context, 4);
+        lockConfigCheck.setLayoutParams(lockCheckLp);
+        lockConfigCheck.setText(R.string.share_lock_config);
+        lockConfigCheck.setTypeface(lockConfigCheck.getTypeface(), Typeface.BOLD);
+        container.addView(lockConfigCheck);
 
-        final LinearLayout shieldPanel = new LinearLayout(context);
-        shieldPanel.setOrientation(LinearLayout.VERTICAL);
-        shieldPanel.setPadding(dp(context, 10), dp(context, 6), dp(context, 10), dp(context, 6));
-        shieldPanel.setVisibility(View.GONE);
-        container.addView(shieldPanel);
-
-        final CheckBox lockReadOnlyCheck = new CheckBox(context);
-        lockReadOnlyCheck.setText("🔒 قفل الإعداد للقراءة فقط (إخفاء السيرفر والبايلود ومنع التعديل)");
-        lockReadOnlyCheck.setChecked(true);
-        shieldPanel.addView(lockReadOnlyCheck);
-
-        final EditText passwordInput = new EditText(context);
-        passwordInput.setHint("🔑 كلمة مرور التشفير (اختياري - AES-256-GCM)");
-        passwordInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        shieldPanel.addView(passwordInput);
+        final LinearLayout lockPanel = new LinearLayout(context);
+        lockPanel.setOrientation(LinearLayout.VERTICAL);
+        lockPanel.setPadding(dp(context, 8), dp(context, 4), dp(context, 8), dp(context, 6));
+        lockPanel.setVisibility(View.GONE);
+        container.addView(lockPanel);
 
         final EditText hwidInput = new EditText(context);
-        hwidInput.setHint("📱 قفل بمعرّف جهاز المستلم HWID (اختياري: VTX-XXXX-...)");
+        hwidInput.setHint(R.string.share_recipient_hwid_hint);
         hwidInput.setSingleLine(true);
-        shieldPanel.addView(hwidInput);
+        hwidInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        lockPanel.addView(hwidInput);
 
-        String myHwid = VortexCryptoEngine.getDeviceHwid(context);
-        TextView myHwidTv = new TextView(context);
-        myHwidTv.setText("معرّف جهازك الحالي (اضغط للنسخ): " + myHwid);
-        myHwidTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        myHwidTv.setOnClickListener(v -> {
-            copyToClipboard(context, "Vortex HWID", myHwid);
-            Toast.makeText(context, "تم نسخ معرّف الجهاز: " + myHwid, Toast.LENGTH_SHORT).show();
-        });
-        shieldPanel.addView(myHwidTv);
+        final EditText passwordInput = new EditText(context);
+        passwordInput.setHint(R.string.share_password_hint);
+        passwordInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        passwordInput.setSingleLine(true);
+        passwordInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        lockPanel.addView(passwordInput);
 
         TextView expiryTitle = new TextView(context);
-        expiryTitle.setText("⏳ صلاحية الإعداد المقفول:");
-        expiryTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        expiryTitle.setText(R.string.share_expiry_label);
+        expiryTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        expiryTitle.setTypeface(expiryTitle.getTypeface(), Typeface.BOLD);
         expiryTitle.setPadding(0, dp(context, 6), 0, 0);
-        shieldPanel.addView(expiryTitle);
+        lockPanel.addView(expiryTitle);
 
         final RadioGroup expiryGroup = new RadioGroup(context);
         expiryGroup.setOrientation(RadioGroup.VERTICAL);
@@ -172,32 +174,59 @@ public class ShareUiHelper {
         final int ID_EXP_24H = 2002;
         final int ID_EXP_7D = 2003;
         final int ID_EXP_30D = 2004;
+        final int ID_EXP_CUSTOM = 2005;
 
         RadioButton rbExpNone = new RadioButton(context);
         rbExpNone.setId(ID_EXP_NONE);
-        rbExpNone.setText("بدون تاريخ انتهاء");
+        rbExpNone.setText(R.string.share_expiry_none);
         expiryGroup.addView(rbExpNone);
 
         RadioButton rbExp24h = new RadioButton(context);
         rbExp24h.setId(ID_EXP_24H);
-        rbExp24h.setText("صالح لمدة 24 ساعة");
+        rbExp24h.setText(R.string.share_expiry_24h);
         expiryGroup.addView(rbExp24h);
 
         RadioButton rbExp7d = new RadioButton(context);
         rbExp7d.setId(ID_EXP_7D);
-        rbExp7d.setText("صالح لمدة 7 أيام");
+        rbExp7d.setText(R.string.share_expiry_7d);
         expiryGroup.addView(rbExp7d);
 
         RadioButton rbExp30d = new RadioButton(context);
         rbExp30d.setId(ID_EXP_30D);
-        rbExp30d.setText("صالح لمدة 30 يومًا");
+        rbExp30d.setText(R.string.share_expiry_30d);
         expiryGroup.addView(rbExp30d);
 
-        expiryGroup.check(ID_EXP_NONE);
-        shieldPanel.addView(expiryGroup);
+        final RadioButton rbExpCustom = new RadioButton(context);
+        rbExpCustom.setId(ID_EXP_CUSTOM);
+        rbExpCustom.setText(R.string.share_expiry_custom_date);
+        expiryGroup.addView(rbExpCustom);
 
-        enableShieldCheck.setOnCheckedChangeListener((buttonView, isChecked) -> {
-            shieldPanel.setVisibility(isChecked ? View.VISIBLE : View.GONE);
+        final long[] customExpiryMillis = new long[]{0L};
+        rbExpCustom.setOnClickListener(v -> {
+            Calendar cal = Calendar.getInstance();
+            DatePickerDialog dpd = new DatePickerDialog(
+                    context,
+                    (view, year, month, dayOfMonth) -> {
+                        Calendar picked = Calendar.getInstance();
+                        picked.set(year, month, dayOfMonth, 23, 59, 59);
+                        picked.set(Calendar.MILLISECOND, 999);
+                        customExpiryMillis[0] = picked.getTimeInMillis();
+                        SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd", Locale.getDefault());
+                        rbExpCustom.setText(context.getString(R.string.share_expiry_custom_date) + " (" + sdf.format(picked.getTime()) + ")");
+                    },
+                    cal.get(Calendar.YEAR),
+                    cal.get(Calendar.MONTH),
+                    cal.get(Calendar.DAY_OF_MONTH)
+            );
+            dpd.getDatePicker().setMinDate(System.currentTimeMillis());
+            dpd.show();
+        });
+
+        expiryGroup.check(ID_EXP_NONE);
+        lockPanel.addView(expiryGroup);
+
+        lockConfigCheck.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            lockPanel.setVisibility(isChecked ? View.VISIBLE : View.GONE);
         });
 
         AlertDialog dialog = new MaterialAlertDialogBuilder(context)
@@ -206,12 +235,11 @@ public class ShareUiHelper {
                 .setNegativeButton(R.string.cancel, null)
                 .create();
 
-        // Helper to build SecurityPolicy from current UI selections
         java.util.function.Supplier<VortexCryptoEngine.SecurityPolicy> buildPolicy = () -> {
             VortexCryptoEngine.SecurityPolicy policy = new VortexCryptoEngine.SecurityPolicy();
-            if (enableShieldCheck.isChecked()) {
+            if (lockConfigCheck.isChecked()) {
                 policy.encrypt = true;
-                policy.lockConfigReadOnly = lockReadOnlyCheck.isChecked();
+                policy.lockConfigReadOnly = true;
                 policy.password = passwordInput.getText() != null ? passwordInput.getText().toString() : "";
                 policy.targetHwid = hwidInput.getText() != null ? hwidInput.getText().toString().trim() : "";
                 int expId = expiryGroup.getCheckedRadioButtonId();
@@ -222,12 +250,14 @@ public class ShareUiHelper {
                     policy.expiresAtMillis = now + 7L * 24L * 3600L * 1000L;
                 } else if (expId == ID_EXP_30D) {
                     policy.expiresAtMillis = now + 30L * 24L * 3600L * 1000L;
+                } else if (expId == ID_EXP_CUSTOM && customExpiryMillis[0] > now) {
+                    policy.expiresAtMillis = customExpiryMillis[0];
                 }
             }
             return policy;
         };
 
-        // 1. Copy Smart Link
+        // 1. Copy Link
         MaterialButton btnSmartLink = createActionButton(context, context.getString(R.string.share_copy_smart_link));
         btnSmartLink.setOnClickListener(v -> {
             try {
@@ -243,25 +273,7 @@ public class ShareUiHelper {
         });
         container.addView(btnSmartLink);
 
-        // 2. Copy Explicit Vortex Link (if standard is also possible, give explicit choice)
-        if (canStandard) {
-            MaterialButton btnVortexLink = createActionButton(context, context.getString(R.string.share_copy_vortex_link));
-            btnVortexLink.setOnClickListener(v -> {
-                try {
-                    boolean inc = !hasSecrets || includeCredentialsCheck.isChecked();
-                    VortexCryptoEngine.SecurityPolicy policy = buildPolicy.get();
-                    String url = ShareEngine.exportVortexLink(context, proxy, inc, policy).url;
-                    copyToClipboard(context, "Vortex Share Link", url);
-                    Toast.makeText(context, R.string.copied_to_clipboard, Toast.LENGTH_SHORT).show();
-                    dialog.dismiss();
-                } catch (ShareException e) {
-                    Toast.makeText(context, e.getMessage(), Toast.LENGTH_LONG).show();
-                }
-            });
-            container.addView(btnVortexLink);
-        }
-
-        // 3. Show QR Code
+        // 2. Show QR Code
         MaterialButton btnQr = createActionButton(context, context.getString(R.string.share_show_qr_code));
         btnQr.setOnClickListener(v -> {
             try {
@@ -290,7 +302,19 @@ public class ShareUiHelper {
         });
         container.addView(btnQr);
 
-        // 4. Share via Android Sharesheet
+        // 3. Export as .vtx File
+        if (vtxExportHandler != null) {
+            MaterialButton btnExportVtx = createActionButton(context, context.getString(R.string.share_export_vtx_file));
+            btnExportVtx.setOnClickListener(v -> {
+                boolean inc = !hasSecrets || includeCredentialsCheck.isChecked();
+                VortexCryptoEngine.SecurityPolicy policy = buildPolicy.get();
+                dialog.dismiss();
+                vtxExportHandler.onRequestExportVtxWithPolicy(proxy, inc, policy);
+            });
+            container.addView(btnExportVtx);
+        }
+
+        // 4. Share Link via Apps
         MaterialButton btnShareSheet = createActionButton(context, context.getString(R.string.share_via_apps));
         btnShareSheet.setOnClickListener(v -> {
             try {
@@ -309,19 +333,7 @@ public class ShareUiHelper {
         });
         container.addView(btnShareSheet);
 
-        // 5. Export as .vtx File
-        if (vtxExportHandler != null) {
-            MaterialButton btnExportVtx = createActionButton(context, context.getString(R.string.share_export_vtx_file));
-            btnExportVtx.setOnClickListener(v -> {
-                boolean inc = !hasSecrets || includeCredentialsCheck.isChecked();
-                VortexCryptoEngine.SecurityPolicy policy = buildPolicy.get();
-                dialog.dismiss();
-                vtxExportHandler.onRequestExportVtxWithPolicy(proxy, inc, policy);
-            });
-            container.addView(btnExportVtx);
-        }
-
-        // 6. Export as .ovpn File (for OpenVPN profiles)
+        // 5. Export as .ovpn File (for OpenVPN profiles)
         if ("openvpn".equalsIgnoreCase(proxy.protocol) && ovpnExportHandler != null) {
             MaterialButton btnExportOvpn = createActionButton(context, context.getString(R.string.share_export_ovpn_file));
             btnExportOvpn.setOnClickListener(v -> {
@@ -335,9 +347,6 @@ public class ShareUiHelper {
         dialog.show();
     }
 
-    /**
-     * Inspects text (URL / QR / clipboard) and automatically prompts for a password if encrypted with a password.
-     */
     public static void inspectAndShowTextImport(
             Context context,
             String inputText,
@@ -383,9 +392,6 @@ public class ShareUiHelper {
         }
     }
 
-    /**
-     * Inspects a .vtx or .zip archive byte array and automatically prompts for a password if encrypted.
-     */
     public static void inspectAndShowArchiveImport(
             Context context,
             byte[] archiveBytes,
@@ -452,18 +458,18 @@ public class ShareUiHelper {
 
         TextView msgTv = new TextView(context);
         msgTv.setText(errorMessage != null
-                ? errorMessage + "\n\nيرجى إدخال كلمة المرور الصحيحة لفك تشفير Vortex Shield V2:"
-                : "هذا الإعداد مشفر ومحمي بكلمة مرور (Vortex Shield V2).\nيرجى إدخال كلمة المرور للمتابعة:");
+                ? errorMessage + "\n\n" + context.getString(R.string.unlock_protected_profile_message)
+                : context.getString(R.string.unlock_protected_profile_message));
         msgTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
         layout.addView(msgTv);
 
         final EditText input = new EditText(context);
-        input.setHint("كلمة المرور");
+        input.setHint(R.string.password_label);
         input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         layout.addView(input);
 
         new MaterialAlertDialogBuilder(context)
-                .setTitle("🔐 فك تشفير الإعداد المحمي")
+                .setTitle(R.string.unlock_protected_profile_title)
                 .setView(layout)
                 .setPositiveButton(R.string.ok, (d, w) -> {
                     String pwd = input.getText() != null ? input.getText().toString() : "";
@@ -495,20 +501,6 @@ public class ShareUiHelper {
             LinearLayout.LayoutParams imgLp = new LinearLayout.LayoutParams(qrSize, qrSize);
             imageView.setLayoutParams(imgLp);
             layout.addView(imageView);
-
-            TextView caption = new TextView(context);
-            caption.setGravity(Gravity.CENTER);
-            caption.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-            caption.setText(shareLink.startsWith("vortexvpn://import/v1e/")
-                    ? "🛡️ رمز QR مشفر بـ Vortex Shield V2"
-                    : (shareLink.startsWith("vortexvpn://")
-                    ? "رمز QR بصيغة Vortex الموحّدة (شامل جميع الإعدادات)"
-                    : "رمز QR قياسي متوافق"));
-            LinearLayout.LayoutParams capLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            capLp.topMargin = dp(context, 8);
-            caption.setLayoutParams(capLp);
-            layout.addView(caption);
 
             new MaterialAlertDialogBuilder(context)
                     .setTitle(title != null ? title : context.getString(R.string.share_show_qr_code))
@@ -555,31 +547,22 @@ public class ShareUiHelper {
         container.setPadding(pad, pad, pad, pad);
         scrollView.addView(container);
 
-        // Summary header
         StringBuilder summary = new StringBuilder();
-        summary.append("صيغة البيانات: ").append(formatDisplayName(preview.detectedFormat)).append("\n");
-        summary.append("إجمالي البروفايلات: ").append(preview.getTotalProfileCount())
-                .append(" (جديد: ").append(preview.newCount)
-                .append(" | مكرر: ").append(preview.identicalDuplicateCount)
-                .append(" | متعارض بالاسم: ").append(preview.modifiedConflictCount).append(")");
+        summary.append(context.getString(R.string.import_summary_format, formatDisplayName(preview.detectedFormat))).append("\n");
+        summary.append(context.getString(
+                R.string.import_summary_counts,
+                preview.getTotalProfileCount(),
+                preview.newCount,
+                preview.identicalDuplicateCount,
+                preview.modifiedConflictCount
+        ));
 
         if (preview.lockedReadOnly) {
-            summary.append("\n🔒 وضع الحماية: إعداد مقفول (Read-Only) محمي بـ Vortex Shield V2");
+            summary.append("\n").append(context.getString(R.string.import_summary_locked));
         }
         if (preview.expiresAtMillis > 0L) {
             SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault());
-            summary.append("\n⏳ صالح حتى: ").append(sdf.format(new Date(preview.expiresAtMillis)));
-        }
-        if (preview.hasSubscriptions()) {
-            summary.append("\nالاشتراكات المرفقة: ").append(preview.subscriptions.size());
-        }
-        if (preview.hasRules() || preview.hasDns()) {
-            summary.append("\nيتضمن: ");
-            if (preview.hasRules()) summary.append("[قواعد التوجيه] ");
-            if (preview.hasDns()) summary.append("[إعدادات DNS]");
-        }
-        if (!preview.includesCredentials) {
-            summary.append("\n⚠️ تنبيه: تم تصدير هذا الإعداد كقالب بدون كلمات مرور أو مفاتيح سرية.");
+            summary.append("\n").append(context.getString(R.string.import_summary_expires, sdf.format(new Date(preview.expiresAtMillis))));
         }
 
         TextView summaryTv = new TextView(context);
@@ -588,7 +571,6 @@ public class ShareUiHelper {
         summaryTv.setTypeface(summaryTv.getTypeface(), Typeface.BOLD);
         container.addView(summaryTv);
 
-        // Profile list preview (up to 10 items)
         if (!preview.items.isEmpty()) {
             StringBuilder listSb = new StringBuilder();
             int maxShow = Math.min(preview.items.size(), 10);
@@ -598,18 +580,15 @@ public class ShareUiHelper {
                         ? item.incomingProxy.protocol.toUpperCase(Locale.ROOT) : "";
                 String statusBadge;
                 if (item.conflictStatus == ImportPreview.ConflictStatus.NEW) {
-                    statusBadge = "جديد";
+                    statusBadge = context.getString(R.string.import_status_new);
                 } else if (item.conflictStatus == ImportPreview.ConflictStatus.IDENTICAL_DUPLICATE) {
-                    statusBadge = "مكرر مطابق";
+                    statusBadge = context.getString(R.string.import_status_duplicate);
                 } else {
-                    statusBadge = "تعارض بالاسم";
+                    statusBadge = context.getString(R.string.import_status_conflict);
                 }
                 listSb.append("• ").append(item.incomingProxy.label)
-                        .append(preview.lockedReadOnly ? " 🔒" : "")
+                        .append(preview.lockedReadOnly ? " (" + context.getString(R.string.profile_locked_badge) + ")" : "")
                         .append(" [").append(proto).append(" - ").append(statusBadge).append("]\n");
-            }
-            if (preview.items.size() > maxShow) {
-                listSb.append("... و ").append(preview.items.size() - maxShow).append(" إعدادات أخرى");
             }
 
             TextView itemsTv = new TextView(context);
@@ -622,7 +601,6 @@ public class ShareUiHelper {
             container.addView(itemsTv);
         }
 
-        // Conflict resolution policy radio group
         final RadioGroup policyGroup = new RadioGroup(context);
         policyGroup.setOrientation(RadioGroup.VERTICAL);
         boolean isBackupKind = SharePayload.KIND_BACKUP.equalsIgnoreCase(preview.kind);
@@ -668,7 +646,6 @@ public class ShareUiHelper {
             container.addView(policyGroup);
         }
 
-        // Checkbox for applying rules.json & dns.json if present
         final CheckBox applyRulesDnsCheck = new CheckBox(context);
         applyRulesDnsCheck.setText(R.string.import_apply_rules_dns);
         applyRulesDnsCheck.setChecked(true);
@@ -761,26 +738,26 @@ public class ShareUiHelper {
     }
 
     private static String formatDisplayName(ShareFormatDetector.FormatType formatType) {
-        if (formatType == null) return "Vortex Share";
+        if (formatType == null) return "Vortex";
         switch (formatType) {
             case VORTEX_URL:
-                return "رابط Vortex الموحّد (v1 / v1e)";
+                return "Vortex URL";
             case STANDARD_VLESS:
-                return "رابط VLESS قياسي";
+                return "VLESS";
             case STANDARD_VMESS:
-                return "رابط VMess قياسي";
+                return "VMess";
             case STANDARD_TROJAN:
-                return "رابط Trojan قياسي";
+                return "Trojan";
             case STANDARD_SHADOWSOCKS:
-                return "رابط Shadowsocks قياسي";
+                return "Shadowsocks";
             case DARKTUNNEL_URL:
-                return "رابط متوافق (DarkTunnel)";
+                return "DarkTunnel";
             case OVPN_RAW:
-                return "ملف إعدادات OpenVPN (.ovpn)";
+                return "OpenVPN (.ovpn)";
             case VORTEX_FILE_VTX:
-                return "حزمة Vortex (.vtx / .zip)";
+                return "Vortex (.vtx)";
             case MULTI_LINE_LINKS:
-                return "مجموعة روابط متعددة";
+                return "Multi-Link";
             default:
                 return formatType.name();
         }

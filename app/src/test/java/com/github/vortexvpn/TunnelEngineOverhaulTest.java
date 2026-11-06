@@ -52,7 +52,7 @@ import com.github.vortexvpn.xrayconfig.VlessSettings;
 import com.github.vortexvpn.xrayconfig.WsSettings;
 
 @RunWith(RobolectricTestRunner.class)
-@Config(application = android.app.Application.class)
+@Config(sdk = 33, application = android.app.Application.class)
 public class TunnelEngineOverhaulTest {
 
     @Test

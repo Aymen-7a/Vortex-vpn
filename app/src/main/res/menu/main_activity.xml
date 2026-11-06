@@ -13,9 +13,13 @@
         android:title="@string/proxies" />
 
     <item
+        android:id="@+id/logs"
+        android:icon="@drawable/article"
+        android:title="@string/logs_tab" />
+
+    <item
         android:id="@+id/settings"
         android:icon="@drawable/baseline_settings_24"
         android:title="@string/settings" />
-
 
 </menu>

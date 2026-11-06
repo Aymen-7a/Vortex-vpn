@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string-array name="split_tunnel_modes">
+        <item>Whitelist</item>
+        <item>Blacklist</item>
+    </string-array>
+    <string-array name="leak_protection_modes">
+        <item>معطل: السماح للتطبيقات بالاتصال عبر واجهة VPN بشكل طبيعي</item>
+        <item>حظر: رفض الاتصالات المرتبطة مباشرة بواجهة VPN</item>
+        <item>مباشر: تمرير الاتصالات المرتبطة بواجهة VPN بشكل مباشر</item>
+    </string-array>
+</resources>

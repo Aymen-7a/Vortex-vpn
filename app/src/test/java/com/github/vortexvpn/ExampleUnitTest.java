@@ -34,7 +34,7 @@ import com.github.vortexvpn.xrayconfig.VlessSettings;
 import com.github.vortexvpn.xrayconfig.VlessUser;
 
 @RunWith(RobolectricTestRunner.class)
-@Config(application = android.app.Application.class)
+@Config(sdk = 33, application = android.app.Application.class)
 public class ExampleUnitTest {
 
     @Test

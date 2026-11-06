@@ -37,6 +37,12 @@ public abstract class ProxyDao {
     @Query("UPDATE proxy SET config = :config WHERE label = :label AND subscription = :subscription")
     public abstract void updateConfig(String label, String subscription, String config);
 
+    @Query("UPDATE proxy SET label = :newLabel WHERE label = :oldLabel AND subscription = :subscription")
+    public abstract void updateLabel(String oldLabel, String newLabel, String subscription);
+
+    @Query("UPDATE proxy SET label = :newLabel, config = :config WHERE label = :oldLabel AND subscription = :subscription")
+    public abstract void updateLabelAndConfig(String oldLabel, String newLabel, String subscription, String config);
+
     @Query("DELETE FROM proxy WHERE label = :label AND subscription = :subscription")
     public abstract void delete(String label, String subscription);
 
