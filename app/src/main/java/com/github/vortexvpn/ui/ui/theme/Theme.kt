@@ -19,11 +19,19 @@ private val DarkColorScheme = darkColorScheme(
     primaryContainer = VortexPrimaryContainerDark,
     onPrimaryContainer = VortexOnPrimaryContainerDark,
     secondary = VortexSecondaryDark,
+    onSecondary = VortexOnSecondaryDark,
     secondaryContainer = VortexSecondaryContainerDark,
+    onSecondaryContainer = VortexOnSecondaryContainerDark,
     background = VortexSurfaceDark,
+    onBackground = VortexOnSurfaceDark,
     surface = VortexSurfaceDark,
+    onSurface = VortexOnSurfaceDark,
+    surfaceVariant = VortexSurfaceVariantDark,
+    onSurfaceVariant = VortexOnSurfaceVariantDark,
     surfaceContainer = VortexSurfaceContainerDark,
     surfaceContainerHigh = VortexSurfaceContainerDark,
+    surfaceContainerHighest = VortexSurfaceContainerDark,
+    outline = VortexOutlineDark,
     error = ExpiredRedBorder
 )
 
@@ -33,24 +41,32 @@ private val LightColorScheme = lightColorScheme(
     primaryContainer = VortexPrimaryContainerLight,
     onPrimaryContainer = VortexOnPrimaryContainerLight,
     secondary = VortexSecondaryLight,
+    onSecondary = VortexOnSecondaryLight,
     secondaryContainer = VortexSecondaryContainerLight,
+    onSecondaryContainer = VortexOnSecondaryContainerLight,
     background = VortexSurfaceLight,
+    onBackground = VortexOnSurfaceLight,
     surface = VortexSurfaceLight,
+    onSurface = VortexOnSurfaceLight,
+    surfaceVariant = VortexSurfaceVariantLight,
+    onSurfaceVariant = VortexOnSurfaceVariantLight,
     surfaceContainer = VortexSurfaceContainerLight,
     surfaceContainerHigh = VortexSurfaceContainerLight,
+    surfaceContainerHighest = VortexSurfaceContainerLight,
+    outline = VortexOutlineLight,
     error = ExpiredRedBorder
 )
 
 val VortexShapes = Shapes(
     small = RoundedCornerShape(10.dp),
-    medium = RoundedCornerShape(14.dp),
-    large = RoundedCornerShape(18.dp)
+    medium = RoundedCornerShape(16.dp),
+    large = RoundedCornerShape(20.dp)
 )
 
 @Composable
 fun VortexVpnTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
-    dynamicColor: Boolean = true,
+    dynamicColor: Boolean = false,
     content: @Composable () -> Unit
 ) {
     val colorScheme = when {

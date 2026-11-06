@@ -1,16 +1,63 @@
 <resources>
-    <!-- Base application theme. -->
+    <!-- Unified Material 3 Dark Theme for Vortex VPN -->
     <style name="Theme.VortexVPN" parent="Theme.Material3.Dark">
-        <item name="colorPrimary">@color/purple_200</item>
+        <item name="colorPrimary">@color/vortex_primary_dark</item>
         <item name="colorPrimaryVariant">@color/purple_700</item>
-        <item name="colorOnPrimary">@color/black</item>
-        <item name="colorSecondary">@color/teal_200</item>
-        <item name="colorSecondaryVariant">@color/teal_200</item>
-        <item name="colorOnSecondary">@color/black</item>
-        <item name="android:statusBarColor">?attr/colorSurface</item>
+        <item name="colorOnPrimary">@color/vortex_on_primary_dark</item>
+        <item name="colorPrimaryContainer">@color/vortex_primary_container_dark</item>
+        <item name="colorOnPrimaryContainer">@color/vortex_on_primary_container_dark</item>
+
+        <item name="colorSecondary">@color/vortex_secondary_dark</item>
+        <item name="colorSecondaryVariant">@color/vortex_secondary_dark</item>
+        <item name="colorOnSecondary">@color/vortex_on_secondary_dark</item>
+        <item name="colorSecondaryContainer">@color/vortex_secondary_container_dark</item>
+        <item name="colorOnSecondaryContainer">@color/vortex_on_secondary_container_dark</item>
+
+        <item name="colorTertiary">@color/vortex_tertiary_dark</item>
+        <item name="colorOnTertiary">@color/vortex_on_tertiary_dark</item>
+        <item name="colorTertiaryContainer">@color/vortex_tertiary_container_dark</item>
+        <item name="colorOnTertiaryContainer">@color/vortex_on_tertiary_container_dark</item>
+
+        <item name="android:colorBackground">@color/vortex_background_dark</item>
+        <item name="colorOnBackground">@color/vortex_on_background_dark</item>
+        <item name="colorSurface">@color/vortex_surface_dark</item>
+        <item name="colorOnSurface">@color/vortex_on_surface_dark</item>
+        <item name="colorSurfaceVariant">@color/vortex_surface_variant_dark</item>
+        <item name="colorOnSurfaceVariant">@color/vortex_on_surface_variant_dark</item>
+
+        <item name="colorSurfaceContainerLowest">@color/vortex_surface_container_lowest_dark</item>
+        <item name="colorSurfaceContainerLow">@color/vortex_surface_container_low_dark</item>
+        <item name="colorSurfaceContainer">@color/vortex_surface_container_dark</item>
+        <item name="colorSurfaceContainerHigh">@color/vortex_surface_container_high_dark</item>
+        <item name="colorSurfaceContainerHighest">@color/vortex_surface_container_highest_dark</item>
+
+        <item name="colorOutline">@color/vortex_outline_dark</item>
+        <item name="colorOutlineVariant">@color/vortex_outline_variant_dark</item>
+
+        <item name="android:statusBarColor">@color/vortex_surface_dark</item>
+        <item name="android:navigationBarColor">@color/vortex_surface_dark</item>
+        <item name="actionBarStyle">@style/Widget.VortexVPN.ActionBar</item>
+        <item name="materialCardViewFilledStyle">@style/Widget.VortexVPN.CardView.Filled</item>
+    </style>
+
+    <style name="Widget.VortexVPN.ActionBar" parent="Widget.Material3.ActionBar.Solid">
+        <item name="background">?attr/colorSurface</item>
+        <item name="backgroundStacked">?attr/colorSurface</item>
+        <item name="elevation">0dp</item>
+    </style>
+
+    <style name="Widget.VortexVPN.CardView.Filled" parent="Widget.Material3.CardView.Filled">
+        <item name="cardBackgroundColor">?attr/colorSurfaceContainerHigh</item>
+        <item name="cardCornerRadius">16dp</item>
+        <item name="cardElevation">0dp</item>
+        <item name="strokeWidth">0dp</item>
     </style>
 
     <style name="Theme.VortexVPN.Black" parent="Theme.VortexVPN">
-        <item name="android:colorBackground">#ff000000</item>
+        <item name="android:colorBackground">#FF000000</item>
+        <item name="colorSurface">#FF000000</item>
+        <item name="colorSurfaceContainer">#FF121824</item>
+        <item name="colorSurfaceContainerHigh">#FF121824</item>
+        <item name="colorSurfaceContainerHighest">#FF1A2232</item>
     </style>
 </resources>

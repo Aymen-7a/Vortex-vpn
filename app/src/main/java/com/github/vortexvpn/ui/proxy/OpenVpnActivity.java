@@ -74,6 +74,13 @@ public class OpenVpnActivity extends AppCompatActivity {
     private AutoCompleteTextView spinnerTlsVersion;
     private MaterialSwitch switchAllowInsecure;
 
+    private MaterialSwitch switchFragment;
+    private LinearLayout layoutFragmentFields;
+    private TextInputEditText editFragPackets;
+    private TextInputEditText editFragLength;
+    private TextInputEditText editFragInterval;
+    private MaterialSwitch switchFragPayload;
+
     private TextInputEditText editProfileLabel;
     private AutoCompleteTextView spinnerOvpnProto;
     private TextInputEditText editOvpnRemote;
@@ -102,7 +109,7 @@ public class OpenVpnActivity extends AppCompatActivity {
 
         ViewCompat.setOnApplyWindowInsetsListener(findViewById(R.id.main), (v, insets) -> {
             Insets systemBars = insets.getInsets(WindowInsetsCompat.Type.systemBars());
-            v.setPadding(systemBars.left, systemBars.top, systemBars.right, systemBars.bottom);
+            v.setPadding(systemBars.left, 0, systemBars.right, systemBars.bottom);
             return insets;
         });
 
@@ -144,6 +151,34 @@ public class OpenVpnActivity extends AppCompatActivity {
         if (switchAllowInsecure != null) {
             switchAllowInsecure.setChecked(true);
             switchAllowInsecure.setVisibility(View.VISIBLE);
+        }
+
+        switchFragment = findViewById(R.id.switch_fragment);
+        layoutFragmentFields = findViewById(R.id.layout_fragment_fields);
+        editFragPackets = findViewById(R.id.edit_frag_packets);
+        if (editFragPackets != null) {
+            editFragPackets.setText("tlshello");
+            editFragPackets.setKeyListener(null);
+            editFragPackets.setFocusable(false);
+            editFragPackets.setFocusableInTouchMode(false);
+            editFragPackets.setClickable(false);
+            editFragPackets.setLongClickable(false);
+            editFragPackets.setCursorVisible(false);
+            editFragPackets.setEnabled(false);
+        }
+        editFragLength = findViewById(R.id.edit_frag_length);
+        editFragInterval = findViewById(R.id.edit_frag_interval);
+        switchFragPayload = findViewById(R.id.switch_frag_payload);
+
+        if (switchFragment != null) {
+            switchFragment.setOnCheckedChangeListener((btn, isChecked) -> {
+                if (editFragPackets != null) {
+                    editFragPackets.setText("tlshello");
+                }
+                if (layoutFragmentFields != null) {
+                    layoutFragmentFields.setVisibility(isChecked ? View.VISIBLE : View.GONE);
+                }
+            });
         }
 
         editProfileLabel = findViewById(R.id.edit_profile_label);
@@ -226,6 +261,24 @@ public class OpenVpnActivity extends AppCompatActivity {
                     if (switchAllowInsecure != null) {
                         switchAllowInsecure.setChecked(outbound.vortexTunnel.allowInsecure);
                     }
+                    if (switchFragment != null) {
+                        switchFragment.setChecked(outbound.vortexTunnel.fragmentEnabled);
+                    }
+                    if (editFragPackets != null) {
+                        editFragPackets.setText("tlshello");
+                    }
+                    if (editFragLength != null) {
+                        editFragLength.setText(outbound.vortexTunnel.fragmentLength);
+                    }
+                    if (editFragInterval != null) {
+                        editFragInterval.setText(outbound.vortexTunnel.fragmentInterval);
+                    }
+                    if (switchFragPayload != null) {
+                        switchFragPayload.setChecked(outbound.vortexTunnel.payloadFragmentation);
+                    }
+                    if (layoutFragmentFields != null) {
+                        layoutFragmentFields.setVisibility(outbound.vortexTunnel.fragmentEnabled ? View.VISIBLE : View.GONE);
+                    }
                     updateTunnelCardVisibility();
                 }
             }
@@ -246,6 +299,9 @@ public class OpenVpnActivity extends AppCompatActivity {
             chipTls.setChecked(false);
             chipPayload.setEnabled(false);
             chipTls.setEnabled(false);
+            if (switchFragment != null) {
+                switchFragment.setChecked(false);
+            }
             cardMethod.setVisibility(View.GONE);
             cardTunnel.setVisibility(View.GONE);
         } else {
@@ -499,6 +555,7 @@ public class OpenVpnActivity extends AppCompatActivity {
             boolean usePayload = chipPayload != null && chipPayload.isChecked();
             boolean useProxy = chipProxy != null && chipProxy.isChecked();
             boolean useTls = chipTls != null && chipTls.isChecked();
+            boolean fragmentEnabled = switchFragment != null && switchFragment.isChecked();
             String customPayload = editPayload.getText() != null ? editPayload.getText().toString() : "";
             String remoteProxy = editRemoteProxy.getText() != null ? editRemoteProxy.getText().toString().trim() : "";
 
@@ -509,6 +566,20 @@ public class OpenVpnActivity extends AppCompatActivity {
             if (useProxy && !ProxyActivity.isValidHostPortSpec(remoteProxy)) {
                 editRemoteProxy.setError("Valid Host:Port is required when Proxy mode is enabled");
                 return null;
+            }
+            if (fragmentEnabled && editFragLength != null && editFragInterval != null) {
+                String fragLen = editFragLength.getText() != null ? editFragLength.getText().toString().trim() : "";
+                String fragInt = editFragInterval.getText() != null ? editFragInterval.getText().toString().trim() : "";
+                if (!ProxyActivity.isValidNumericRange(fragLen, 1, 16384)) {
+                    editFragLength.setError("Invalid range (e.g. 50-100)");
+                    return null;
+                }
+                editFragLength.setError(null);
+                if (!ProxyActivity.isValidNumericRange(fragInt, 0, 5000)) {
+                    editFragInterval.setError("Invalid interval in ms (e.g. 10-20)");
+                    return null;
+                }
+                editFragInterval.setError(null);
             }
 
             VortexTunnelSettings vt = new VortexTunnelSettings();
@@ -521,6 +592,13 @@ public class OpenVpnActivity extends AppCompatActivity {
             vt.sni = editSni.getText() != null ? editSni.getText().toString().trim() : "";
             vt.tlsVersion = spinnerTlsVersion.getText() != null ? spinnerTlsVersion.getText().toString() : "Default";
             vt.allowInsecure = switchAllowInsecure == null || switchAllowInsecure.isChecked();
+            vt.fragmentEnabled = fragmentEnabled;
+            vt.fragmentPackets = "tlshello";
+            vt.fragmentLength = (editFragLength != null && editFragLength.getText() != null)
+                    ? editFragLength.getText().toString().trim() : "100-200";
+            vt.fragmentInterval = (editFragInterval != null && editFragInterval.getText() != null)
+                    ? editFragInterval.getText().toString().trim() : "10-20";
+            vt.payloadFragmentation = switchFragPayload != null && switchFragPayload.isChecked();
 
             if (vt.hasAnyConfiguredValues() || !vt.allowInsecure) {
                 outbound.vortexTunnel = vt;

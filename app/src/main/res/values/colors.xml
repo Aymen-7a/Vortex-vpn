@@ -1,12 +1,68 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <!-- Legacy aliases mapped to Vortex Blue/Slate palette -->
     <color name="purple_200">#FF82B1FF</color>
     <color name="purple_500">#FF1565C0</color>
     <color name="purple_700">#FF0D47A1</color>
-    <color name="teal_200">#FF26A69A</color>
-    <color name="teal_700">#FF00695C</color>
+    <color name="teal_200">#FF82B1FF</color>
+    <color name="teal_700">#FF1565C0</color>
     <color name="black">#FF000000</color>
     <color name="white">#FFFFFFFF</color>
+
+    <!-- Unified Vortex VPN Material 3 Light Palette -->
+    <color name="vortex_primary_light">#FF1565C0</color>
+    <color name="vortex_on_primary_light">#FFFFFFFF</color>
+    <color name="vortex_primary_container_light">#FFD6E4FF</color>
+    <color name="vortex_on_primary_container_light">#FF001B3E</color>
+    <color name="vortex_secondary_light">#FF1565C0</color>
+    <color name="vortex_on_secondary_light">#FFFFFFFF</color>
+    <color name="vortex_secondary_container_light">#FFD6E4FF</color>
+    <color name="vortex_on_secondary_container_light">#FF001B3E</color>
+    <color name="vortex_tertiary_light">#FF00695C</color>
+    <color name="vortex_on_tertiary_light">#FFFFFFFF</color>
+    <color name="vortex_tertiary_container_light">#FFB2DFDB</color>
+    <color name="vortex_on_tertiary_container_light">#FF00201B</color>
+    <color name="vortex_background_light">#FFF8FAFC</color>
+    <color name="vortex_on_background_light">#FF0F172A</color>
+    <color name="vortex_surface_light">#FFF8FAFC</color>
+    <color name="vortex_on_surface_light">#FF0F172A</color>
+    <color name="vortex_surface_variant_light">#FFEEF2F7</color>
+    <color name="vortex_on_surface_variant_light">#FF334155</color>
+    <color name="vortex_surface_container_lowest_light">#FFFFFFFF</color>
+    <color name="vortex_surface_container_low_light">#FFF1F5F9</color>
+    <color name="vortex_surface_container_light">#FFEEF2F7</color>
+    <color name="vortex_surface_container_high_light">#FFEEF2F7</color>
+    <color name="vortex_surface_container_highest_light">#FFE2E8F0</color>
+    <color name="vortex_outline_light">#FF64748B</color>
+    <color name="vortex_outline_variant_light">#FFCBD5E1</color>
+
+    <!-- Unified Vortex VPN Material 3 Dark Palette -->
+    <color name="vortex_primary_dark">#FF82B1FF</color>
+    <color name="vortex_on_primary_dark">#FF003062</color>
+    <color name="vortex_primary_container_dark">#FF00468B</color>
+    <color name="vortex_on_primary_container_dark">#FFD6E4FF</color>
+    <color name="vortex_secondary_dark">#FF82B1FF</color>
+    <color name="vortex_on_secondary_dark">#FF003062</color>
+    <color name="vortex_secondary_container_dark">#FF00468B</color>
+    <color name="vortex_on_secondary_container_dark">#FFD6E4FF</color>
+    <color name="vortex_tertiary_dark">#FF80CBC4</color>
+    <color name="vortex_on_tertiary_dark">#FF003730</color>
+    <color name="vortex_tertiary_container_dark">#FF004D40</color>
+    <color name="vortex_on_tertiary_container_dark">#FFB2DFDB</color>
+    <color name="vortex_background_dark">#FF0F172A</color>
+    <color name="vortex_on_background_dark">#FFF1F5F9</color>
+    <color name="vortex_surface_dark">#FF0F172A</color>
+    <color name="vortex_on_surface_dark">#FFF1F5F9</color>
+    <color name="vortex_surface_variant_dark">#FF1E293B</color>
+    <color name="vortex_on_surface_variant_dark">#FFCBD5E1</color>
+    <color name="vortex_surface_container_lowest_dark">#FF090E1A</color>
+    <color name="vortex_surface_container_low_dark">#FF162032</color>
+    <color name="vortex_surface_container_dark">#FF1E293B</color>
+    <color name="vortex_surface_container_high_dark">#FF1E293B</color>
+    <color name="vortex_surface_container_highest_dark">#FF263449</color>
+    <color name="vortex_outline_dark">#FF64748B</color>
+    <color name="vortex_outline_variant_dark">#FF334155</color>
+
     <color name="expired_red">#FFD32F2F</color>
     <color name="expired_red_bg_light">#FFFFEBEE</color>
     <color name="expired_red_bg_dark">#FF421215</color>

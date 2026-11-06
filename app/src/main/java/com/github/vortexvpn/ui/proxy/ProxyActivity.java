@@ -119,7 +119,7 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
         setContentView(R.layout.activity_proxy);
         ViewCompat.setOnApplyWindowInsetsListener(findViewById(R.id.main), (v, insets) -> {
             Insets systemBars = insets.getInsets(WindowInsetsCompat.Type.systemBars());
-            v.setPadding(systemBars.left, systemBars.top, systemBars.right, systemBars.bottom);
+            v.setPadding(systemBars.left, 0, systemBars.right, systemBars.bottom);
             return insets;
         });
 
@@ -256,6 +256,16 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
         switchFragment = findViewById(R.id.switch_fragment);
         layoutFragmentFields = findViewById(R.id.layout_fragment_fields);
         editFragPackets = findViewById(R.id.edit_frag_packets);
+        if (editFragPackets != null) {
+            editFragPackets.setText("tlshello");
+            editFragPackets.setKeyListener(null);
+            editFragPackets.setFocusable(false);
+            editFragPackets.setFocusableInTouchMode(false);
+            editFragPackets.setClickable(false);
+            editFragPackets.setLongClickable(false);
+            editFragPackets.setCursorVisible(false);
+            editFragPackets.setEnabled(false);
+        }
         editFragLength = findViewById(R.id.edit_frag_length);
         editFragInterval = findViewById(R.id.edit_frag_interval);
         switchFragPayload = findViewById(R.id.switch_frag_payload);
@@ -270,6 +280,9 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
         chipTls.setOnCheckedChangeListener((btn, isChecked) -> updateTunnelCardVisibility());
 
         switchFragment.setOnCheckedChangeListener((btn, isChecked) -> {
+            if (editFragPackets != null) {
+                editFragPackets.setText("tlshello");
+            }
             layoutFragmentFields.setVisibility(isChecked ? View.VISIBLE : View.GONE);
         });
     }
@@ -606,7 +619,7 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
             vt.allowInsecure = allowInsecure;
             vt.mux = switchMux != null && switchMux.isChecked();
             vt.fragmentEnabled = fragmentEnabled;
-            vt.fragmentPackets = editFragPackets.getText() != null ? editFragPackets.getText().toString().trim() : "tlshello";
+            vt.fragmentPackets = "tlshello";
             vt.fragmentLength = editFragLength.getText() != null ? editFragLength.getText().toString().trim() : "100-200";
             vt.fragmentInterval = editFragInterval.getText() != null ? editFragInterval.getText().toString().trim() : "10-20";
             vt.payloadFragmentation = switchFragPayload != null && switchFragPayload.isChecked();
@@ -872,7 +885,7 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
             spinnerTlsVersion.setText(outbound.vortexTunnel.tlsVersion, false);
             switchMux.setChecked(outbound.vortexTunnel.mux);
             switchFragment.setChecked(outbound.vortexTunnel.fragmentEnabled);
-            editFragPackets.setText(outbound.vortexTunnel.fragmentPackets);
+            editFragPackets.setText("tlshello");
             editFragLength.setText(outbound.vortexTunnel.fragmentLength);
             editFragInterval.setText(outbound.vortexTunnel.fragmentInterval);
             switchFragPayload.setChecked(outbound.vortexTunnel.payloadFragmentation);

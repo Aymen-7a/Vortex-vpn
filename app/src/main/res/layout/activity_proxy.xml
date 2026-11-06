@@ -5,7 +5,9 @@
     android:id="@+id/main"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
+    android:background="?android:attr/colorBackground"
     android:fillViewport="true"
+    android:fitsSystemWindows="true"
     tools:context=".ui.proxy.ProxyActivity">
 
     <LinearLayout
@@ -34,6 +36,8 @@
                     style="?attr/textAppearanceTitleMedium"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
+                    android:textColor="?attr/colorOnSurface"
+                    android:textStyle="bold"
                     android:text="@string/tunnel_method" />
 
                 <com.google.android.material.chip.ChipGroup
@@ -227,13 +231,20 @@
                         style="?attr/textInputOutlinedStyle"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
+                        android:enabled="false"
                         android:hint="@string/packets">
 
                         <com.google.android.material.textfield.TextInputEditText
                             android:id="@+id/edit_frag_packets"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:inputType="text|textNoSuggestions"
+                            android:clickable="false"
+                            android:cursorVisible="false"
+                            android:enabled="false"
+                            android:focusable="false"
+                            android:focusableInTouchMode="false"
+                            android:inputType="none"
+                            android:longClickable="false"
                             android:singleLine="true"
                             android:text="tlshello" />
 
@@ -289,12 +300,23 @@
 
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- Dynamic Server Protocol Inputs -->
-        <androidx.recyclerview.widget.RecyclerView
-            android:id="@+id/recycler_view"
+        <!-- Dynamic Server Protocol Inputs Card (Matches SSH & OpenVPN Cards) -->
+        <com.google.android.material.card.MaterialCardView
+            android:id="@+id/card_protocol_inputs"
+            style="?attr/materialCardViewFilledStyle"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:nestedScrollingEnabled="false" />
+            android:layout_marginHorizontal="12dp"
+            android:layout_marginTop="12dp">
+
+            <androidx.recyclerview.widget.RecyclerView
+                android:id="@+id/recycler_view"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:paddingVertical="8dp"
+                android:nestedScrollingEnabled="false" />
+
+        </com.google.android.material.card.MaterialCardView>
 
     </LinearLayout>
 

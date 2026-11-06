@@ -1,13 +1,56 @@
 <resources>
-    <!-- Base application theme. -->
+    <!-- Unified Material 3 Light Theme for Vortex VPN -->
     <style name="Theme.VortexVPN" parent="Theme.Material3.Light">
-        <item name="colorPrimary">@color/purple_500</item>
+        <item name="colorPrimary">@color/vortex_primary_light</item>
         <item name="colorPrimaryVariant">@color/purple_700</item>
-        <item name="colorOnPrimary">@color/white</item>
-        <item name="colorSecondary">@color/teal_700</item>
-        <item name="colorSecondaryVariant">@color/teal_700</item>
-        <item name="colorOnSecondary">@color/white</item>
-        <item name="android:statusBarColor">?attr/colorSurface</item>
+        <item name="colorOnPrimary">@color/vortex_on_primary_light</item>
+        <item name="colorPrimaryContainer">@color/vortex_primary_container_light</item>
+        <item name="colorOnPrimaryContainer">@color/vortex_on_primary_container_light</item>
+
+        <item name="colorSecondary">@color/vortex_secondary_light</item>
+        <item name="colorSecondaryVariant">@color/vortex_secondary_light</item>
+        <item name="colorOnSecondary">@color/vortex_on_secondary_light</item>
+        <item name="colorSecondaryContainer">@color/vortex_secondary_container_light</item>
+        <item name="colorOnSecondaryContainer">@color/vortex_on_secondary_container_light</item>
+
+        <item name="colorTertiary">@color/vortex_tertiary_light</item>
+        <item name="colorOnTertiary">@color/vortex_on_tertiary_light</item>
+        <item name="colorTertiaryContainer">@color/vortex_tertiary_container_light</item>
+        <item name="colorOnTertiaryContainer">@color/vortex_on_tertiary_container_light</item>
+
+        <item name="android:colorBackground">@color/vortex_background_light</item>
+        <item name="colorOnBackground">@color/vortex_on_background_light</item>
+        <item name="colorSurface">@color/vortex_surface_light</item>
+        <item name="colorOnSurface">@color/vortex_on_surface_light</item>
+        <item name="colorSurfaceVariant">@color/vortex_surface_variant_light</item>
+        <item name="colorOnSurfaceVariant">@color/vortex_on_surface_variant_light</item>
+
+        <item name="colorSurfaceContainerLowest">@color/vortex_surface_container_lowest_light</item>
+        <item name="colorSurfaceContainerLow">@color/vortex_surface_container_low_light</item>
+        <item name="colorSurfaceContainer">@color/vortex_surface_container_light</item>
+        <item name="colorSurfaceContainerHigh">@color/vortex_surface_container_high_light</item>
+        <item name="colorSurfaceContainerHighest">@color/vortex_surface_container_highest_light</item>
+
+        <item name="colorOutline">@color/vortex_outline_light</item>
+        <item name="colorOutlineVariant">@color/vortex_outline_variant_light</item>
+
+        <item name="android:statusBarColor">@color/vortex_surface_light</item>
+        <item name="android:navigationBarColor">@color/vortex_surface_light</item>
+        <item name="actionBarStyle">@style/Widget.VortexVPN.ActionBar</item>
+        <item name="materialCardViewFilledStyle">@style/Widget.VortexVPN.CardView.Filled</item>
+    </style>
+
+    <style name="Widget.VortexVPN.ActionBar" parent="Widget.Material3.ActionBar.Solid">
+        <item name="background">?attr/colorSurface</item>
+        <item name="backgroundStacked">?attr/colorSurface</item>
+        <item name="elevation">0dp</item>
+    </style>
+
+    <style name="Widget.VortexVPN.CardView.Filled" parent="Widget.Material3.CardView.Filled">
+        <item name="cardBackgroundColor">?attr/colorSurfaceContainerHigh</item>
+        <item name="cardCornerRadius">16dp</item>
+        <item name="cardElevation">0dp</item>
+        <item name="strokeWidth">0dp</item>
     </style>
 
     <style name="Theme.VortexVPN.Black" parent="Theme.VortexVPN">
