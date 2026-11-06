@@ -133,7 +133,20 @@ public class DNSActivity extends AppCompatActivity {
         rbCloudflare.setChecked(selectedMode == DnsMode.CLOUDFLARE);
         rbAlibaba.setChecked(selectedMode == DnsMode.ALIBABA);
         rbCustom.setChecked(selectedMode == DnsMode.CUSTOM);
-        layoutCustomOctets.setVisibility(selectedMode == DnsMode.CUSTOM ? View.VISIBLE : View.GONE);
+        if (selectedMode == DnsMode.CUSTOM) {
+            if (layoutCustomOctets.getVisibility() != View.VISIBLE) {
+                layoutCustomOctets.setAlpha(0f);
+                layoutCustomOctets.setTranslationY(-16f);
+                layoutCustomOctets.setVisibility(View.VISIBLE);
+                layoutCustomOctets.animate()
+                        .alpha(1f)
+                        .translationY(0f)
+                        .setDuration(220)
+                        .start();
+            }
+        } else {
+            layoutCustomOctets.setVisibility(View.GONE);
+        }
     }
 
     private void saveAndFinish() {

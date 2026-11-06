@@ -230,8 +230,7 @@ public class MyApplication extends Application {
 
                 SharedPreferences defaultPrefs = PreferenceManager.getDefaultSharedPreferences(this);
                 String[] legacyDefaultNames = new String[]{
-                        "io.github.exclude0122.xivpn_preferences",
-                        "cn.gov.xivpn2_preferences"
+                        "vortexvpn_legacy_preferences"
                 };
                 for (String legacyName : legacyDefaultNames) {
                     SharedPreferences oldDef = getSharedPreferences(legacyName, Context.MODE_PRIVATE);

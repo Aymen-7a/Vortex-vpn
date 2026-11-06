@@ -72,19 +72,19 @@ public class GeoAssetsActivity extends AppCompatActivity {
                                 url = "https://github.com/v2fly/geoip/releases/latest/download/geoip-only-cn-private.dat";
                                 break;
                             case 2:
-                                url = "https://github.com/Exclude0122/geoip/releases/latest/download/geoip.dat";
+                                url = "https://github.com/Loyalsoldier/geoip/releases/latest/download/geoip.dat";
                                 break;
                             case 3:
-                                url = "https://github.com/Exclude0122/geoip/releases/latest/download/geoip-only-cn-private.dat";
+                                url = "https://github.com/Loyalsoldier/geoip/releases/latest/download/geoip-only-cn-private.dat";
                                 break;
                             case 4:
-                                url = "https://github.com/Exclude0122/geoip/releases/latest/download/geoip-only-ru-private.dat";
+                                url = "https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geoip.dat";
                                 break;
                             case 5:
-                                url = "https://github.com/Exclude0122/geoip/releases/latest/download/geoip-only-ir-private.dat";
+                                url = "https://github.com/Chocolate4U/Iran-v2ray-rules/releases/latest/download/geoip.dat";
                                 break;
                             case 6:
-                                url = "https://github.com/Exclude0122/geoip/releases/latest/download/geoip-only-kp-private.dat";
+                                url = "https://github.com/v2fly/geoip/releases/latest/download/geoip.dat";
                                 break;
                             case 7:
                                 url = "https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geoip.dat";

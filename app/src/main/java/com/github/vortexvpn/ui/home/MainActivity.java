@@ -20,6 +20,9 @@ import com.github.vortexvpn.R;
 import com.github.vortexvpn.ui.BlackBackground;
 
 public class MainActivity extends AppCompatActivity {
+
+    private int currentNavId = R.id.home;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -44,6 +47,7 @@ public class MainActivity extends AppCompatActivity {
 
         // show home by default
         if (savedInstanceState == null) {
+            currentNavId = R.id.home;
             getSupportFragmentManager()
                     .beginTransaction()
                     .replace(R.id.nav_host_fragment, new HomeFragment())
@@ -51,29 +55,38 @@ public class MainActivity extends AppCompatActivity {
             if (actionBar != null) {
                 actionBar.setTitle(R.string.app_name);
             }
+        } else {
+            currentNavId = savedInstanceState.getInt("CURRENT_NAV_ID", R.id.home);
         }
 
         BottomNavigationView navigationView = findViewById(R.id.navView);
         navigationView.setOnItemSelectedListener(item -> {
+            int itemId = item.getItemId();
+            if (itemId == currentNavId && getSupportFragmentManager().findFragmentById(R.id.nav_host_fragment) != null) {
+                return true;
+            }
+
             Fragment fragment = null;
             int titleRes = 0;
-            if (item.getItemId() == R.id.home) {
+            if (itemId == R.id.home) {
                 fragment = new HomeFragment();
                 titleRes = R.string.app_name;
-            } else if (item.getItemId() == R.id.proxies) {
+            } else if (itemId == R.id.proxies) {
                 fragment = new ProxiesFragment2();
                 titleRes = R.string.proxies;
-            } else if (item.getItemId() == R.id.logs) {
+            } else if (itemId == R.id.logs) {
                 fragment = new LogsFragment();
                 titleRes = R.string.logs_tab;
-            } else if (item.getItemId() == R.id.settings) {
+            } else if (itemId == R.id.settings) {
                 fragment = new AllSettingsFragment();
                 titleRes = R.string.settings;
             }
 
             if (fragment != null) {
+                currentNavId = itemId;
                 getSupportFragmentManager()
                         .beginTransaction()
+                        .setCustomAnimations(R.anim.m3_fade_through_in, R.anim.m3_fade_through_out)
                         .replace(R.id.nav_host_fragment, fragment)
                         .commit();
                 if (actionBar != null && titleRes != 0) {
@@ -89,10 +102,19 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    public void openLogsTab() {
+    @Override
+    protected void onSaveInstanceState(@NonNull Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putInt("CURRENT_NAV_ID", currentNavId);
+    }
+
+    /**
+     * Switches to the Proxies tab when the user taps the Selected Profile Card on the Home screen.
+     */
+    public void openProxiesTab() {
         BottomNavigationView navigationView = findViewById(R.id.navView);
         if (navigationView != null) {
-            navigationView.setSelectedItemId(R.id.logs);
+            navigationView.setSelectedItemId(R.id.proxies);
         }
     }
 

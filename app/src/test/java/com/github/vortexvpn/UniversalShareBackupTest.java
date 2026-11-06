@@ -1314,6 +1314,40 @@ public class UniversalShareBackupTest {
         );
         assertTrue(com.github.vortexvpn.service.sharing.LockedProfileVault.isLockedConfig(expiredSealed));
         assertTrue(com.github.vortexvpn.service.sharing.LockedProfileVault.isExpired(ctx, expiredSealed));
+
+        // 4. Verify Local Bilingual HTML Privacy Policy & Terms of Use (Zero External URLs / Zero exclude0122)
+        assertEquals(
+                com.github.vortexvpn.ui.PrivacyPolicyActivity.ASSET_URL_AR,
+                com.github.vortexvpn.ui.PrivacyPolicyActivity.resolveAssetUrlForLanguage("ar")
+        );
+        assertEquals(
+                com.github.vortexvpn.ui.PrivacyPolicyActivity.ASSET_URL_AR,
+                com.github.vortexvpn.ui.PrivacyPolicyActivity.resolveAssetUrlForLanguage("ar-SA")
+        );
+        assertEquals(
+                com.github.vortexvpn.ui.PrivacyPolicyActivity.ASSET_URL_EN,
+                com.github.vortexvpn.ui.PrivacyPolicyActivity.resolveAssetUrlForLanguage("en")
+        );
+
+        java.io.File arHtml = new java.io.File("src/main/assets/privacy_policy_ar.html");
+        if (!arHtml.exists()) {
+            arHtml = new java.io.File("app/src/main/assets/privacy_policy_ar.html");
+        }
+        assertTrue("Arabic privacy_policy_ar.html must exist in assets", arHtml.exists());
+        String arHtmlText = new String(java.nio.file.Files.readAllBytes(arHtml.toPath()), StandardCharsets.UTF_8);
+        assertTrue(arHtmlText.contains("Vortex VPN"));
+        assertTrue(arHtmlText.contains("سياسة الخصوصية"));
+        assertFalse(arHtmlText.toLowerCase().contains("exclude0122"));
+
+        java.io.File enHtml = new java.io.File("src/main/assets/privacy_policy_en.html");
+        if (!enHtml.exists()) {
+            enHtml = new java.io.File("app/src/main/assets/privacy_policy_en.html");
+        }
+        assertTrue("English privacy_policy_en.html must exist in assets", enHtml.exists());
+        String enHtmlText = new String(java.nio.file.Files.readAllBytes(enHtml.toPath()), StandardCharsets.UTF_8);
+        assertTrue(enHtmlText.contains("Vortex VPN"));
+        assertTrue(enHtmlText.contains("Privacy Policy"));
+        assertFalse(enHtmlText.toLowerCase().contains("exclude0122"));
     }
 }
 

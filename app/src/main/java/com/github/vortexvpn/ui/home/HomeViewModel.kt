@@ -2,14 +2,13 @@ package com.github.vortexvpn.ui.home
 
 import android.app.Application
 import android.content.Context
-import android.content.Intent
 import android.content.SharedPreferences
 import android.util.Log
 import android.util.Pair
-import androidx.lifecycle.AndroidViewModel
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.AndroidViewModel
 import com.github.vortexvpn.MyApplication
 import com.github.vortexvpn.database.AppDatabase
 import com.github.vortexvpn.database.Proxy
@@ -19,7 +18,6 @@ import com.github.vortexvpn.xrayconfig.LabelSubscription
 import com.github.vortexvpn.xrayconfig.Outbound
 import com.github.vortexvpn.xrayconfig.ProxyChainSettings
 import com.github.vortexvpn.xrayconfig.ProxyGroupSettings
-import com.github.vortexvpn.xrayconfig.RoutingRule
 import com.google.common.reflect.TypeToken
 import com.google.gson.Gson
 import com.google.gson.GsonBuilder
@@ -33,6 +31,12 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         private set
 
     var message by mutableStateOf("")
+        private set
+
+    /**
+     * Currently selected catch-all profile displayed directly below the Connect switch on Home.
+     */
+    var selectedProxy by mutableStateOf<Proxy?>(null)
         private set
 
     /**
@@ -57,10 +61,33 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         activeTab = tab
     }
 
+    fun refreshSelectedProxy() {
+        val sp: SharedPreferences = getApplication<Application>().getSharedPreferences(MyApplication.PREFS_NAME, Context.MODE_PRIVATE)
+        val selectedLabel = sp.getString("SELECTED_LABEL", "No Proxy (Bypass Mode)") ?: "No Proxy (Bypass Mode)"
+        val selectedSubscription = sp.getString("SELECTED_SUBSCRIPTION", "none") ?: "none"
+
+        val found = try {
+            AppDatabase.getInstance().proxyDao().find(selectedLabel, selectedSubscription)
+        } catch (e: Exception) {
+            null
+        }
+
+        if (found != null) {
+            selectedProxy = found
+        } else {
+            val fallback = Proxy()
+            fallback.label = selectedLabel
+            fallback.subscription = selectedSubscription
+            fallback.protocol = "freedom"
+            fallback.config = "{\"protocol\": \"freedom\"}"
+            selectedProxy = fallback
+        }
+    }
+
     fun refreshGroups() {
+        refreshSelectedProxy()
 
         // update proxy groups
-
         val map = HashMap<LabelSubscription, Pair<List<LabelSubscription>, LabelSubscription>>()
         for (proxy in findUsedProxyGroups()) {
             val key = LabelSubscription(proxy.label, proxy.subscription)
@@ -69,13 +96,13 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             val proxyGroupSettings: Outbound<ProxyGroupSettings> =
                 gson.fromJson(proxy.config, object : TypeToken<Outbound<ProxyGroupSettings>>() {}.type)
 
-            if (proxyGroupSettings.settings.selected == null) {
-                // default to the first one
-                // same behavior as VortexVpnService
+            if (proxyGroupSettings.settings.selected == null && proxyGroupSettings.settings.proxies.isNotEmpty()) {
                 proxyGroupSettings.settings.selected = proxyGroupSettings.settings.proxies[0]
             }
 
-            map[key] = Pair(proxyGroupSettings.settings.proxies, proxyGroupSettings.settings.selected)
+            if (proxyGroupSettings.settings.selected != null) {
+                map[key] = Pair(proxyGroupSettings.settings.proxies, proxyGroupSettings.settings.selected)
+            }
         }
 
         groups = map
@@ -83,10 +110,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onServerSelected(group: LabelSubscription, selected: LabelSubscription) {
-
-        // on proxy group selection change
-
-        val proxyGroup = AppDatabase.getInstance().proxyDao().find(group.label, group.subscription)
+        val proxyGroup = AppDatabase.getInstance().proxyDao().find(group.label, group.subscription) ?: return
 
         val gson = GsonBuilder().setPrettyPrinting().create()
         val proxyGroupSettings: Outbound<ProxyGroupSettings> =
@@ -100,8 +124,6 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
         VortexVpnService.markConfigStale(getApplication())
 
-        // update in-memory state
-
         val current = groups[group] ?: return
         groups = groups.toMutableMap().apply {
             put(group, Pair(current.first, selected))
@@ -112,16 +134,13 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         val proxies = ArrayList<Proxy>()
         val visited = HashSet<LabelSubscription>()
 
-        // catch all
         val sp: SharedPreferences = getApplication<Application>().getSharedPreferences(MyApplication.PREFS_NAME, Context.MODE_PRIVATE)
         val selectedLabel = sp.getString("SELECTED_LABEL", "No Proxy (Bypass Mode)")
         val selectedSubscription = sp.getString("SELECTED_SUBSCRIPTION", "none")
         recurseUsedProxyGroups(LabelSubscription(selectedLabel, selectedSubscription), proxies, visited)
 
-        // routing
         try {
             val rules = Rules.readRules(getApplication<Application>().filesDir)
-
             for (rule in rules) {
                 recurseUsedProxyGroups(LabelSubscription(rule.outboundLabel, rule.outboundSubscription), proxies, visited)
             }
@@ -132,10 +151,6 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         return proxies
     }
 
-    /**
-     * Recursively find proxy groups used by newProxy.
-     * @param proxies proxy groups
-     */
     private fun recurseUsedProxyGroups(labelSub: LabelSubscription, proxies: ArrayList<Proxy>, visited: HashSet<LabelSubscription>) {
         if (visited.contains(labelSub)) {
             return
@@ -145,10 +160,8 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         val newProxy = AppDatabase.getInstance().proxyDao().find(labelSub.label, labelSub.subscription) ?: return
 
         if (newProxy.protocol == "proxy-group") {
-            // add the new proxy group to proxies
             proxies.add(newProxy)
 
-            // recursively find its dependencies
             val gson = Gson()
             val proxyGroupSettings: Outbound<ProxyGroupSettings> =
                 gson.fromJson(newProxy.config, object : TypeToken<Outbound<ProxyGroupSettings>>() {}.type)
@@ -157,7 +170,6 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 recurseUsedProxyGroups(newLabelSub, proxies, visited)
             }
         } else if (newProxy.protocol == "proxy-chain") {
-            // recursively find its dependencies
             val gson = Gson()
             val proxyChainSettings: Outbound<ProxyChainSettings> =
                 gson.fromJson(newProxy.config, object : TypeToken<Outbound<ProxyChainSettings>>() {}.type)

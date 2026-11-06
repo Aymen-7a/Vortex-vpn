@@ -1,52 +1,67 @@
 package com.github.vortexvpn.ui.home
 
-import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
-import android.util.Log
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Toast
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.core.net.toUri
 import androidx.fragment.app.Fragment
 import com.github.vortexvpn.BuildConfig
 import com.github.vortexvpn.R
+import com.github.vortexvpn.database.DnsSettingsManager
+import com.github.vortexvpn.service.VortexVpnService
 import com.github.vortexvpn.service.sharing.VortexCryptoEngine
+import com.github.vortexvpn.ui.DNSActivity
 import com.github.vortexvpn.ui.DNSToolboxActivity
 import com.github.vortexvpn.ui.LatencyActivity
 import com.github.vortexvpn.ui.LicensesActivity
 import com.github.vortexvpn.ui.PreferenceActivity
+import com.github.vortexvpn.ui.PrivacyPolicyActivity
 import com.github.vortexvpn.ui.RulesActivity
 import com.github.vortexvpn.ui.SubscriptionsActivity
 import com.github.vortexvpn.ui.ui.theme.VortexVpnTheme
@@ -73,7 +88,114 @@ fun MyListItem(icon: Int, text: String, supportingText: String? = null, onClick:
     )
 }
 
+@Composable
+fun DnsSettingsSectionCard(
+    checked: Boolean,
+    checkboxLabel: String,
+    setDnsLabel: String,
+    onCheckedChange: (Boolean) -> Unit,
+    onOpenDnsSettings: () -> Unit
+) {
+    val toggleContainerColor by animateColorAsState(
+        targetValue = if (checked) {
+            MaterialTheme.colorScheme.secondaryContainer
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerHigh
+        },
+        animationSpec = tween(durationMillis = 250),
+        label = "dns_toggle_bg"
+    )
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 14.dp)
+    ) {
+        Card(
+            shape = RoundedCornerShape(14.dp),
+            colors = CardDefaults.cardColors(
+                containerColor = toggleContainerColor
+            ),
+            modifier = Modifier
+                .weight(1.35f)
+                .height(52.dp),
+            onClick = { onCheckedChange(!checked) }
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 8.dp)
+            ) {
+                Checkbox(
+                    checked = checked,
+                    onCheckedChange = onCheckedChange
+                )
+                AnimatedContent(
+                    targetState = checkboxLabel,
+                    transitionSpec = {
+                        fadeIn(animationSpec = tween(200)) togetherWith fadeOut(animationSpec = tween(150))
+                    },
+                    label = "dns_mode_label"
+                ) { targetLabel ->
+                    Text(
+                        text = targetLabel,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        color = if (checked) {
+                            MaterialTheme.colorScheme.onSecondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        }
+                    )
+                }
+            }
+        }
+
+        Card(
+            shape = RoundedCornerShape(14.dp),
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+            ),
+            modifier = Modifier
+                .weight(1f)
+                .height(52.dp),
+            onClick = onOpenDnsSettings
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 10.dp)
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.baseline_settings_24),
+                    tint = MaterialTheme.colorScheme.primary,
+                    contentDescription = setDnsLabel,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = setDnsLabel,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
 class AllSettingsFragment : Fragment() {
+
+    private var dnsChecked by mutableStateOf(false)
+    private var dnsCheckboxLabel by mutableStateOf("DNS (Default)")
 
     override fun onCreateView(
         inflater: LayoutInflater, container: ViewGroup?,
@@ -82,13 +204,15 @@ class AllSettingsFragment : Fragment() {
         return inflater.inflate(R.layout.fragment_all_settings, container, false)
     }
 
-    private fun openUrl(url: String) {
-        try {
-            val browserIntent = Intent(Intent.ACTION_VIEW, url.toUri())
-            startActivity(browserIntent)
-        } catch (e: ActivityNotFoundException) {
-            Log.e("SettingsFragment", "open browser", e)
-        }
+    override fun onResume() {
+        super.onResume()
+        refreshDnsState()
+    }
+
+    private fun refreshDnsState() {
+        val ctx = context ?: return
+        dnsChecked = DnsSettingsManager.isQuickDnsEnabled(ctx)
+        dnsCheckboxLabel = DnsSettingsManager.getCheckboxLabel(ctx)
     }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
@@ -96,6 +220,7 @@ class AllSettingsFragment : Fragment() {
         composeView.setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnLifecycleDestroyed(this))
 
         val deviceHwid = VortexCryptoEngine.getDeviceHwid(requireContext())
+        refreshDnsState()
 
         composeView.setContent {
             VortexVpnTheme {
@@ -106,14 +231,14 @@ class AllSettingsFragment : Fragment() {
                         .background(MaterialTheme.colorScheme.background)
                         .padding(14.dp),
                 ) {
-                    // Top Device ID Card (Tap to copy)
+                    // 1. Top Device ID Card (Tap to copy)
                     Card(
                         colors = CardDefaults.cardColors(
                             containerColor = MaterialTheme.colorScheme.primaryContainer
                         ),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(bottom = 14.dp),
+                            .padding(bottom = 12.dp),
                         onClick = {
                             val cm = requireContext().getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                             cm?.setPrimaryClip(ClipData.newPlainText("Vortex Device ID", deviceHwid))
@@ -145,6 +270,22 @@ class AllSettingsFragment : Fragment() {
                             )
                         }
                     }
+
+                    // 2. DNS Control Section (Moved from Home Screen directly below Device ID)
+                    DnsSettingsSectionCard(
+                        checked = dnsChecked,
+                        checkboxLabel = dnsCheckboxLabel,
+                        setDnsLabel = getString(R.string.set_dns_title),
+                        onCheckedChange = { enabled ->
+                            val ctx = requireContext()
+                            DnsSettingsManager.setQuickDnsEnabled(ctx, enabled)
+                            VortexVpnService.markConfigStale(ctx)
+                            refreshDnsState()
+                        },
+                        onOpenDnsSettings = {
+                            startActivity(Intent(requireContext(), DNSActivity::class.java))
+                        }
+                    )
 
                     Card(
                         modifier = Modifier.fillMaxWidth()
@@ -210,7 +351,7 @@ class AllSettingsFragment : Fragment() {
                                 R.drawable.article,
                                 getString(R.string.privacy_policy),
                             ) {
-                                openUrl("https://exclude0122.github.io/docs/privacy-policy.html")
+                                startActivity(Intent(requireContext(), PrivacyPolicyActivity::class.java))
                             }
 
                             MyListItem(
