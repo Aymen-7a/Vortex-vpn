@@ -350,13 +350,9 @@ class HomeFragment : Fragment() {
 
                 val expiredTextColor = if (darkTheme) ExpiredRedTextDark else ExpiredRedTextLight
 
-                val displayLabel = if (p.protocol == "freedom" && (p.subscription == null || p.subscription == "none")) {
-                    "Direct"
-                } else {
-                    p.label ?: "Direct"
-                }
+                val displayLabel = p.label ?: getString(R.string.no_proxy_selected)
 
-                val protoLower = (p.protocol ?: "freedom").lowercase()
+                val protoLower = (p.protocol ?: "").lowercase()
                 val protocolSubtitle = if (p.subscription != null && p.subscription != "none" && p.subscription.isNotEmpty()) {
                     "$protoLower / ${p.subscription}"
                 } else {
@@ -364,7 +360,7 @@ class HomeFragment : Fragment() {
                 }
 
                 Card(
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(16.dp),
                     border = cardBorder,
                     colors = CardDefaults.cardColors(
                         containerColor = animatedContainerColor
@@ -420,6 +416,48 @@ class HomeFragment : Fragment() {
                         Icon(
                             painter = painterResource(R.drawable.baseline_chevron_right_24),
                             tint = if (isExpired) expiredTextColor else MaterialTheme.colorScheme.onPrimaryContainer,
+                            contentDescription = null,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
+            } else {
+                Card(
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = onClick
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 14.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = getString(R.string.no_proxy_selected),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = getString(R.string.no_proxy_selected_subtitle),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Icon(
+                            painter = painterResource(R.drawable.baseline_chevron_right_24),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             contentDescription = null,
                             modifier = Modifier.size(22.dp)
                         )
@@ -499,6 +537,16 @@ class HomeFragment : Fragment() {
         viewModel.updateMessage("")
 
         if (isChecked) {
+            if (viewModel.selectedProxy == null) {
+                android.widget.Toast.makeText(
+                    requireContext(),
+                    R.string.select_profile_first_toast,
+                    android.widget.Toast.LENGTH_SHORT
+                ).show()
+                navigateToProxiesTab()
+                return
+            }
+
             val intent = VortexVpnService.prepare(requireContext())
             if (intent != null) {
                 startActivityForResult(intent, 200)

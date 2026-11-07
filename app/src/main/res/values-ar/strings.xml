@@ -317,4 +317,19 @@
     <!-- App Language Switcher -->
     <string name="app_language">لغة التطبيق (Language)</string>
     <string name="language_system_default">تلقائي (حسب لغة الجهاز)</string>
+
+    <!-- Default None Profile & Proxies Search/Categories -->
+    <string name="no_proxy_selected">لا يوجد</string>
+    <string name="no_proxy_selected_subtitle">اضغط لاختيار أو إضافة إعداد اتصال</string>
+    <string name="select_profile_first_toast">يرجى اختيار إعداد اتصال أولاً</string>
+    <string name="search_proxies_hint">ابحث في الإعدادات (الاسم أو البروتوكول)…</string>
+    <string name="clear_search">مسح البحث</string>
+    <string name="category_all">الكل</string>
+    <string name="category_expired">منتهي</string>
+    <string name="category_locked">مقفل</string>
+    <string name="category_groups">مجموعات وسلاسل</string>
+    <string name="no_proxies_empty_title">لا توجد إعدادات مضافة</string>
+    <string name="no_proxies_empty_subtitle">اضغط على زر (+) في الأعلى لإضافة إعداد جديد أو استيراده من الحافظة أو ملف</string>
+    <string name="no_matching_proxies_title">لا توجد نتائج مطابقة</string>
+    <string name="no_matching_proxies_subtitle">جرّب البحث بكلمة أخرى أو تغيير التصنيف المحدد</string>
 </resources>

@@ -28,10 +28,12 @@ private val DarkColorScheme = darkColorScheme(
     onSurface = VortexOnSurfaceDark,
     surfaceVariant = VortexSurfaceVariantDark,
     onSurfaceVariant = VortexOnSurfaceVariantDark,
+    surfaceContainerLow = VortexSurfaceContainerLowDark,
     surfaceContainer = VortexSurfaceContainerDark,
-    surfaceContainerHigh = VortexSurfaceContainerDark,
-    surfaceContainerHighest = VortexSurfaceContainerDark,
+    surfaceContainerHigh = VortexSurfaceContainerHighDark,
+    surfaceContainerHighest = VortexSurfaceContainerHighestDark,
     outline = VortexOutlineDark,
+    outlineVariant = VortexOutlineVariantDark,
     error = ExpiredRedBorder
 )
 
@@ -50,10 +52,12 @@ private val LightColorScheme = lightColorScheme(
     onSurface = VortexOnSurfaceLight,
     surfaceVariant = VortexSurfaceVariantLight,
     onSurfaceVariant = VortexOnSurfaceVariantLight,
+    surfaceContainerLow = VortexSurfaceContainerLowLight,
     surfaceContainer = VortexSurfaceContainerLight,
-    surfaceContainerHigh = VortexSurfaceContainerLight,
-    surfaceContainerHighest = VortexSurfaceContainerLight,
+    surfaceContainerHigh = VortexSurfaceContainerHighLight,
+    surfaceContainerHighest = VortexSurfaceContainerHighestLight,
     outline = VortexOutlineLight,
+    outlineVariant = VortexOutlineVariantLight,
     error = ExpiredRedBorder
 )
 

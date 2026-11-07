@@ -38,6 +38,7 @@
         <item name="android:navigationBarColor">@color/vortex_surface_dark</item>
         <item name="actionBarStyle">@style/Widget.VortexVPN.ActionBar</item>
         <item name="materialCardViewFilledStyle">@style/Widget.VortexVPN.CardView.Filled</item>
+        <item name="materialCardViewElevatedStyle">@style/Widget.VortexVPN.CardView.Filled</item>
     </style>
 
     <style name="Widget.VortexVPN.ActionBar" parent="Widget.Material3.ActionBar.Solid">

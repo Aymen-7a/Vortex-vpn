@@ -63,8 +63,20 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshSelectedProxy() {
         val sp: SharedPreferences = getApplication<Application>().getSharedPreferences(MyApplication.PREFS_NAME, Context.MODE_PRIVATE)
-        val selectedLabel = sp.getString("SELECTED_LABEL", "No Proxy (Bypass Mode)") ?: "No Proxy (Bypass Mode)"
+        val selectedLabel = sp.getString("SELECTED_LABEL", "") ?: ""
         val selectedSubscription = sp.getString("SELECTED_SUBSCRIPTION", "none") ?: "none"
+
+        if (selectedLabel.isEmpty() ||
+            selectedLabel == "No Proxy (Bypass Mode)" ||
+            selectedLabel == "Direct" ||
+            selectedLabel == "Block"
+        ) {
+            if (selectedLabel.isNotEmpty()) {
+                Rules.setCatchAll(sp, "", "none")
+            }
+            selectedProxy = null
+            return
+        }
 
         val found = try {
             AppDatabase.getInstance().proxyDao().find(selectedLabel, selectedSubscription)
@@ -72,15 +84,12 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             null
         }
 
-        if (found != null) {
+        val proto = (found?.protocol ?: "").lowercase()
+        if (found != null && proto != "freedom" && proto != "blackhole" && proto != "dns") {
             selectedProxy = found
         } else {
-            val fallback = Proxy()
-            fallback.label = selectedLabel
-            fallback.subscription = selectedSubscription
-            fallback.protocol = "freedom"
-            fallback.config = "{\"protocol\": \"freedom\"}"
-            selectedProxy = fallback
+            Rules.setCatchAll(sp, "", "none")
+            selectedProxy = null
         }
     }
 

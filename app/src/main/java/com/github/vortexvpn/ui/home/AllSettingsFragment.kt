@@ -274,6 +274,7 @@ class AllSettingsFragment : Fragment() {
                 ) {
                     // 1. Top Device ID Card (Tap to copy)
                     Card(
+                        shape = RoundedCornerShape(16.dp),
                         colors = CardDefaults.cardColors(
                             containerColor = MaterialTheme.colorScheme.primaryContainer
                         ),
@@ -329,6 +330,10 @@ class AllSettingsFragment : Fragment() {
                     )
 
                     Card(
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                        ),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column {
@@ -352,15 +357,20 @@ class AllSettingsFragment : Fragment() {
 
                     Text(
                         text = getString(R.string.preferences),
-                        fontWeight = FontWeight.Medium,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.padding(top = 14.dp)
+                        modifier = Modifier.padding(top = 16.dp, start = 4.dp, end = 4.dp)
                     )
 
                     Card(
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                        ),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(top = 10.dp)
+                            .padding(top = 8.dp)
                     ) {
                         Column {
                             MyListItem(
@@ -379,15 +389,20 @@ class AllSettingsFragment : Fragment() {
 
                     Text(
                         text = getString(R.string.about),
-                        fontWeight = FontWeight.Medium,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.padding(top = 14.dp)
+                        modifier = Modifier.padding(top = 16.dp, start = 4.dp, end = 4.dp)
                     )
 
                     Card(
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                        ),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(top = 10.dp)
+                            .padding(top = 8.dp, bottom = 12.dp)
                     ) {
                         Column {
                             MyListItem(

@@ -30,20 +30,32 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.PrimaryScrollableTabRow
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
@@ -52,11 +64,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.Fragment
@@ -97,6 +113,13 @@ import okio.IOException
 import java.nio.charset.StandardCharsets
 import java.util.Collections
 import java.util.Objects
+
+private data class ProfileCategoryChip(
+    val key: String,
+    val label: String,
+    val count: Int,
+    val isExpiredCategory: Boolean = false
+)
 
 class ProxiesFragment2 : Fragment() {
 
@@ -197,160 +220,438 @@ class ProxiesFragment2 : Fragment() {
         composeView.setContent {
             VortexVpnTheme {
                 val darkTheme = isSystemInDarkTheme()
-                var selectedIndex by remember { mutableIntStateOf(0) }
+                val ctx = requireContext()
+                var selectedSubTabIndex by rememberSaveable { mutableIntStateOf(0) }
+                var searchQuery by rememberSaveable { mutableStateOf("") }
+                var selectedCategoryKey by rememberSaveable { mutableStateOf("ALL") }
 
-                val subscriptions = viewModel.allProxies
+                val userProxies = viewModel.allProxies.filter { p ->
+                    val proto = (p.protocol ?: "").lowercase()
+                    proto != "dns" && proto != "freedom" && proto != "blackhole"
+                }
+
+                val subscriptions = userProxies
                     .map { p -> p.subscription ?: "none" }
-                    .filter { p -> "none" != p }
-                    .toSet()
-                    .toList()
+                    .filter { sub -> sub != "none" && sub.isNotEmpty() }
+                    .distinct()
 
                 LaunchedEffect(subscriptions.size) {
-                    if (selectedIndex > subscriptions.size + 1) {
-                        selectedIndex = 0
+                    if (selectedSubTabIndex > subscriptions.size + 1) {
+                        selectedSubTabIndex = 0
                     }
                 }
+
+                var selectedSub = ""
+                if (subscriptions.isNotEmpty()) {
+                    if (selectedSubTabIndex == 1) {
+                        selectedSub = "none"
+                    } else if (selectedSubTabIndex >= 2 && selectedSubTabIndex - 2 < subscriptions.size) {
+                        selectedSub = subscriptions[selectedSubTabIndex - 2]
+                    }
+                }
+
+                val subFilteredProxies = userProxies.filter { p ->
+                    selectedSub.isEmpty() || selectedSub == (p.subscription ?: "none")
+                }
+
+                val expiredCount = subFilteredProxies.count { p ->
+                    LockedProfileVault.isExpired(ctx, p.config)
+                }
+                val lockedCount = subFilteredProxies.count { p ->
+                    LockedProfileVault.isLockedConfig(p.config)
+                }
+
+                val protocolSpecs = listOf(
+                    "ssh" to "SSH",
+                    "vless" to "VLESS",
+                    "trojan" to "Trojan",
+                    "vmess" to "VMess",
+                    "openvpn" to "OpenVPN",
+                    "shadowsocks" to "Shadowsocks",
+                    "wireguard" to "WireGuard",
+                    "hysteria" to "Hysteria",
+                    "http" to "HTTP",
+                    "socks" to "Socks5",
+                    "groups" to getString(R.string.category_groups)
+                )
+
+                val protocolChips = protocolSpecs.map { (protoKey, displayTitle) ->
+                    val count = if (protoKey == "groups") {
+                        subFilteredProxies.count {
+                            val pr = (it.protocol ?: "").lowercase()
+                            pr == "proxy-group" || pr == "proxy-chain"
+                        }
+                    } else {
+                        subFilteredProxies.count { (it.protocol ?: "").lowercase() == protoKey }
+                    }
+                    ProfileCategoryChip(
+                        key = "PROTO:$protoKey",
+                        label = if (count > 0) "$displayTitle ($count)" else displayTitle,
+                        count = count
+                    )
+                }.sortedByDescending { it.count > 0 }
+
+                val categoryChips = buildList {
+                    add(
+                        ProfileCategoryChip(
+                            key = "ALL",
+                            label = if (subFilteredProxies.isNotEmpty()) {
+                                "${getString(R.string.category_all)} (${subFilteredProxies.size})"
+                            } else {
+                                getString(R.string.category_all)
+                            },
+                            count = subFilteredProxies.size
+                        )
+                    )
+                    add(
+                        ProfileCategoryChip(
+                            key = "EXPIRED",
+                            label = if (expiredCount > 0) {
+                                "${getString(R.string.category_expired)} ($expiredCount)"
+                            } else {
+                                getString(R.string.category_expired)
+                            },
+                            count = expiredCount,
+                            isExpiredCategory = true
+                        )
+                    )
+                    if (lockedCount > 0 || selectedCategoryKey == "LOCKED") {
+                        add(
+                            ProfileCategoryChip(
+                                key = "LOCKED",
+                                label = "${getString(R.string.category_locked)} ($lockedCount)",
+                                count = lockedCount
+                            )
+                        )
+                    }
+                    addAll(protocolChips)
+                }
+
+                val trimmedQuery = searchQuery.trim().lowercase()
+                val filteredProxies = subFilteredProxies.filter { p ->
+                    val protoLower = (p.protocol ?: "").lowercase()
+                    val matchesCategory = when {
+                        selectedCategoryKey == "ALL" -> true
+                        selectedCategoryKey == "EXPIRED" -> LockedProfileVault.isExpired(ctx, p.config)
+                        selectedCategoryKey == "LOCKED" -> LockedProfileVault.isLockedConfig(p.config)
+                        selectedCategoryKey == "PROTO:groups" -> protoLower == "proxy-group" || protoLower == "proxy-chain"
+                        selectedCategoryKey.startsWith("PROTO:") -> protoLower == selectedCategoryKey.removePrefix("PROTO:")
+                        else -> true
+                    }
+                    val matchesQuery = trimmedQuery.isEmpty() ||
+                            (p.label ?: "").lowercase().contains(trimmedQuery) ||
+                            protoLower.contains(trimmedQuery) ||
+                            (p.subscription ?: "").lowercase().contains(trimmedQuery)
+                    matchesCategory && matchesQuery
+                }
+
+                val expiredTextColor = if (darkTheme) ExpiredRedTextDark else ExpiredRedTextLight
 
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
                         .background(MaterialTheme.colorScheme.background),
                 ) {
-                    PrimaryScrollableTabRow(
-                        selectedIndex,
-                        edgePadding = 0.dp,
-                    ) {
-                        Tab(
-                            selected = selectedIndex == 0,
-                            onClick = { selectedIndex = 0 },
-                            text = { Text(getString(R.string.all)) }
-                        )
-                        Tab(
-                            selected = selectedIndex == 1,
-                            onClick = { selectedIndex = 1 },
-                            text = { Text(getString(R.string.default_)) }
-                        )
-
-                        for ((idx, s) in subscriptions.withIndex()) {
+                    if (subscriptions.isNotEmpty()) {
+                        PrimaryScrollableTabRow(
+                            selectedSubTabIndex,
+                            edgePadding = 12.dp,
+                            containerColor = MaterialTheme.colorScheme.background
+                        ) {
                             Tab(
-                                selected = selectedIndex == idx + 2,
-                                onClick = { selectedIndex = idx + 2 },
-                                text = { Text(s) }
+                                selected = selectedSubTabIndex == 0,
+                                onClick = { selectedSubTabIndex = 0 },
+                                text = { Text(getString(R.string.all)) }
+                            )
+                            Tab(
+                                selected = selectedSubTabIndex == 1,
+                                onClick = { selectedSubTabIndex = 1 },
+                                text = { Text(getString(R.string.default_)) }
+                            )
+                            for ((idx, s) in subscriptions.withIndex()) {
+                                Tab(
+                                    selected = selectedSubTabIndex == idx + 2,
+                                    onClick = { selectedSubTabIndex = idx + 2 },
+                                    text = { Text(s) }
+                                )
+                            }
+                        }
+                    }
+
+                    // Search Bar
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        placeholder = {
+                            Text(
+                                text = getString(R.string.search_proxies_hint),
+                                style = MaterialTheme.typography.bodyMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                painter = painterResource(R.drawable.search),
+                                contentDescription = getString(R.string.search),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        },
+                        trailingIcon = if (searchQuery.isNotEmpty()) {
+                            {
+                                IconButton(onClick = { searchQuery = "" }) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.baseline_stop_24),
+                                        contentDescription = getString(R.string.clear_search),
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        } else null,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            focusedBorderColor = MaterialTheme.colorScheme.primary,
+                            unfocusedBorderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
+
+                    // Category Filter Chips (All, Expired, Locked, All Protocols)
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 6.dp)
+                    ) {
+                        items(
+                            items = categoryChips,
+                            key = { it.key }
+                        ) { chip ->
+                            val isSelected = selectedCategoryKey == chip.key
+                            val chipColors = if (chip.isExpiredCategory) {
+                                FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = if (darkTheme) ExpiredRedContainerDark else ExpiredRedContainerLight,
+                                    selectedLabelColor = expiredTextColor,
+                                    labelColor = if (chip.count > 0) expiredTextColor else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            } else {
+                                FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    labelColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+
+                            val chipBorder = if (chip.isExpiredCategory && (isSelected || chip.count > 0)) {
+                                FilterChipDefaults.filterChipBorder(
+                                    enabled = true,
+                                    selected = isSelected,
+                                    borderColor = ExpiredRedBorder.copy(alpha = 0.7f),
+                                    selectedBorderColor = ExpiredRedBorder,
+                                    selectedBorderWidth = 1.5.dp
+                                )
+                            } else {
+                                FilterChipDefaults.filterChipBorder(
+                                    enabled = true,
+                                    selected = isSelected,
+                                    borderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f),
+                                    selectedBorderColor = MaterialTheme.colorScheme.primary,
+                                    selectedBorderWidth = 1.2.dp
+                                )
+                            }
+
+                            FilterChip(
+                                selected = isSelected,
+                                onClick = {
+                                    selectedCategoryKey = if (isSelected && chip.key != "ALL") "ALL" else chip.key
+                                },
+                                label = {
+                                    Text(
+                                        text = chip.label,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
+                                    )
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                colors = chipColors,
+                                border = chipBorder
                             )
                         }
                     }
 
-                    var selectedSub = ""
-                    if (selectedIndex == 1) {
-                        selectedSub = "none"
-                    } else if (selectedIndex >= 2) {
-                        selectedSub = subscriptions[selectedIndex - 2]
-                    }
-
-                    val filteredProxies = viewModel.allProxies
-                        .filter { p -> selectedSub == "" || selectedSub == p.subscription }
-                        .filter { p -> p.protocol != "dns" }
-                        .toMutableList()
-
-                    LazyVerticalGrid(
-                        modifier = Modifier.padding(10.dp),
-                        columns = GridCells.Adaptive(minSize = 160.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        items(
-                            count = filteredProxies.size,
-                            key = { i -> "${filteredProxies[i].id}_${filteredProxies[i].label}_${filteredProxies[i].subscription}_${filteredProxies[i].config.hashCode()}" }
-                        ) { i ->
-                            val p = filteredProxies[i]
-                            val highlighted = p.subscription == viewModel.currentSub && p.label == viewModel.currentLabel
-                            val isLocked = LockedProfileVault.isLockedConfig(p.config)
-                            val isExpired = LockedProfileVault.isExpired(requireContext(), p.config)
-                            val isBuiltInBypass = (p.protocol == "freedom" || p.protocol == "blackhole") && p.subscription == "none"
-                            var menuExpanded by remember { mutableStateOf(false) }
-
-                            val cardContainerColor = when {
-                                isExpired -> if (darkTheme) ExpiredRedContainerDark else ExpiredRedContainerLight
-                                highlighted -> MaterialTheme.colorScheme.primaryContainer
-                                else -> MaterialTheme.colorScheme.surfaceContainer
-                            }
-
-                            val cardBorder = when {
-                                isExpired -> BorderStroke(1.5.dp, ExpiredRedBorder)
-                                highlighted -> BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
-                                else -> null
-                            }
-
-                            val expiredTextColor = if (darkTheme) ExpiredRedTextDark else ExpiredRedTextLight
-
-                            Box(modifier = Modifier.fillMaxSize()) {
-                                Card(
-                                    shape = RoundedCornerShape(14.dp),
-                                    border = cardBorder,
-                                    colors = CardDefaults.cardColors(
-                                        containerColor = cardContainerColor
-                                    ),
+                    if (filteredProxies.isEmpty()) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(24.dp)
+                        ) {
+                            Card(
+                                shape = RoundedCornerShape(18.dp),
+                                colors = CardDefaults.cardColors(
+                                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
                                     modifier = Modifier
-                                        .combinedClickable(
-                                            onClick = {
-                                                Rules.setCatchAll(sp, p.label, p.subscription)
-                                                VortexVpnService.markConfigStale(requireContext())
-                                                viewModel.setSelection(p.label, p.subscription)
-                                            },
-                                            onLongClick = { menuExpanded = true }
-                                        )
                                         .fillMaxWidth()
+                                        .padding(horizontal = 20.dp, vertical = 28.dp)
                                 ) {
-                                    Column(modifier = Modifier.padding(12.dp)) {
-                                        val displayLabel = if (p.protocol == "freedom" && p.subscription == "none") {
-                                            "Direct"
+                                    Text(
+                                        text = if (userProxies.isEmpty()) {
+                                            getString(R.string.no_proxies_empty_title)
                                         } else {
-                                            p.label
-                                        }
+                                            getString(R.string.no_matching_proxies_title)
+                                        },
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        textAlign = TextAlign.Center
+                                    )
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Text(
+                                        text = if (userProxies.isEmpty()) {
+                                            getString(R.string.no_proxies_empty_subtitle)
+                                        } else {
+                                            getString(R.string.no_matching_proxies_subtitle)
+                                        },
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        textAlign = TextAlign.Center
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        LazyVerticalGrid(
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            columns = GridCells.Adaptive(minSize = 156.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            items(
+                                count = filteredProxies.size,
+                                key = { i -> "${filteredProxies[i].id}_${filteredProxies[i].label}_${filteredProxies[i].subscription}_${filteredProxies[i].config.hashCode()}" }
+                            ) { i ->
+                                val p = filteredProxies[i]
+                                val highlighted = p.subscription == viewModel.currentSub && p.label == viewModel.currentLabel
+                                val isLocked = LockedProfileVault.isLockedConfig(p.config)
+                                val isExpired = LockedProfileVault.isExpired(ctx, p.config)
+                                var menuExpanded by remember { mutableStateOf(false) }
 
-                                        Text(
-                                            text = displayLabel,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            style = MaterialTheme.typography.bodyLarge,
-                                            fontWeight = if (highlighted) FontWeight.SemiBold else FontWeight.Medium,
-                                            color = if (isExpired) expiredTextColor else MaterialTheme.colorScheme.onSurface
-                                        )
-
-                                        if (isLocked) {
-                                            Spacer(modifier = Modifier.height(2.dp))
-                                            Text(
-                                                text = getString(R.string.profile_locked_badge),
-                                                style = MaterialTheme.typography.labelMedium,
-                                                fontWeight = FontWeight.Medium,
-                                                color = if (isExpired) expiredTextColor else MaterialTheme.colorScheme.primary
-                                            )
-                                        }
-
-                                        if (isExpired) {
-                                            Spacer(modifier = Modifier.height(2.dp))
-                                            Text(
-                                                text = getString(R.string.profile_expired_badge),
-                                                style = MaterialTheme.typography.labelMedium,
-                                                fontWeight = FontWeight.Bold,
-                                                color = expiredTextColor
-                                            )
-                                        }
-
-                                        Spacer(modifier = Modifier.height(4.dp))
-                                        Text(
-                                            text = p.protocol.uppercase(),
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = if (isExpired) expiredTextColor.copy(alpha = 0.85f) else MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
+                                val cardContainerColor = when {
+                                    isExpired -> if (darkTheme) ExpiredRedContainerDark else ExpiredRedContainerLight
+                                    highlighted -> MaterialTheme.colorScheme.primaryContainer
+                                    else -> MaterialTheme.colorScheme.surfaceContainerHigh
                                 }
 
-                                DropdownMenu(
-                                    expanded = menuExpanded,
-                                    onDismissRequest = { menuExpanded = false }
-                                ) {
-                                    if (!isBuiltInBypass) {
+                                val cardBorder = when {
+                                    isExpired -> BorderStroke(1.5.dp, ExpiredRedBorder)
+                                    highlighted -> BorderStroke(1.8.dp, MaterialTheme.colorScheme.primary)
+                                    else -> BorderStroke(0.8.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.18f))
+                                }
+
+                                Box(modifier = Modifier.fillMaxSize()) {
+                                    Card(
+                                        shape = RoundedCornerShape(16.dp),
+                                        border = cardBorder,
+                                        colors = CardDefaults.cardColors(
+                                            containerColor = cardContainerColor
+                                        ),
+                                        modifier = Modifier
+                                            .combinedClickable(
+                                                onClick = {
+                                                    Rules.setCatchAll(sp, p.label, p.subscription)
+                                                    VortexVpnService.markConfigStale(ctx)
+                                                    viewModel.setSelection(p.label, p.subscription)
+                                                },
+                                                onLongClick = { menuExpanded = true }
+                                            )
+                                            .fillMaxWidth()
+                                    ) {
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 14.dp, vertical = 12.dp)
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Text(
+                                                    text = p.label,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    style = MaterialTheme.typography.bodyLarge,
+                                                    fontWeight = if (highlighted) FontWeight.Bold else FontWeight.SemiBold,
+                                                    color = when {
+                                                        isExpired -> expiredTextColor
+                                                        highlighted -> MaterialTheme.colorScheme.onPrimaryContainer
+                                                        else -> MaterialTheme.colorScheme.onSurface
+                                                    },
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                if (highlighted && !isExpired) {
+                                                    Spacer(modifier = Modifier.width(6.dp))
+                                                    Icon(
+                                                        painter = painterResource(R.drawable.baseline_check_24),
+                                                        contentDescription = null,
+                                                        tint = MaterialTheme.colorScheme.primary,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                }
+                                            }
+
+                                            if (isLocked) {
+                                                Spacer(modifier = Modifier.height(3.dp))
+                                                Text(
+                                                    text = getString(R.string.profile_locked_badge),
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = if (isExpired) expiredTextColor else MaterialTheme.colorScheme.primary
+                                                )
+                                            }
+
+                                            if (isExpired) {
+                                                Spacer(modifier = Modifier.height(3.dp))
+                                                Text(
+                                                    text = getString(R.string.profile_expired_badge),
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = expiredTextColor
+                                                )
+                                            }
+
+                                            Spacer(modifier = Modifier.height(6.dp))
+                                            Text(
+                                                text = (p.protocol ?: "").uppercase(),
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.Medium,
+                                                color = when {
+                                                    isExpired -> expiredTextColor.copy(alpha = 0.85f)
+                                                    highlighted -> MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+                                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                                }
+                                            )
+                                        }
+                                    }
+
+                                    DropdownMenu(
+                                        expanded = menuExpanded,
+                                        onDismissRequest = { menuExpanded = false }
+                                    ) {
                                         DropdownMenuItem(
                                             text = { Text(getString(R.string.rename)) },
                                             onClick = {
@@ -358,28 +659,28 @@ class ProxiesFragment2 : Fragment() {
                                                 onRenameProxy(p)
                                             }
                                         )
+                                        DropdownMenuItem(
+                                            text = { Text(getString(R.string.edit)) },
+                                            onClick = {
+                                                menuExpanded = false
+                                                onEditProxy(p)
+                                            }
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text(getString(R.string.share)) },
+                                            onClick = {
+                                                menuExpanded = false
+                                                onShareProxy(p)
+                                            }
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text(getString(R.string.delete)) },
+                                            onClick = {
+                                                menuExpanded = false
+                                                onDeleteProxy(p)
+                                            }
+                                        )
                                     }
-                                    DropdownMenuItem(
-                                        text = { Text(getString(R.string.edit)) },
-                                        onClick = {
-                                            menuExpanded = false
-                                            onEditProxy(p)
-                                        }
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text(getString(R.string.share)) },
-                                        onClick = {
-                                            menuExpanded = false
-                                            onShareProxy(p)
-                                        }
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text(getString(R.string.delete)) },
-                                        onClick = {
-                                            menuExpanded = false
-                                            onDeleteProxy(p)
-                                        }
-                                    )
                                 }
                             }
                         }
@@ -397,10 +698,14 @@ class ProxiesFragment2 : Fragment() {
     private fun refresh() {
         viewModel.setProxies(AppDatabase.getInstance().proxyDao().findAll())
         val sp = requireContext().getSharedPreferences(MyApplication.PREFS_NAME, Context.MODE_PRIVATE)
-        viewModel.setSelection(
-            sp.getString("SELECTED_LABEL", "No Proxy (Bypass Mode)") ?: "No Proxy (Bypass Mode)",
-            sp.getString("SELECTED_SUBSCRIPTION", "none") ?: "none",
-        )
+        val rawLabel = sp.getString("SELECTED_LABEL", "") ?: ""
+        val rawSub = sp.getString("SELECTED_SUBSCRIPTION", "none") ?: "none"
+        if (rawLabel == "No Proxy (Bypass Mode)" || rawLabel == "Direct" || rawLabel == "Block") {
+            Rules.setCatchAll(sp, "", "none")
+            viewModel.setSelection("", "none")
+        } else {
+            viewModel.setSelection(rawLabel, rawSub)
+        }
     }
 
     private fun onRenameProxy(p: Proxy) {

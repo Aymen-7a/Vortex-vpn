@@ -323,4 +323,19 @@
     <string name="language_system_default">System Default</string>
     <string name="language_arabic" translatable="false">العربية (Arabic)</string>
     <string name="language_english" translatable="false">English (الإنجليزية)</string>
+
+    <!-- Default None Profile & Proxies Search/Categories -->
+    <string name="no_proxy_selected">None</string>
+    <string name="no_proxy_selected_subtitle">Tap to select or add a connection profile</string>
+    <string name="select_profile_first_toast">Please select a connection profile first</string>
+    <string name="search_proxies_hint">Search profiles by name or protocol…</string>
+    <string name="clear_search">Clear search</string>
+    <string name="category_all">All</string>
+    <string name="category_expired">Expired</string>
+    <string name="category_locked">Locked</string>
+    <string name="category_groups">Groups &amp; Chains</string>
+    <string name="no_proxies_empty_title">No profiles added yet</string>
+    <string name="no_proxies_empty_subtitle">Tap the (+) button above to add a manual profile or import from clipboard/file</string>
+    <string name="no_matching_proxies_title">No matching profiles</string>
+    <string name="no_matching_proxies_subtitle">Try a different search term or switch the selected category</string>
 </resources>

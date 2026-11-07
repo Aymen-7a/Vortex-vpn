@@ -11,18 +11,26 @@ class ProxiesViewModel : ViewModel() {
     var allProxies by mutableStateOf<List<Proxy>>(emptyList())
         private set
 
-    var currentLabel by mutableStateOf("No Proxy (Bypass Mode)")
+    var currentLabel by mutableStateOf("")
         private set
 
     var currentSub by mutableStateOf("none")
         private set
 
     fun setProxies(list: List<Proxy>) {
-        allProxies = list
+        allProxies = list.filter { p ->
+            val proto = (p.protocol ?: "").lowercase()
+            proto != "freedom" && proto != "blackhole" && proto != "dns"
+        }
     }
 
     fun setSelection(label: String, sub: String) {
-        currentLabel = label
-        currentSub = sub
+        if (label == "No Proxy (Bypass Mode)" || label == "Direct" || label == "Block") {
+            currentLabel = ""
+            currentSub = "none"
+        } else {
+            currentLabel = label
+            currentSub = sub
+        }
     }
 }

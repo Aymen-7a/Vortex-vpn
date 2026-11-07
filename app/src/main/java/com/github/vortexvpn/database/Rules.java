@@ -53,10 +53,14 @@ public class Rules {
         }
         writeRules(filesDir, rules);
 
-        String selectedLabel = sp.getString("SELECTED_LABEL", "No Proxy (Bypass Mode)");
+        String selectedLabel = sp.getString("SELECTED_LABEL", "");
         String selectedSubscription = sp.getString("SELECTED_SUBSCRIPTION", "none");
-        if (AppDatabase.getInstance().proxyDao().exists(selectedLabel, selectedSubscription) == 0) {
-            setCatchAll(sp, "No Proxy (Bypass Mode)", "none");
+        if (selectedLabel.isEmpty()
+                || "No Proxy (Bypass Mode)".equals(selectedLabel)
+                || "Direct".equals(selectedLabel)
+                || "Block".equals(selectedLabel)
+                || AppDatabase.getInstance().proxyDao().exists(selectedLabel, selectedSubscription) == 0) {
+            setCatchAll(sp, "", "none");
         }
 
     }

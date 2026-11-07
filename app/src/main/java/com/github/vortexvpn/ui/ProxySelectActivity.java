@@ -171,6 +171,10 @@ public class ProxySelectActivity extends AppCompatActivity {
         adapter.notifyItemRangeRemoved(0, oldSize);
 
         for (Proxy p : raw) {
+            String proto = p.protocol != null ? p.protocol.toLowerCase() : "";
+            if ("freedom".equals(proto) || "blackhole".equals(proto) || "dns".equals(proto)) {
+                continue;
+            }
             if (!excludeProtocols.contains(p.protocol)) {
                 currentTabProxies.add(p);
             }
