@@ -349,8 +349,7 @@ public class OpenVpnTunnelEngine {
                             socketProtect.protectSocket(socket);
                         }
                         socket.connect(new InetSocketAddress(addr, port), 15000);
-                        socket.setTcpNoDelay(true);
-                        socket.setKeepAlive(true);
+                        LocalTunnelEngine.configureHighSpeedSocket(socket);
                         activeSockets.add(socket);
                         return socket;
                     }
@@ -366,8 +365,8 @@ public class OpenVpnTunnelEngine {
                     }
                 });
 
-                session.setServerAliveInterval(15000);
-                session.setServerAliveCountMax(3);
+                session.setServerAliveInterval(8000);
+                session.setServerAliveCountMax(8);
                 session.connect(20000);
                 if (!"127.0.0.1".equals(targetHostForSession) && !"localhost".equalsIgnoreCase(targetHostForSession)) {
                     LocalTunnelEngine.pinVerifiedHostAddress(targetHostForSession);
@@ -390,12 +389,37 @@ public class OpenVpnTunnelEngine {
         }
     }
 
+    public boolean sendAntiIdlePulse() {
+        if (!isRunning) {
+            return false;
+        }
+        try {
+            synchronized (activeSockets) {
+                for (Socket s : activeSockets) {
+                    if (s != null && !s.isClosed() && s.isConnected()) {
+                        LocalTunnelEngine.configureTcpKeepAlive(s);
+                    }
+                }
+            }
+            Session current;
+            synchronized (sessionLock) {
+                current = fallbackSshSession;
+            }
+            if (current != null && current.isConnected()) {
+                current.sendKeepAliveMsg();
+                return true;
+            }
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     private void acceptLoop() {
         while (isRunning && socksServerSocket != null && !socksServerSocket.isClosed()) {
             try {
                 Socket client = socksServerSocket.accept();
-                client.setTcpNoDelay(true);
-                client.setKeepAlive(true);
+                LocalTunnelEngine.configureHighSpeedSocket(client);
                 activeSockets.add(client);
                 if (threadPool != null && !threadPool.isShutdown()) {
                     threadPool.submit(() -> {

@@ -19,6 +19,7 @@ import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
 import android.net.VpnService;
+import android.net.wifi.WifiManager;
 import android.os.Binder;
 import android.os.Build;
 import android.os.Handler;
@@ -200,7 +201,10 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     private ScheduledFuture<?> keepAliveTask = null;
     private final AtomicInteger consecutiveKeepAliveFailures = new AtomicInteger(0);
     private PowerManager.WakeLock handshakeWakeLock = null;
+    private PowerManager.WakeLock sessionWakeLock = null;
+    private WifiManager.WifiLock sessionWifiLock = null;
     private final Object wakeLockSync = new Object();
+    private volatile boolean isScreenOff = false;
 
     private final LocalTunnelEngine.TunnelEventListener tunnelEventListener = new LocalTunnelEngine.TunnelEventListener() {
         @Override
@@ -253,23 +257,51 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     private final BroadcastReceiver screenReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
-            if (Intent.ACTION_SCREEN_ON.equals(intent.getAction())) {
+            String action = intent != null ? intent.getAction() : null;
+            if (Intent.ACTION_SCREEN_ON.equals(action) || Intent.ACTION_USER_PRESENT.equals(action)) {
+                isScreenOff = false;
                 synchronized (vpnStateLock) {
                     if (vpnState == VPNState.DISCONNECTED) return;
                 }
+                ensureSessionLocksHeld();
                 startNotificationThread();
-                // Trigger an immediate non-blocking health check if the tunnel was idle while screen was off
-                if (vpnState == VPNState.CONNECTED && currentVerifierPort > 0 && requiresTunnelVerification(currentCatchAllProtocol)) {
+                // Trigger an immediate non-blocking anti-idle pulse & pre-warm when the screen turns on
+                if (vpnState == VPNState.CONNECTED) {
                     final int vPort = currentVerifierPort;
                     reconnectScheduler.execute(() -> {
                         try {
-                            evaluateTunnelHeartbeat(vPort);
+                            pulseAllActiveTunnelEngines();
+                            if (vPort > 0 && requiresTunnelVerification(currentCatchAllProtocol)) {
+                                evaluateTunnelHeartbeat(vPort);
+                            }
                         } catch (Exception ignored) {
                         }
                     });
                 }
-            } else if (Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) {
-                stopNotificationThread();
+            } else if (Intent.ACTION_SCREEN_OFF.equals(action)
+                    || PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED.equals(action)) {
+                if (Intent.ACTION_SCREEN_OFF.equals(action)) {
+                    isScreenOff = true;
+                    stopNotificationThread();
+                }
+                synchronized (vpnStateLock) {
+                    if (vpnState == VPNState.DISCONNECTED) return;
+                }
+                // Keep CPU and Wi-Fi radio in active low-latency state and fire an immediate anti-idle pulse
+                // so carrier proxies never drop the tunnel when the screen is off or Android enters Doze mode.
+                ensureSessionLocksHeld();
+                if (vpnState == VPNState.CONNECTED) {
+                    final int vPort = currentVerifierPort;
+                    reconnectScheduler.execute(() -> {
+                        try {
+                            pulseAllActiveTunnelEngines();
+                            if (vPort > 0 && requiresTunnelVerification(currentCatchAllProtocol)) {
+                                evaluateTunnelHeartbeat(vPort);
+                            }
+                        } catch (Exception ignored) {
+                        }
+                    });
+                }
             }
         }
     };
@@ -298,6 +330,66 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             try {
                 if (handshakeWakeLock != null && handshakeWakeLock.isHeld()) {
                     handshakeWakeLock.release();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /**
+     * Acquires and maintains a persistent session-long PARTIAL_WAKE_LOCK and low-latency WifiLock
+     * for the entire duration of the VPN connection so Android never suspends keep-alive timers
+     * or puts the Wi-Fi chip into DTIM power-save sleep when the screen is turned off for 5+ minutes.
+     */
+    @SuppressLint("WakelockTimeout")
+    private void ensureSessionLocksHeld() {
+        synchronized (wakeLockSync) {
+            try {
+                if (sessionWakeLock == null) {
+                    PowerManager pm = getSystemService(PowerManager.class);
+                    if (pm != null) {
+                        sessionWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "VortexVPN::AlwaysActiveSessionLock");
+                        sessionWakeLock.setReferenceCounted(false);
+                    }
+                }
+                if (sessionWakeLock != null && !sessionWakeLock.isHeld()) {
+                    sessionWakeLock.acquire();
+                }
+            } catch (Throwable t) {
+                Log.d(TAG, "Could not acquire session WakeLock: " + t.getMessage());
+            }
+
+            try {
+                if (sessionWifiLock == null) {
+                    WifiManager wm = getApplicationContext().getSystemService(WifiManager.class);
+                    if (wm != null) {
+                        int lockMode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                                ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                                : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                        sessionWifiLock = wm.createWifiLock(lockMode, "VortexVPN::LowLatencyWifiLock");
+                        sessionWifiLock.setReferenceCounted(false);
+                    }
+                }
+                if (sessionWifiLock != null && !sessionWifiLock.isHeld()) {
+                    sessionWifiLock.acquire();
+                }
+            } catch (Throwable t) {
+                Log.d(TAG, "Could not acquire session WifiLock: " + t.getMessage());
+            }
+        }
+    }
+
+    private void releaseSessionLocks() {
+        synchronized (wakeLockSync) {
+            try {
+                if (sessionWakeLock != null && sessionWakeLock.isHeld()) {
+                    sessionWakeLock.release();
+                }
+            } catch (Throwable ignored) {
+            }
+            try {
+                if (sessionWifiLock != null && sessionWifiLock.isHeld()) {
+                    sessionWifiLock.release();
                 }
             } catch (Throwable ignored) {
             }
@@ -340,6 +432,34 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             for (LocalTunnelEngine engine : activeTunnelEngines) {
                 try {
                     engine.markTunnelVerified();
+                    engine.setPreWarmEnabled(true);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private void pulseAllActiveTunnelEngines() {
+        synchronized (activeTunnelEngines) {
+            for (LocalTunnelEngine engine : activeTunnelEngines) {
+                try {
+                    engine.triggerAntiIdlePulse();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        synchronized (activeSshEngines) {
+            for (SshTunnelEngine ssh : activeSshEngines) {
+                try {
+                    ssh.sendAntiIdlePulse();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        synchronized (activeOpenVpnEngines) {
+            for (OpenVpnTunnelEngine ovpn : activeOpenVpnEngines) {
+                try {
+                    ovpn.sendAntiIdlePulse();
                 } catch (Exception ignored) {
                 }
             }
@@ -348,12 +468,15 @@ public class VortexVpnService extends VpnService implements SocketProtect {
 
     public static final int HEARTBEAT_DEGRADED_THRESHOLD = 2;
     public static final int HEARTBEAT_RECONNECT_THRESHOLD = 4;
+    public static final long ANTI_IDLE_PULSE_INTERVAL_SECONDS = 10L;
+    public static final long ANTI_IDLE_QUIET_WINDOW_MS = 8_000L;
     private volatile long lastHeartbeatDownlinkBytes = 0L;
     private volatile long lastHeartbeatUplinkBytes = 0L;
 
     private synchronized void startKeepAliveHeartbeat() {
         stopKeepAliveHeartbeat();
         consecutiveKeepAliveFailures.set(0);
+        ensureSessionLocksHeld();
         lastHeartbeatDownlinkBytes = getCombinedDownlinkBytes();
         lastHeartbeatUplinkBytes = getCombinedUplinkBytes();
         keepAliveTask = reconnectScheduler.scheduleWithFixedDelay(() -> {
@@ -361,9 +484,15 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 if (userRequestedDisconnect || vpnState != VPNState.CONNECTED) {
                     return;
                 }
+                ensureSessionLocksHeld();
                 if (libxivpnProcess == null || !libxivpnProcess.isAlive()) {
                     return;
                 }
+                // Keep libxivpn IPC stats refreshed even when screen is off and notificationThread is paused
+                if (isScreenOff) {
+                    requestCoreStatsQuietly();
+                }
+                pulseAllActiveTunnelEngines();
                 int verifierPort = currentVerifierPort;
                 if (verifierPort <= 0 || !requiresTunnelVerification(currentCatchAllProtocol)) {
                     return;
@@ -372,7 +501,19 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             } catch (Exception e) {
                 Log.d(TAG, "Keep-alive heartbeat error: " + e.getMessage());
             }
-        }, 30L, 30L, TimeUnit.SECONDS);
+        }, 8L, ANTI_IDLE_PULSE_INTERVAL_SECONDS, TimeUnit.SECONDS);
+    }
+
+    private void requestCoreStatsQuietly() {
+        synchronized (ipcWriteLock) {
+            if (ipcWriter != null) {
+                try {
+                    ipcWriter.write("stats\n".getBytes(StandardCharsets.US_ASCII));
+                    ipcWriter.flush();
+                } catch (IOException ignored) {
+                }
+            }
+        }
     }
 
     private long getCombinedDownlinkBytes() {
@@ -396,12 +537,12 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     }
 
     /**
-     * Evaluates tunnel health using passive byte counters first (zero network overhead during active downloads),
-     * then falls back to a two-stage probe (Domain HTTP 204 -> IP-literal HTTP check) to distinguish
-     * DNS failures from tunnel/server failures.
-     * - 1 failure: clear DNS cache only (never restart or degrade on a single probe failure).
-     * - >= 2 failures: transition to DEGRADED and log diagnostic reason.
-     * - >= 4 failures: schedule progressive auto-reconnect if no downlink data is flowing.
+     * Evaluates tunnel health and enforces the Zero-Idle Always-Active policy:
+     * - When active user traffic is flowing (downDelta > 0 within the last 8s and screen is on), zero extra probe overhead is added.
+     * - Whenever the tunnel has been quiet for >= 8 seconds OR the screen is off, sends an active in-tunnel anti-idle micro-pulse
+     *   through localVerifierPort so strict carrier proxies, CGNAT tables, and WebSocket/TLS gateways never enter an idle state.
+     * - If a strict carrier proxy resets a connection during idle, immediately refreshes warm sockets and retries once on the spot
+     *   before counting a failure.
      */
     private void evaluateTunnelHeartbeat(int verifierPort) {
         long now = System.currentTimeMillis();
@@ -421,9 +562,12 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             }
         }
 
-        // 1. Passive health confirmation: if downlink bytes actively arrived during this window,
-        // the tunnel is proven working without needing any active probe.
-        if (downDelta > 0L || (activeStreams > 0 && latestDownlinkActivity > 0L && (now - latestDownlinkActivity) < 25_000L)) {
+        // 1. Passive health confirmation ONLY if user traffic arrived very recently (< 8s) AND screen is on.
+        // When screen is off or tunnel has been silent >= 8s, we MUST send an active micro-pulse so strict carrier proxies never idle out!
+        boolean recentlyActive = downDelta > 0L
+                && !isScreenOff
+                && (latestDownlinkActivity == 0L || (now - latestDownlinkActivity) < ANTI_IDLE_QUIET_WINDOW_MS);
+        if (recentlyActive) {
             consecutiveKeepAliveFailures.set(0);
             reconnectAttempts.set(0);
             if (connectionPhase == ConnectionPhase.DEGRADED) {
@@ -433,21 +577,28 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             return;
         }
 
-        // 2. Active probe when tunnel is idle or when uplink is sending bytes with 0 B/s downlink
+        // 2. Active Anti-Idle Micro-Pulse through the VPN tunnel
         boolean domainProbeOk = probeViaLocalSocks5(
-                verifierPort, "connectivitycheck.gstatic.com", 80, "/generate_204", false, 5000);
+                verifierPort, "connectivitycheck.gstatic.com", 80, "/generate_204", false, 3500);
+        if (!domainProbeOk) {
+            // Fast self-healing retry: if a strict carrier proxy closed an idle socket, refresh DNS/warm pool and immediately retry once
+            LocalTunnelEngine.clearDnsCache();
+            pulseAllActiveTunnelEngines();
+            domainProbeOk = probeViaLocalSocks5(
+                    verifierPort, "cp.cloudflare.com", 80, "/generate_204", false, 3500);
+        }
         if (domainProbeOk) {
             consecutiveKeepAliveFailures.set(0);
             reconnectAttempts.set(0);
             if (connectionPhase == ConnectionPhase.DEGRADED) {
                 setConnectionPhase(ConnectionPhase.CONNECTED);
-                VortexLogManager.log("Health", "Keep-alive probe succeeded — phase -> CONNECTED");
+                VortexLogManager.log("Health", "Keep-alive pulse succeeded — phase -> CONNECTED");
             }
             return;
         }
 
         // Distinguish remote DNS resolution failure from full tunnel/server failure by probing IP literal 1.1.1.1:80
-        boolean ipProbeOk = probeIpLiteralViaLocalSocks5(verifierPort, "1.1.1.1", 80, 4000);
+        boolean ipProbeOk = probeIpLiteralViaLocalSocks5(verifierPort, "1.1.1.1", 80, 3000);
         if (ipProbeOk) {
             consecutiveKeepAliveFailures.set(0);
             LocalTunnelEngine.clearDnsCache();
@@ -783,6 +934,8 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         IntentFilter intentFilter = new IntentFilter();
         intentFilter.addAction(Intent.ACTION_SCREEN_ON);
         intentFilter.addAction(Intent.ACTION_SCREEN_OFF);
+        intentFilter.addAction(Intent.ACTION_USER_PRESENT);
+        intentFilter.addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED);
 
         registerReceiver(screenReceiver, intentFilter);
         registerNetworkMonitor();
@@ -829,6 +982,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                                 setState(VPNState.DISCONNECTED);
                             } finally {
                                 releaseHandshakeWakeLock();
+                                releaseSessionLocks();
                             }
                         };
 
@@ -845,6 +999,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
 
                         work = () -> {
                             acquireHandshakeWakeLock(35_000L);
+                            ensureSessionLocksHeld();
                             try {
                                 if (!startVPN()) {
                                     Log.e(TAG, "start vpn failed");
@@ -986,9 +1141,10 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             VortexLogManager.clear();
             LocalTunnelEngine.clearDnsCache();
             updateCommand(Command.CONNECT);
+            return Service.START_STICKY;
         }
 
-        return Service.START_NOT_STICKY;
+        return vpnState != VPNState.DISCONNECTED ? Service.START_STICKY : Service.START_NOT_STICKY;
     }
 
     private void updateNotification() {
@@ -1123,6 +1279,10 @@ public class VortexVpnService extends VpnService implements SocketProtect {
 
         Builder vpnBuilder = new Builder();
         vpnBuilder.setMtu(1400);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            // Mark VPN as unmetered so Android 10+ never throttles background or screen-off VPN sockets
+            vpnBuilder.setMetered(false);
+        }
         vpnBuilder.addRoute("0.0.0.0", 0);
         vpnBuilder.addAddress("10.89.64.1", 32);
 
@@ -1368,6 +1528,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
 
                         int fd = fdField.getInt(fds[0]);
                         protectFd(fd);
+                        configureNativeProtectedFd(fds[0]);
 
                         try {
                             Os.close(fds[0]);
@@ -1511,8 +1672,27 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         fileDescriptor = null;
 
         stopNotificationThread();
+        releaseSessionLocks();
         stopForeground(STOP_FOREGROUND_REMOVE);
         stopSelf();
+    }
+
+    private void configureNativeProtectedFd(FileDescriptor fd) {
+        if (fd == null || !fd.valid()) return;
+        try {
+            Os.setsockoptInt(fd, OsConstants.SOL_SOCKET, OsConstants.SO_SNDBUF, LocalTunnelEngine.HIGH_SPEED_SOCKET_BUFFER_BYTES);
+            Os.setsockoptInt(fd, OsConstants.SOL_SOCKET, OsConstants.SO_RCVBUF, LocalTunnelEngine.HIGH_SPEED_SOCKET_BUFFER_BYTES);
+        } catch (Throwable ignored) {
+        }
+        try {
+            Os.setsockoptInt(fd, OsConstants.SOL_SOCKET, OsConstants.SO_KEEPALIVE, 1);
+            Os.setsockoptInt(fd, OsConstants.IPPROTO_TCP, OsConstants.TCP_NODELAY, 1);
+            Os.setsockoptInt(fd, OsConstants.IPPROTO_TCP, 4, LocalTunnelEngine.KERNEL_TCP_KEEPIDLE_SECONDS);
+            Os.setsockoptInt(fd, OsConstants.IPPROTO_TCP, 5, LocalTunnelEngine.KERNEL_TCP_KEEPINTVL_SECONDS);
+            Os.setsockoptInt(fd, OsConstants.IPPROTO_TCP, 6, LocalTunnelEngine.KERNEL_TCP_KEEPCNT);
+            Os.setsockoptInt(fd, OsConstants.IPPROTO_TCP, 18, LocalTunnelEngine.KERNEL_TCP_USER_TIMEOUT_MS);
+        } catch (Throwable ignored) {
+        }
     }
 
     @Override
@@ -2543,6 +2723,9 @@ public class VortexVpnService extends VpnService implements SocketProtect {
 
         userRequestedDisconnect = true;
         cancelAutoReconnect();
+        stopKeepAliveHeartbeat();
+        releaseHandshakeWakeLock();
+        releaseSessionLocks();
         reconnectScheduler.shutdownNow();
         unregisterNetworkMonitor();
         stopAllTunnelEngines();

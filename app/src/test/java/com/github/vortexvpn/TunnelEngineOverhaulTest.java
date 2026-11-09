@@ -1784,4 +1784,121 @@ public class TunnelEngineOverhaulTest {
         assertTrue(engine.isTunnelVerified());
         assertEquals(LocalTunnelEngine.TunnelState.TUNNEL_READY, engine.getTunnelState());
     }
+
+    @Test
+    public void testZeroIdleAntiSleepPulseAndPreWarmedConnectionPoolAnd64KbBuffers() throws Exception {
+        // 1. Verify Zero-Idle & High-Throughput constants
+        assertEquals("Relay buffer size must be 64KB (65536) for high-speed streaming",
+                65_536, LocalTunnelEngine.RELAY_BUFFER_SIZE);
+        assertEquals("WebSocket base keep-alive interval must be 10s (10000ms) to defeat strict carrier proxy timeouts",
+                10_000L, LocalTunnelEngine.WS_KEEPALIVE_INTERVAL_MS);
+        assertEquals("WebSocket adaptive min keep-alive must be 6s (6000ms)",
+                6_000L, LocalTunnelEngine.WS_ADAPTIVE_MIN_KEEPALIVE_MS);
+        assertEquals("Kernel TCP_KEEPIDLE must be 8s", 8, LocalTunnelEngine.KERNEL_TCP_KEEPIDLE_SECONDS);
+        assertEquals("Kernel TCP_KEEPINTVL must be 4s", 4, LocalTunnelEngine.KERNEL_TCP_KEEPINTVL_SECONDS);
+        assertEquals("Service anti-idle pulse interval must be 10s",
+                10L, VortexVpnService.ANTI_IDLE_PULSE_INTERVAL_SECONDS);
+        assertEquals("Service anti-idle quiet window must be 8s (8000ms)",
+                8_000L, VortexVpnService.ANTI_IDLE_QUIET_WINDOW_MS);
+
+        byte[] acquired = LocalTunnelEngine.acquireRelayBuffer();
+        assertEquals(65_536, acquired.length);
+        LocalTunnelEngine.releaseRelayBuffer(acquired);
+
+        // 2. Verify Pre-Warmed Upstream Connection Pool (0-RTT attachment + background replenishment on anti-idle pulse)
+        try (ServerSocket upstreamProxy = new ServerSocket()) {
+            upstreamProxy.setReuseAddress(true);
+            upstreamProxy.bind(new InetSocketAddress("127.0.0.1", 0), 32);
+            int proxyPort = upstreamProxy.getLocalPort();
+
+            CountDownLatch firstPreWarmHandshakeLatch = new CountDownLatch(1);
+            AtomicInteger totalUpstreamHandshakes = new AtomicInteger(0);
+
+            Thread upstreamThread = new Thread(() -> {
+                while (!upstreamProxy.isClosed()) {
+                    try {
+                        Socket s = upstreamProxy.accept();
+                        new Thread(() -> {
+                            try (Socket upstream = s) {
+                                upstream.setSoTimeout(5000);
+                                InputStream in = upstream.getInputStream();
+                                OutputStream out = upstream.getOutputStream();
+
+                                // Read HTTP Payload handshake
+                                ByteArrayOutputStream hdr = new ByteArrayOutputStream();
+                                int b;
+                                while ((b = in.read()) != -1) {
+                                    hdr.write(b);
+                                    if (hdr.toString(StandardCharsets.ISO_8859_1.name()).contains("\r\n\r\n")) {
+                                        break;
+                                    }
+                                }
+                                out.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+                                        .getBytes(StandardCharsets.US_ASCII));
+                                out.flush();
+                                totalUpstreamHandshakes.incrementAndGet();
+                                firstPreWarmHandshakeLatch.countDown();
+
+                                // Echo stream data
+                                byte[] buf = new byte[1024];
+                                int n;
+                                while ((n = in.read(buf)) != -1) {
+                                    out.write(buf, 0, n);
+                                    out.flush();
+                                }
+                            } catch (Exception ignored) {
+                            }
+                        }).start();
+                    } catch (Exception e) {
+                        break;
+                    }
+                }
+            });
+            upstreamThread.setDaemon(true);
+            upstreamThread.start();
+
+            VortexTunnelSettings vt = new VortexTunnelSettings();
+            vt.usePayload = true;
+            vt.useProxy = true;
+            vt.proxyEnabled = true;
+            vt.remoteProxy = "127.0.0.1:" + proxyPort;
+            vt.customPayload = "GET /ws HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]";
+
+            LocalTunnelEngine engine = new LocalTunnelEngine(null, vt, "vpn.xserver.cc.cd", 443, "tcp", "", "/");
+            int localPort = engine.start();
+            try {
+                engine.markTunnelVerified();
+                engine.setPreWarmEnabled(true);
+                engine.triggerAntiIdlePulse();
+
+                assertTrue("Anti-idle pulse must be counted", engine.getAntiIdlePulseCount() >= 1);
+                assertTrue("Upstream proxy must receive pre-warmed handshake before any local client connects",
+                        firstPreWarmHandshakeLatch.await(3, TimeUnit.SECONDS));
+
+                // Wait briefly for the pre-warmed connection to be placed into warmConnectionPool
+                long deadline = System.currentTimeMillis() + 2000L;
+                while (engine.getWarmPoolSize() == 0 && System.currentTimeMillis() < deadline) {
+                    Thread.sleep(25);
+                }
+                assertTrue("Warm pool must hold a pre-handshaked upstream connection ready for 0-RTT attachment",
+                        engine.getWarmPoolSize() >= 1);
+
+                // Now connect a local client and verify it consumes the pre-warmed socket (warmPoolHits >= 1)
+                try (Socket client = new Socket("127.0.0.1", localPort)) {
+                    client.setSoTimeout(3000);
+                    byte[] payload = "ZERO_IDLE_FAST_STREAM_DATA".getBytes(StandardCharsets.US_ASCII);
+                    client.getOutputStream().write(payload);
+                    client.getOutputStream().flush();
+
+                    byte[] echoed = new byte[payload.length];
+                    new DataInputStream(client.getInputStream()).readFully(echoed);
+                    assertArrayEquals(payload, echoed);
+                    assertTrue("Client stream must attach to pre-warmed upstream connection with 0-RTT hit",
+                            engine.getWarmPoolHits() >= 1);
+                }
+            } finally {
+                engine.stop();
+            }
+        }
+    }
 }
