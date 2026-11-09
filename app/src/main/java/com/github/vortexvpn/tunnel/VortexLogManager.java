@@ -28,6 +28,11 @@ public class VortexLogManager {
         CERTIFICATE_VERIFY_FAILED(false),
         HOSTNAME_MISMATCH(false),
         WS_UPGRADE_REJECTED(true),
+        HTTP_REDIRECT_UNSUPPORTED(false),
+        RATE_LIMITED(true),
+        SERVER_ERROR(true),
+        PROTOCOL_AUTH_FAILED(false),
+        KEY_EXCHANGE_FAILED(true),
         PAYLOAD_INVALID(false),
         REMOTE_TIMEOUT(true),
         CORE_EXITED(true),
@@ -45,6 +50,42 @@ public class VortexLogManager {
 
         public boolean isRetryable() {
             return retryable;
+        }
+    }
+
+    public static class DiagnosticRecord {
+        public String connectionId = "-";
+        public int attemptId = 1;
+        public String protocol = "tcp";
+        public String httpVersion = "HTTP/1.1";
+        public String alpn = "-";
+        public int requestNumber = 0;
+        public int responseStatus = 0;
+        public String responseLayer = "-";
+        public String currentState = "-";
+        public long handshakeDurationMs = 0L;
+        public String tlsVerificationResult = "-";
+        public String wsVerificationResult = "-";
+        public String keyExchangeResult = "-";
+        public long lastReceivedDataTimeMs = 0L;
+        public String reconnectReason = "-";
+
+        public String formatCompact() {
+            return "connId=" + (connectionId != null ? connectionId : "-")
+                    + " attempt=" + attemptId
+                    + " proto=" + (protocol != null ? protocol : "-")
+                    + " http=" + (httpVersion != null ? httpVersion : "-")
+                    + " alpn=" + (alpn != null ? alpn : "-")
+                    + " req=" + requestNumber
+                    + " status=" + responseStatus
+                    + " layer=" + (responseLayer != null ? responseLayer : "-")
+                    + " state=" + (currentState != null ? currentState : "-")
+                    + " durMs=" + handshakeDurationMs
+                    + " tls=" + (tlsVerificationResult != null ? tlsVerificationResult : "-")
+                    + " ws=" + (wsVerificationResult != null ? wsVerificationResult : "-")
+                    + " kex=" + (keyExchangeResult != null ? keyExchangeResult : "-")
+                    + " lastRx=" + lastReceivedDataTimeMs
+                    + " reason=" + (reconnectReason != null ? reconnectReason : "-");
         }
     }
 
@@ -68,6 +109,7 @@ public class VortexLogManager {
     private static String latestLine = "";
     private static volatile ErrorCode lastErrorCode = null;
     private static volatile String lastErrorMessage = "";
+    private static volatile DiagnosticRecord lastDiagnosticRecord = null;
 
     private static Handler pickMainHandler() {
         try {
@@ -95,6 +137,16 @@ public class VortexLogManager {
             sanitized = "[REDACTED_PRIVATE_KEY]";
         }
         return sanitized;
+    }
+
+    public static void logDiagnostics(DiagnosticRecord record) {
+        if (record == null) return;
+        lastDiagnosticRecord = record;
+        log("Diag", record.formatCompact());
+    }
+
+    public static DiagnosticRecord getLastDiagnosticRecord() {
+        return lastDiagnosticRecord;
     }
 
     public static void logError(String stage, ErrorCode code, String detail) {

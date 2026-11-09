@@ -3,6 +3,7 @@ package com.github.vortexvpn;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -15,11 +16,13 @@ import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.annotation.Config;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.File;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.PushbackInputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -1451,5 +1454,334 @@ public class TunnelEngineOverhaulTest {
         } finally {
             org.apache.commons.io.FileUtils.deleteDirectory(tempDir);
         }
+    }
+
+    @Test
+    public void testAll14UserPayloadsFormattingAndOutletRoutingAndConnectVsGetRules() throws Exception {
+        String[] userPayloads = new String[]{
+                // 1. Payload WS
+                "GET / HTTP/1.1[crlf]Host: ben.northsmarty.co.uk[crlf]Upgrade: websocket[crlf][crlf]",
+                // 2. Payload WSS
+                "GET wss://BUG/ HTTP/1.1[crlf]Host: ben.northsmarty.co.uk[crlf]Upgrade: websocket[crlf][crlf]",
+                // 3. Payload OPENVPN
+                "POST http://BUG/ HTTP/1.1[crlf]Content-Length: 10000000000000[crlf][crlf]",
+                // 4. Payload OPENVPN WS
+                "GET / HTTP/1.1[crlf]Host: ben.northsmarty.co.uk[crlf]X-Real-Host: 127.0.0.1:1194[crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]",
+                // 5. Payload ENHANCED (has [bug] and trailing [split]HTTP/1.1[crlf][crlf])
+                "HEAD / HTTP/1.1[crlf]Host: [bug][crlf][crlf]PATCH / HTTP/1.1[crlf]Host: ben.northsmarty.co.uk[crlf]Upgrade: websocket[crlf][crlf][split]HTTP/1.1[crlf][crlf]",
+                // 6. Payload POST-CF
+                "POST / HTTP/1.1[crlf]Host: ben.northsmarty.co.uk[crlf][crlf]CF-RAY / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf]Connection: Keep-Alive[crlf]User-Agent: [ua][crlf]Upgrade: websocket[crlf][crlf]",
+                // 7. Payload CONNECT-TRACE (CONNECT -> 200, then GET-RAY -> 101)
+                "CONNECT /cdn-cgi/trace HTTP/1.1[crlf]Host: ben.northsmarty.co.uk[crlf][crlf]GET-RAY / HTTP/1.1[crlf]Host: [host][crlf]Connection: Upgrade[crlf]User-Agent: [ua][crlf]Upgrade: websocket[crlf][crlf]",
+                // 8. Payload HEAD-CDN
+                "HEAD-CDN wss://[host]/ HTTP/1.1[crlf]Host: ben.northsmarty.co.uk[crlf]Connection: Upgrade[crlf]User-Agent: [ua][crlf]Upgrade: websocket[crlf][crlf]",
+                // 9. Payload PATCH-DUAL
+                "PATCH / HTTP/1.1[crlf]Host: [host][crlf]Host: ben.northsmarty.co.uk[crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf]User-Agent: [ua][crlf][crlf]",
+                // 10. Payload CONNECT-XFH (CONNECT with Upgrade: websocket -> responds with 200)
+                "CONNECT ben.northsmarty.co.uk HTTP/1.1[crlf]Host: ben.northsmarty.co.uk[crlf]X-Forward-Host: ben.northsmarty.co.uk[crlf]Connection: upgrade[crlf]upgrade: websocket[crlf][crlf]",
+                // 11. Payload ACL (ends with [lf][split][lf])
+                "ACL / HTTP/1.1[lf]Host: ben.northsmarty.co.uk[lf]Upgrade: Websocket[lf][split][lf]",
+                // 12. Payload DELETE-GET (has /[split]/ and [lf] [lf] blank line with space)
+                "DELETE /[split]/ HTTP/1.1[crlf]Host: ben.northsmarty.co.uk[lf] [lf]GET / HTTP/1.1[lf]Host: ben.northsmarty.co.uk[lf]Connection: Upgrade[lf]Upgrade: websocket[lf][lf]",
+                // 13. Payload CONNECT-HOSTPORT
+                "CONNECT [host_port] HTTP/1.1[crlf]Host: ben.northsmarty.co.uk[crlf][crlf]",
+                // 14. Payload TRACE-CF
+                "GET /cdn-cgi/trace HTTP/1.1[crlf]Host: ben.northsmarty.co.uk[crlf][crlf]CF-RAY / HTTP/1.1[crlf]Host: [Host][crlf]Upgrade: Websocket[crlf]Connection: Keep-Alive[crlf]User-Agent: [ua][crlf]Upgrade: websocket[crlf][crlf]"
+        };
+
+        int[] expectedRequestCounts = new int[]{
+                1, // 1. WS
+                1, // 2. WSS
+                1, // 3. OPENVPN
+                1, // 4. OPENVPN WS
+                2, // 5. ENHANCED (HEAD + PATCH; trailing [split]HTTP/1.1 is NOT a 3rd request)
+                2, // 6. POST-CF (POST + CF-RAY)
+                2, // 7. CONNECT-TRACE (CONNECT + GET-RAY)
+                1, // 8. HEAD-CDN
+                1, // 9. PATCH-DUAL
+                1, // 10. CONNECT-XFH
+                1, // 11. ACL
+                2, // 12. DELETE-GET (DELETE + GET)
+                1, // 13. CONNECT-HOSTPORT
+                2  // 14. TRACE-CF (GET + CF-RAY)
+        };
+
+        for (int i = 0; i < userPayloads.length; i++) {
+            String raw = userPayloads[i];
+            LocalTunnelEngine.validatePayloadTemplate(raw);
+
+            VortexTunnelSettings vt = new VortexTunnelSettings();
+            vt.usePayload = true;
+            vt.customPayload = raw;
+            vt.sni = "sni.northsmarty.co.uk";
+
+            // Test with V2Ray TCP "/outlet/" path on shared ports (80, 443, 8080)
+            LocalTunnelEngine v2rayTcpEngine = new LocalTunnelEngine(
+                    null, vt, "vpn.xserver.cc.cd", 443, "tcp", "ben.northsmarty.co.uk", "/outlet/");
+            LocalTunnelEngine.PayloadFinalKind kind = LocalTunnelEngine.classifyFinalPayloadRequest(raw, "tcp");
+            LocalTunnelEngine.FormattedPayloadResult fp = v2rayTcpEngine.buildFormattedPayload(
+                    raw, "vpn.xserver.cc.cd", 443, vt.sni, null, kind);
+
+            assertEquals("Payload #" + (i + 1) + " expected request count mismatch",
+                    expectedRequestCounts[i], fp.expectedResponses);
+
+            // Check specific payload invariants
+            if (i == 4) { // Payload ENHANCED
+                assertEquals("HEAD", fp.getMethodForRequest(0));
+                assertEquals("PATCH", fp.getMethodForRequest(1));
+                assertTrue("Payload ENHANCED must replace [bug] with SNI/bug host",
+                        fp.payload.contains("Host: sni.northsmarty.co.uk"));
+                assertTrue("Payload ENHANCED must inject /outlet/ into PATCH request line for V2Ray TCP",
+                        fp.payload.contains("PATCH /outlet/ HTTP/1.1"));
+                assertTrue("Payload ENHANCED must preserve trailing [split]HTTP/1.1 suffix",
+                        fp.payload.endsWith("[split]HTTP/1.1\r\n\r\n"));
+            } else if (i == 6) { // Payload CONNECT-TRACE
+                assertEquals("CONNECT", fp.getMethodForRequest(0));
+                assertEquals("GET-RAY", fp.getMethodForRequest(1));
+                assertTrue("Payload CONNECT-TRACE must inject /outlet/ into GET-RAY final request",
+                        fp.payload.contains("GET-RAY /outlet/ HTTP/1.1"));
+            } else if (i == 9) { // Payload CONNECT-XFH
+                assertEquals("CONNECT", fp.getMethodForRequest(0));
+                // CONNECT request target must NOT be rewritten to /outlet/
+                assertTrue(fp.payload.startsWith("CONNECT ben.northsmarty.co.uk HTTP/1.1"));
+            } else if (i == 10) { // Payload ACL
+                assertEquals("ACL", fp.getMethodForRequest(0));
+                assertTrue("Payload ACL must inject /outlet/ into ACL request line",
+                        fp.payload.startsWith("ACL /outlet/ HTTP/1.1"));
+                assertTrue("Payload ACL must preserve [split] before final CRLF",
+                        fp.payload.endsWith("\r\n[split]\r\n"));
+            } else if (i == 11) { // Payload DELETE-GET
+                assertEquals("DELETE", fp.getMethodForRequest(0));
+                assertEquals("GET", fp.getMethodForRequest(1));
+                assertTrue("Payload DELETE-GET must preserve /[split]/ in first request",
+                        fp.payload.contains("DELETE /[split]/ HTTP/1.1"));
+                assertTrue("Payload DELETE-GET must rewrite second request GET / to GET /outlet/",
+                        fp.payload.contains("GET /outlet/ HTTP/1.1"));
+            }
+
+            // Simulate server handshake response according to user's server rule:
+            // CONNECT verb -> HTTP/1.1 200 Connection established (or 200 OK)
+            // Other verbs on final request -> HTTP/1.1 101 Switching Protocols (or 200 OK for OPENVPN POST)
+            ByteArrayOutputStream serverRespBytes = new ByteArrayOutputStream();
+            for (int r = 0; r < fp.expectedResponses; r++) {
+                String method = fp.getMethodForRequest(r);
+                boolean isLast = (r == fp.expectedResponses - 1);
+                if ("CONNECT".equalsIgnoreCase(method)) {
+                    serverRespBytes.write("HTTP/1.1 200 Connection established\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                } else if (!isLast) {
+                    if ("HEAD".equalsIgnoreCase(method)) {
+                        serverRespBytes.write("HTTP/1.1 200 OK\r\nContent-Length: 120\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                    } else {
+                        serverRespBytes.write("HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\nnone".getBytes(StandardCharsets.US_ASCII));
+                    }
+                } else if (i == 2) { // Payload OPENVPN POST
+                    serverRespBytes.write("HTTP/1.1 200 OK\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                } else {
+                    serverRespBytes.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                }
+            }
+            // Append trailing inner protocol bytes right after HTTP handshake to verify zero byte loss
+            byte[] trailingProtocolMarker = "INNER_TROJAN_TLS_STREAM".getBytes(StandardCharsets.US_ASCII);
+            serverRespBytes.write(trailingProtocolMarker);
+
+            PushbackInputStream pbis = new PushbackInputStream(
+                    new ByteArrayInputStream(serverRespBytes.toByteArray()), 65536);
+            LocalTunnelEngine.HandshakeResult hs = v2rayTcpEngine.consumeHttpHandshakeResponses(pbis, fp, false);
+            int expectedFinalStatus = ("CONNECT".equalsIgnoreCase(fp.getMethodForRequest(fp.expectedResponses - 1)) || i == 2) ? 200 : 101;
+            assertEquals("Payload #" + (i + 1) + " final status mismatch", expectedFinalStatus, hs.finalStatusCode);
+
+            byte[] remaining = new byte[trailingProtocolMarker.length];
+            int n = pbis.read(remaining);
+            assertEquals(trailingProtocolMarker.length, n);
+            assertArrayEquals("Trailing protocol bytes must be preserved with zero loss for Payload #" + (i + 1),
+                    trailingProtocolMarker, remaining);
+        }
+    }
+
+    @Test
+    public void testMultiStageHttpParserStatusClassificationsAnd404Then101Rules() throws Exception {
+        VortexTunnelSettings vt = new VortexTunnelSettings();
+        vt.usePayload = true;
+        vt.customPayload = "GET / HTTP/1.1[crlf]Host: example.com[crlf]Upgrade: websocket[crlf][crlf]";
+        LocalTunnelEngine engine = new LocalTunnelEngine(null, vt, "example.com", 443, "ws", "example.com", "/");
+        LocalTunnelEngine.FormattedPayloadResult singleReqFp = engine.buildFormattedPayload(
+                vt.customPayload, "example.com", 443, "example.com", null, LocalTunnelEngine.PayloadFinalKind.WEBSOCKET_UPGRADE);
+        assertEquals(1, singleReqFp.expectedResponses);
+
+        // 1. 100 Continue -> 102 Processing -> 103 Early Hints -> 101 Switching Protocols (with valid Sec-WebSocket-Accept)
+        String raw1xxThen101 = "HTTP/1.1 100 Continue\r\n\r\n"
+                + "HTTP/1.1 102 Processing\r\n\r\n"
+                + "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n"
+                + "HTTP/1.1 101 Switching Protocols\r\n"
+                + "Upgrade: websocket\r\n"
+                + "Connection: Upgrade\r\n"
+                + "Sec-WebSocket-Accept: " + singleReqFp.expectedWsAccept + "\r\n\r\n";
+        PushbackInputStream in1xx = new PushbackInputStream(new ByteArrayInputStream(raw1xxThen101.getBytes(StandardCharsets.US_ASCII)), 65536);
+        LocalTunnelEngine.HandshakeResult res1xx = engine.consumeHttpHandshakeResponses(in1xx, singleReqFp, false);
+        assertEquals(101, res1xx.finalStatusCode);
+        assertTrue(res1xx.isWebSocketFramed);
+
+        // 2. CRITICAL RULE: HTTP 404 followed by 101 WITHOUT a second request MUST FAIL!
+        String raw404Then101SingleReq = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+                + "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+        PushbackInputStream in404Single = new PushbackInputStream(
+                new ByteArrayInputStream(raw404Then101SingleReq.getBytes(StandardCharsets.US_ASCII)), 65536);
+        try {
+            engine.consumeHttpHandshakeResponses(in404Single, singleReqFp, false);
+            fail("404 followed by 101 on a single-request payload MUST fail and not treat 101 as valid");
+        } catch (LocalTunnelEngine.TunnelException te) {
+            assertEquals(404, te.httpStatusCode);
+            assertEquals(VortexLogManager.ErrorCode.WS_UPGRADE_REJECTED, te.errorCode);
+        }
+
+        // 3. HTTP 404 followed by 101 WITH a second request MUST SUCCEED!
+        String twoReqTemplate = "POST / HTTP/1.1[crlf]Host: example.com[crlf][crlf]"
+                + "GET / HTTP/1.1[crlf]Host: example.com[crlf]Upgrade: websocket[crlf][crlf]";
+        LocalTunnelEngine.FormattedPayloadResult twoReqFp = engine.buildFormattedPayload(
+                twoReqTemplate, "example.com", 443, "example.com", null, LocalTunnelEngine.PayloadFinalKind.WEBSOCKET_UPGRADE);
+        assertEquals(2, twoReqFp.expectedResponses);
+        String raw404Then101TwoReq = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nNot Found"
+                + "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                + "Sec-WebSocket-Accept: " + twoReqFp.expectedWsAccept + "\r\n\r\n";
+        PushbackInputStream in404Two = new PushbackInputStream(
+                new ByteArrayInputStream(raw404Then101TwoReq.getBytes(StandardCharsets.US_ASCII)), 65536);
+        LocalTunnelEngine.HandshakeResult res404Two = engine.consumeHttpHandshakeResponses(in404Two, twoReqFp, false);
+        assertEquals(101, res404Two.finalStatusCode);
+
+        // 4. 204 No Content, 205 Reset Content, 206 Partial Content MUST NOT be treated as tunnel success
+        for (int code : new int[]{204, 205, 206}) {
+            String resp = "HTTP/1.1 " + code + " Status\r\nContent-Length: 0\r\n\r\n";
+            PushbackInputStream in20x = new PushbackInputStream(new ByteArrayInputStream(resp.getBytes(StandardCharsets.US_ASCII)), 65536);
+            try {
+                engine.consumeHttpHandshakeResponses(in20x, singleReqFp, false);
+                fail("HTTP " + code + " must not be accepted as tunnel handshake success");
+            } catch (LocalTunnelEngine.TunnelException te) {
+                assertEquals(code, te.httpStatusCode);
+                assertEquals(VortexLogManager.ErrorCode.PROXY_CONNECT_REJECTED, te.errorCode);
+            }
+        }
+
+        // 5. 301 / 302 / 307 Redirects must NOT be auto-followed and must fail with HTTP_REDIRECT_UNSUPPORTED
+        for (int code : new int[]{301, 302, 307}) {
+            String resp = "HTTP/1.1 " + code + " Redirect\r\nLocation: https://other.example.com/\r\nContent-Length: 0\r\n\r\n";
+            PushbackInputStream in30x = new PushbackInputStream(new ByteArrayInputStream(resp.getBytes(StandardCharsets.US_ASCII)), 65536);
+            try {
+                engine.consumeHttpHandshakeResponses(in30x, singleReqFp, false);
+                fail("HTTP " + code + " redirect must not be auto-followed");
+            } catch (LocalTunnelEngine.TunnelException te) {
+                assertEquals(code, te.httpStatusCode);
+                assertEquals(VortexLogManager.ErrorCode.HTTP_REDIRECT_UNSUPPORTED, te.errorCode);
+            }
+        }
+
+        // 6. 429 Too Many Requests must parse Retry-After and propagate to reconnect backoff
+        String resp429 = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 45\r\nContent-Length: 0\r\n\r\n";
+        PushbackInputStream in429 = new PushbackInputStream(new ByteArrayInputStream(resp429.getBytes(StandardCharsets.US_ASCII)), 65536);
+        try {
+            engine.consumeHttpHandshakeResponses(in429, singleReqFp, false);
+            fail("HTTP 429 must fail with RATE_LIMITED");
+        } catch (LocalTunnelEngine.TunnelException te) {
+            assertEquals(429, te.httpStatusCode);
+            assertEquals(VortexLogManager.ErrorCode.RATE_LIMITED, te.errorCode);
+            assertEquals(45_000L, te.retryAfterMs);
+            long delayWithRetryAfter = VortexVpnService.computeReconnectDelayMs(0, 0, te.retryAfterMs);
+            assertEquals("Reconnect delay must respect 45s Retry-After when larger than base delay", 45_000L, delayWithRetryAfter);
+        }
+
+        // 7. 502 / 503 / 504 Server errors must classify as retryable SERVER_ERROR
+        for (int code : new int[]{502, 503, 504}) {
+            String resp5xx = "HTTP/1.1 " + code + " Bad Gateway\r\nContent-Length: 0\r\n\r\n";
+            PushbackInputStream in5xx = new PushbackInputStream(new ByteArrayInputStream(resp5xx.getBytes(StandardCharsets.US_ASCII)), 65536);
+            try {
+                engine.consumeHttpHandshakeResponses(in5xx, singleReqFp, false);
+                fail("HTTP " + code + " must fail with SERVER_ERROR");
+            } catch (LocalTunnelEngine.TunnelException te) {
+                assertEquals(code, te.httpStatusCode);
+                assertEquals(VortexLogManager.ErrorCode.SERVER_ERROR, te.errorCode);
+                assertTrue(te.errorCode.isRetryable());
+            }
+        }
+
+        // 8. Wrong Sec-WebSocket-Accept hash in 101 response must be rejected with WS_UPGRADE_REJECTED
+        String wrongAcceptResp = "HTTP/1.1 101 Switching Protocols\r\n"
+                + "Upgrade: websocket\r\n"
+                + "Connection: Upgrade\r\n"
+                + "Sec-WebSocket-Accept: d3JvbmdfaGFzaF92YWx1ZV8xMjM=\r\n\r\n";
+        PushbackInputStream inWrongAccept = new PushbackInputStream(
+                new ByteArrayInputStream(wrongAcceptResp.getBytes(StandardCharsets.US_ASCII)), 65536);
+        try {
+            engine.consumeHttpHandshakeResponses(inWrongAccept, singleReqFp, false);
+            fail("101 with wrong Sec-WebSocket-Accept hash must be rejected");
+        } catch (LocalTunnelEngine.TunnelException te) {
+            assertEquals(VortexLogManager.ErrorCode.WS_UPGRADE_REJECTED, te.errorCode);
+        }
+    }
+
+    @Test
+    public void testPartialTcpReadsAndCombined101WithFirstWebSocketFrameAndStateMachine() throws Exception {
+        VortexTunnelSettings vt = new VortexTunnelSettings();
+        vt.usePayload = true;
+        vt.customPayload = "GET / HTTP/1.1[crlf]Host: ws.example.com[crlf]Upgrade: websocket[crlf]Sec-WebSocket-Key: [ws_key][crlf][crlf]";
+
+        LocalTunnelEngine engine = new LocalTunnelEngine(null, vt, "ws.example.com", 443, "ws", "ws.example.com", "/");
+        LocalTunnelEngine.FormattedPayloadResult fp = engine.buildFormattedPayload(
+                vt.customPayload, "ws.example.com", 443, "ws.example.com", null, LocalTunnelEngine.PayloadFinalKind.WEBSOCKET_UPGRADE);
+
+        // Build HTTP 101 response + an unmasked server->client WebSocket binary frame (0x82, len=5, "HELLO") in the SAME buffer,
+        // and feed it through an InputStream that only returns at most 2 bytes per read() call!
+        byte[] http101Bytes = ("HTTP/1.1 101 Switching Protocols\r\n"
+                + "Upgrade: websocket\r\n"
+                + "Connection: Upgrade\r\n"
+                + "Sec-WebSocket-Accept: " + fp.expectedWsAccept + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII);
+        byte[] wsBinaryFrame = new byte[]{(byte) 0x82, 0x05, 'H', 'E', 'L', 'L', 'O'};
+        ByteArrayOutputStream combined = new ByteArrayOutputStream();
+        combined.write(http101Bytes);
+        combined.write(wsBinaryFrame);
+        final byte[] fullStreamBytes = combined.toByteArray();
+
+        InputStream twoByteDripStream = new InputStream() {
+            int pos = 0;
+
+            @Override
+            public int read() {
+                if (pos >= fullStreamBytes.length) return -1;
+                return fullStreamBytes[pos++] & 0xFF;
+            }
+
+            @Override
+            public int read(byte[] b, int off, int len) {
+                if (pos >= fullStreamBytes.length) return -1;
+                int chunk = Math.min(2, Math.min(len, fullStreamBytes.length - pos));
+                System.arraycopy(fullStreamBytes, pos, b, off, chunk);
+                pos += chunk;
+                return chunk;
+            }
+        };
+
+        PushbackInputStream pbis = new PushbackInputStream(twoByteDripStream, 65536);
+        LocalTunnelEngine.HandshakeResult hs = engine.consumeHttpHandshakeResponses(pbis, fp, true);
+        assertEquals(101, hs.finalStatusCode);
+        assertTrue(hs.isWebSocketFramed);
+
+        // Verify the trailing WebSocket frame is completely intact in pbis after 2-byte partial TCP reads
+        byte[] remainingWs = new byte[wsBinaryFrame.length];
+        int offset = 0;
+        while (offset < remainingWs.length) {
+            int r = pbis.read(remainingWs, offset, remainingWs.length - offset);
+            assertTrue(r > 0);
+            offset += r;
+        }
+        assertArrayEquals("First WebSocket frame arriving in same read as 101 must be preserved without losing a single byte",
+                wsBinaryFrame, remainingWs);
+
+        // Verify TunnelState progression and separation between outer handshake and TUNNEL_READY
+        assertEquals(LocalTunnelEngine.TunnelState.DISCONNECTED, engine.getTunnelState());
+        engine.transitionState(LocalTunnelEngine.TunnelState.WEBSOCKET_ESTABLISHED);
+        assertFalse("Tunnel must not be marked verified on outer WebSocket establishment alone", engine.isTunnelVerified());
+        assertNotEquals(LocalTunnelEngine.TunnelState.TUNNEL_READY, engine.getTunnelState());
+
+        engine.markTunnelVerified();
+        assertTrue(engine.isTunnelVerified());
+        assertEquals(LocalTunnelEngine.TunnelState.TUNNEL_READY, engine.getTunnelState());
     }
 }

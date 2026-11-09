@@ -199,6 +199,8 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     private volatile Socket activeVerifierSocket = null;
     private ScheduledFuture<?> keepAliveTask = null;
     private final AtomicInteger consecutiveKeepAliveFailures = new AtomicInteger(0);
+    private PowerManager.WakeLock handshakeWakeLock = null;
+    private final Object wakeLockSync = new Object();
 
     private final LocalTunnelEngine.TunnelEventListener tunnelEventListener = new LocalTunnelEngine.TunnelEventListener() {
         @Override
@@ -256,11 +258,51 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                     if (vpnState == VPNState.DISCONNECTED) return;
                 }
                 startNotificationThread();
+                // Trigger an immediate non-blocking health check if the tunnel was idle while screen was off
+                if (vpnState == VPNState.CONNECTED && currentVerifierPort > 0 && requiresTunnelVerification(currentCatchAllProtocol)) {
+                    final int vPort = currentVerifierPort;
+                    reconnectScheduler.execute(() -> {
+                        try {
+                            evaluateTunnelHeartbeat(vPort);
+                        } catch (Exception ignored) {
+                        }
+                    });
+                }
             } else if (Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) {
                 stopNotificationThread();
             }
         }
     };
+
+    private void acquireHandshakeWakeLock(long maxDurationMs) {
+        synchronized (wakeLockSync) {
+            try {
+                if (handshakeWakeLock == null) {
+                    PowerManager pm = getSystemService(PowerManager.class);
+                    if (pm != null) {
+                        handshakeWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "VortexVPN::HandshakeWakeLock");
+                        handshakeWakeLock.setReferenceCounted(false);
+                    }
+                }
+                if (handshakeWakeLock != null) {
+                    handshakeWakeLock.acquire(Math.max(5_000L, Math.min(60_000L, maxDurationMs)));
+                }
+            } catch (Throwable t) {
+                Log.d(TAG, "Could not acquire handshake WakeLock: " + t.getMessage());
+            }
+        }
+    }
+
+    private void releaseHandshakeWakeLock() {
+        synchronized (wakeLockSync) {
+            try {
+                if (handshakeWakeLock != null && handshakeWakeLock.isHeld()) {
+                    handshakeWakeLock.release();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
 
     public static void markConfigStale(Context context) {
         Intent intent = new Intent(context, VortexVpnService.class);
@@ -491,16 +533,27 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     }
 
     public static long computeReconnectDelayMs(int attemptIndex, int jitterMs) {
+        return computeReconnectDelayMs(attemptIndex, jitterMs, 0L);
+    }
+
+    public static long computeReconnectDelayMs(int attemptIndex, int jitterMs, long retryAfterMs) {
+        long computed;
         if (attemptIndex <= 0) {
-            return AUTO_RECONNECT_BASE_DELAY_MS + Math.max(0, jitterMs);
+            computed = AUTO_RECONNECT_BASE_DELAY_MS + Math.max(0, jitterMs);
+        } else {
+            int clampedAttempt = Math.max(0, Math.min(attemptIndex, 6));
+            long exponential = AUTO_RECONNECT_BASE_DELAY_MS * (1L << clampedAttempt);
+            long capped = Math.min(exponential, AUTO_RECONNECT_MAX_DELAY_MS);
+            computed = capped + Math.max(0, jitterMs);
         }
-        int clampedAttempt = Math.max(0, Math.min(attemptIndex, 6));
-        long exponential = AUTO_RECONNECT_BASE_DELAY_MS * (1L << clampedAttempt);
-        long capped = Math.min(exponential, AUTO_RECONNECT_MAX_DELAY_MS);
-        return capped + Math.max(0, jitterMs);
+        return Math.max(computed, Math.min(retryAfterMs, AUTO_RECONNECT_MAX_DELAY_MS));
     }
 
     private synchronized void scheduleAutoReconnect(VortexLogManager.ErrorCode reason, String detail) {
+        scheduleAutoReconnect(reason, detail, 0L);
+    }
+
+    private synchronized void scheduleAutoReconnect(VortexLogManager.ErrorCode reason, String detail, long retryAfterMs) {
         if (userRequestedDisconnect) return;
         if (reason != null && !reason.isRetryable()) return;
         if (pendingReconnectTask != null && !pendingReconnectTask.isDone()) {
@@ -515,7 +568,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             setConnectionPhase(ConnectionPhase.FAILED);
             return;
         }
-        long delayMs = computeReconnectDelayMs(attempt, jitterRandom.nextInt(750));
+        long delayMs = computeReconnectDelayMs(attempt, jitterRandom.nextInt(750), retryAfterMs);
         setConnectionPhase(ConnectionPhase.RECONNECTING);
         VortexLogManager.log("Reconnect",
                 "Connection interrupted (" + detail + ") — attempt #" + (attempt + 1) + " in " + delayMs + "ms...");
@@ -766,13 +819,17 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                         setConnectionPhase(ConnectionPhase.DISCONNECTING);
                         setStateRaw(VPNState.STOPPING_LIBXI);
                         work = () -> {
-                            stopLibxivpn();
+                            try {
+                                stopLibxivpn();
 
-                            setState(VPNState.STOPPING_VPN);
-                            stopVPN();
+                                setState(VPNState.STOPPING_VPN);
+                                stopVPN();
 
-                            setConnectionPhase(ConnectionPhase.DISCONNECTED);
-                            setState(VPNState.DISCONNECTED);
+                                setConnectionPhase(ConnectionPhase.DISCONNECTED);
+                                setState(VPNState.DISCONNECTED);
+                            } finally {
+                                releaseHandshakeWakeLock();
+                            }
                         };
 
                     } else if (pendingCommand == Command.CONNECT) {
@@ -787,48 +844,53 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                         setStateRaw(VPNState.ESTABLISHING_VPN);
 
                         work = () -> {
-                            if (!startVPN()) {
-                                Log.e(TAG, "start vpn failed");
-                                setConnectionPhase(ConnectionPhase.FAILED);
-                                setState(VPNState.DISCONNECTED);
-                                return;
-                            }
-
-                            setConnectionPhase(ConnectionPhase.STARTING_CORE);
-                            setState(VPNState.STARTING_LIBXI);
-                            if (!startLibxi()) {
-                                Log.e(TAG, "start libxi failed");
-                                stopVPN();
-                                setConnectionPhase(ConnectionPhase.FAILED);
-                                setState(VPNState.DISCONNECTED);
-                                return;
-                            }
-
-                            setConnectionPhase(ConnectionPhase.CORE_READY);
-                            if (requiresTunnelVerification(currentCatchAllProtocol)) {
-                                setConnectionPhase(ConnectionPhase.VERIFYING_CONNECTIVITY);
-                                VortexLogManager.log("VPN", "Verifying tunnel internet connectivity...");
-                                if (!verifyTunnelConnectivity(currentVerifierPort)) {
-                                    if (userRequestedDisconnect) {
-                                        return;
-                                    }
-                                    VortexLogManager.logError("VPN", VortexLogManager.ErrorCode.REMOTE_TIMEOUT,
-                                            "فشل التحقق من الاتصال بالإنترنت عبر الخادم — الخادم لا يمرر بيانات الإنترنت");
-                                    stopLibxivpn();
-                                    scheduleAutoReconnect(VortexLogManager.ErrorCode.REMOTE_TIMEOUT, "Tunnel verification failed");
+                            acquireHandshakeWakeLock(35_000L);
+                            try {
+                                if (!startVPN()) {
+                                    Log.e(TAG, "start vpn failed");
+                                    setConnectionPhase(ConnectionPhase.FAILED);
+                                    setState(VPNState.DISCONNECTED);
                                     return;
                                 }
+
+                                setConnectionPhase(ConnectionPhase.STARTING_CORE);
+                                setState(VPNState.STARTING_LIBXI);
+                                if (!startLibxi()) {
+                                    Log.e(TAG, "start libxi failed");
+                                    stopVPN();
+                                    setConnectionPhase(ConnectionPhase.FAILED);
+                                    setState(VPNState.DISCONNECTED);
+                                    return;
+                                }
+
+                                setConnectionPhase(ConnectionPhase.CORE_READY);
+                                if (requiresTunnelVerification(currentCatchAllProtocol)) {
+                                    setConnectionPhase(ConnectionPhase.VERIFYING_CONNECTIVITY);
+                                    VortexLogManager.log("VPN", "Verifying tunnel internet connectivity...");
+                                    if (!verifyTunnelConnectivity(currentVerifierPort)) {
+                                        if (userRequestedDisconnect) {
+                                            return;
+                                        }
+                                        VortexLogManager.logError("VPN", VortexLogManager.ErrorCode.REMOTE_TIMEOUT,
+                                                "فشل التحقق من الاتصال بالإنترنت عبر الخادم — الخادم لا يمرر بيانات الإنترنت");
+                                        stopLibxivpn();
+                                        scheduleAutoReconnect(VortexLogManager.ErrorCode.REMOTE_TIMEOUT, "Tunnel verification failed");
+                                        return;
+                                    }
+                                }
+                                if (userRequestedDisconnect) {
+                                    return;
+                                }
+                                markAllTunnelEnginesVerified();
+                                reconnectAttempts.set(0);
+                                cancelAutoReconnect();
+                                setConnectionPhase(ConnectionPhase.CONNECTED);
+                                setState(VPNState.CONNECTED);
+                                startKeepAliveHeartbeat();
+                                VortexLogManager.log("VPN", "Connected — تم الاتصال بنجاح");
+                            } finally {
+                                releaseHandshakeWakeLock();
                             }
-                            if (userRequestedDisconnect) {
-                                return;
-                            }
-                            markAllTunnelEnginesVerified();
-                            reconnectAttempts.set(0);
-                            cancelAutoReconnect();
-                            setConnectionPhase(ConnectionPhase.CONNECTED);
-                            setState(VPNState.CONNECTED);
-                            startKeepAliveHeartbeat();
-                            VortexLogManager.log("VPN", "Connected — تم الاتصال بنجاح");
                         };
 
                     } else if (isXrayConfigStale) {
@@ -841,42 +903,47 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                         setConnectionPhase(ConnectionPhase.VALIDATING_CONFIG);
                         setStateRaw(VPNState.STOPPING_LIBXI);
                         work = () -> {
-                            stopLibxivpn();
+                            acquireHandshakeWakeLock(35_000L);
+                            try {
+                                stopLibxivpn();
 
-                            setConnectionPhase(ConnectionPhase.STARTING_CORE);
-                            setState(VPNState.STARTING_LIBXI);
-                            if (!startLibxi()) {
-                                stopVPN();
-                                setConnectionPhase(ConnectionPhase.FAILED);
-                                setState(VPNState.DISCONNECTED);
-                                return;
-                            }
-
-                            setConnectionPhase(ConnectionPhase.CORE_READY);
-                            if (requiresTunnelVerification(currentCatchAllProtocol)) {
-                                setConnectionPhase(ConnectionPhase.VERIFYING_CONNECTIVITY);
-                                VortexLogManager.log("VPN", "Verifying tunnel internet connectivity...");
-                                if (!verifyTunnelConnectivity(currentVerifierPort)) {
-                                    if (userRequestedDisconnect) {
-                                        return;
-                                    }
-                                    VortexLogManager.logError("VPN", VortexLogManager.ErrorCode.REMOTE_TIMEOUT,
-                                            "فشل التحقق من الاتصال بالإنترنت عبر الخادم — الخادم لا يمرر بيانات الإنترنت");
-                                    stopLibxivpn();
-                                    scheduleAutoReconnect(VortexLogManager.ErrorCode.REMOTE_TIMEOUT, "Tunnel verification failed");
+                                setConnectionPhase(ConnectionPhase.STARTING_CORE);
+                                setState(VPNState.STARTING_LIBXI);
+                                if (!startLibxi()) {
+                                    stopVPN();
+                                    setConnectionPhase(ConnectionPhase.FAILED);
+                                    setState(VPNState.DISCONNECTED);
                                     return;
                                 }
+
+                                setConnectionPhase(ConnectionPhase.CORE_READY);
+                                if (requiresTunnelVerification(currentCatchAllProtocol)) {
+                                    setConnectionPhase(ConnectionPhase.VERIFYING_CONNECTIVITY);
+                                    VortexLogManager.log("VPN", "Verifying tunnel internet connectivity...");
+                                    if (!verifyTunnelConnectivity(currentVerifierPort)) {
+                                        if (userRequestedDisconnect) {
+                                            return;
+                                        }
+                                        VortexLogManager.logError("VPN", VortexLogManager.ErrorCode.REMOTE_TIMEOUT,
+                                                "فشل التحقق من الاتصال بالإنترنت عبر الخادم — الخادم لا يمرر بيانات الإنترنت");
+                                        stopLibxivpn();
+                                        scheduleAutoReconnect(VortexLogManager.ErrorCode.REMOTE_TIMEOUT, "Tunnel verification failed");
+                                        return;
+                                    }
+                                }
+                                if (userRequestedDisconnect) {
+                                    return;
+                                }
+                                markAllTunnelEnginesVerified();
+                                reconnectAttempts.set(0);
+                                cancelAutoReconnect();
+                                setConnectionPhase(ConnectionPhase.CONNECTED);
+                                setState(VPNState.CONNECTED);
+                                startKeepAliveHeartbeat();
+                                VortexLogManager.log("VPN", "Connected — تم الاتصال بنجاح");
+                            } finally {
+                                releaseHandshakeWakeLock();
                             }
-                            if (userRequestedDisconnect) {
-                                return;
-                            }
-                            markAllTunnelEnginesVerified();
-                            reconnectAttempts.set(0);
-                            cancelAutoReconnect();
-                            setConnectionPhase(ConnectionPhase.CONNECTED);
-                            setState(VPNState.CONNECTED);
-                            startKeepAliveHeartbeat();
-                            VortexLogManager.log("VPN", "Connected — تم الاتصال بنجاح");
                         };
                     }
                 }
@@ -2188,7 +2255,13 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 if (outbound.streamSettings.xHttpSettings.path != null && !outbound.streamSettings.xHttpSettings.path.trim().isEmpty()) {
                     wsPath = outbound.streamSettings.xHttpSettings.path.trim();
                 }
+            } else if ("tcp".equals(origNetwork) && ("vless".equals(protocol) || "vmess".equals(protocol) || "trojan".equals(protocol))) {
+                // On shared multiplexer ports (443, 80, 8080, etc.), V2Ray TCP over Payload/Proxy/SNI uses "/outlet/"
+                // in the HTTP request line so the server's front-end routes the stream internally to V2Ray TCP.
+                wsPath = "/outlet/";
             }
+        } else if ("tcp".equals(origNetwork) && ("vless".equals(protocol) || "vmess".equals(protocol) || "trojan".equals(protocol))) {
+            wsPath = "/outlet/";
         }
 
         LocalTunnelEngine.TunnelLayerPlan plan = LocalTunnelEngine.buildLayerPlan(
