@@ -21,10 +21,10 @@ android {
     applicationId = "com.github.vortexvpn"
     minSdk = 28
     targetSdk = 36
-    // Local baseline: 52. Official GitHub signed builds use a monotonically increasing
+    // Local baseline: 53. Official GitHub signed builds use a monotonically increasing
     // VORTEX_VERSION_CODE derived from the release workflow run number.
-    versionCode = System.getenv("VORTEX_VERSION_CODE")?.toIntOrNull() ?: 52
-    versionName = "2.0.2"
+    versionCode = System.getenv("VORTEX_VERSION_CODE")?.toIntOrNull() ?: 53
+    versionName = "2.0.3"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -77,6 +77,7 @@ android {
   packaging {
     jniLibs {
       keepDebugSymbols.add("**/*.so")
+      excludes.add("**/libxivpn.so")
       useLegacyPackaging = true
     }
   }
@@ -164,14 +165,20 @@ dependencies {
 
 val arm64SoFile = layout.projectDirectory.file("src/main/jniLibs/arm64-v8a/libxivpn.so").asFile
 val x86SoFile = layout.projectDirectory.file("src/main/jniLibs/x86_64/libxivpn.so").asFile
+val arm64VortexCoreFile = layout.projectDirectory.file("src/main/jniLibs/arm64-v8a/libvortexcore.so").asFile
+val x86VortexCoreFile = layout.projectDirectory.file("src/main/jniLibs/x86_64/libvortexcore.so").asFile
 val defaultReleaseKeystoreFile = file("${rootDir}/my-upload-key.jks")
 
 val ensureNativeLibs by tasks.registering {
   val arm64So = arm64SoFile
   val x86So = x86SoFile
+  val arm64Core = arm64VortexCoreFile
+  val x86Core = x86VortexCoreFile
   doLast {
-    val expectedArm64Sha256 = "21c1ff02f2252408c0435a3b09beeb95fb3229d96f1d36455fb603919cbc85a8"
-    val expectedX86Sha256 = "53f96a1aed7db5421399ba45a16f9183c92589c5247cfb3ba450f7f14605e74d"
+    val expectedBaseArm64Sha256 = "21c1ff02f2252408c0435a3b09beeb95fb3229d96f1d36455fb603919cbc85a8"
+    val expectedBaseX86Sha256 = "53f96a1aed7db5421399ba45a16f9183c92589c5247cfb3ba450f7f14605e74d"
+    val expectedVortexCoreArm64Sha256 = "67b6d55326fa1441be9e88c75ac5532b7f928fbd96842bcdd2c85db6ee80f642"
+    val expectedVortexCoreX86Sha256 = "b39c8f085103ed784e4e5bd89ff2f4814c6ea726309edadc4aada7647f997b8b"
 
     val sha256Hex = { target: File ->
       val digest = MessageDigest.getInstance("SHA-256")
@@ -186,40 +193,79 @@ val ensureNativeLibs by tasks.registering {
       digest.digest().joinToString("") { "%02x".format(it) }
     }
 
-    val arm64Valid = arm64So.exists() && sha256Hex(arm64So) == expectedArm64Sha256
-    val x86Valid = x86So.exists() && sha256Hex(x86So) == expectedX86Sha256
-
-    if (!arm64Valid || !x86Valid) {
-      arm64So.parentFile.mkdirs()
-      x86So.parentFile.mkdirs()
-      val tmpApk = File(System.getProperty("java.io.tmpdir"), "xivpn-universal.apk")
-      URI("https://github.com/Exclude0122/xivpn/releases/download/v1.11.1/xivpn-universal.apk").toURL().openStream().use { input ->
-        tmpApk.outputStream().use { output -> input.copyTo(output) }
-      }
-      ZipFile(tmpApk).use { zip ->
-        zip.getEntry("lib/arm64-v8a/libxivpn.so")?.let { entry ->
-          zip.getInputStream(entry).use { input ->
-            arm64So.outputStream().use { output -> input.copyTo(output) }
+    val sanitizeToVortexCore = { src: File, dst: File ->
+      val raw = src.readBytes()
+      val needle = "libxivpn".toByteArray(Charsets.US_ASCII)
+      val replacement = "vtx_core".toByteArray(Charsets.US_ASCII)
+      var i = 0
+      while (i <= raw.size - needle.size) {
+        var match = true
+        for (j in needle.indices) {
+          if (raw[i + j] != needle[j]) {
+            match = false
+            break
           }
-          arm64So.setExecutable(true, false)
         }
-        zip.getEntry("lib/x86_64/libxivpn.so")?.let { entry ->
-          zip.getInputStream(entry).use { input ->
-            x86So.outputStream().use { output -> input.copyTo(output) }
+        if (match) {
+          for (j in replacement.indices) {
+            raw[i + j] = replacement[j]
           }
-          x86So.setExecutable(true, false)
+          i += needle.size
+        } else {
+          i++
         }
       }
-      tmpApk.delete()
+      dst.parentFile.mkdirs()
+      dst.writeBytes(raw)
+      dst.setExecutable(true, false)
     }
 
-    val actualArm64Sha = if (arm64So.exists()) sha256Hex(arm64So) else "missing"
-    val actualX86Sha = if (x86So.exists()) sha256Hex(x86So) else "missing"
-    if (actualArm64Sha != expectedArm64Sha256) {
-      throw GradleException("SHA-256 verification failed for arm64-v8a/libxivpn.so: expected $expectedArm64Sha256, got $actualArm64Sha")
+    val arm64CoreValid = arm64Core.exists() && sha256Hex(arm64Core) == expectedVortexCoreArm64Sha256
+    val x86CoreValid = x86Core.exists() && sha256Hex(x86Core) == expectedVortexCoreX86Sha256
+
+    if (!arm64CoreValid || !x86CoreValid) {
+      val arm64BaseValid = arm64So.exists() && sha256Hex(arm64So) == expectedBaseArm64Sha256
+      val x86BaseValid = x86So.exists() && sha256Hex(x86So) == expectedBaseX86Sha256
+
+      if (!arm64BaseValid || !x86BaseValid) {
+        arm64So.parentFile.mkdirs()
+        x86So.parentFile.mkdirs()
+        val tmpApk = File(System.getProperty("java.io.tmpdir"), "vortex-base-core.apk")
+        URI("https://github.com/Exclude0122/xivpn/releases/download/v1.11.1/xivpn-universal.apk").toURL().openStream().use { input ->
+          tmpApk.outputStream().use { output -> input.copyTo(output) }
+        }
+        ZipFile(tmpApk).use { zip ->
+          zip.getEntry("lib/arm64-v8a/libxivpn.so")?.let { entry ->
+            zip.getInputStream(entry).use { input ->
+              arm64So.outputStream().use { output -> input.copyTo(output) }
+            }
+            arm64So.setExecutable(true, false)
+          }
+          zip.getEntry("lib/x86_64/libxivpn.so")?.let { entry ->
+            zip.getInputStream(entry).use { input ->
+              x86So.outputStream().use { output -> input.copyTo(output) }
+            }
+            x86So.setExecutable(true, false)
+          }
+        }
+        tmpApk.delete()
+      }
+
+      if (arm64So.exists()) {
+        sanitizeToVortexCore(arm64So, arm64Core)
+      }
+      if (x86So.exists()) {
+        sanitizeToVortexCore(x86So, x86Core)
+      }
     }
-    if (actualX86Sha != expectedX86Sha256) {
-      throw GradleException("SHA-256 verification failed for x86_64/libxivpn.so: expected $expectedX86Sha256, got $actualX86Sha")
+
+    val actualArm64CoreSha = if (arm64Core.exists()) sha256Hex(arm64Core) else "missing"
+    val actualX86CoreSha = if (x86Core.exists()) sha256Hex(x86Core) else "missing"
+    if (actualArm64CoreSha != expectedVortexCoreArm64Sha256) {
+      throw GradleException("SHA-256 verification failed for arm64-v8a/libvortexcore.so: expected $expectedVortexCoreArm64Sha256, got $actualArm64CoreSha")
+    }
+    if (actualX86CoreSha != expectedVortexCoreX86Sha256) {
+      throw GradleException("SHA-256 verification failed for x86_64/libvortexcore.so: expected $expectedVortexCoreX86Sha256, got $actualX86CoreSha")
     }
   }
 }

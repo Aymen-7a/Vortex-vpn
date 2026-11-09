@@ -63,8 +63,12 @@ jobs:
           set -euo pipefail
           ARM64_SO="app/src/main/jniLibs/arm64-v8a/libxivpn.so"
           X86_SO="app/src/main/jniLibs/x86_64/libxivpn.so"
+          ARM64_CORE="app/src/main/jniLibs/arm64-v8a/libvortexcore.so"
+          X86_CORE="app/src/main/jniLibs/x86_64/libvortexcore.so"
           EXPECTED_ARM64_SHA="21c1ff02f2252408c0435a3b09beeb95fb3229d96f1d36455fb603919cbc85a8"
           EXPECTED_X86_SHA="53f96a1aed7db5421399ba45a16f9183c92589c5247cfb3ba450f7f14605e74d"
+          EXPECTED_CORE_ARM64_SHA="67b6d55326fa1441be9e88c75ac5532b7f928fbd96842bcdd2c85db6ee80f642"
+          EXPECTED_CORE_X86_SHA="b39c8f085103ed784e4e5bd89ff2f4814c6ea726309edadc4aada7647f997b8b"
 
           if [[ ! -f "$ARM64_SO" || ! -f "$X86_SO" ]]; then
             mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/x86_64
@@ -85,7 +89,26 @@ jobs:
             echo "::error::SHA-256 verification failed for $X86_SO"
             exit 1
           fi
-          echo "Verified pinned SHA-256 checksums for libxivpn.so native binaries."
+
+          python3 -c '
+          for src, dst in [("app/src/main/jniLibs/arm64-v8a/libxivpn.so", "app/src/main/jniLibs/arm64-v8a/libvortexcore.so"),
+                           ("app/src/main/jniLibs/x86_64/libxivpn.so", "app/src/main/jniLibs/x86_64/libvortexcore.so")]:
+              data = open(src, "rb").read().replace(b"libxivpn", b"vtx_core")
+              open(dst, "wb").write(data)
+          '
+          chmod 755 "$ARM64_CORE" "$X86_CORE"
+
+          ACTUAL_CORE_ARM64_SHA="$(sha256sum "$ARM64_CORE" | cut -d' ' -f1 | tr '[:upper:]' '[:lower:]')"
+          ACTUAL_CORE_X86_SHA="$(sha256sum "$X86_CORE" | cut -d' ' -f1 | tr '[:upper:]' '[:lower:]')"
+          if [[ "$ACTUAL_CORE_ARM64_SHA" != "$EXPECTED_CORE_ARM64_SHA" ]]; then
+            echo "::error::SHA-256 verification failed for $ARM64_CORE"
+            exit 1
+          fi
+          if [[ "$ACTUAL_CORE_X86_SHA" != "$EXPECTED_CORE_X86_SHA" ]]; then
+            echo "::error::SHA-256 verification failed for $X86_CORE"
+            exit 1
+          fi
+          echo "Verified pinned SHA-256 checksums for sanitized libvortexcore.so native binaries."
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4

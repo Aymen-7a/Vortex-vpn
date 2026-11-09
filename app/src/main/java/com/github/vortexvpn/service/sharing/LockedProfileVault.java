@@ -142,12 +142,13 @@ public class LockedProfileVault {
             long createdAtMillis = SecureTimeKeeper.getTrustedCurrentTimeMillis(context);
             String aadStr = "VORTEX-LOCAL-SEAL-V4|" + protoNorm + "|" + expiresAtMillis + "|" + createdAtMillis;
 
-            ciphertext = VortexNativeBridge.aeadSealAes256Gcm(
-                    key,
-                    iv,
-                    aadStr.getBytes(StandardCharsets.UTF_8),
-                    rawConfigUtf8Bytes
-            );
+            try (VortexNativeBridge.SplitKeySession splitSealKey = new VortexNativeBridge.SplitKeySession(key)) {
+                ciphertext = splitSealKey.seal(
+                        iv,
+                        aadStr.getBytes(StandardCharsets.UTF_8),
+                        rawConfigUtf8Bytes
+                );
+            }
 
             JsonObject wrapper = new JsonObject();
             wrapper.addProperty("protocol", protoNorm);
@@ -169,7 +170,7 @@ public class LockedProfileVault {
 
     /**
      * Unseals a locked profile into a wipeable `byte[]` buffer (UTF-8 JSON bytes) using
-     * Native-Only AES-256-GCM (`VortexNativeBridge.aeadOpenAes256Gcm`).
+     * Native-Only Triple-Cascade AEAD + 4-Way Split-Key White-Box Masking.
      * NEVER creates or returns an immutable `java.lang.String` or `SecretKeySpec`.
      */
     public static byte[] unsealToWipeableBytes(Context context, String configJson) {
@@ -200,12 +201,14 @@ public class LockedProfileVault {
                     ? ("VORTEX-LOCAL-SEAL-V4|" + protoNorm + "|" + expiresAt + "|" + createdAt)
                     : ("VORTEX-LOCAL-SEAL|" + protoNorm + "|" + expiresAt);
 
-            byte[] plain = VortexNativeBridge.aeadOpenAes256Gcm(
-                    key,
-                    iv,
-                    aadStr.getBytes(StandardCharsets.UTF_8),
-                    ciphertext
-            );
+            byte[] plain;
+            try (VortexNativeBridge.SplitKeySession splitSealKey = new VortexNativeBridge.SplitKeySession(key)) {
+                plain = splitSealKey.open(
+                        iv,
+                        aadStr.getBytes(StandardCharsets.UTF_8),
+                        ciphertext
+                );
+            }
             if (plain == null) {
                 throw new IllegalStateException("تعذر فك تشفير الإعداد المقفول (قد يكون مرتبطًا بجهاز آخر أو تم التلاعب بتوقيع التطبيق)");
             }

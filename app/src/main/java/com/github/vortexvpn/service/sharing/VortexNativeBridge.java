@@ -87,6 +87,25 @@ public final class VortexNativeBridge {
             byte[] ciphertextWithTag
     );
 
+    private static native byte[] nativeSplitKey4WayAndWipe(
+            byte[] key32,
+            byte[] maskNonce12
+    );
+
+    private static native byte[] nativeReconstructKey4Way(
+            byte[] shares128,
+            byte[] maskNonce12
+    );
+
+    private static native byte[] nativeCloakStealthEnvelope(
+            byte[] rawEnvelopeBytes,
+            byte[] nonce12
+    );
+
+    private static native byte[] nativeUncloakStealthEnvelope(
+            byte[] cloakedBytes
+    );
+
     public static boolean isNativeLibraryLoaded() {
         if (!NATIVE_LOADED) return false;
         try {
@@ -865,5 +884,329 @@ public final class VortexNativeBridge {
                 zeroizeBuffer(directByteWindow);
             }
         }
+    }
+
+    /**
+     * Splits a 32-byte key into 4 non-linear White-Box shares (128 bytes) and deterministically
+     * wipes the caller's `key32` array in-place so the contiguous key never remains in memory.
+     */
+    public static byte[] splitKey4WayAndWipe(byte[] key32, byte[] maskNonce12) {
+        if (key32 == null || key32.length != 32 || maskNonce12 == null || maskNonce12.length != 12) {
+            throw new IllegalArgumentException("Requires 32-byte key and 12-byte mask nonce");
+        }
+        if (NATIVE_LOADED) {
+            try {
+                byte[] shares = nativeSplitKey4WayAndWipe(key32, maskNonce12);
+                if (shares != null && shares.length == 128) {
+                    zeroizeByteArray(key32);
+                    return shares;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        ByteBuffer wbBuf = ByteBuffer.allocateDirect(32);
+        byte[] wbKey = new byte[32];
+        byte[] stream0 = null;
+        byte[] stream1 = null;
+        try {
+            fillWhiteBoxArxDirect(wbBuf);
+            wbBuf.get(wbKey);
+            stream0 = rawHkdfExpandSha256(wbKey, maskNonce12, 64);
+            stream1 = rawHkdfExpandSha256(stream0, maskNonce12, 64);
+            byte[] shares = new byte[128];
+            System.arraycopy(stream0, 0, shares, 0, 32);
+            System.arraycopy(stream0, 32, shares, 32, 32);
+            System.arraycopy(stream1, 0, shares, 64, 32);
+            for (int i = 0; i < 32; i++) {
+                int shift = (i % 7) + 1;
+                int maskedInner = (key32[i] ^ shares[i] ^ stream1[32 + i]) & 0xFF;
+                int sboxVal = VortexPolymorphicGenerated.POLYMORPHIC_SBOX[maskedInner] & 0xFF;
+                int rotSbox = ((sboxVal << shift) | (sboxVal >>> (8 - shift))) & 0xFF;
+                int s2Val = shares[64 + i] & 0xFF;
+                int rotS2 = ((s2Val << shift) | (s2Val >>> (8 - shift))) & 0xFF;
+                shares[96 + i] = (byte) (rotSbox ^ (shares[32 + i] & 0xFF) ^ rotS2);
+            }
+            return shares;
+        } finally {
+            zeroizeByteArray(key32);
+            zeroizeByteArray(wbKey);
+            zeroizeByteArray(stream0);
+            zeroizeByteArray(stream1);
+            zeroizeBuffer(wbBuf);
+        }
+    }
+
+    /**
+     * Reconstructs a 32-byte key from 4 non-linear White-Box shares (128 bytes).
+     */
+    public static byte[] reconstructKey4Way(byte[] shares128, byte[] maskNonce12) {
+        if (shares128 == null || shares128.length != 128 || maskNonce12 == null || maskNonce12.length != 12) {
+            throw new IllegalArgumentException("Requires 128-byte shares and 12-byte mask nonce");
+        }
+        if (NATIVE_LOADED) {
+            try {
+                byte[] key = nativeReconstructKey4Way(shares128, maskNonce12);
+                if (key != null && key.length == 32) {
+                    return key;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        ByteBuffer wbBuf = ByteBuffer.allocateDirect(32);
+        byte[] wbKey = new byte[32];
+        byte[] stream0 = null;
+        byte[] stream1 = null;
+        try {
+            fillWhiteBoxArxDirect(wbBuf);
+            wbBuf.get(wbKey);
+            stream0 = rawHkdfExpandSha256(wbKey, maskNonce12, 64);
+            stream1 = rawHkdfExpandSha256(stream0, maskNonce12, 64);
+            byte[] outKey = new byte[32];
+            for (int i = 0; i < 32; i++) {
+                int shift = (i % 7) + 1;
+                int s2Val = shares128[64 + i] & 0xFF;
+                int rotS2 = ((s2Val << shift) | (s2Val >>> (8 - shift))) & 0xFF;
+                int unmixed = (shares128[96 + i] & 0xFF) ^ (shares128[32 + i] & 0xFF) ^ rotS2;
+                int sboxVal = ((unmixed >>> shift) | (unmixed << (8 - shift))) & 0xFF;
+                int maskedInner = VortexPolymorphicGenerated.POLYMORPHIC_INV_SBOX[sboxVal] & 0xFF;
+                outKey[i] = (byte) (maskedInner ^ (shares128[i] & 0xFF) ^ (stream1[32 + i] & 0xFF));
+            }
+            return outKey;
+        } finally {
+            zeroizeByteArray(wbKey);
+            zeroizeByteArray(stream0);
+            zeroizeByteArray(stream1);
+            zeroizeBuffer(wbBuf);
+        }
+    }
+
+    /**
+     * Auto-closeable 4-Way Split-Key session that immediately splits and wipes any 32-byte key
+     * on construction, reconstructing it only transiently for AEAD operations.
+     */
+    public static final class SplitKeySession implements AutoCloseable {
+        private final byte[] shares128;
+        private final byte[] maskNonce12;
+        private boolean closed = false;
+
+        public SplitKeySession(byte[] key32AndWipe) {
+            this.maskNonce12 = new byte[12];
+            new java.security.SecureRandom().nextBytes(this.maskNonce12);
+            this.shares128 = splitKey4WayAndWipe(key32AndWipe, this.maskNonce12);
+        }
+
+        public byte[] getSharesSnapshotForTest() {
+            return Arrays.copyOf(shares128, shares128.length);
+        }
+
+        public byte[] seal(byte[] iv12, byte[] aad, byte[] plaintext) {
+            if (closed) throw new IllegalStateException("SplitKeySession is closed");
+            byte[] transientKey = null;
+            try {
+                transientKey = reconstructKey4Way(shares128, maskNonce12);
+                return aeadSealAes256Gcm(transientKey, iv12, aad, plaintext);
+            } finally {
+                zeroizeByteArray(transientKey);
+            }
+        }
+
+        public byte[] open(byte[] iv12, byte[] aad, byte[] ciphertextWithTag) {
+            if (closed) throw new IllegalStateException("SplitKeySession is closed");
+            byte[] transientKey = null;
+            try {
+                transientKey = reconstructKey4Way(shares128, maskNonce12);
+                return aeadOpenAes256Gcm(transientKey, iv12, aad, ciphertextWithTag);
+            } finally {
+                zeroizeByteArray(transientKey);
+            }
+        }
+
+        @Override
+        public void close() {
+            if (!closed) {
+                closed = true;
+                zeroizeByteArray(shares128);
+                zeroizeByteArray(maskNonce12);
+            }
+        }
+    }
+
+    /**
+     * Cloaks an `EncryptedEnvelope` JSON payload into a stealth binary blob ("VX5E") so that
+     * `v1e` links and `.vtx` archives hide all JSON metadata (`cipherSuite`, `saltB64`, `ivOuterB64`).
+     */
+    public static byte[] cloakStealthEnvelopeBytes(byte[] rawEnvelopeBytes) {
+        if (rawEnvelopeBytes == null || rawEnvelopeBytes.length == 0) {
+            return rawEnvelopeBytes;
+        }
+        byte[] nonce12 = new byte[12];
+        new java.security.SecureRandom().nextBytes(nonce12);
+        try {
+            if (NATIVE_LOADED) {
+                try {
+                    byte[] cloaked = nativeCloakStealthEnvelope(rawEnvelopeBytes, nonce12);
+                    if (cloaked != null && cloaked.length == rawEnvelopeBytes.length + 32) {
+                        return cloaked;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            ByteBuffer wbBuf = ByteBuffer.allocateDirect(32);
+            byte[] wbArx = new byte[32];
+            byte[] cloakKey = null;
+            byte[] macKey = null;
+            byte[] keystream = null;
+            byte[] fullMac = null;
+            try {
+                fillWhiteBoxArxDirect(wbBuf);
+                wbBuf.get(wbArx);
+                cloakKey = rawHmacSha256(wbArx, ("VTX5-ENVELOPE-CLOAK-STREAM|" + Arrays.toString(nonce12)).getBytes(StandardCharsets.UTF_8));
+                macKey = rawHmacSha256(wbArx, ("VTX5-ENVELOPE-CLOAK-MAC|" + Arrays.toString(nonce12)).getBytes(StandardCharsets.UTF_8));
+                keystream = rawHkdfExpandSha256(cloakKey, nonce12, rawEnvelopeBytes.length);
+
+                byte[] out = new byte[4 + 12 + rawEnvelopeBytes.length + 16];
+                out[0] = 0x56; // 'V'
+                out[1] = 0x58; // 'X'
+                out[2] = 0x35; // '5'
+                out[3] = 0x45; // 'E'
+                System.arraycopy(nonce12, 0, out, 4, 12);
+
+                int baseRot = (((cloakKey[0] ^ nonce12[0]) & 0xFF) % 7) + 1;
+                for (int i = 0; i < rawEnvelopeBytes.length; i++) {
+                    int rot = ((baseRot + (i & 3)) % 7) + 1;
+                    int s = VortexPolymorphicGenerated.POLYMORPHIC_SBOX[rawEnvelopeBytes[i] & 0xFF] & 0xFF;
+                    int rotated = ((s << rot) | (s >>> (8 - rot))) & 0xFF;
+                    out[16 + i] = (byte) (rotated ^ (keystream[i] & 0xFF));
+                }
+
+                byte[] macInput = Arrays.copyOf(out, 16 + rawEnvelopeBytes.length);
+                fullMac = rawHmacSha256(macKey, macInput);
+                zeroizeByteArray(macInput);
+                System.arraycopy(fullMac, 0, out, 16 + rawEnvelopeBytes.length, 16);
+                return out;
+            } finally {
+                zeroizeByteArray(wbArx);
+                zeroizeByteArray(cloakKey);
+                zeroizeByteArray(macKey);
+                zeroizeByteArray(keystream);
+                zeroizeByteArray(fullMac);
+                zeroizeBuffer(wbBuf);
+            }
+        } finally {
+            zeroizeByteArray(nonce12);
+        }
+    }
+
+    /**
+     * Uncloaks a stealth-cloaked "VX5E" envelope back into JSON bytes, or returns legacy JSON
+     * bytes unchanged if not cloaked. Returns `null` if a "VX5E" stealth blob was tampered with.
+     */
+    public static byte[] uncloakStealthEnvelopeBytes(byte[] cloakedBytes) {
+        if (cloakedBytes == null || cloakedBytes.length == 0) {
+            return cloakedBytes;
+        }
+        if (cloakedBytes.length >= 4
+                && cloakedBytes[0] == 0x56
+                && cloakedBytes[1] == 0x58
+                && cloakedBytes[2] == 0x35
+                && cloakedBytes[3] == 0x45) {
+            if (cloakedBytes.length < 32) {
+                return null;
+            }
+            if (NATIVE_LOADED) {
+                try {
+                    return nativeUncloakStealthEnvelope(cloakedBytes);
+                } catch (Throwable ignored) {
+                }
+            }
+            int bodyLen = cloakedBytes.length - 32;
+            byte[] nonce12 = Arrays.copyOfRange(cloakedBytes, 4, 16);
+            ByteBuffer wbBuf = ByteBuffer.allocateDirect(32);
+            byte[] wbArx = new byte[32];
+            byte[] cloakKey = null;
+            byte[] macKey = null;
+            byte[] keystream = null;
+            byte[] fullMac = null;
+            try {
+                fillWhiteBoxArxDirect(wbBuf);
+                wbBuf.get(wbArx);
+                cloakKey = rawHmacSha256(wbArx, ("VTX5-ENVELOPE-CLOAK-STREAM|" + Arrays.toString(nonce12)).getBytes(StandardCharsets.UTF_8));
+                macKey = rawHmacSha256(wbArx, ("VTX5-ENVELOPE-CLOAK-MAC|" + Arrays.toString(nonce12)).getBytes(StandardCharsets.UTF_8));
+
+                byte[] macInput = Arrays.copyOf(cloakedBytes, 16 + bodyLen);
+                fullMac = rawHmacSha256(macKey, macInput);
+                zeroizeByteArray(macInput);
+
+                int diff = 0;
+                for (int i = 0; i < 16; i++) {
+                    diff |= (fullMac[i] ^ cloakedBytes[16 + bodyLen + i]) & 0xFF;
+                }
+                if (diff != 0) {
+                    return null;
+                }
+
+                keystream = rawHkdfExpandSha256(cloakKey, nonce12, bodyLen);
+                byte[] out = new byte[bodyLen];
+                int baseRot = (((cloakKey[0] ^ nonce12[0]) & 0xFF) % 7) + 1;
+                for (int i = 0; i < bodyLen; i++) {
+                    int rot = ((baseRot + (i & 3)) % 7) + 1;
+                    int r = (cloakedBytes[16 + i] & 0xFF) ^ (keystream[i] & 0xFF);
+                    int s = ((r >>> rot) | (r << (8 - rot))) & 0xFF;
+                    out[i] = VortexPolymorphicGenerated.POLYMORPHIC_INV_SBOX[s];
+                }
+                return out;
+            } finally {
+                zeroizeByteArray(nonce12);
+                zeroizeByteArray(wbArx);
+                zeroizeByteArray(cloakKey);
+                zeroizeByteArray(macKey);
+                zeroizeByteArray(keystream);
+                zeroizeByteArray(fullMac);
+                zeroizeBuffer(wbBuf);
+            }
+        }
+        return cloakedBytes;
+    }
+
+    /**
+     * Securely overwrites an ephemeral file (such as `config.json` after `libvortexcore.so` reads it)
+     * with random noise + zeros before unlinking it from the filesystem, ensuring no plaintext
+     * proxy credentials, UUIDs, or keys remain on disk during the active VPN session.
+     */
+    public static void secureWipeAndDeleteFile(File file) {
+        if (file == null || !file.exists()) {
+            return;
+        }
+        long len = file.length();
+        if (len > 0 && len <= 4 * 1024 * 1024) {
+            byte[] wipeBuf = new byte[(int) Math.min(8192L, len)];
+            java.security.SecureRandom rng = new java.security.SecureRandom();
+            try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(file, "rws")) {
+                // Pass 1: Overwrite with cryptographic random bytes
+                long rem = len;
+                raf.seek(0L);
+                while (rem > 0) {
+                    int chunk = (int) Math.min(wipeBuf.length, rem);
+                    rng.nextBytes(wipeBuf);
+                    raf.write(wipeBuf, 0, chunk);
+                    rem -= chunk;
+                }
+                // Pass 2: Overwrite with deterministic zeros
+                Arrays.fill(wipeBuf, (byte) 0);
+                rem = len;
+                raf.seek(0L);
+                while (rem > 0) {
+                    int chunk = (int) Math.min(wipeBuf.length, rem);
+                    raf.write(wipeBuf, 0, chunk);
+                    rem -= chunk;
+                }
+                raf.setLength(0L);
+            } catch (Exception ignored) {
+            } finally {
+                zeroizeByteArray(wipeBuf);
+            }
+        }
+        //noinspection ResultOfMethodCallIgnored
+        file.delete();
     }
 }

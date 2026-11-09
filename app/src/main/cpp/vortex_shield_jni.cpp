@@ -815,6 +815,246 @@ Java_com_github_vortexvpn_service_sharing_VortexNativeBridge_nativeGetCompiledBu
     return static_cast<jlong>(VORTEX_BUILD_TIMESTAMP_MS);
 }
 
+static inline uint8_t rotl8(uint8_t x, int r) {
+    r &= 7;
+    return (r == 0) ? x : static_cast<uint8_t>((x << r) | (x >> (8 - r)));
+}
+
+static inline uint8_t rotr8(uint8_t x, int r) {
+    r &= 7;
+    return (r == 0) ? x : static_cast<uint8_t>((x >> r) | (x << (8 - r)));
+}
+
+static void vortex_compute_whitebox_arx_32(uint8_t out[32]) {
+    for (int i = 0; i < 8; i++) {
+        uint32_t a = VORTEX_POLYMORPHIC_ARX_A[i];
+        uint32_t b = VORTEX_POLYMORPHIC_ARX_B[7 - i];
+        uint32_t mba = vortex_mba_combine(a, b, static_cast<uint32_t>(i));
+        uint32_t mixed = rotl32(a ^ mba, (i * 5) + 3)
+                       + rotr32(b ^ mba, (i * 3) + 1);
+        uint8_t b0 = VORTEX_POLYMORPHIC_SBOX[(mixed >> 24) & 0xFFu];
+        uint8_t b1 = VORTEX_POLYMORPHIC_SBOX[(mixed >> 16) & 0xFFu];
+        uint8_t b2 = VORTEX_POLYMORPHIC_SBOX[(mixed >> 8) & 0xFFu];
+        uint8_t b3 = VORTEX_POLYMORPHIC_SBOX[mixed & 0xFFu];
+        out[i * 4 + 0] = b0 ^ VORTEX_BUILD_SECRET_DIGEST[i * 4 + 0];
+        out[i * 4 + 1] = b1 ^ VORTEX_BUILD_SECRET_DIGEST[i * 4 + 1];
+        out[i * 4 + 2] = b2 ^ VORTEX_BUILD_SECRET_DIGEST[i * 4 + 2];
+        out[i * 4 + 3] = b3 ^ VORTEX_BUILD_SECRET_DIGEST[i * 4 + 3];
+    }
+}
+
+// 4-Way Non-Linear Split-Key White-Box Memory Masking:
+// Splits a 32-byte key into 4 disjoint 32-byte shares (128 bytes total) using ChaCha20 keystream
+// whitening + Polymorphic S-Box bijection + bit rotation so the raw 32-byte key never persists in RAM.
+static void vortex_split_key_4way(const uint8_t key32[32], const uint8_t maskNonce12[12], uint8_t outShares128[128]) {
+    uint8_t wb_key[32];
+    uint8_t chacha_stream0[64];
+    uint8_t chacha_stream1[64];
+    vortex_compute_whitebox_arx_32(wb_key);
+    vortex_chacha20_block(wb_key, 1u, maskNonce12, chacha_stream0);
+    vortex_chacha20_block(wb_key, 2u, maskNonce12, chacha_stream1);
+
+    uint8_t* s0 = outShares128;
+    uint8_t* s1 = outShares128 + 32;
+    uint8_t* s2 = outShares128 + 64;
+    uint8_t* s3 = outShares128 + 96;
+
+    memcpy(s0, chacha_stream0, 32);
+    memcpy(s1, chacha_stream0 + 32, 32);
+    memcpy(s2, chacha_stream1, 32);
+
+    for (int i = 0; i < 32; ++i) {
+        int shift = (i % 7) + 1;
+        uint8_t masked_inner = static_cast<uint8_t>(key32[i] ^ s0[i] ^ chacha_stream1[32 + i]);
+        uint8_t sbox_val = VORTEX_POLYMORPHIC_SBOX[masked_inner];
+        s3[i] = static_cast<uint8_t>(rotl8(sbox_val, shift) ^ s1[i] ^ rotl8(s2[i], shift));
+    }
+
+    vortex_secure_zero(wb_key, sizeof(wb_key));
+    vortex_secure_zero(chacha_stream0, sizeof(chacha_stream0));
+    vortex_secure_zero(chacha_stream1, sizeof(chacha_stream1));
+}
+
+static void vortex_reconstruct_key_4way(const uint8_t shares128[128], const uint8_t maskNonce12[12], uint8_t outKey32[32]) {
+    uint8_t wb_key[32];
+    uint8_t chacha_stream1[64];
+    vortex_compute_whitebox_arx_32(wb_key);
+    vortex_chacha20_block(wb_key, 2u, maskNonce12, chacha_stream1);
+
+    const uint8_t* s0 = shares128;
+    const uint8_t* s1 = shares128 + 32;
+    const uint8_t* s2 = shares128 + 64;
+    const uint8_t* s3 = shares128 + 96;
+
+    for (int i = 0; i < 32; ++i) {
+        int shift = (i % 7) + 1;
+        uint8_t unmixed = static_cast<uint8_t>(s3[i] ^ s1[i] ^ rotl8(s2[i], shift));
+        uint8_t sbox_val = rotr8(unmixed, shift);
+        uint8_t masked_inner = VORTEX_POLYMORPHIC_INV_SBOX[sbox_val];
+        outKey32[i] = static_cast<uint8_t>(masked_inner ^ s0[i] ^ chacha_stream1[32 + i]);
+    }
+
+    vortex_secure_zero(wb_key, sizeof(wb_key));
+    vortex_secure_zero(chacha_stream1, sizeof(chacha_stream1));
+}
+
+// Triple-Layer Dual-Cipher Cascade AEAD (Vortex Shield V5):
+// Pass 1: ChaCha20 (RFC 8439) 20-round stream cipher + Build-Secret Polymorphic S-Box + dynamic rotation.
+// Pass 2: NIST SP 800-38D AES-256-GCM authenticated encryption (14-round AES-256 + GF(2^128) GHASH).
+// Pass 3: Stealth Ciphertext & 128-bit GMAC Tag Cloaking (ChaCha20 block + Polymorphic S-Box whitening)
+//         so the output has zero structural or statistical fingerprint of AES-GCM.
+static void derive_cascade_subkey(const uint8_t master32[32], const char* domainLabel, const uint8_t iv12[12], uint8_t outSubkey32[32]) {
+    uint8_t wb_arx[32];
+    vortex_compute_whitebox_arx_32(wb_arx);
+    size_t label_len = strlen(domainLabel);
+    uint8_t msg[96];
+    size_t pos = 0;
+    if (label_len > 48) label_len = 48;
+    memcpy(msg + pos, domainLabel, label_len);
+    pos += label_len;
+    memcpy(msg + pos, iv12, 12);
+    pos += 12;
+    memcpy(msg + pos, wb_arx, 32);
+    pos += 32;
+    vortex_hmac_sha256(master32, 32, msg, pos, outSubkey32);
+    vortex_secure_zero(wb_arx, sizeof(wb_arx));
+    vortex_secure_zero(msg, sizeof(msg));
+}
+
+static void apply_chacha20_polymorphic_layer(
+        const uint8_t subkey32[32],
+        const uint8_t iv12[12],
+        uint32_t initialCounter,
+        const uint8_t* in,
+        uint8_t* out,
+        size_t len,
+        bool encrypt
+) {
+    uint8_t block[64];
+    uint32_t ctr = initialCounter;
+    size_t offset = 0;
+    int base_rot = ((subkey32[0] ^ iv12[0]) % 7) + 1;
+
+    while (offset < len) {
+        vortex_chacha20_block(subkey32, ctr++, iv12, block);
+        size_t chunk = (len - offset < 64) ? (len - offset) : 64;
+        for (size_t i = 0; i < chunk; ++i) {
+            size_t idx = offset + i;
+            int rot = ((base_rot + static_cast<int>(idx & 3u)) % 7) + 1;
+            uint8_t ks = block[i];
+            if (encrypt) {
+                uint8_t s = VORTEX_POLYMORPHIC_SBOX[in[idx]];
+                out[idx] = static_cast<uint8_t>(rotl8(s, rot) ^ ks);
+            } else {
+                uint8_t r = static_cast<uint8_t>(in[idx] ^ ks);
+                uint8_t s = rotr8(r, rot);
+                out[idx] = VORTEX_POLYMORPHIC_INV_SBOX[s];
+            }
+        }
+        offset += chunk;
+    }
+    vortex_secure_zero(block, sizeof(block));
+}
+
+static void vortex_dual_cascade_aead_seal(
+        const uint8_t key32[32],
+        const uint8_t iv12[12],
+        const uint8_t* aad, size_t aad_len,
+        const uint8_t* pt, size_t pt_len,
+        uint8_t* out_ct_with_tag // length = pt_len + 16
+) {
+    uint8_t k_chacha_inner[32];
+    uint8_t k_aes_gcm[32];
+    uint8_t k_stealth_cloak[32];
+    derive_cascade_subkey(key32, "VTX5-CASCADE-CHACHA20-INNER|", iv12, k_chacha_inner);
+    derive_cascade_subkey(key32, "VTX5-CASCADE-AES256-GCM|", iv12, k_aes_gcm);
+    derive_cascade_subkey(key32, "VTX5-CASCADE-STEALTH-CLOAK|", iv12, k_stealth_cloak);
+
+    uint8_t* stage1 = static_cast<uint8_t*>(malloc(pt_len > 0 ? pt_len : 1));
+    uint8_t* stage2 = static_cast<uint8_t*>(malloc(pt_len + 16));
+    if (stage1 && stage2) {
+        // Pass 1: Inner ChaCha20 + Polymorphic S-Box stream transform
+        if (pt_len > 0) {
+            apply_chacha20_polymorphic_layer(k_chacha_inner, iv12, 1u, pt, stage1, pt_len, true);
+        }
+        // Pass 2: Authenticated AES-256-GCM over Pass 1 output + AAD
+        uint8_t gcm_tag[16];
+        vortex_aes256_gcm_crypt_and_tag(
+                k_aes_gcm, iv12,
+                aad, aad_len,
+                stage1, pt_len,
+                stage2, gcm_tag,
+                true
+        );
+        memcpy(stage2 + pt_len, gcm_tag, 16);
+        vortex_secure_zero(gcm_tag, sizeof(gcm_tag));
+
+        // Pass 3: Stealth Cloaking over both Ciphertext and 128-bit GCM Tag
+        apply_chacha20_polymorphic_layer(k_stealth_cloak, iv12, 0x56545835u, stage2, out_ct_with_tag, pt_len + 16, true);
+    }
+
+    if (stage1) { vortex_secure_zero(stage1, pt_len); free(stage1); }
+    if (stage2) { vortex_secure_zero(stage2, pt_len + 16); free(stage2); }
+    vortex_secure_zero(k_chacha_inner, sizeof(k_chacha_inner));
+    vortex_secure_zero(k_aes_gcm, sizeof(k_aes_gcm));
+    vortex_secure_zero(k_stealth_cloak, sizeof(k_stealth_cloak));
+}
+
+static bool vortex_dual_cascade_aead_open(
+        const uint8_t key32[32],
+        const uint8_t iv12[12],
+        const uint8_t* aad, size_t aad_len,
+        const uint8_t* ct_with_tag, size_t total_len,
+        uint8_t* out_pt // length = total_len - 16
+) {
+    if (total_len < 16) return false;
+    size_t ct_len = total_len - 16;
+
+    uint8_t k_chacha_inner[32];
+    uint8_t k_aes_gcm[32];
+    uint8_t k_stealth_cloak[32];
+    derive_cascade_subkey(key32, "VTX5-CASCADE-CHACHA20-INNER|", iv12, k_chacha_inner);
+    derive_cascade_subkey(key32, "VTX5-CASCADE-AES256-GCM|", iv12, k_aes_gcm);
+    derive_cascade_subkey(key32, "VTX5-CASCADE-STEALTH-CLOAK|", iv12, k_stealth_cloak);
+
+    uint8_t* uncloaked_ct_tag = static_cast<uint8_t*>(malloc(total_len));
+    uint8_t* stage1 = static_cast<uint8_t*>(malloc(ct_len > 0 ? ct_len : 1));
+    bool auth_ok = false;
+
+    if (uncloaked_ct_tag && stage1) {
+        // Reverse Pass 3: Uncloak Stealth Ciphertext & 128-bit GCM Tag
+        apply_chacha20_polymorphic_layer(k_stealth_cloak, iv12, 0x56545835u, ct_with_tag, uncloaked_ct_tag, total_len, false);
+
+        // Reverse Pass 2: Constant-time AES-256-GCM verification & decryption
+        uint8_t computed_tag[16];
+        vortex_aes256_gcm_crypt_and_tag(
+                k_aes_gcm, iv12,
+                aad, aad_len,
+                uncloaked_ct_tag, ct_len,
+                stage1, computed_tag,
+                false
+        );
+
+        int tag_diff = vortex_ct_memcmp(computed_tag, uncloaked_ct_tag + ct_len, 16);
+        vortex_secure_zero(computed_tag, sizeof(computed_tag));
+
+        if (tag_diff == 0) {
+            auth_ok = true;
+            // Reverse Pass 1: Reverse ChaCha20 + Polymorphic Inverse S-Box
+            if (ct_len > 0) {
+                apply_chacha20_polymorphic_layer(k_chacha_inner, iv12, 1u, stage1, out_pt, ct_len, false);
+            }
+        }
+    }
+
+    if (uncloaked_ct_tag) { vortex_secure_zero(uncloaked_ct_tag, total_len); free(uncloaked_ct_tag); }
+    if (stage1) { vortex_secure_zero(stage1, ct_len); free(stage1); }
+    vortex_secure_zero(k_chacha_inner, sizeof(k_chacha_inner));
+    vortex_secure_zero(k_aes_gcm, sizeof(k_aes_gcm));
+    vortex_secure_zero(k_stealth_cloak, sizeof(k_stealth_cloak));
+    return auth_ok;
+}
+
 extern "C"
 JNIEXPORT jboolean JNICALL
 Java_com_github_vortexvpn_service_sharing_VortexNativeBridge_nativeFillWhiteBoxArxRaw(
@@ -827,22 +1067,7 @@ Java_com_github_vortexvpn_service_sharing_VortexNativeBridge_nativeFillWhiteBoxA
     jlong cap = env->GetDirectBufferCapacity(directBuffer32);
     if (out == nullptr || cap < 32) return JNI_FALSE;
 
-    for (int i = 0; i < 8; i++) {
-        uint32_t a = VORTEX_POLYMORPHIC_ARX_A[i];
-        uint32_t b = VORTEX_POLYMORPHIC_ARX_B[7 - i];
-        uint32_t mba = vortex_mba_combine(a, b, static_cast<uint32_t>(i));
-        uint32_t mixed = rotl32(a ^ mba, (i * 5) + 3)
-                       + rotr32(b ^ mba, (i * 3) + 1);
-        // Pass each byte through the build-secret polymorphic non-linear S-Box
-        uint8_t b0 = VORTEX_POLYMORPHIC_SBOX[(mixed >> 24) & 0xFFu];
-        uint8_t b1 = VORTEX_POLYMORPHIC_SBOX[(mixed >> 16) & 0xFFu];
-        uint8_t b2 = VORTEX_POLYMORPHIC_SBOX[(mixed >> 8) & 0xFFu];
-        uint8_t b3 = VORTEX_POLYMORPHIC_SBOX[mixed & 0xFFu];
-        out[i * 4 + 0] = b0 ^ VORTEX_BUILD_SECRET_DIGEST[i * 4 + 0];
-        out[i * 4 + 1] = b1 ^ VORTEX_BUILD_SECRET_DIGEST[i * 4 + 1];
-        out[i * 4 + 2] = b2 ^ VORTEX_BUILD_SECRET_DIGEST[i * 4 + 2];
-        out[i * 4 + 3] = b3 ^ VORTEX_BUILD_SECRET_DIGEST[i * 4 + 3];
-    }
+    vortex_compute_whitebox_arx_32(out);
     return JNI_TRUE;
 }
 
@@ -915,16 +1140,7 @@ Java_com_github_vortexvpn_service_sharing_VortexNativeBridge_nativeExtractApkSig
 }
 
 /**
- * Computes the 32-byte V4 Entangled Runtime Integrity & Polymorphic Build-Secret Key.
- * Silently mixes:
- * - Build-time polymorphic secret (`VORTEX_BUILD_SECRET_DIGEST` or `simBuildSeedOverride` for tests)
- * - Dual-path APK signature digest (`apkDualPathDigest`)
- * - Native `/proc/self/status` `TracerPid` (0 when clean)
- * - Native `/proc/self/maps` intrusion mask (0 when clean)
- * - Native `.text` prologue inline-hook verification (0 when clean)
- *
- * NO `if (isHooked) throw` branch exists: any non-zero TracerPid, Frida map, inline hook, or wrong
- * build secret silently alters the 32-byte key so AEAD authentication fails inside GCM/Poly1305.
+ * Computes the 32-byte Entangled Runtime Integrity & Polymorphic Build-Secret Key.
  */
 extern "C"
 JNIEXPORT jbyteArray JNICALL
@@ -982,8 +1198,80 @@ Java_com_github_vortexvpn_service_sharing_VortexNativeBridge_nativeComputeEntang
 }
 
 /**
- * Native-Only AEAD Seal (AES-256-GCM + Polymorphic Inner S-Box/ChaCha20-XOR).
- * Executes 100% in C++ without touching `javax.crypto.Cipher` or `SecretKeySpec`.
+ * Splits a 32-byte key into 4 non-linear White-Box shares (128 bytes) and immediately wipes
+ * the input `key32Arr` in-place so the contiguous key never remains in JVM/native heap memory.
+ */
+extern "C"
+JNIEXPORT jbyteArray JNICALL
+Java_com_github_vortexvpn_service_sharing_VortexNativeBridge_nativeSplitKey4WayAndWipe(
+        JNIEnv* env,
+        jclass /* clazz */,
+        jbyteArray key32Arr,
+        jbyteArray maskNonce12Arr
+) {
+    if (!key32Arr || !maskNonce12Arr) return nullptr;
+    if (env->GetArrayLength(key32Arr) != 32 || env->GetArrayLength(maskNonce12Arr) != 12) return nullptr;
+
+    uint8_t key[32];
+    uint8_t nonce[12];
+    uint8_t shares[128];
+    env->GetByteArrayRegion(key32Arr, 0, 32, reinterpret_cast<jbyte*>(key));
+    env->GetByteArrayRegion(maskNonce12Arr, 0, 12, reinterpret_cast<jbyte*>(nonce));
+
+    // Immediately wipe the caller's contiguous 32-byte key array in-place
+    jbyte* caller_elems = env->GetByteArrayElements(key32Arr, nullptr);
+    if (caller_elems) {
+        vortex_secure_zero(caller_elems, 32);
+        env->ReleaseByteArrayElements(key32Arr, caller_elems, 0);
+    }
+
+    vortex_split_key_4way(key, nonce, shares);
+
+    jbyteArray result = env->NewByteArray(128);
+    if (result) {
+        env->SetByteArrayRegion(result, 0, 128, reinterpret_cast<const jbyte*>(shares));
+    }
+    vortex_secure_zero(key, sizeof(key));
+    vortex_secure_zero(nonce, sizeof(nonce));
+    vortex_secure_zero(shares, sizeof(shares));
+    return result;
+}
+
+/**
+ * Reconstructs a 32-byte key from 4 non-linear White-Box shares (128 bytes) for verification/testing.
+ */
+extern "C"
+JNIEXPORT jbyteArray JNICALL
+Java_com_github_vortexvpn_service_sharing_VortexNativeBridge_nativeReconstructKey4Way(
+        JNIEnv* env,
+        jclass /* clazz */,
+        jbyteArray shares128Arr,
+        jbyteArray maskNonce12Arr
+) {
+    if (!shares128Arr || !maskNonce12Arr) return nullptr;
+    if (env->GetArrayLength(shares128Arr) != 128 || env->GetArrayLength(maskNonce12Arr) != 12) return nullptr;
+
+    uint8_t shares[128];
+    uint8_t nonce[12];
+    uint8_t key[32];
+    env->GetByteArrayRegion(shares128Arr, 0, 128, reinterpret_cast<jbyte*>(shares));
+    env->GetByteArrayRegion(maskNonce12Arr, 0, 12, reinterpret_cast<jbyte*>(nonce));
+
+    vortex_reconstruct_key_4way(shares, nonce, key);
+
+    jbyteArray result = env->NewByteArray(32);
+    if (result) {
+        env->SetByteArrayRegion(result, 0, 32, reinterpret_cast<const jbyte*>(key));
+    }
+    vortex_secure_zero(shares, sizeof(shares));
+    vortex_secure_zero(nonce, sizeof(nonce));
+    vortex_secure_zero(key, sizeof(key));
+    return result;
+}
+
+/**
+ * Native-Only Triple-Layer Dual-Cascade AEAD Seal
+ * (ChaCha20 RFC 8439 + Polymorphic S-Box + AES-256-GCM NIST + Stealth Tag Cloaking).
  */
 extern "C"
 JNIEXPORT jbyteArray JNICALL
@@ -1028,15 +1316,12 @@ Java_com_github_vortexvpn_service_sharing_VortexNativeBridge_nativeAeadSeal(
         env->GetByteArrayRegion(plaintextArr, 0, pt_len, reinterpret_cast<jbyte*>(pt_buf));
     }
 
-    uint8_t tag[16];
-    vortex_aes256_gcm_crypt_and_tag(
+    vortex_dual_cascade_aead_seal(
             key, iv,
             aad_buf, static_cast<size_t>(aad_len),
             pt_buf, static_cast<size_t>(pt_len),
-            ct_buf, tag,
-            true
+            ct_buf
     );
-    memcpy(ct_buf + pt_len, tag, 16);
 
     jbyteArray result = env->NewByteArray(pt_len + 16);
     if (result) {
@@ -1050,14 +1335,12 @@ Java_com_github_vortexvpn_service_sharing_VortexNativeBridge_nativeAeadSeal(
     free(ct_buf);
     vortex_secure_zero(key, sizeof(key));
     vortex_secure_zero(iv, sizeof(iv));
-    vortex_secure_zero(tag, sizeof(tag));
     return result;
 }
 
 /**
- * Native-Only AEAD Open (AES-256-GCM constant-time 128-bit tag verification & decryption).
- * Executes 100% in C++ without touching `javax.crypto.Cipher` or `SecretKeySpec`.
- * Returns `nullptr` if the 128-bit authentication tag does not match.
+ * Native-Only Triple-Layer Dual-Cascade AEAD Open
+ * (Stealth Tag Uncloaking + AES-256-GCM 128-bit Constant-Time Verification + ChaCha20/S-Box Decryption).
  */
 extern "C"
 JNIEXPORT jbyteArray JNICALL
@@ -1102,18 +1385,15 @@ Java_com_github_vortexvpn_service_sharing_VortexNativeBridge_nativeAeadOpen(
     }
     env->GetByteArrayRegion(ciphertextWithTagArr, 0, total_len, reinterpret_cast<jbyte*>(ct_buf));
 
-    uint8_t computed_tag[16];
-    vortex_aes256_gcm_crypt_and_tag(
+    bool auth_ok = vortex_dual_cascade_aead_open(
             key, iv,
             aad_buf, static_cast<size_t>(aad_len),
-            ct_buf, static_cast<size_t>(ct_len),
-            pt_buf, computed_tag,
-            false
+            ct_buf, static_cast<size_t>(total_len),
+            pt_buf
     );
 
-    int tag_diff = vortex_ct_memcmp(computed_tag, ct_buf + ct_len, 16);
     jbyteArray result = nullptr;
-    if (tag_diff == 0) {
+    if (auth_ok) {
         result = env->NewByteArray(ct_len);
         if (result && ct_len > 0) {
             env->SetByteArrayRegion(result, 0, ct_len, reinterpret_cast<const jbyte*>(pt_buf));
@@ -1127,6 +1407,145 @@ Java_com_github_vortexvpn_service_sharing_VortexNativeBridge_nativeAeadOpen(
     free(pt_buf);
     vortex_secure_zero(key, sizeof(key));
     vortex_secure_zero(iv, sizeof(iv));
-    vortex_secure_zero(computed_tag, sizeof(computed_tag));
     return result;
 }
+
+/**
+ * Cloaks an `EncryptedEnvelope` JSON payload into an indistinguishable binary stealth blob ("VX5E")
+ * so that `v1e` links and `.vtx` archives do not expose any JSON structure or field names
+ * (`cipherSuite`, `saltB64`, `ivOuterB64`, `ciphertextB64`).
+ */
+extern "C"
+JNIEXPORT jbyteArray JNICALL
+Java_com_github_vortexvpn_service_sharing_VortexNativeBridge_nativeCloakStealthEnvelope(
+        JNIEnv* env,
+        jclass /* clazz */,
+        jbyteArray rawEnvelopeBytesArr,
+        jbyteArray nonce12Arr
+) {
+    if (!rawEnvelopeBytesArr || !nonce12Arr) return nullptr;
+    if (env->GetArrayLength(nonce12Arr) != 12) return nullptr;
+    jsize in_len = env->GetArrayLength(rawEnvelopeBytesArr);
+    if (in_len <= 0) return nullptr;
+
+    uint8_t nonce[12];
+    env->GetByteArrayRegion(nonce12Arr, 0, 12, reinterpret_cast<jbyte*>(nonce));
+
+    uint8_t wb_arx[32];
+    uint8_t cloak_key[32];
+    uint8_t mac_key[32];
+    vortex_compute_whitebox_arx_32(wb_arx);
+    derive_cascade_subkey(wb_arx, "VTX5-ENVELOPE-CLOAK-STREAM|", nonce, cloak_key);
+    derive_cascade_subkey(wb_arx, "VTX5-ENVELOPE-CLOAK-MAC|", nonce, mac_key);
+
+    // Format: [4B magic "VX5E"][12B nonce][in_len cloaked bytes][16B truncated HMAC-SHA256 tag]
+    size_t out_len = 4 + 12 + static_cast<size_t>(in_len) + 16;
+    uint8_t* in_buf = static_cast<uint8_t*>(malloc(static_cast<size_t>(in_len)));
+    uint8_t* out_buf = static_cast<uint8_t*>(malloc(out_len));
+    if (!in_buf || !out_buf) {
+        if (in_buf) free(in_buf);
+        if (out_buf) free(out_buf);
+        vortex_secure_zero(wb_arx, sizeof(wb_arx));
+        vortex_secure_zero(cloak_key, sizeof(cloak_key));
+        vortex_secure_zero(mac_key, sizeof(mac_key));
+        return nullptr;
+    }
+
+    env->GetByteArrayRegion(rawEnvelopeBytesArr, 0, in_len, reinterpret_cast<jbyte*>(in_buf));
+
+    out_buf[0] = 0x56; // 'V'
+    out_buf[1] = 0x58; // 'X'
+    out_buf[2] = 0x35; // '5'
+    out_buf[3] = 0x45; // 'E'
+    memcpy(out_buf + 4, nonce, 12);
+
+    apply_chacha20_polymorphic_layer(cloak_key, nonce, 7u, in_buf, out_buf + 16, static_cast<size_t>(in_len), true);
+
+    uint8_t full_mac[32];
+    vortex_hmac_sha256(mac_key, 32, out_buf, 16 + static_cast<size_t>(in_len), full_mac);
+    memcpy(out_buf + 16 + in_len, full_mac, 16);
+
+    jbyteArray result = env->NewByteArray(static_cast<jsize>(out_len));
+    if (result) {
+        env->SetByteArrayRegion(result, 0, static_cast<jsize>(out_len), reinterpret_cast<const jbyte*>(out_buf));
+    }
+
+    vortex_secure_zero(in_buf, static_cast<size_t>(in_len));
+    free(in_buf);
+    vortex_secure_zero(out_buf, out_len);
+    free(out_buf);
+    vortex_secure_zero(wb_arx, sizeof(wb_arx));
+    vortex_secure_zero(cloak_key, sizeof(cloak_key));
+    vortex_secure_zero(mac_key, sizeof(mac_key));
+    vortex_secure_zero(full_mac, sizeof(full_mac));
+    return result;
+}
+
+/**
+ * Uncloaks a stealth-cloaked "VX5E" envelope back into JSON bytes inside native memory,
+ * or transparently returns legacy uncloaked JSON bytes if the header is not "VX5E".
+ */
+extern "C"
+JNIEXPORT jbyteArray JNICALL
+Java_com_github_vortexvpn_service_sharing_VortexNativeBridge_nativeUncloakStealthEnvelope(
+        JNIEnv* env,
+        jclass /* clazz */,
+        jbyteArray cloakedBytesArr
+) {
+    if (!cloakedBytesArr) return nullptr;
+    jsize total_len = env->GetArrayLength(cloakedBytesArr);
+    if (total_len <= 0) return nullptr;
+
+    uint8_t header[4] = {0};
+    if (total_len >= 4) {
+        env->GetByteArrayRegion(cloakedBytesArr, 0, 4, reinterpret_cast<jbyte*>(header));
+    }
+    // If not a "VX5E" stealth-cloaked blob, return as-is for backward compatibility with legacy JSON envelopes
+    if (total_len < 32 || header[0] != 0x56 || header[1] != 0x58 || header[2] != 0x35 || header[3] != 0x45) {
+        return cloakedBytesArr;
+    }
+
+    size_t body_len = static_cast<size_t>(total_len) - 32;
+    uint8_t* in_buf = static_cast<uint8_t*>(malloc(static_cast<size_t>(total_len)));
+    uint8_t* out_buf = static_cast<uint8_t*>(malloc(body_len > 0 ? body_len : 1));
+    if (!in_buf || !out_buf) {
+        if (in_buf) free(in_buf);
+        if (out_buf) free(out_buf);
+        return nullptr;
+    }
+    env->GetByteArrayRegion(cloakedBytesArr, 0, total_len, reinterpret_cast<jbyte*>(in_buf));
+
+    uint8_t nonce[12];
+    memcpy(nonce, in_buf + 4, 12);
+
+    uint8_t wb_arx[32];
+    uint8_t cloak_key[32];
+    uint8_t mac_key[32];
+    vortex_compute_whitebox_arx_32(wb_arx);
+    derive_cascade_subkey(wb_arx, "VTX5-ENVELOPE-CLOAK-STREAM|", nonce, cloak_key);
+    derive_cascade_subkey(wb_arx, "VTX5-ENVELOPE-CLOAK-MAC|", nonce, mac_key);
+
+    uint8_t full_mac[32];
+    vortex_hmac_sha256(mac_key, 32, in_buf, 16 + body_len, full_mac);
+    int mac_diff = vortex_ct_memcmp(full_mac, in_buf + 16 + body_len, 16);
+
+    jbyteArray result = nullptr;
+    if (mac_diff == 0) {
+        apply_chacha20_polymorphic_layer(cloak_key, nonce, 7u, in_buf + 16, out_buf, body_len, false);
+        result = env->NewByteArray(static_cast<jsize>(body_len));
+        if (result && body_len > 0) {
+            env->SetByteArrayRegion(result, 0, static_cast<jsize>(body_len), reinterpret_cast<const jbyte*>(out_buf));
+        }
+    }
+
+    vortex_secure_zero(in_buf, static_cast<size_t>(total_len));
+    free(in_buf);
+    vortex_secure_zero(out_buf, body_len);
+    free(out_buf);
+    vortex_secure_zero(wb_arx, sizeof(wb_arx));
+    vortex_secure_zero(cloak_key, sizeof(cloak_key));
+    vortex_secure_zero(mac_key, sizeof(mac_key));
+    vortex_secure_zero(full_mac, sizeof(full_mac));
+    return result;
+}
+

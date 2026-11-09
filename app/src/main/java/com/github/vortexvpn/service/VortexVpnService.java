@@ -180,10 +180,11 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     private ConnectivityManager.NetworkCallback networkCallback = null;
     private volatile Network lastActiveNetwork = null;
 
-    // libxivpn process
+    // VortexCore native process (libvortexcore.so)
+    public static final String VORTEX_CORE_BINARY_NAME = "libvortexcore.so";
     private ParcelFileDescriptor fileDescriptor;
     private final CircularFifoQueue<String> stderrBuffer = new CircularFifoQueue<>(30);
-    private Process libxivpnProcess = null;
+    private Process vortexCoreProcess = null;
     private Thread loggerThread = null;
     private Thread ipcThread = null;
 
@@ -232,7 +233,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             if (userRequestedDisconnect) return;
             if (vpnState == VPNState.CONNECTED) {
                 // Once end-to-end tunnel connectivity is verified and CONNECTED, never tear down
-                // libxivpn or pause LocalTunnelEngine on individual stream failures; clear DNS cache
+                // VortexCore or pause LocalTunnelEngine on individual stream failures; clear DNS cache
                 // so the next socket resolves fresh CDN/proxy endpoints transparently.
                 LocalTunnelEngine.clearDnsCache();
                 return;
@@ -485,10 +486,10 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                     return;
                 }
                 ensureSessionLocksHeld();
-                if (libxivpnProcess == null || !libxivpnProcess.isAlive()) {
+                if (vortexCoreProcess == null || !vortexCoreProcess.isAlive()) {
                     return;
                 }
-                // Keep libxivpn IPC stats refreshed even when screen is off and notificationThread is paused
+                // Keep VortexCore IPC stats refreshed even when screen is off and notificationThread is paused
                 if (isScreenOff) {
                     requestCoreStatsQuietly();
                 }
@@ -756,7 +757,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                         LocalTunnelEngine.clearDnsCache();
                         synchronized (vpnStateLock) {
                             if (vpnState == VPNState.CONNECTED) {
-                                if (libxivpnProcess != null && libxivpnProcess.isAlive()) {
+                                if (vortexCoreProcess != null && vortexCoreProcess.isAlive()) {
                                     setConnectionPhase(ConnectionPhase.CONNECTED);
                                 } else {
                                     VortexLogManager.log("Network", "Network restored — reconnecting...");
@@ -973,7 +974,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                         setStateRaw(VPNState.STOPPING_LIBXI);
                         work = () -> {
                             try {
-                                stopLibxivpn();
+                                stopVortexCore();
 
                                 setState(VPNState.STOPPING_VPN);
                                 stopVPN();
@@ -988,8 +989,8 @@ public class VortexVpnService extends VpnService implements SocketProtect {
 
                     } else if (pendingCommand == Command.CONNECT) {
                         pendingCommand = Command.NONE;
-                        // Consume stale flag before starting since startLibxi() will load the latest DB config;
-                        // if another reload arrives while startLibxi() is running, isXrayConfigStale will become true again.
+                        // Consume stale flag before starting since startVortexCore() will load the latest DB config;
+                        // if another reload arrives while startVortexCore() is running, isXrayConfigStale will become true again.
                         isXrayConfigStale = false;
 
                         if (vpnState != VPNState.DISCONNECTED) continue;
@@ -1010,8 +1011,8 @@ public class VortexVpnService extends VpnService implements SocketProtect {
 
                                 setConnectionPhase(ConnectionPhase.STARTING_CORE);
                                 setState(VPNState.STARTING_LIBXI);
-                                if (!startLibxi()) {
-                                    Log.e(TAG, "start libxi failed");
+                                if (!startVortexCore()) {
+                                    Log.e(TAG, "start VortexCore failed");
                                     stopVPN();
                                     setConnectionPhase(ConnectionPhase.FAILED);
                                     setState(VPNState.DISCONNECTED);
@@ -1028,7 +1029,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                                         }
                                         VortexLogManager.logError("VPN", VortexLogManager.ErrorCode.REMOTE_TIMEOUT,
                                                 "فشل التحقق من الاتصال بالإنترنت عبر الخادم — الخادم لا يمرر بيانات الإنترنت");
-                                        stopLibxivpn();
+                                        stopVortexCore();
                                         scheduleAutoReconnect(VortexLogManager.ErrorCode.REMOTE_TIMEOUT, "Tunnel verification failed");
                                         return;
                                     }
@@ -1060,11 +1061,11 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                         work = () -> {
                             acquireHandshakeWakeLock(35_000L);
                             try {
-                                stopLibxivpn();
+                                stopVortexCore();
 
                                 setConnectionPhase(ConnectionPhase.STARTING_CORE);
                                 setState(VPNState.STARTING_LIBXI);
-                                if (!startLibxi()) {
+                                if (!startVortexCore()) {
                                     stopVPN();
                                     setConnectionPhase(ConnectionPhase.FAILED);
                                     setState(VPNState.DISCONNECTED);
@@ -1081,7 +1082,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                                         }
                                         VortexLogManager.logError("VPN", VortexLogManager.ErrorCode.REMOTE_TIMEOUT,
                                                 "فشل التحقق من الاتصال بالإنترنت عبر الخادم — الخادم لا يمرر بيانات الإنترنت");
-                                        stopLibxivpn();
+                                        stopVortexCore();
                                         scheduleAutoReconnect(VortexLogManager.ErrorCode.REMOTE_TIMEOUT, "Tunnel verification failed");
                                         return;
                                     }
@@ -1118,7 +1119,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         }
 
         String action = intent.getAction();
-        if (ACTION_RELOAD.equals(action) || "cn.gov.xivpn2.RELOAD".equals(action)) {
+        if (ACTION_RELOAD.equals(action)) {
             synchronized (vpnStateLock) {
                 if (vpnState != VPNState.DISCONNECTED && !userRequestedDisconnect) {
                     isXrayConfigStale = true;
@@ -1128,14 +1129,13 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             return Service.START_NOT_STICKY;
         }
 
-        if (ACTION_STOP.equals(action) || "cn.gov.xivpn2.STOP".equals(action)) {
+        if (ACTION_STOP.equals(action)) {
             updateCommand(Command.DISCONNECT);
             return Service.START_NOT_STICKY;
         }
 
         boolean shouldStart = intent.getBooleanExtra("always-on", false)
-                || ACTION_START.equals(action)
-                || "cn.gov.xivpn2.START".equals(action);
+                || ACTION_START.equals(action);
 
         if (shouldStart) {
             VortexLogManager.clear();
@@ -1359,8 +1359,22 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         return fileDescriptor != null;
     }
 
+    /**
+     * Resolves the absolute path to the dedicated Vortex VPN native core (`libvortexcore.so`).
+     */
+    public static String resolveVortexCoreBinaryPath(String nativeLibraryDir) {
+        if (nativeLibraryDir == null || nativeLibraryDir.trim().isEmpty()) {
+            return VORTEX_CORE_BINARY_NAME;
+        }
+        File vortexCore = new File(nativeLibraryDir, VORTEX_CORE_BINARY_NAME);
+        if (vortexCore.exists()) {
+            return vortexCore.getAbsolutePath();
+        }
+        return new File(nativeLibraryDir, VORTEX_CORE_BINARY_NAME).getAbsolutePath();
+    }
+
     @SuppressWarnings("BooleanMethodIsAlwaysInverted")
-    private boolean startLibxi() {
+    private boolean startVortexCore() {
         JsonObject config;
 
         try {
@@ -1388,8 +1402,12 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         }
 
         String ipcPath = new File(getCacheDir(), "ipcsock").getAbsolutePath();
+        String coreBinaryPath = resolveVortexCoreBinaryPath(getApplicationInfo().nativeLibraryDir);
 
-        ProcessBuilder builder = new ProcessBuilder().redirectErrorStream(true).directory(getFilesDir()).command(getApplicationInfo().nativeLibraryDir + "/libxivpn.so");
+        ProcessBuilder builder = new ProcessBuilder()
+                .redirectErrorStream(true)
+                .directory(getFilesDir())
+                .command(coreBinaryPath);
         Map<String, String> env = builder.environment();
         env.put("IPC_PATH", ipcPath);
         env.put("XRAY_LOCATION_ASSET", getFilesDir().getAbsolutePath());
@@ -1398,6 +1416,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         try {
             socket.bind(new LocalSocketAddress(ipcPath, LocalSocketAddress.Namespace.FILESYSTEM));
         } catch (IOException e) {
+            com.github.vortexvpn.service.sharing.VortexNativeBridge.secureWipeAndDeleteFile(configFile);
             Log.e(TAG, "bind ipc sock", e);
             sendMessage("error: bind ipc socket to file: " + e.getMessage());
             return false;
@@ -1407,10 +1426,11 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         LocalServerSocket serverSocket;
         try {
             serverSocket = new LocalServerSocket(socket.getFileDescriptor());
-            libxivpnProcess = builder.start();
+            vortexCoreProcess = builder.start();
             socket = serverSocket.accept();
             ipcWriter = socket.getOutputStream();
         } catch (IOException e) {
+            com.github.vortexvpn.service.sharing.VortexNativeBridge.secureWipeAndDeleteFile(configFile);
             Log.e(TAG, "listen ipc sock", e);
             sendMessage("error: listen on ipc socket: " + e.getMessage());
             return false;
@@ -1424,10 +1444,18 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 ipcWriter.flush();
             }
         } catch (IOException e) {
+            com.github.vortexvpn.service.sharing.VortexNativeBridge.secureWipeAndDeleteFile(configFile);
             Log.e(TAG, "write tn ipc sock", e);
             sendMessage("error: write to ipc socket: " + e.getMessage());
             return false;
         }
+
+        // Schedule zero-trace wiping of config.json after VortexCore loads it into memory
+        reconnectScheduler.schedule(
+                () -> com.github.vortexvpn.service.sharing.VortexNativeBridge.secureWipeAndDeleteFile(configFile),
+                1200L,
+                TimeUnit.MILLISECONDS
+        );
 
         String logFile = "";
         if (PreferenceManager.getDefaultSharedPreferences(this).getBoolean("logs", false)) {
@@ -1443,8 +1471,8 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             try {
                 log = new PrintStream(logFile);
             } catch (Exception e) {
-                Log.e(TAG, "create libxivpn log", e);
-                sendMessage("error: create libxivpn log: " + e.getMessage());
+                Log.e(TAG, "create VortexCore log", e);
+                sendMessage("error: create VortexCore log: " + e.getMessage());
                 return false;
             }
         }
@@ -1453,10 +1481,14 @@ public class VortexVpnService extends VpnService implements SocketProtect {
 
         PrintStream log_ = log;
         loggerThread = new Thread(() -> {
-            Scanner scanner = new Scanner(libxivpnProcess.getInputStream());
+            Scanner scanner = new Scanner(vortexCoreProcess.getInputStream());
             while (scanner.hasNextLine()) {
                 String line = scanner.nextLine();
-                Log.d("libxivpn", line);
+                Log.d("VortexCore", line);
+
+                if (line.contains("xray starting")) {
+                    com.github.vortexvpn.service.sharing.VortexNativeBridge.secureWipeAndDeleteFile(configFile);
+                }
 
                 if (log_ != null) {
                     log_.println(line);
@@ -1481,8 +1513,8 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             synchronized (vpnStateLock) {
                 if (vpnState != VPNState.STOPPING_LIBXI && !userRequestedDisconnect) {
                     VortexLogManager.logError("Core", VortexLogManager.ErrorCode.CORE_EXITED,
-                            "libxivpn exited unexpectedly");
-                    sendMessage("error: libxivpn exit unexpectedly. check notifications for detail");
+                            "VortexCore exited unexpectedly");
+                    sendMessage("error: VortexCore exited unexpectedly. check notifications for detail");
                     mustDisconnectVpn = true;
                     vpnStateLock.notify();
                     scheduleAutoReconnect(VortexLogManager.ErrorCode.CORE_EXITED, "Core exited unexpectedly");
@@ -1599,8 +1631,11 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         }
     }
 
-    private void stopLibxivpn() {
+    private void stopVortexCore() {
         stopAllTunnelEngines();
+        com.github.vortexvpn.service.sharing.VortexNativeBridge.secureWipeAndDeleteFile(
+                new File(getFilesDir(), "config.json")
+        );
 
         try {
             synchronized (ipcWriteLock) {
@@ -1614,23 +1649,23 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         }
 
         try {
-            if (libxivpnProcess != null) {
-                if (!libxivpnProcess.waitFor(5, TimeUnit.SECONDS)) {
-                    sendMessage("error: timeout when waiting for libxivpn exit");
-                    libxivpnProcess.destroyForcibly();
-                    libxivpnProcess.waitFor();
+            if (vortexCoreProcess != null) {
+                if (!vortexCoreProcess.waitFor(5, TimeUnit.SECONDS)) {
+                    sendMessage("error: timeout when waiting for VortexCore exit");
+                    vortexCoreProcess.destroyForcibly();
+                    vortexCoreProcess.waitFor();
                 }
             }
             if (ipcThread != null) ipcThread.join();
             if (loggerThread != null) loggerThread.join();
         } catch (InterruptedException e) {
-            Log.e(TAG, "wait for libxivpn", e);
+            Log.e(TAG, "wait for VortexCore", e);
         }
 
-        if (libxivpnProcess != null) {
-            int exitValue = libxivpnProcess.exitValue();
+        if (vortexCoreProcess != null) {
+            int exitValue = vortexCoreProcess.exitValue();
             if (exitValue != 0 && exitValue != 143) {
-                Log.e(TAG, "libxivpn process crashed with value " + exitValue);
+                Log.e(TAG, "VortexCore process crashed with value " + exitValue);
 
                 SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd_HH-mm-ss-SSS", Locale.getDefault());
                 String datetime = sdf.format(new Date());
@@ -1638,7 +1673,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
 
                 try {
                     FileOutputStream outputStream = new FileOutputStream(file);
-                    outputStream.write("Libxivpn exited unexpectedly.\n".getBytes(StandardCharsets.UTF_8));
+                    outputStream.write("VortexCore exited unexpectedly.\n".getBytes(StandardCharsets.UTF_8));
                     outputStream.write(("Exit code " + exitValue + "\n\n").getBytes(StandardCharsets.UTF_8));
                     outputStream.write("Last 30 lines of log before exit:\n\n".getBytes(StandardCharsets.UTF_8));
                     for (String line : stderrBuffer) {
@@ -2785,11 +2820,11 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         if (verifierPort <= 0) {
             return true;
         }
-        // Wait up to 2.5s for libxivpn to bind 127.0.0.1:verifierPort
+        // Wait up to 2.5s for VortexCore to bind 127.0.0.1:verifierPort
         long waitDeadline = System.currentTimeMillis() + 2500L;
         boolean portReady = false;
         while (System.currentTimeMillis() < waitDeadline && !userRequestedDisconnect) {
-            if (libxivpnProcess != null && !libxivpnProcess.isAlive()) {
+            if (vortexCoreProcess != null && !vortexCoreProcess.isAlive()) {
                 return false;
             }
             try (Socket check = new Socket()) {
@@ -2818,7 +2853,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         for (int attempt = 0; attempt < 2 && !userRequestedDisconnect; attempt++) {
             for (String[] probe : probes) {
                 if (userRequestedDisconnect) return false;
-                if (libxivpnProcess != null && !libxivpnProcess.isAlive()) return false;
+                if (vortexCoreProcess != null && !vortexCoreProcess.isAlive()) return false;
                 String host = probe[0];
                 int port = Integer.parseInt(probe[1]);
                 String path = probe[2];

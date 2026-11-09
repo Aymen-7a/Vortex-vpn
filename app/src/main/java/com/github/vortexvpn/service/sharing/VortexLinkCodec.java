@@ -126,15 +126,19 @@ public class VortexLinkCodec {
 
         byte[] compressed = deflateRaw(utf8Bytes);
         VortexCryptoEngine.EncryptedEnvelope env = VortexCryptoEngine.encrypt(context, compressed, policy);
-        byte[] envBytes = VortexCryptoEngine.envelopeToJson(env).getBytes(StandardCharsets.UTF_8);
-        byte[] compressedEnv = deflateRaw(envBytes);
+        byte[] rawEnvBytes = VortexCryptoEngine.envelopeToJson(env).getBytes(StandardCharsets.UTF_8);
+        byte[] compressedEnv = deflateRaw(rawEnvBytes);
+        VortexCryptoEngine.zeroize(rawEnvBytes);
+        byte[] cloakedEnv = VortexNativeBridge.cloakStealthEnvelopeBytes(compressedEnv);
+        VortexCryptoEngine.zeroize(compressedEnv);
 
         String b64Url = Base64.encodeToString(
-                compressedEnv,
+                cloakedEnv,
                 Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING
         );
+        VortexCryptoEngine.zeroize(cloakedEnv);
         String fullUrl = V1_ENCRYPTED_PREFIX + b64Url;
-        return new EncodedLinkResult(fullUrl, utf8Bytes.length, compressedEnv.length);
+        return new EncodedLinkResult(fullUrl, utf8Bytes.length, b64Url.length());
     }
 
     public static String encode(SharePayload payload) throws ShareException {
@@ -200,8 +204,16 @@ public class VortexLinkCodec {
         }
 
         if (isEncryptedV1e) {
-            byte[] envJsonBytes = inflateBounded(decodedOuterBytes, MAX_URL_DECOMPRESSED_BYTES);
-            String envJson = new String(envJsonBytes, StandardCharsets.UTF_8);
+            byte[] uncloakedCompressed = VortexNativeBridge.uncloakStealthEnvelopeBytes(decodedOuterBytes);
+            if (uncloakedCompressed == null) {
+                throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Stealth envelope integrity verification failed");
+            }
+            byte[] envJsonBytes = inflateBounded(uncloakedCompressed, MAX_URL_DECOMPRESSED_BYTES);
+            byte[] maybeUncloakedInner = VortexNativeBridge.uncloakStealthEnvelopeBytes(envJsonBytes);
+            if (maybeUncloakedInner == null) {
+                throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Stealth envelope inner integrity verification failed");
+            }
+            String envJson = new String(maybeUncloakedInner, StandardCharsets.UTF_8);
             VortexCryptoEngine.EncryptedEnvelope env = VortexCryptoEngine.envelopeFromJson(envJson);
             byte[] decryptedCompressed = null;
             byte[] utf8Bytes = null;

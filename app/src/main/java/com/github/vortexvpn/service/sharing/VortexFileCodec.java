@@ -176,7 +176,9 @@ public class VortexFileCodec {
             byte[] payloadUtf8 = compactGson.toJson(payload).getBytes(StandardCharsets.UTF_8);
             byte[] compressedPayload = VortexLinkCodec.deflateRaw(payloadUtf8);
             VortexCryptoEngine.EncryptedEnvelope env = VortexCryptoEngine.encrypt(context, compressedPayload, policy);
-            byte[] envBytes = gson.toJson(env).getBytes(StandardCharsets.UTF_8);
+            byte[] rawEnvBytes = gson.toJson(env).getBytes(StandardCharsets.UTF_8);
+            byte[] envBytes = VortexNativeBridge.cloakStealthEnvelopeBytes(rawEnvBytes);
+            VortexCryptoEngine.zeroize(rawEnvBytes);
 
             entriesToWrite.put("envelope.json", envBytes);
             manifest.encryption = VortexCryptoEngine.ENCRYPTION_SHIELD_V3;
@@ -466,9 +468,13 @@ public class VortexFileCodec {
 
         if (VortexCryptoEngine.ENCRYPTION_SHIELD_V3.equalsIgnoreCase(manifest.encryption)
                 || VortexCryptoEngine.ENCRYPTION_SHIELD_V2.equalsIgnoreCase(manifest.encryption)) {
-            byte[] envBytes = entries.get("envelope.json");
-            if (envBytes == null) {
+            byte[] rawEnvBytes = entries.get("envelope.json");
+            if (rawEnvBytes == null) {
                 throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Missing envelope.json in encrypted .vtx archive");
+            }
+            byte[] envBytes = VortexNativeBridge.uncloakStealthEnvelopeBytes(rawEnvBytes);
+            if (envBytes == null) {
+                throw new ShareException(ShareException.Code.CHECKSUM_MISMATCH, "Stealth envelope integrity verification failed");
             }
             String envJson = new String(envBytes, StandardCharsets.UTF_8);
             VortexCryptoEngine.EncryptedEnvelope env = VortexCryptoEngine.envelopeFromJson(envJson);

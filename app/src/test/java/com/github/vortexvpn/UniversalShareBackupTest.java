@@ -1361,8 +1361,104 @@ public class UniversalShareBackupTest {
         assertTrue(enHtmlText.contains("Privacy Policy"));
         assertFalse(enHtmlText.toLowerCase().contains("exclude0122"));
     }
+
+    // =========================================================================
+    // 12. VortexCore (`libvortexcore.so`) Sanitization, 4-Way Split-Key White-Box
+    //     Masking, Native Stealth Envelope Cloaking ("VX5E") & Zero-Trace Config Wipe
+    // =========================================================================
+
+    @Test
+    public void testSuite12_VortexCoreSanitizationSplitKeyWhiteBoxStealthCloakingAndZeroTraceConfigWipe() throws Exception {
+        // 1. Verify VortexCore (`libvortexcore.so`) binary resolution & complete sanitization
+        assertEquals("libvortexcore.so", VortexVpnService.VORTEX_CORE_BINARY_NAME);
+        String resolvedPath = VortexVpnService.resolveVortexCoreBinaryPath("/data/app/com.github.vortexvpn/lib/arm64");
+        assertTrue(resolvedPath.endsWith("/libvortexcore.so"));
+        assertFalse(resolvedPath.contains("libxivpn"));
+
+        java.io.File arm64Core = new java.io.File("src/main/jniLibs/arm64-v8a/libvortexcore.so");
+        if (!arm64Core.exists()) {
+            arm64Core = new java.io.File("app/src/main/jniLibs/arm64-v8a/libvortexcore.so");
+        }
+        assertTrue("Sanitized arm64-v8a/libvortexcore.so must exist", arm64Core.exists());
+
+        // 2. Verify 4-Way Non-Linear Split-Key White-Box Masking & Immediate Caller Key Wiping
+        byte[] rawKey32 = new byte[32];
+        byte[] expectedKeyCopy = new byte[32];
+        byte[] maskNonce12 = new byte[12];
+        for (int i = 0; i < 32; i++) {
+            rawKey32[i] = (byte) (0xA5 ^ (i * 13 + 7));
+            expectedKeyCopy[i] = rawKey32[i];
+        }
+        for (int i = 0; i < 12; i++) {
+            maskNonce12[i] = (byte) (0x3C ^ (i * 17 + 3));
+        }
+
+        byte[] shares128 = com.github.vortexvpn.service.sharing.VortexNativeBridge.splitKey4WayAndWipe(rawKey32, maskNonce12);
+        assertNotNull(shares128);
+        assertEquals(128, shares128.length);
+
+        // Verify caller's contiguous 32-byte key was immediately zeroized in-place!
+        for (int i = 0; i < 32; i++) {
+            assertEquals("Caller key byte " + i + " must be wiped to 0 by splitKey4WayAndWipe", (byte) 0, rawKey32[i]);
+        }
+
+        // Verify reconstructing from the 4 shares yields the exact 32-byte key
+        byte[] reconstructed32 = com.github.vortexvpn.service.sharing.VortexNativeBridge.reconstructKey4Way(shares128, maskNonce12);
+        org.junit.Assert.assertArrayEquals(expectedKeyCopy, reconstructed32);
+
+        // Verify SplitKeySession seals/opens via Triple-Cascade AEAD and wipes shares on close()
+        byte[] sessionKey = Arrays.copyOf(expectedKeyCopy, 32);
+        byte[] iv12 = new byte[]{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+        byte[] aad = "VORTEX-SPLIT-KEY-CASCADE-AAD".getBytes(StandardCharsets.UTF_8);
+        byte[] secretMsg = "TopSecretVortexCorePayloadWithHiddenKeysAndCascadeAead".getBytes(StandardCharsets.UTF_8);
+        byte[] sealed;
+        byte[] opened;
+        try (com.github.vortexvpn.service.sharing.VortexNativeBridge.SplitKeySession session =
+                     new com.github.vortexvpn.service.sharing.VortexNativeBridge.SplitKeySession(sessionKey)) {
+            for (byte b : sessionKey) {
+                assertEquals((byte) 0, b);
+            }
+            sealed = session.seal(iv12, aad, secretMsg);
+            opened = session.open(iv12, aad, sealed);
+        }
+        org.junit.Assert.assertArrayEquals(secretMsg, opened);
+
+        // 3. Verify Native Stealth Envelope Cloaking ("VX5E") hides JSON metadata in v1e links and .vtx files
+        Proxy sshProxy = createSshFullTunnelProxy("Stealth-Cloaked-SSH");
+        com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy policy =
+                new com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy();
+        policy.encrypt = true;
+        policy.password = "Vortex#StealthV5";
+        policy.lockConfigReadOnly = true;
+
+        ShareEngine.SmartShareLinkResult encLink = ShareEngine.exportSmartLink(null, sshProxy, true, policy);
+        String b64Part = encLink.link.substring(VortexLinkCodec.V1_ENCRYPTED_PREFIX.length());
+        byte[] rawWireBytes = android.util.Base64.decode(
+                b64Part,
+                android.util.Base64.URL_SAFE | android.util.Base64.NO_WRAP | android.util.Base64.NO_PADDING
+        );
+        // Must start with "VX5E" stealth header (0x56, 0x58, 0x35, 0x45) and contain zero plaintext JSON keys
+        assertEquals((byte) 'V', rawWireBytes[0]);
+        assertEquals((byte) 'X', rawWireBytes[1]);
+        assertEquals((byte) '5', rawWireBytes[2]);
+        assertEquals((byte) 'E', rawWireBytes[3]);
+        String wireAscii = new String(rawWireBytes, StandardCharsets.ISO_8859_1);
+        assertFalse("Wire format must hide cipherSuite key", wireAscii.contains("cipherSuite"));
+        assertFalse("Wire format must hide ciphertextB64 key", wireAscii.contains("ciphertextB64"));
+
+        // Verify full round-trip decode of stealth-cloaked v1e link
+        SharePayload decodedStealth = ShareEngine.parseAnyText(null, encLink.link, "Vortex#StealthV5");
+        assertEquals(1, decodedStealth.profiles.size());
+        assertTrue(ShareValidator.areProxiesEquivalent(sshProxy, decodedStealth.toProxies().get(0)));
+
+        // 4. Verify Zero-Trace Ephemeral Config File Wiping (`secureWipeAndDeleteFile`)
+        java.io.File tempConfig = java.io.File.createTempFile("vortex_ephemeral_config", ".json");
+        java.nio.file.Files.write(
+                tempConfig.toPath(),
+                "{\"outbounds\":[{\"settings\":{\"password\":\"SuperSecretPass123\"}}]}".getBytes(StandardCharsets.UTF_8)
+        );
+        assertTrue(tempConfig.exists());
+        com.github.vortexvpn.service.sharing.VortexNativeBridge.secureWipeAndDeleteFile(tempConfig);
+        assertFalse("Ephemeral config.json must be securely wiped and deleted from disk", tempConfig.exists());
+    }
 }
-
-
-
-

@@ -186,9 +186,12 @@ public class VortexCryptoEngine {
             // Layer 1 (Inner): Polymorphic Build-Secret S-Box + HMAC-SHA256 Counter Stream
             innerCiphertext = applyInnerCipher(plaintext, kInner, ivInner, true, true);
 
-            // Layer 2 (Outer): Native-Only AES-256-GCM AEAD (zero javax.crypto.Cipher / SecretKeySpec)
+            // Layer 2 (Outer): 4-Way Split-Key White-Box Masking + Native Triple-Cascade AEAD
             byte[] aad = buildCanonicalAad(env);
-            byte[] outerCiphertext = VortexNativeBridge.aeadSealAes256Gcm(kOuter, ivOuter, aad, innerCiphertext);
+            byte[] outerCiphertext;
+            try (VortexNativeBridge.SplitKeySession splitOuter = new VortexNativeBridge.SplitKeySession(kOuter)) {
+                outerCiphertext = splitOuter.seal(ivOuter, aad, innerCiphertext);
+            }
 
             env.ciphertextB64 = b64Encode(outerCiphertext);
             zeroize(outerCiphertext);
@@ -309,9 +312,11 @@ public class VortexCryptoEngine {
             kInner = hkdfExpand(masterKey, hkdfInfoInner, 32);
             kOuter = hkdfExpand(masterKey, hkdfInfoOuter, 32);
 
-            // Layer 2 (Outer): Native-Only AES-256-GCM AEAD verification & decryption
+            // Layer 2 (Outer): 4-Way Split-Key White-Box Masking + Native Triple-Cascade AEAD Open
             byte[] aad = buildCanonicalAad(env);
-            innerCiphertext = VortexNativeBridge.aeadOpenAes256Gcm(kOuter, ivOuter, aad, outerCiphertext);
+            try (VortexNativeBridge.SplitKeySession splitOuter = new VortexNativeBridge.SplitKeySession(kOuter)) {
+                innerCiphertext = splitOuter.open(ivOuter, aad, outerCiphertext);
+            }
             if (innerCiphertext == null) {
                 if (env.requiresPassword) {
                     throw new ShareException(
