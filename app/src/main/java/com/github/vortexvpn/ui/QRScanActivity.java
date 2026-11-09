@@ -27,14 +27,19 @@ import androidx.core.view.WindowInsetsCompat;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.zxing.BinaryBitmap;
 import com.google.zxing.ChecksumException;
+import com.google.zxing.DecodeHintType;
 import com.google.zxing.FormatException;
 import com.google.zxing.NotFoundException;
 import com.google.zxing.PlanarYUVLuminanceSource;
 import com.google.zxing.Result;
+import com.google.zxing.common.GlobalHistogramBinarizer;
 import com.google.zxing.common.HybridBinarizer;
 import com.google.zxing.multi.qrcode.QRCodeMultiReader;
 
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.EnumMap;
+import java.util.Map;
 import java.util.concurrent.ExecutionException;
 
 import com.github.vortexvpn.R;
@@ -119,6 +124,11 @@ public class QRScanActivity extends AppCompatActivity {
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .build();
 
+        Map<DecodeHintType, Object> decodeHints = new EnumMap<>(DecodeHintType.class);
+        decodeHints.put(DecodeHintType.CHARACTER_SET, StandardCharsets.UTF_8.name());
+        decodeHints.put(DecodeHintType.TRY_HARDER, Boolean.TRUE);
+        QRCodeMultiReader multiReader = new QRCodeMultiReader();
+
         imageAnalysis.setAnalyzer(getMainExecutor(), imageProxy -> {
 
             if (imageProxy.getFormat() != ImageFormat.YUV_420_888 && imageProxy.getFormat() != ImageFormat.YUV_422_888 && imageProxy.getFormat() != ImageFormat.YUV_444_888) {
@@ -139,10 +149,13 @@ public class QRScanActivity extends AppCompatActivity {
                     false
             );
 
-            BinaryBitmap binaryBitmap = new BinaryBitmap(new HybridBinarizer(source));
-
             try {
-                Result result = new QRCodeMultiReader().decode(binaryBitmap);
+                Result result;
+                try {
+                    result = multiReader.decode(new BinaryBitmap(new HybridBinarizer(source)), decodeHints);
+                } catch (FormatException | ChecksumException | NotFoundException firstErr) {
+                    result = multiReader.decode(new BinaryBitmap(new GlobalHistogramBinarizer(source)), decodeHints);
+                }
                 String text = result.getText();
 
                 Log.i(TAG, "decode: " + text);

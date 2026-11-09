@@ -466,6 +466,18 @@ public class UniversalShareBackupTest {
         Proxy restored = ShareEngine.parseAnyText(scannedText).toProxies().get(0);
         assertTrue(ShareValidator.areProxiesEquivalent(ssh, restored));
 
+        // 11b. Stress-test across 50 distinct createdAt timestamps and varying sizes (260px, 400px)
+        // so that timestamp-dependent DEFLATE/Base64URL bit patterns never cause flaky QR decoding
+        for (int i = 0; i < 50; i++) {
+            SharePayload variedPayload = SharePayload.fromSingleProxy(ssh, true);
+            variedPayload.createdAt = 1762683500000L + (i * 1337L);
+            String variedLink = VortexLinkCodec.encode(variedPayload);
+            int targetPx = (i % 2 == 0) ? 400 : 260;
+            Bitmap variedBitmap = ShareEngine.generateQrCodeBitmap(variedLink, targetPx);
+            assertEquals("QR round-trip must succeed deterministically for iteration " + i,
+                    variedLink, ShareEngine.decodeQrCodeBitmap(variedBitmap));
+        }
+
         // 12. Oversize payload (> 2400 chars) must be rejected for QR generation with QR_PAYLOAD_TOO_LARGE
         java.util.Random rng = new java.util.Random(42L);
         byte[] highEntropyBytes = new byte[3000];

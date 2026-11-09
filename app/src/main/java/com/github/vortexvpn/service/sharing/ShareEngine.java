@@ -9,18 +9,28 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.zxing.BarcodeFormat;
 import com.google.zxing.BinaryBitmap;
+import com.google.zxing.DecodeHintType;
+import com.google.zxing.EncodeHintType;
 import com.google.zxing.MultiFormatReader;
 import com.google.zxing.RGBLuminanceSource;
 import com.google.zxing.Result;
+import com.google.zxing.WriterException;
 import com.google.zxing.common.BitMatrix;
+import com.google.zxing.common.GlobalHistogramBinarizer;
 import com.google.zxing.common.HybridBinarizer;
+import com.google.zxing.multi.qrcode.QRCodeMultiReader;
+import com.google.zxing.qrcode.QRCodeReader;
 import com.google.zxing.qrcode.QRCodeWriter;
+import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel;
 
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.EnumMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 import com.github.vortexvpn.database.Proxy;
 import com.github.vortexvpn.service.sharelink.BadShareLinkException;
@@ -398,8 +408,21 @@ public class ShareEngine {
             );
         }
         try {
+            int targetSize = Math.max(sizePx, 256);
             QRCodeWriter writer = new QRCodeWriter();
-            BitMatrix matrix = writer.encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx);
+            Map<EncodeHintType, Object> hints = new EnumMap<>(EncodeHintType.class);
+            hints.put(EncodeHintType.CHARACTER_SET, StandardCharsets.UTF_8.name());
+            hints.put(EncodeHintType.MARGIN, 2);
+            hints.put(EncodeHintType.ERROR_CORRECTION, ErrorCorrectionLevel.M);
+
+            BitMatrix matrix;
+            try {
+                matrix = writer.encode(content, BarcodeFormat.QR_CODE, targetSize, targetSize, hints);
+            } catch (WriterException fallbackToLevelL) {
+                hints.put(EncodeHintType.ERROR_CORRECTION, ErrorCorrectionLevel.L);
+                matrix = writer.encode(content, BarcodeFormat.QR_CODE, targetSize, targetSize, hints);
+            }
+
             int width = matrix.getWidth();
             int height = matrix.getHeight();
             int[] pixels = new int[width * height];
@@ -430,9 +453,61 @@ public class ShareEngine {
             int[] pixels = new int[width * height];
             bitmap.getPixels(pixels, 0, width, 0, 0, width, height);
             RGBLuminanceSource source = new RGBLuminanceSource(width, height, pixels);
-            BinaryBitmap binaryBitmap = new BinaryBitmap(new HybridBinarizer(source));
-            Result result = new com.google.zxing.qrcode.QRCodeReader().decode(binaryBitmap);
-            return result.getText();
+
+            Map<DecodeHintType, Object> pureHints = new EnumMap<>(DecodeHintType.class);
+            pureHints.put(DecodeHintType.CHARACTER_SET, StandardCharsets.UTF_8.name());
+            pureHints.put(DecodeHintType.TRY_HARDER, Boolean.TRUE);
+            pureHints.put(DecodeHintType.PURE_BARCODE, Boolean.TRUE);
+
+            Map<DecodeHintType, Object> standardHints = new EnumMap<>(DecodeHintType.class);
+            standardHints.put(DecodeHintType.CHARACTER_SET, StandardCharsets.UTF_8.name());
+            standardHints.put(DecodeHintType.TRY_HARDER, Boolean.TRUE);
+
+            QRCodeReader reader = new QRCodeReader();
+            Exception lastException = null;
+
+            // 1. Deterministic pure-barcode grid extraction (immune to alignment-pattern false positives on generated bitmaps)
+            try {
+                Result res = reader.decode(new BinaryBitmap(new GlobalHistogramBinarizer(source)), pureHints);
+                if (res != null && res.getText() != null) return res.getText();
+            } catch (Exception e) {
+                lastException = e;
+                reader.reset();
+            }
+
+            try {
+                Result res = reader.decode(new BinaryBitmap(new HybridBinarizer(source)), pureHints);
+                if (res != null && res.getText() != null) return res.getText();
+            } catch (Exception e) {
+                lastException = e;
+                reader.reset();
+            }
+
+            // 2. Full perspective detector with TRY_HARDER for real-world/camera/cropped bitmaps
+            try {
+                Result res = reader.decode(new BinaryBitmap(new HybridBinarizer(source)), standardHints);
+                if (res != null && res.getText() != null) return res.getText();
+            } catch (Exception e) {
+                lastException = e;
+                reader.reset();
+            }
+
+            try {
+                Result res = reader.decode(new BinaryBitmap(new GlobalHistogramBinarizer(source)), standardHints);
+                if (res != null && res.getText() != null) return res.getText();
+            } catch (Exception e) {
+                lastException = e;
+                reader.reset();
+            }
+
+            try {
+                Result res = new QRCodeMultiReader().decode(new BinaryBitmap(new HybridBinarizer(source)), standardHints);
+                if (res != null && res.getText() != null) return res.getText();
+            } catch (Exception e) {
+                lastException = e;
+            }
+
+            throw lastException != null ? lastException : new IllegalStateException("QR code not found");
         } catch (Exception e) {
             throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Could not decode QR code: " + e.getMessage(), e);
         }
