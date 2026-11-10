@@ -1961,6 +1961,81 @@ public class LocalTunnelEngine {
         }
     }
 
+    public static InetAddress extractEmbeddedWildcardIp(String host) {
+        if (host == null || host.trim().isEmpty()) {
+            return null;
+        }
+        String clean = normalizeCacheHost(host).toLowerCase(Locale.ROOT);
+        while (clean.endsWith(".")) {
+            clean = clean.substring(0, clean.length() - 1);
+        }
+        String[] wildcardSuffixes = new String[]{
+                ".sslip.io",
+                ".nip.io",
+                ".xip.io",
+                ".traefik.me"
+        };
+        String prefix = null;
+        for (String suffix : wildcardSuffixes) {
+            if (clean.endsWith(suffix) && clean.length() > suffix.length()) {
+                prefix = clean.substring(0, clean.length() - suffix.length());
+                break;
+            }
+        }
+        if (prefix == null || prefix.isEmpty()) {
+            return null;
+        }
+        // Case 1: dotted IPv4 at end of prefix, e.g. "eapi.stc.com.sa.172.239.124.4" or "172.239.124.4"
+        String[] dotParts = prefix.split("\\.");
+        if (dotParts.length >= 4) {
+            byte[] ipBytes = parseFourOctets(
+                    dotParts[dotParts.length - 4],
+                    dotParts[dotParts.length - 3],
+                    dotParts[dotParts.length - 2],
+                    dotParts[dotParts.length - 1]
+            );
+            if (ipBytes != null) {
+                try {
+                    return InetAddress.getByAddress(normalizeCacheHost(host), ipBytes);
+                } catch (UnknownHostException ignored) {
+                }
+            }
+        }
+        // Case 2: dashed IPv4 in last label, e.g. "eapi.stc.com.sa.172-239-124-4" or "app-172-239-124-4"
+        String lastLabel = dotParts[dotParts.length - 1];
+        String[] dashParts = lastLabel.split("-");
+        if (dashParts.length >= 4) {
+            byte[] ipBytes = parseFourOctets(
+                    dashParts[dashParts.length - 4],
+                    dashParts[dashParts.length - 3],
+                    dashParts[dashParts.length - 2],
+                    dashParts[dashParts.length - 1]
+            );
+            if (ipBytes != null) {
+                try {
+                    return InetAddress.getByAddress(normalizeCacheHost(host), ipBytes);
+                } catch (UnknownHostException ignored) {
+                }
+            }
+        }
+        return null;
+    }
+
+    private static byte[] parseFourOctets(String s0, String s1, String s2, String s3) {
+        try {
+            int o0 = Integer.parseInt(s0);
+            int o1 = Integer.parseInt(s1);
+            int o2 = Integer.parseInt(s2);
+            int o3 = Integer.parseInt(s3);
+            if ((o0 | o1 | o2 | o3) < 0 || o0 > 255 || o1 > 255 || o2 > 255 || o3 > 255) {
+                return null;
+            }
+            return new byte[]{(byte) o0, (byte) o1, (byte) o2, (byte) o3};
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
     public static InetAddress resolveHostAddress(String host) throws IOException {
         return resolveHostAddress(host, null);
     }
@@ -1979,6 +2054,14 @@ public class LocalTunnelEngine {
             }
         }
 
+        // Instant 0ms zero-DNS extraction for embedded-IP wildcard domains (*.sslip.io, *.nip.io, *.xip.io, *.traefik.me)
+        InetAddress embeddedWildcard = extractEmbeddedWildcardIp(cleanHost);
+        if (embeddedWildcard != null) {
+            CachedDnsEntry entry = new CachedDnsEntry(new InetAddress[]{embeddedWildcard}, now, true);
+            dnsCache.put(cleanHost, entry);
+            return embeddedWildcard;
+        }
+
         InetAddress[] addresses = null;
         if (protect != null) {
             try {
@@ -1987,7 +2070,16 @@ public class LocalTunnelEngine {
             }
         }
         if (addresses == null || addresses.length == 0) {
-            addresses = InetAddress.getAllByName(cleanHost);
+            try {
+                addresses = InetAddress.getAllByName(cleanHost);
+            } catch (UnknownHostException uhe) {
+                InetAddress tcpFallback = resolveIpv4ViaTcpDns(cleanHost, protect);
+                if (tcpFallback != null) {
+                    addresses = new InetAddress[]{tcpFallback};
+                } else {
+                    throw uhe;
+                }
+            }
         }
         if (addresses == null || addresses.length == 0) {
             throw new UnknownHostException("No addresses for " + cleanHost);
@@ -2008,6 +2100,97 @@ public class LocalTunnelEngine {
         CachedDnsEntry entry = new CachedDnsEntry(orderedArr, now, false);
         dnsCache.put(cleanHost, entry);
         return entry.currentAddress();
+    }
+
+    private static InetAddress resolveIpv4ViaTcpDns(String domain, SocketProtect protect) {
+        if (domain == null || domain.isEmpty() || isIpLiteral(domain)) {
+            return null;
+        }
+        String[] resolvers = new String[]{"1.1.1.1", "8.8.8.8"};
+        for (String dnsIp : resolvers) {
+            try (Socket sock = new Socket()) {
+                sock.setTcpNoDelay(true);
+                sock.setSoTimeout(2500);
+                if (protect != null) {
+                    protect.protectSocket(sock);
+                }
+                sock.connect(new InetSocketAddress(dnsIp, 53), 2000);
+                ByteArrayOutputStream q = new ByteArrayOutputStream(64);
+                q.write(0x12);
+                q.write(0x34); // ID
+                q.write(0x01);
+                q.write(0x00); // RD=1
+                q.write(0x00);
+                q.write(0x01); // QDCOUNT=1
+                q.write(new byte[]{0, 0, 0, 0, 0, 0});
+                for (String label : domain.split("\\.")) {
+                    byte[] lb = label.getBytes(StandardCharsets.US_ASCII);
+                    if (lb.length == 0 || lb.length > 63) return null;
+                    q.write(lb.length);
+                    q.write(lb);
+                }
+                q.write(0); // root
+                q.write(0);
+                q.write(1); // QTYPE A
+                q.write(0);
+                q.write(1); // QCLASS IN
+                byte[] payload = q.toByteArray();
+                OutputStream out = sock.getOutputStream();
+                out.write((payload.length >> 8) & 0xFF);
+                out.write(payload.length & 0xFF);
+                out.write(payload);
+                out.flush();
+
+                InputStream in = sock.getInputStream();
+                int lenHi = in.read();
+                int lenLo = in.read();
+                if (lenHi < 0 || lenLo < 0) continue;
+                int respLen = (lenHi << 8) | lenLo;
+                if (respLen < 12 || respLen > 4096) continue;
+                byte[] resp = new byte[respLen];
+                int off = 0;
+                while (off < respLen) {
+                    int r = in.read(resp, off, respLen - off);
+                    if (r < 0) break;
+                    off += r;
+                }
+                if (off < respLen) continue;
+                int anCount = ((resp[6] & 0xFF) << 8) | (resp[7] & 0xFF);
+                if (anCount <= 0) continue;
+                int pos = 12;
+                while (pos < respLen && (resp[pos] & 0xFF) != 0) {
+                    int l = resp[pos] & 0xFF;
+                    if ((l & 0xC0) == 0xC0) {
+                        pos += 2;
+                        break;
+                    }
+                    pos += 1 + l;
+                }
+                if (pos < respLen && (resp[pos] & 0xFF) == 0) pos++;
+                pos += 4; // skip QTYPE + QCLASS
+                for (int i = 0; i < anCount && pos + 10 <= respLen; i++) {
+                    if ((resp[pos] & 0xC0) == 0xC0) {
+                        pos += 2;
+                    } else {
+                        while (pos < respLen && (resp[pos] & 0xFF) != 0) {
+                            pos += 1 + (resp[pos] & 0xFF);
+                        }
+                        pos++;
+                    }
+                    if (pos + 10 > respLen) break;
+                    int rtype = ((resp[pos] & 0xFF) << 8) | (resp[pos + 1] & 0xFF);
+                    int rdlen = ((resp[pos + 8] & 0xFF) << 8) | (resp[pos + 9] & 0xFF);
+                    pos += 10;
+                    if (rtype == 1 && rdlen == 4 && pos + 4 <= respLen) {
+                        byte[] ip = new byte[]{resp[pos], resp[pos + 1], resp[pos + 2], resp[pos + 3]};
+                        return InetAddress.getByAddress(domain, ip);
+                    }
+                    pos += rdlen;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return null;
     }
 
     private static String normalizeCacheHost(String host) {

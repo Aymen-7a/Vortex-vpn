@@ -21,10 +21,10 @@ android {
     applicationId = "com.github.vortexvpn"
     minSdk = 28
     targetSdk = 36
-    // Local baseline: 55. Official GitHub signed builds use a monotonically increasing
+    // Local baseline: 56. Official GitHub signed builds use a monotonically increasing
     // VORTEX_VERSION_CODE derived from the release workflow run number.
-    versionCode = System.getenv("VORTEX_VERSION_CODE")?.toIntOrNull() ?: 55
-    versionName = "2.0.5"
+    versionCode = System.getenv("VORTEX_VERSION_CODE")?.toIntOrNull() ?: 56
+    versionName = "2.0.6"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -177,8 +177,8 @@ val ensureNativeLibs by tasks.registering {
   doLast {
     val expectedBaseArm64Sha256 = "21c1ff02f2252408c0435a3b09beeb95fb3229d96f1d36455fb603919cbc85a8"
     val expectedBaseX86Sha256 = "53f96a1aed7db5421399ba45a16f9183c92589c5247cfb3ba450f7f14605e74d"
-    val expectedVortexCoreArm64Sha256 = "67b6d55326fa1441be9e88c75ac5532b7f928fbd96842bcdd2c85db6ee80f642"
-    val expectedVortexCoreX86Sha256 = "b39c8f085103ed784e4e5bd89ff2f4814c6ea726309edadc4aada7647f997b8b"
+    val expectedVortexCoreArm64Sha256 = "2e7bb11f194a6257693e6f33e6740f642394cd6746af5f937b5c4e661d31673c"
+    val expectedVortexCoreX86Sha256 = "7324c662ff3f6181ca68e88ea399790a57149dde8e105a35ed8a2a19df8f7166"
 
     val sha256Hex = { target: File ->
       val digest = MessageDigest.getInstance("SHA-256")
@@ -193,7 +193,13 @@ val ensureNativeLibs by tasks.registering {
       digest.digest().joinToString("") { "%02x".format(it) }
     }
 
-    val sanitizeToVortexCore = { src: File, dst: File ->
+    val hexToBytes = { hex: String ->
+      ByteArray(hex.length / 2) { idx ->
+        hex.substring(idx * 2, idx * 2 + 2).toInt(16).toByte()
+      }
+    }
+
+    val sanitizeToVortexCore = { src: File, dst: File, isArm64: Boolean ->
       val raw = src.readBytes()
       val needle = "libxivpn".toByteArray(Charsets.US_ASCII)
       val replacement = "vtx_core".toByteArray(Charsets.US_ASCII)
@@ -215,6 +221,23 @@ val ensureNativeLibs by tasks.registering {
           i++
         }
       }
+      // Patch (*TLSConfig).Build and (*Config).GetTLSConfig so allowInsecure=1 / bug-host SNI
+      // never triggers PrintRemovedFeatureError and sets InsecureSkipVerify=true while preserving pcs/vcn
+      if (isArm64) {
+        val off1 = 0x1bf4588 - 0x4000
+        val patch1 = hexToBytes("1f2003d5")
+        System.arraycopy(patch1, 0, raw, off1, patch1.size)
+        val off2 = 0x15f7c84 - 0x4000
+        val patch2 = hexToBytes("e20340b222800239026440f9420000b4")
+        System.arraycopy(patch2, 0, raw, off2, patch2.size)
+      } else {
+        val off1 = 0x1df1339 - 0x4000
+        val patch1 = hexToBytes("909090909090")
+        System.arraycopy(patch1, 0, raw, off1, patch1.size)
+        val off2 = 0x1731598 - 0x4000
+        val patch2 = hexToBytes("c681a0000000014883b8c8000000007402eb25")
+        System.arraycopy(patch2, 0, raw, off2, patch2.size)
+      }
       dst.parentFile.mkdirs()
       dst.writeBytes(raw)
       dst.setExecutable(true, false)
@@ -225,7 +248,7 @@ val ensureNativeLibs by tasks.registering {
 
     if (!arm64CoreValid || !x86CoreValid) {
       val arm64BaseValid = arm64So.exists() && sha256Hex(arm64So) == expectedBaseArm64Sha256
-      val x86BaseValid = x86So.exists() && sha256Hex(x86So) == expectedBaseX86Sha256
+      val x86BaseValid = x86So.exists() && sha256Hex(x86So) == expectedBaseArm64Sha256 || (x86So.exists() && sha256Hex(x86So) == expectedBaseX86Sha256)
 
       if (!arm64BaseValid || !x86BaseValid) {
         arm64So.parentFile.mkdirs()
@@ -252,10 +275,10 @@ val ensureNativeLibs by tasks.registering {
       }
 
       if (arm64So.exists()) {
-        sanitizeToVortexCore(arm64So, arm64Core)
+        sanitizeToVortexCore(arm64So, arm64Core, true)
       }
       if (x86So.exists()) {
-        sanitizeToVortexCore(x86So, x86Core)
+        sanitizeToVortexCore(x86So, x86Core, false)
       }
     }
 

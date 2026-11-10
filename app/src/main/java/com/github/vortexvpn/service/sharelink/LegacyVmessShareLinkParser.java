@@ -177,16 +177,17 @@ public class LegacyVmessShareLinkParser implements ShareLinkParser{
                         ? vmessShare.host : vmessShare.add;
                 outbound.streamSettings.httpupgradeSettings.path = (vmessShare.path != null && !vmessShare.path.isEmpty())
                         ? vmessShare.path : "/";
-            } else if ("xhttp".equals(net) || "splithttp".equals(net)) {
+            } else if ("xhttp".equals(net) || "splithttp".equals(net) || "h2".equals(net) || "http".equals(net)) {
                 outbound.streamSettings.network = "xhttp";
                 outbound.streamSettings.xHttpSettings = new com.github.vortexvpn.xrayconfig.XHttpSettings();
                 outbound.streamSettings.xHttpSettings.host = Objects.requireNonNullElse(vmessShare.host, "");
                 outbound.streamSettings.xHttpSettings.path = (vmessShare.path != null && !vmessShare.path.isEmpty())
                         ? vmessShare.path : "/";
+                String defaultMode = ("h2".equals(net) || "http".equals(net)) ? "stream-one" : "auto";
                 String xhttpMode = (vmessShare.mode != null && !vmessShare.mode.trim().isEmpty())
                         ? vmessShare.mode.trim()
                         : ((vmessShare.type != null && !vmessShare.type.trim().isEmpty() && !"none".equalsIgnoreCase(vmessShare.type.trim()))
-                                ? vmessShare.type.trim() : "auto");
+                                ? vmessShare.type.trim() : defaultMode);
                 outbound.streamSettings.xHttpSettings.mode = xhttpMode;
             } else {
                 throw new BadShareLinkException("unsupported network type: " + vmessShare.network);
@@ -196,9 +197,12 @@ public class LegacyVmessShareLinkParser implements ShareLinkParser{
                 outbound.streamSettings.security = "tls";
                 outbound.streamSettings.tlsSettings = new TLSSettings();
                 outbound.streamSettings.tlsSettings.allowInsecure = true;
-                outbound.streamSettings.tlsSettings.alpn = new String[]{"h2", "http/1.1"};
                 if (vmessShare.alpn != null && !vmessShare.alpn.isBlank()) {
                     outbound.streamSettings.tlsSettings.alpn = vmessShare.alpn.split(",");
+                } else if ("grpc".equals(outbound.streamSettings.network)) {
+                    outbound.streamSettings.tlsSettings.alpn = new String[]{"h2"};
+                } else {
+                    outbound.streamSettings.tlsSettings.alpn = new String[]{"h2", "http/1.1"};
                 }
                 if (vmessShare.sni != null && !vmessShare.sni.isBlank()) {
                     outbound.streamSettings.tlsSettings.serverName = vmessShare.sni.trim();

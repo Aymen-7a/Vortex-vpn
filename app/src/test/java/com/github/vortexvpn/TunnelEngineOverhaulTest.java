@@ -2213,4 +2213,95 @@ public class TunnelEngineOverhaulTest {
         assertEquals("Full formatted text block must import all 37 VPN share links while ignoring headers and OpenClash https:// URLs",
                 37, batchPayload.profiles.size());
     }
+
+    @Test
+    public void testCarrierBugHostTrojanGrpcAllowInsecureAndSslipInstantResolution() throws Exception {
+        String userLink = "trojan://7b15c4ec-6795-4763-afd9-c638f418bfb1@eapi.stc.com.sa.172.239.124.4.sslip.io:443"
+                + "?type=grpc&serviceName=trojan-grpc&mode=gun&security=tls&sni=eapi.stc.com.sa"
+                + "&fp=chrome&alpn=h2%2Chttp%2F1.1&allowInsecure=1#Trial-ALL573";
+
+        // 1. Verify instant 0ms zero-DNS extraction for *.sslip.io / *.nip.io / *.xip.io / *.traefik.me
+        InetAddress extracted = LocalTunnelEngine.extractEmbeddedWildcardIp("eapi.stc.com.sa.172.239.124.4.sslip.io");
+        assertNotNull("Wildcard sslip.io domain must extract embedded IPv4 with zero DNS delay", extracted);
+        assertEquals("172.239.124.4", extracted.getHostAddress());
+
+        InetAddress dashedExtracted = LocalTunnelEngine.extractEmbeddedWildcardIp("eapi.stc.com.sa.172-239-124-4.nip.io");
+        assertNotNull(dashedExtracted);
+        assertEquals("172.239.124.4", dashedExtracted.getHostAddress());
+
+        InetAddress resolved = LocalTunnelEngine.resolveHostAddress("eapi.stc.com.sa.172.239.124.4.sslip.io");
+        assertNotNull(resolved);
+        assertEquals("172.239.124.4", resolved.getHostAddress());
+
+        // 2. Parse the user's Trojan gRPC carrier bug-host link
+        com.github.vortexvpn.database.Proxy proxy =
+                com.github.vortexvpn.service.sharelink.ShareLinkRegistry.parse(userLink);
+        assertNotNull(proxy);
+        assertEquals("trojan", proxy.protocol);
+        assertEquals("Trial-ALL573", proxy.label);
+
+        Gson gson = new Gson();
+        Outbound<?> outbound = VortexVpnService.parseTypedOutbound(gson, proxy.protocol, proxy.config);
+        assertNotNull(outbound);
+        assertNotNull(outbound.streamSettings);
+        assertEquals("grpc", outbound.streamSettings.network);
+        assertEquals("tls", outbound.streamSettings.security);
+        assertNotNull(outbound.streamSettings.tlsSettings);
+        assertEquals("eapi.stc.com.sa", outbound.streamSettings.tlsSettings.serverName);
+        assertEquals("chrome", outbound.streamSettings.tlsSettings.fingerprint);
+
+        // 3. Preserve Host/SNI/gRPC authority and redirect endpoint to resolved IP (172.239.124.4)
+        android.util.Pair<String, Integer> ep = VortexVpnService.extractEndpointFromOutbound(outbound, proxy.protocol);
+        assertNotNull(ep);
+        assertEquals("eapi.stc.com.sa.172.239.124.4.sslip.io", ep.first);
+        assertEquals(Integer.valueOf(443), ep.second);
+
+        VortexVpnService.preserveHostAndSniBeforeResolve(outbound, ep.first);
+        VortexVpnService.redirectOutboundToEndpoint(outbound, proxy.protocol, resolved.getHostAddress(), ep.second);
+
+        // Even though the URL had alpn=h2,http/1.1, runtime preparation for gRPC strictly enforces alpn=["h2"]
+        assertArrayEquals(new String[]{"h2"}, outbound.streamSettings.tlsSettings.alpn);
+        assertEquals("eapi.stc.com.sa", outbound.streamSettings.tlsSettings.serverName);
+        assertEquals("eapi.stc.com.sa", outbound.streamSettings.grpcSettings.authority);
+        assertEquals("trojan-grpc", outbound.streamSettings.grpcSettings.serviceName);
+        assertNull("allowInsecure must be stripped before Xray v26 JSON serialization",
+                outbound.streamSettings.tlsSettings.allowInsecure);
+
+        // 4. Verify sanitizeXrayV26RemovedFields strips allowInsecure, Trojan flow, and legacy http/h2/splithttp across any config
+        com.google.gson.JsonObject rootConfig = new com.google.gson.JsonObject();
+        com.google.gson.JsonArray outboundsArr = new com.google.gson.JsonArray();
+        com.google.gson.JsonObject rawOb = gson.toJsonTree(outbound).getAsJsonObject();
+        // Simulate a legacy saved DB profile that still had "allowInsecure": true and Trojan "flow"
+        rawOb.getAsJsonObject("streamSettings").getAsJsonObject("tlsSettings").addProperty("allowInsecure", true);
+        rawOb.getAsJsonObject("settings").getAsJsonArray("servers").get(0).getAsJsonObject().addProperty("flow", "xtls-rprx-vision");
+        outboundsArr.add(rawOb);
+        rootConfig.add("outbounds", outboundsArr);
+
+        VortexVpnService.sanitizeXrayV26RemovedFields(rootConfig);
+        com.google.gson.JsonObject sanitizedTls = rawOb.getAsJsonObject("streamSettings").getAsJsonObject("tlsSettings");
+        assertFalse("sanitizeXrayV26RemovedFields must remove allowInsecure from tlsSettings",
+                sanitizedTls.has("allowInsecure"));
+        assertFalse("sanitizeXrayV26RemovedFields must remove flow from Trojan server settings",
+                rawOb.getAsJsonObject("settings").getAsJsonArray("servers").get(0).getAsJsonObject().has("flow"));
+
+        // 5. Verify native libvortexcore.so (arm64-v8a & x86_64) have the allowInsecure + InsecureSkipVerify binary patches applied
+        java.io.File arm64Core = new java.io.File("src/main/jniLibs/arm64-v8a/libvortexcore.so");
+        if (!arm64Core.exists()) {
+            arm64Core = new java.io.File("app/src/main/jniLibs/arm64-v8a/libvortexcore.so");
+        }
+        assertTrue(arm64Core.exists());
+        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(arm64Core, "r")) {
+            byte[] b1 = new byte[4];
+            raf.seek(0x1bf4588 - 0x4000);
+            raf.readFully(b1);
+            assertArrayEquals("arm64-v8a TLSConfig.Build allowInsecure check must be NOP",
+                    new byte[]{0x1f, 0x20, 0x03, (byte) 0xd5}, b1);
+
+            byte[] b2 = new byte[8];
+            raf.seek(0x15f7c84 - 0x4000);
+            raf.readFully(b2);
+            assertArrayEquals("arm64-v8a GetTLSConfig must set InsecureSkipVerify=true",
+                    new byte[]{(byte) 0xe2, 0x03, 0x40, (byte) 0xb2, 0x22, (byte) 0x80, 0x02, 0x39}, b2);
+        }
+    }
 }

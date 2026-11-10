@@ -178,6 +178,8 @@ public abstract class BaseVMessVLessParser implements ShareLinkParser {
                 break;
 
             case "xhttp":
+            case "splithttp":
+                ss.network = "xhttp";
                 ss.xHttpSettings = new XHttpSettings();
                 ss.xHttpSettings.path = query.getOrDefault("path", "/");
                 ss.xHttpSettings.host = query.getOrDefault("host", "");
@@ -188,6 +190,15 @@ public abstract class BaseVMessVLessParser implements ShareLinkParser {
                 if (extra != null && !extra.isEmpty()) {
                     ss.xHttpSettings.extra = new Gson().fromJson(extra, JsonObject.class);
                 }
+                break;
+
+            case "h2":
+            case "http":
+                ss.network = "xhttp";
+                ss.xHttpSettings = new XHttpSettings();
+                ss.xHttpSettings.path = query.getOrDefault("path", "/");
+                ss.xHttpSettings.host = query.getOrDefault("host", "");
+                ss.xHttpSettings.mode = query.getOrDefault("mode", "stream-one");
                 break;
 
             case "kcp":
@@ -234,9 +245,6 @@ public abstract class BaseVMessVLessParser implements ShareLinkParser {
 
                 break;
 
-            case "http":
-                throw new UnsupportedOperationException("unsupported transport: http");
-
             default:
                 throw new IllegalArgumentException("unknown transport type: " + type);
         }
@@ -264,8 +272,10 @@ public abstract class BaseVMessVLessParser implements ShareLinkParser {
                 ss.tlsSettings.serverName = sni;
                 ss.tlsSettings.fingerprint = query.getOrDefault("fp", "chrome");
 
-                if (query.containsKey("alpn")) {
-                    ss.tlsSettings.alpn = Objects.requireNonNullElse(query.get("alpn"), "h2,http/1.1").split(",");
+                if (query.containsKey("alpn") && query.get("alpn") != null && !query.get("alpn").trim().isEmpty()) {
+                    ss.tlsSettings.alpn = query.get("alpn").trim().split(",");
+                } else if ("grpc".equalsIgnoreCase(ss.network)) {
+                    ss.tlsSettings.alpn = new String[]{"h2"};
                 } else {
                     ss.tlsSettings.alpn = new String[]{"h2", "http/1.1"};
                 }

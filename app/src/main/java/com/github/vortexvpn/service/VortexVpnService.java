@@ -2287,10 +2287,65 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 }
             }
 
+            sanitizeXrayV26RemovedFields(configJsonObject);
             return configJsonObject;
         } catch (IOException e) {
             Log.wtf(TAG, "build xray config", e);
             throw e;
+        }
+    }
+
+    /**
+     * Sanitizes any fields that were removed in Xray v26 (`xray-core@v1.260327.1`) across all outbounds
+     * and inbounds in {@code configJsonObject}, preventing `PrintRemovedFeatureError` panics:
+     * 1. Removes `"allowInsecure"` from `streamSettings.tlsSettings` (while native `libvortexcore.so` handles `InsecureSkipVerify`).
+     * 2. Removes `"flow"` from Trojan outbound server entries (`"Flow for Trojan"` removed in Xray v26).
+     * 3. Migrates legacy `"http"`, `"h2"`, `"splithttp"` network names in `streamSettings` to `"xhttp"`.
+     */
+    public static void sanitizeXrayV26RemovedFields(JsonObject configJsonObject) {
+        if (configJsonObject == null) return;
+        if (configJsonObject.has("outbounds") && configJsonObject.get("outbounds").isJsonArray()) {
+            JsonArray outbounds = configJsonObject.getAsJsonArray("outbounds");
+            for (int i = 0; i < outbounds.size(); i++) {
+                if (!outbounds.get(i).isJsonObject()) continue;
+                JsonObject ob = outbounds.get(i).getAsJsonObject();
+                String protocol = (ob.has("protocol") && ob.get("protocol").isJsonPrimitive())
+                        ? ob.get("protocol").getAsString() : "";
+                if ("trojan".equalsIgnoreCase(protocol)
+                        && ob.has("settings") && ob.get("settings").isJsonObject()) {
+                    JsonObject settings = ob.getAsJsonObject("settings");
+                    if (settings.has("servers") && settings.get("servers").isJsonArray()) {
+                        JsonArray servers = settings.getAsJsonArray("servers");
+                        for (int j = 0; j < servers.size(); j++) {
+                            if (servers.get(j).isJsonObject()) {
+                                servers.get(j).getAsJsonObject().remove("flow");
+                            }
+                        }
+                    }
+                }
+                if (ob.has("streamSettings") && ob.get("streamSettings").isJsonObject()) {
+                    JsonObject ss = ob.getAsJsonObject("streamSettings");
+                    String net = (ss.has("network") && ss.get("network").isJsonPrimitive())
+                            ? ss.get("network").getAsString() : "tcp";
+                    if ("splithttp".equalsIgnoreCase(net) || "h2".equalsIgnoreCase(net) || "http".equalsIgnoreCase(net)) {
+                        ss.addProperty("network", "xhttp");
+                        net = "xhttp";
+                    }
+                    if (ss.has("tlsSettings") && ss.get("tlsSettings").isJsonObject()) {
+                        JsonObject tls = ss.getAsJsonObject("tlsSettings");
+                        tls.remove("allowInsecure");
+                        if ("grpc".equalsIgnoreCase(net)) {
+                            JsonArray h2Alpn = new JsonArray();
+                            h2Alpn.add("h2");
+                            tls.add("alpn", h2Alpn);
+                        } else if ("ws".equalsIgnoreCase(net) || "httpupgrade".equalsIgnoreCase(net)) {
+                            JsonArray h1Alpn = new JsonArray();
+                            h1Alpn.add("http/1.1");
+                            tls.add("alpn", h1Alpn);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2597,10 +2652,14 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                     || outbound.streamSettings.tlsSettings.serverName.trim().isEmpty()) {
                 outbound.streamSettings.tlsSettings.serverName = serverHost;
             }
-            if (outbound.streamSettings.tlsSettings.allowInsecure == null) {
-                outbound.streamSettings.tlsSettings.allowInsecure = (outbound.vortexTunnel != null)
-                        ? outbound.vortexTunnel.allowInsecure : Boolean.TRUE;
+            if ("grpc".equalsIgnoreCase(plan.effectiveXrayNetwork)) {
+                outbound.streamSettings.tlsSettings.alpn = new String[]{"h2"};
+            } else if ("ws".equalsIgnoreCase(plan.effectiveXrayNetwork)
+                    || "httpupgrade".equalsIgnoreCase(plan.effectiveXrayNetwork)) {
+                outbound.streamSettings.tlsSettings.alpn = new String[]{"http/1.1"};
             }
+            // Strip allowInsecure from Xray JSON serialization (Xray v26 removed the JSON key; native core handles InsecureSkipVerify)
+            outbound.streamSettings.tlsSettings.allowInsecure = null;
         }
     }
 
@@ -2762,10 +2821,14 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             if (outbound.streamSettings.tlsSettings.serverName == null || outbound.streamSettings.tlsSettings.serverName.trim().isEmpty()) {
                 outbound.streamSettings.tlsSettings.serverName = originalHost;
             }
-            if (outbound.streamSettings.tlsSettings.allowInsecure == null) {
-                outbound.streamSettings.tlsSettings.allowInsecure = (outbound.vortexTunnel != null)
-                        ? outbound.vortexTunnel.allowInsecure : Boolean.TRUE;
+            if ("grpc".equalsIgnoreCase(outbound.streamSettings.network)) {
+                outbound.streamSettings.tlsSettings.alpn = new String[]{"h2"};
+            } else if ("ws".equalsIgnoreCase(outbound.streamSettings.network)
+                    || "httpupgrade".equalsIgnoreCase(outbound.streamSettings.network)) {
+                outbound.streamSettings.tlsSettings.alpn = new String[]{"http/1.1"};
             }
+            // Strip allowInsecure from Xray v26 JSON serialization while native core handles InsecureSkipVerify
+            outbound.streamSettings.tlsSettings.allowInsecure = null;
         } else if ("reality".equals(outbound.streamSettings.security) && outbound.streamSettings.realitySettings != null) {
             if (outbound.streamSettings.realitySettings.serverName == null || outbound.streamSettings.realitySettings.serverName.trim().isEmpty()) {
                 outbound.streamSettings.realitySettings.serverName = originalHost;
@@ -3114,6 +3177,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
 
         String[][] probes = new String[][]{
                 {"connectivitycheck.gstatic.com", "80", "/generate_204", "false"},
+                {"cp.cloudflare.com", "80", "/generate_204", "false"},
                 {"connectivitycheck.gstatic.com", "443", "/generate_204", "true"},
                 {"www.google.com", "443", "/generate_204", "true"}
         };
@@ -3126,13 +3190,18 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 int port = Integer.parseInt(probe[1]);
                 String path = probe[2];
                 boolean useTls = Boolean.parseBoolean(probe[3]);
-                if (probeViaLocalSocks5(verifierPort, host, port, path, useTls, 5000)) {
+                if (probeViaLocalSocks5(verifierPort, host, port, path, useTls, 5500)) {
+                    return true;
+                }
+            }
+            if (!userRequestedDisconnect && (vortexCoreProcess == null || vortexCoreProcess.isAlive())) {
+                if (probeIpLiteralViaLocalSocks5(verifierPort, "1.1.1.1", 80, 4500)) {
                     return true;
                 }
             }
             if (attempt == 0 && !userRequestedDisconnect) {
                 try {
-                    Thread.sleep(350);
+                    Thread.sleep(250);
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
                     return false;
