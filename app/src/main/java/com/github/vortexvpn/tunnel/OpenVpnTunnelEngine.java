@@ -46,7 +46,7 @@ public class OpenVpnTunnelEngine {
     private Thread acceptThread;
     private ExecutorService threadPool;
     private volatile boolean isRunning = false;
-    private static final long RECONNECT_COOLDOWN_MS = 4000L;
+    private static final long RECONNECT_COOLDOWN_MS = 1500L;
     private Session fallbackSshSession;
     private volatile boolean nativeOpenVpnDetected = false;
     private long lastFailureTimeMs = 0L;
@@ -99,7 +99,7 @@ public class OpenVpnTunnelEngine {
 
         String protoUpper = isUdp ? "UDP" : "TCP";
         OvpnParser.PairHostPort remoteTarget = OvpnParser.splitHostPort(settings.remoteHostPort, 1194);
-        VortexLogManager.log("OpenVPN", "Starting OpenVPN (" + protoUpper + ") engine for " + remoteTarget.host + ":" + remoteTarget.port);
+        VortexLogManager.log("OpenVPN", "Starting V8 OpenVPN (" + protoUpper + ") engine for " + remoteTarget.host + ":" + remoteTarget.port);
 
         threadPool.execute(this::initiateOpenVpnSession);
 
@@ -164,6 +164,9 @@ public class OpenVpnTunnelEngine {
             DatagramSocket udpSocket = null;
             try {
                 udpSocket = new DatagramSocket();
+                if (socketProtect != null) {
+                    socketProtect.protectDatagramSocket(udpSocket);
+                }
                 InetAddress addr = LocalTunnelEngine.resolveHostAddress(remoteTarget.host, socketProtect);
                 VortexLogManager.log("OpenVPN", "Sending P_CONTROL_HARD_RESET_CLIENT_V2 over UDP to " + addr.getHostAddress() + ":" + remoteTarget.port);
                 byte[] resetPacket = buildOpenVpnHardResetPacket();
@@ -212,8 +215,7 @@ public class OpenVpnTunnelEngine {
 
                 VortexLogManager.log("OpenVPN", "Connecting TCP socket to " + remoteTarget.host + ":" + remoteTarget.port + "...");
                 tcpSocket.connect(new InetSocketAddress(addr, connectPort), 15000);
-                tcpSocket.setTcpNoDelay(true);
-                tcpSocket.setKeepAlive(true);
+                LocalTunnelEngine.configureHighSpeedSocket(tcpSocket);
                 activeSockets.add(tcpSocket);
 
                 InputStream in = tcpSocket.getInputStream();
@@ -389,6 +391,26 @@ public class OpenVpnTunnelEngine {
         }
     }
 
+    /**
+     * Zero-downtime soft-heal for OpenVPN sessions without closing the local SOCKS5 ServerSocket.
+     */
+    public boolean softHealSessionPool() {
+        if (!isRunning) {
+            return false;
+        }
+        synchronized (sessionLock) {
+            lastFailureTimeMs = 0L;
+            if (fallbackSshSession != null && !fallbackSshSession.isConnected()) {
+                try {
+                    fallbackSshSession.disconnect();
+                } catch (Exception ignored) {
+                }
+                fallbackSshSession = null;
+            }
+        }
+        return sendAntiIdlePulse();
+    }
+
     public boolean sendAntiIdlePulse() {
         if (!isRunning) {
             return false;
@@ -408,6 +430,13 @@ public class OpenVpnTunnelEngine {
             if (current != null && current.isConnected()) {
                 current.sendKeepAliveMsg();
                 return true;
+            }
+            if (!nativeOpenVpnDetected && !"udp".equalsIgnoreCase(settings.proto)) {
+                synchronized (sessionLock) {
+                    lastFailureTimeMs = 0L;
+                }
+                Session reconnected = ensureAuthenticatedSession();
+                return reconnected != null && reconnected.isConnected();
             }
             return true;
         } catch (Exception e) {
@@ -459,12 +488,6 @@ public class OpenVpnTunnelEngine {
             int cmd = reqHeader[1] & 0xFF;
             int atyp = reqHeader[3] & 0xFF;
 
-            if (cmd != 0x01) {
-                out.write(new byte[]{0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0});
-                out.flush();
-                return;
-            }
-
             String destHost;
             if (atyp == 0x01) {
                 byte[] ip4 = new byte[4];
@@ -488,6 +511,34 @@ public class OpenVpnTunnelEngine {
 
             int destPort = in.readUnsignedShort();
 
+            // Support RFC 1928 SOCKS5 UDP ASSOCIATE (0x03) via HevSocks5Pipeline
+            if (cmd == HevSocks5Pipeline.SOCKS5_CMD_UDP_ASSOCIATE) {
+                HevSocks5Pipeline.handleSocks5UdpAssociate(client, out, in, (udpHost, udpPort, payload, timeoutMs) -> {
+                    try (DatagramSocket dg = new DatagramSocket()) {
+                        if (socketProtect != null) {
+                            socketProtect.protectDatagramSocket(dg);
+                        }
+                        dg.setSoTimeout(Math.max(1000, timeoutMs));
+                        InetAddress targetAddr = LocalTunnelEngine.resolveHostAddress(udpHost, socketProtect);
+                        DatagramPacket req = new DatagramPacket(payload, payload.length, targetAddr, udpPort);
+                        dg.send(req);
+                        byte[] recv = new byte[4096];
+                        DatagramPacket resp = new DatagramPacket(recv, recv.length);
+                        dg.receive(resp);
+                        byte[] outBytes = new byte[resp.getLength()];
+                        System.arraycopy(resp.getData(), resp.getOffset(), outBytes, 0, resp.getLength());
+                        return outBytes;
+                    }
+                });
+                return;
+            }
+
+            if (cmd != HevSocks5Pipeline.SOCKS5_CMD_CONNECT) {
+                out.write(new byte[]{0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0});
+                out.flush();
+                return;
+            }
+
             if (nativeOpenVpnDetected) {
                 // Pure OpenVPN endpoint without SSH channel multiplexing
                 Socket directRemote = new Socket();
@@ -501,7 +552,7 @@ public class OpenVpnTunnelEngine {
                     socketProtect.protectSocket(directRemote);
                 }
                 directRemote.connect(new InetSocketAddress(targetAddr, destPort), 15000);
-                directRemote.setTcpNoDelay(true);
+                LocalTunnelEngine.configureHighSpeedSocket(directRemote);
                 activeSockets.add(directRemote);
 
                 out.write(new byte[]{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0});
@@ -510,16 +561,10 @@ public class OpenVpnTunnelEngine {
                 InputStream remIn = directRemote.getInputStream();
                 OutputStream remOut = directRemote.getOutputStream();
                 Thread t1 = new Thread(() -> {
-                    byte[] buf = LocalTunnelEngine.acquireRelayBuffer();
                     try {
-                        int r;
-                        while ((r = in.read(buf)) != -1) {
-                            remOut.write(buf, 0, r);
-                            remOut.flush();
-                        }
+                        HevSocks5Pipeline.pumpAdaptiveCoalesced(in, remOut, null);
                     } catch (IOException ignored) {
                     } finally {
-                        LocalTunnelEngine.releaseRelayBuffer(buf);
                         closeQuietly(directRemote);
                         closeQuietly(client);
                     }
@@ -527,16 +572,10 @@ public class OpenVpnTunnelEngine {
                 t1.setDaemon(true);
                 t1.start();
 
-                byte[] directBuf = LocalTunnelEngine.acquireRelayBuffer();
                 try {
-                    int r;
-                    while ((r = remIn.read(directBuf)) != -1) {
-                        out.write(directBuf, 0, r);
-                        out.flush();
-                    }
+                    HevSocks5Pipeline.pumpAdaptiveCoalesced(remIn, out, null);
                 } catch (IOException ignored) {
                 } finally {
-                    LocalTunnelEngine.releaseRelayBuffer(directBuf);
                     closeQuietly(directRemote);
                     closeQuietly(client);
                 }
@@ -561,16 +600,10 @@ public class OpenVpnTunnelEngine {
 
             final ChannelDirectTCPIP finalChannel = channel;
             Thread t1 = new Thread(() -> {
-                byte[] buf = LocalTunnelEngine.acquireRelayBuffer();
                 try {
-                    int r;
-                    while ((r = in.read(buf)) != -1) {
-                        chanOut.write(buf, 0, r);
-                        chanOut.flush();
-                    }
+                    HevSocks5Pipeline.pumpAdaptiveCoalesced(in, chanOut, null);
                 } catch (IOException ignored) {
                 } finally {
-                    LocalTunnelEngine.releaseRelayBuffer(buf);
                     try {
                         finalChannel.disconnect();
                     } catch (Exception ignored) {
@@ -581,16 +614,10 @@ public class OpenVpnTunnelEngine {
             t1.setDaemon(true);
             t1.start();
 
-            byte[] chanBuf = LocalTunnelEngine.acquireRelayBuffer();
             try {
-                int r;
-                while ((r = chanIn.read(chanBuf)) != -1) {
-                    out.write(chanBuf, 0, r);
-                    out.flush();
-                }
+                HevSocks5Pipeline.pumpAdaptiveCoalesced(chanIn, out, null);
             } catch (IOException ignored) {
             } finally {
-                LocalTunnelEngine.releaseRelayBuffer(chanBuf);
                 try {
                     finalChannel.disconnect();
                 } catch (Exception ignored) {

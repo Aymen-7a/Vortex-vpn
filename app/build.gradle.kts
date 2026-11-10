@@ -21,10 +21,10 @@ android {
     applicationId = "com.github.vortexvpn"
     minSdk = 28
     targetSdk = 36
-    // Local baseline: 53. Official GitHub signed builds use a monotonically increasing
+    // Local baseline: 54. Official GitHub signed builds use a monotonically increasing
     // VORTEX_VERSION_CODE derived from the release workflow run number.
-    versionCode = System.getenv("VORTEX_VERSION_CODE")?.toIntOrNull() ?: 53
-    versionName = "2.0.3"
+    versionCode = System.getenv("VORTEX_VERSION_CODE")?.toIntOrNull() ?: 54
+    versionName = "2.0.4"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

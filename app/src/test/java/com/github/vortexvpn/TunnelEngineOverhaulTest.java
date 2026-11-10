@@ -1901,4 +1901,132 @@ public class TunnelEngineOverhaulTest {
             }
         }
     }
+
+    @Test
+    public void testV8TurboEngineAndHevSocks5PipelineAndUdpAssociateAndZeroIdlePolicy() throws Exception {
+        // 1. Verify V8 Native Core LevelPolicy, Sockopt, and WsSettings heartbeatPeriod
+        com.github.vortexvpn.xrayconfig.LevelPolicy level0 = new com.github.vortexvpn.xrayconfig.LevelPolicy();
+        assertEquals(86400, level0.connIdle);
+        assertEquals(0, level0.uplinkOnly);
+        assertEquals(0, level0.downlinkOnly);
+        assertEquals(512, level0.bufferSize);
+
+        com.github.vortexvpn.xrayconfig.Sockopt v8Sockopt = com.github.vortexvpn.xrayconfig.Sockopt.createV8Default();
+        assertTrue(Boolean.TRUE.equals(v8Sockopt.tcpFastOpen));
+        assertTrue(Boolean.TRUE.equals(v8Sockopt.tcpNoDelay));
+        assertEquals(Integer.valueOf(8), v8Sockopt.tcpKeepAliveIdle);
+        assertEquals(Integer.valueOf(4), v8Sockopt.tcpKeepAliveInterval);
+        assertEquals(Integer.valueOf(20000), v8Sockopt.tcpUserTimeout);
+
+        WsSettings ws = new WsSettings();
+        assertEquals(Integer.valueOf(8), ws.heartbeatPeriod);
+
+        // 2. Verify V8 512KB socket buffer, 4-cylinder warm pool, and SSH 4-cylinder pool
+        assertEquals(524_288, LocalTunnelEngine.HIGH_SPEED_SOCKET_BUFFER_BYTES);
+        assertEquals(4, LocalTunnelEngine.MAX_WARM_POOL_SIZE);
+        assertEquals(4, com.github.vortexvpn.tunnel.SshTunnelEngine.MAX_SSH_CYLINDERS);
+
+        // 3. Verify V8 Turbo Reconnect Backoff (1.5s base -> 30s cap)
+        assertEquals(1500L, VortexVpnService.computeV8TurboReconnectDelayMs(0, 0, 0L));
+        assertEquals(3000L, VortexVpnService.computeV8TurboReconnectDelayMs(1, 0, 0L));
+        assertEquals(6000L, VortexVpnService.computeV8TurboReconnectDelayMs(2, 0, 0L));
+        assertEquals(30000L, VortexVpnService.computeV8TurboReconnectDelayMs(10, 0, 0L));
+
+        // 4. Verify HevSocks5Pipeline Adaptive Ring-Buffer Write Coalescing
+        byte[] burstData = new byte[32_768];
+        for (int i = 0; i < burstData.length; i++) {
+            burstData[i] = (byte) ((i * 31 + 7) & 0xFF);
+        }
+        // InputStream that returns 1024 bytes per read() while reporting remaining bytes in available()
+        ByteArrayInputStream rawBais = new ByteArrayInputStream(burstData) {
+            @Override
+            public synchronized int read(byte[] b, int off, int len) {
+                return super.read(b, off, Math.min(len, 1024));
+            }
+        };
+        byte[] coalesceBuf = new byte[LocalTunnelEngine.RELAY_BUFFER_SIZE];
+        int coalescedLen = com.github.vortexvpn.tunnel.HevSocks5Pipeline.readCoalescedBurst(
+                rawBais, coalesceBuf, com.github.vortexvpn.tunnel.HevSocks5Pipeline.COALESCE_HIGH_WATERMARK);
+        assertEquals("readCoalescedBurst must coalesce all 32x 1KB reads into a single 32KB burst",
+                burstData.length, coalescedLen);
+        byte[] actualCoalesced = new byte[coalescedLen];
+        System.arraycopy(coalesceBuf, 0, actualCoalesced, 0, coalescedLen);
+        assertArrayEquals(burstData, actualCoalesced);
+
+        // 5. Verify HevSocks5Pipeline Zero-Allocation Word-Aligned WebSocket Frame Masking
+        byte[] originalPayload = "HevSocks5Tunnel_V8_ZeroAlloc_Masking_Test_1234567890!".getBytes(StandardCharsets.US_ASCII);
+        byte[] scratch = originalPayload.clone();
+        byte[] maskKey = new byte[]{(byte) 0xA5, (byte) 0x5A, (byte) 0xF0, (byte) 0x0F};
+        ByteArrayOutputStream framedWsOut = new ByteArrayOutputStream();
+        com.github.vortexvpn.tunnel.HevSocks5Pipeline.writeMaskedWebSocketFrameDirect(
+                framedWsOut, 0x2, scratch, 0, scratch.length, maskKey, new Object());
+        byte[] frameBytes = framedWsOut.toByteArray();
+        assertEquals((byte) 0x82, frameBytes[0]);
+        assertEquals((byte) (0x80 | originalPayload.length), frameBytes[1]);
+        byte[] unmasked = new byte[originalPayload.length];
+        System.arraycopy(frameBytes, 6, unmasked, 0, originalPayload.length);
+        com.github.vortexvpn.tunnel.HevSocks5Pipeline.maskInPlaceFast(unmasked, 0, unmasked.length, maskKey);
+        assertArrayEquals("Unmasked payload must match original byte-for-byte", originalPayload, unmasked);
+
+        // 6. Verify HevSocks5Pipeline RFC 1928 SOCKS5 UDP ASSOCIATE packet framing & live UDP relay
+        byte[] dnsQueryPayload = new byte[]{0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00};
+        byte[] socks5UdpPkt = com.github.vortexvpn.tunnel.HevSocks5Pipeline.buildSocks5UdpPacket(
+                "1.1.1.1", 53, dnsQueryPayload, 0, dnsQueryPayload.length);
+        com.github.vortexvpn.tunnel.HevSocks5Pipeline.Socks5UdpPacket parsedPkt =
+                com.github.vortexvpn.tunnel.HevSocks5Pipeline.parseSocks5UdpPacket(socks5UdpPkt, 0, socks5UdpPkt.length);
+        assertNotNull(parsedPkt);
+        assertEquals("1.1.1.1", parsedPkt.host);
+        assertEquals(53, parsedPkt.port);
+        assertArrayEquals(dnsQueryPayload, parsedPkt.extractPayload());
+
+        try (ServerSocket tcpCtrlServer = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))) {
+            int ctrlPort = tcpCtrlServer.getLocalPort();
+            Thread serverThread = new Thread(() -> {
+                try (Socket ctrl = tcpCtrlServer.accept()) {
+                    com.github.vortexvpn.tunnel.HevSocks5Pipeline.handleSocks5UdpAssociate(
+                            ctrl,
+                            ctrl.getOutputStream(),
+                            ctrl.getInputStream(),
+                            (host, port, payload, timeoutMs) -> {
+                                String replyStr = "UDP_ECHO:" + host + ":" + port + ":" + new String(payload, StandardCharsets.US_ASCII);
+                                return replyStr.getBytes(StandardCharsets.US_ASCII);
+                            }
+                    );
+                } catch (Exception ignored) {
+                }
+            });
+            serverThread.setDaemon(true);
+            serverThread.start();
+
+            try (Socket ctrlClient = new Socket("127.0.0.1", ctrlPort);
+                 java.net.DatagramSocket udpClient = new java.net.DatagramSocket(0, InetAddress.getByName("127.0.0.1"))) {
+                ctrlClient.setSoTimeout(3000);
+                udpClient.setSoTimeout(3000);
+                DataInputStream ctrlIn = new DataInputStream(ctrlClient.getInputStream());
+                byte[] assocReply = new byte[10];
+                ctrlIn.readFully(assocReply);
+                assertEquals(0x05, assocReply[0]);
+                assertEquals(0x00, assocReply[1]);
+                int relayUdpPort = ((assocReply[8] & 0xFF) << 8) | (assocReply[9] & 0xFF);
+                assertTrue(relayUdpPort > 0);
+
+                byte[] msg = "QUIC_PING".getBytes(StandardCharsets.US_ASCII);
+                byte[] wrapped = com.github.vortexvpn.tunnel.HevSocks5Pipeline.buildSocks5UdpPacket(
+                        "dns.google", 443, msg, 0, msg.length);
+                java.net.DatagramPacket dpSend = new java.net.DatagramPacket(
+                        wrapped, wrapped.length, InetAddress.getByName("127.0.0.1"), relayUdpPort);
+                udpClient.send(dpSend);
+
+                byte[] recvBuf = new byte[512];
+                java.net.DatagramPacket dpRecv = new java.net.DatagramPacket(recvBuf, recvBuf.length);
+                udpClient.receive(dpRecv);
+                com.github.vortexvpn.tunnel.HevSocks5Pipeline.Socks5UdpPacket decoded =
+                        com.github.vortexvpn.tunnel.HevSocks5Pipeline.parseSocks5UdpPacket(
+                                dpRecv.getData(), dpRecv.getOffset(), dpRecv.getLength());
+                assertNotNull(decoded);
+                assertEquals("UDP_ECHO:dns.google:443:QUIC_PING",
+                        new String(decoded.extractPayload(), StandardCharsets.US_ASCII));
+            }
+        }
+    }
 }

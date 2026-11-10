@@ -11,6 +11,8 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -18,10 +20,10 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.HashSet;
-import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import com.github.vortexvpn.service.SocketProtect;
 import com.github.vortexvpn.xrayconfig.SshSettings;
@@ -29,6 +31,17 @@ import com.github.vortexvpn.xrayconfig.SshSettings;
 public class SshTunnelEngine {
 
     private static final String TAG = "SshTunnelEngine";
+
+    /**
+     * V8 Multi-Cylinder SSH Session Pool size:
+     * OpenSSH servers enforce `MaxSessions 10` per TCP connection by default.
+     * By multiplexing across up to 4 parallel SSH sessions ("cylinders") with least-loaded
+     * channel dispatch, Vortex VPN supports up to 40 concurrent direct-tcpip channels without
+     * channel starvation or head-of-line window stalls.
+     */
+    public static final int MAX_SSH_CYLINDERS = 4;
+    public static final int CHANNELS_PER_CYLINDER_THRESHOLD = 6;
+    private static final long RECONNECT_COOLDOWN_MS = 1500L;
 
     private final SocketProtect socketProtect;
     private final SshSettings sshSettings;
@@ -40,7 +53,10 @@ public class SshTunnelEngine {
     private Thread acceptThread;
     private ExecutorService threadPool;
     private volatile boolean isRunning = false;
-    private static final long RECONNECT_COOLDOWN_MS = 4000L;
+
+    private final Session[] sessionCylinders = new Session[MAX_SSH_CYLINDERS];
+    private final AtomicInteger[] cylinderActiveChannels = new AtomicInteger[MAX_SSH_CYLINDERS];
+    private final AtomicBoolean standbyScaleInFlight = new AtomicBoolean(false);
     private Session sshSession;
     private long lastFailureTimeMs = 0L;
     private String lastFailureMessage = null;
@@ -59,6 +75,9 @@ public class SshTunnelEngine {
         this.tunnelSettings = tunnelSettings;
         this.connectHost = connectHost;
         this.connectPort = connectPort;
+        for (int i = 0; i < MAX_SSH_CYLINDERS; i++) {
+            cylinderActiveChannels[i] = new AtomicInteger(0);
+        }
         JschConfigHelper.ensureInitialized();
     }
 
@@ -77,7 +96,7 @@ public class SshTunnelEngine {
         );
         isRunning = true;
 
-        VortexLogManager.log("SSH", "Starting SSH SOCKS5 bridge on 127.0.0.1:" + localPort);
+        VortexLogManager.log("SSH", "Starting V8 SSH SOCKS5 bridge on 127.0.0.1:" + localPort);
 
         // Initiate background SSH handshake immediately so user sees real-time progress in Logs
         threadPool.execute(() -> {
@@ -120,6 +139,16 @@ public class SshTunnelEngine {
         }
 
         synchronized (sessionLock) {
+            for (int i = 0; i < MAX_SSH_CYLINDERS; i++) {
+                if (sessionCylinders[i] != null) {
+                    try {
+                        sessionCylinders[i].disconnect();
+                    } catch (Exception ignored) {
+                    }
+                    sessionCylinders[i] = null;
+                }
+                cylinderActiveChannels[i].set(0);
+            }
             if (sshSession != null) {
                 try {
                     sshSession.disconnect();
@@ -139,17 +168,111 @@ public class SshTunnelEngine {
         VortexLogManager.log("SSH", "SSH tunnel stopped");
     }
 
-    private Session ensureSshSession() throws Exception {
-        synchronized (sessionLock) {
-            if (sshSession != null && sshSession.isConnected()) {
-                return sshSession;
-            }
-            if (sshSession != null) {
-                try {
-                    sshSession.disconnect();
-                } catch (Exception ignored) {
+    private Session createConnectedSshSession(boolean logPrimaryBanner) throws Exception {
+        OvpnParser.PairHostPort target = OvpnParser.splitHostPort(sshSettings.hostPort, 22);
+        String displayTarget = target.host + ":" + target.port;
+        String user = (sshSettings.username != null && !sshSettings.username.trim().isEmpty())
+                ? sshSettings.username.trim() : "root";
+        String pass = sshSettings.password != null ? sshSettings.password : "";
+
+        if (logPrimaryBanner) {
+            VortexLogManager.log("SSH", "Connecting to SSH server " + displayTarget + " as user '" + user + "'...");
+        }
+
+        JSch jsch = new JSch();
+        Session session = jsch.getSession(user, connectHost, connectPort);
+        JschConfigHelper.configureSession(session, pass);
+
+        session.setSocketFactory(new SocketFactory() {
+            @Override
+            public Socket createSocket(String host, int port) throws IOException {
+                Socket socket = new Socket();
+                InetAddress addr = ("127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host))
+                        ? InetAddress.getByName("127.0.0.1")
+                        : LocalTunnelEngine.resolveHostAddress(host, socketProtect);
+                if (addr instanceof java.net.Inet4Address) {
+                    socket.bind(new InetSocketAddress(InetAddress.getByAddress(new byte[]{0, 0, 0, 0}), 0));
+                } else {
+                    socket.bind(new InetSocketAddress(0));
                 }
-                sshSession = null;
+                if (!"127.0.0.1".equals(host) && !"localhost".equalsIgnoreCase(host) && socketProtect != null) {
+                    socketProtect.protectSocket(socket);
+                }
+                socket.connect(new InetSocketAddress(addr, port), 15000);
+                LocalTunnelEngine.configureHighSpeedSocket(socket);
+                activeSockets.add(socket);
+                return socket;
+            }
+
+            @Override
+            public InputStream getInputStream(Socket socket) throws IOException {
+                return socket.getInputStream();
+            }
+
+            @Override
+            public OutputStream getOutputStream(Socket socket) throws IOException {
+                return socket.getOutputStream();
+            }
+        });
+
+        session.setServerAliveInterval(8000);
+        session.setServerAliveCountMax(8);
+        session.connect(20000);
+        if (!"127.0.0.1".equals(connectHost) && !"localhost".equalsIgnoreCase(connectHost)) {
+            LocalTunnelEngine.pinVerifiedHostAddress(connectHost);
+        }
+
+        if (logPrimaryBanner) {
+            String serverVersion = session.getServerVersion();
+            VortexLogManager.log("SSH", "Handshake complete (" + serverVersion + ")");
+            VortexLogManager.log("SSH", "Authenticated successfully as '" + user + "'. SSH tunnel established.");
+            VortexLogManager.log("VPN", "Connected — تم الاتصال بنجاح");
+        }
+        return session;
+    }
+
+    private Session ensureSshSession() throws Exception {
+        return acquireLeastLoadedCylinder(null);
+    }
+
+    private Session acquireLeastLoadedCylinder(int outSlotIndex[]) throws Exception {
+        synchronized (sessionLock) {
+            int bestIndex = -1;
+            int lowestChannels = Integer.MAX_VALUE;
+            int connectedCount = 0;
+
+            for (int i = 0; i < MAX_SSH_CYLINDERS; i++) {
+                Session s = sessionCylinders[i];
+                if (s != null) {
+                    if (s.isConnected()) {
+                        connectedCount++;
+                        int active = Math.max(0, cylinderActiveChannels[i].get());
+                        if (active < lowestChannels) {
+                            lowestChannels = active;
+                            bestIndex = i;
+                        }
+                    } else {
+                        try {
+                            s.disconnect();
+                        } catch (Exception ignored) {
+                        }
+                        sessionCylinders[i] = null;
+                        cylinderActiveChannels[i].set(0);
+                    }
+                }
+            }
+
+            if (bestIndex >= 0) {
+                sshSession = sessionCylinders[bestIndex];
+                if (outSlotIndex != null && outSlotIndex.length > 0) {
+                    outSlotIndex[0] = bestIndex;
+                }
+                // Scale out an extra SSH cylinder in background when load crosses threshold or standby slot is empty
+                if ((connectedCount < 2 || lowestChannels >= CHANNELS_PER_CYLINDER_THRESHOLD)
+                        && connectedCount < MAX_SSH_CYLINDERS) {
+                    scheduleCylinderScaleOutAsync();
+                }
+                return sshSession;
             }
 
             long now = System.currentTimeMillis();
@@ -157,67 +280,18 @@ public class SshTunnelEngine {
                 throw new IOException("SSH reconnect cooldown active (" + lastFailureMessage + ")");
             }
 
-            OvpnParser.PairHostPort target = OvpnParser.splitHostPort(sshSettings.hostPort, 22);
-            String displayTarget = target.host + ":" + target.port;
-            String user = (sshSettings.username != null && !sshSettings.username.trim().isEmpty())
-                    ? sshSettings.username.trim() : "root";
-            String pass = sshSettings.password != null ? sshSettings.password : "";
-
-            VortexLogManager.log("SSH", "Connecting to SSH server " + displayTarget + " as user '" + user + "'...");
-
             try {
-                JSch jsch = new JSch();
-                Session session = jsch.getSession(user, connectHost, connectPort);
-                JschConfigHelper.configureSession(session, pass);
-
-                session.setSocketFactory(new SocketFactory() {
-                    @Override
-                    public Socket createSocket(String host, int port) throws IOException {
-                        Socket socket = new Socket();
-                        InetAddress addr = ("127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host))
-                                ? InetAddress.getByName("127.0.0.1")
-                                : LocalTunnelEngine.resolveHostAddress(host, socketProtect);
-                        if (addr instanceof java.net.Inet4Address) {
-                            socket.bind(new InetSocketAddress(InetAddress.getByAddress(new byte[]{0, 0, 0, 0}), 0));
-                        } else {
-                            socket.bind(new InetSocketAddress(0));
-                        }
-                        if (!"127.0.0.1".equals(host) && !"localhost".equalsIgnoreCase(host) && socketProtect != null) {
-                            socketProtect.protectSocket(socket);
-                        }
-                        socket.connect(new InetSocketAddress(addr, port), 15000);
-                        LocalTunnelEngine.configureHighSpeedSocket(socket);
-                        activeSockets.add(socket);
-                        return socket;
-                    }
-
-                    @Override
-                    public InputStream getInputStream(Socket socket) throws IOException {
-                        return socket.getInputStream();
-                    }
-
-                    @Override
-                    public OutputStream getOutputStream(Socket socket) throws IOException {
-                        return socket.getOutputStream();
-                    }
-                });
-
-                session.setServerAliveInterval(8000);
-                session.setServerAliveCountMax(8);
-                session.connect(20000);
-                if (!"127.0.0.1".equals(connectHost) && !"localhost".equalsIgnoreCase(connectHost)) {
-                    LocalTunnelEngine.pinVerifiedHostAddress(connectHost);
-                }
-
-                String serverVersion = session.getServerVersion();
-                VortexLogManager.log("SSH", "Handshake complete (" + serverVersion + ")");
-                VortexLogManager.log("SSH", "Authenticated successfully as '" + user + "'. SSH tunnel established.");
-                VortexLogManager.log("VPN", "Connected — تم الاتصال بنجاح");
-
+                Session primary = createConnectedSshSession(true);
+                sessionCylinders[0] = primary;
+                cylinderActiveChannels[0].set(0);
+                sshSession = primary;
                 lastFailureTimeMs = 0L;
                 lastFailureMessage = null;
-                sshSession = session;
-                return sshSession;
+                if (outSlotIndex != null && outSlotIndex.length > 0) {
+                    outSlotIndex[0] = 0;
+                }
+                scheduleCylinderScaleOutAsync();
+                return primary;
             } catch (Exception e) {
                 lastFailureTimeMs = System.currentTimeMillis();
                 lastFailureMessage = e.getMessage();
@@ -227,22 +301,110 @@ public class SshTunnelEngine {
         }
     }
 
+    private void scheduleCylinderScaleOutAsync() {
+        ExecutorService exec = this.threadPool;
+        if (!isRunning || exec == null || exec.isShutdown()) {
+            return;
+        }
+        if (!standbyScaleInFlight.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            exec.execute(() -> {
+                try {
+                    if (!isRunning) return;
+                    int targetSlot = -1;
+                    synchronized (sessionLock) {
+                        for (int i = 0; i < MAX_SSH_CYLINDERS; i++) {
+                            if (sessionCylinders[i] == null || !sessionCylinders[i].isConnected()) {
+                                targetSlot = i;
+                                break;
+                            }
+                        }
+                    }
+                    if (targetSlot < 0) return;
+                    Session extra = createConnectedSshSession(false);
+                    synchronized (sessionLock) {
+                        if (!isRunning) {
+                            extra.disconnect();
+                            return;
+                        }
+                        if (sessionCylinders[targetSlot] == null || !sessionCylinders[targetSlot].isConnected()) {
+                            sessionCylinders[targetSlot] = extra;
+                            cylinderActiveChannels[targetSlot].set(0);
+                        } else {
+                            extra.disconnect();
+                        }
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    standbyScaleInFlight.set(false);
+                }
+            });
+        } catch (Exception e) {
+            standbyScaleInFlight.set(false);
+        }
+    }
+
+    /**
+     * Zero-downtime soft-heal of the SSH session pool:
+     * Evicts any disconnected sessions, resets the failure cooldown, and ensures at least one
+     * live SSH session cylinder is ready without closing the local SOCKS5 ServerSocket.
+     */
+    public boolean softHealSessionPool() {
+        if (!isRunning) {
+            return false;
+        }
+        synchronized (sessionLock) {
+            lastFailureTimeMs = 0L;
+            for (int i = 0; i < MAX_SSH_CYLINDERS; i++) {
+                Session s = sessionCylinders[i];
+                if (s != null && !s.isConnected()) {
+                    try {
+                        s.disconnect();
+                    } catch (Exception ignored) {
+                    }
+                    sessionCylinders[i] = null;
+                    cylinderActiveChannels[i].set(0);
+                }
+            }
+        }
+        return sendAntiIdlePulse();
+    }
+
     /**
      * Sends an SSH-level keep-alive packet (SSH_MSG_GLOBAL_REQUEST "keepalive@jcraft.com")
-     * or transparently reconnects the SSH session if it dropped while idle/screen-off.
+     * across all active SSH cylinders or transparently reconnects if dropped while idle/screen-off.
      */
     public boolean sendAntiIdlePulse() {
         if (!isRunning) {
             return false;
         }
         try {
-            Session current;
+            boolean anyAlive = false;
             synchronized (sessionLock) {
-                current = sshSession;
+                for (int i = 0; i < MAX_SSH_CYLINDERS; i++) {
+                    Session s = sessionCylinders[i];
+                    if (s != null && s.isConnected()) {
+                        try {
+                            s.sendKeepAliveMsg();
+                            anyAlive = true;
+                        } catch (Exception dead) {
+                            try {
+                                s.disconnect();
+                            } catch (Exception ignored) {
+                            }
+                            sessionCylinders[i] = null;
+                            cylinderActiveChannels[i].set(0);
+                        }
+                    }
+                }
             }
-            if (current != null && current.isConnected()) {
-                current.sendKeepAliveMsg();
+            if (anyAlive) {
                 return true;
+            }
+            synchronized (sessionLock) {
+                lastFailureTimeMs = 0L;
             }
             Session reconnected = ensureSshSession();
             return reconnected != null && reconnected.isConnected();
@@ -277,6 +439,7 @@ public class SshTunnelEngine {
 
     private void handleSocks5Client(Socket client) {
         ChannelDirectTCPIP channel = null;
+        int[] slotHolder = new int[]{-1};
         try {
             InputStream in = client.getInputStream();
             OutputStream out = client.getOutputStream();
@@ -300,12 +463,6 @@ public class SshTunnelEngine {
             readFully(in, reqHeader, 4);
             int cmd = reqHeader[1] & 0xFF;
             int atyp = reqHeader[3] & 0xFF;
-
-            if (cmd != 0x01) { // Only CONNECT (0x01) supported
-                out.write(new byte[]{0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0});
-                out.flush();
-                return;
-            }
 
             String destHost;
             if (atyp == 0x01) { // IPv4
@@ -332,33 +489,79 @@ public class SshTunnelEngine {
             readFully(in, portBytes, 2);
             int destPort = ((portBytes[0] & 0xFF) << 8) | (portBytes[1] & 0xFF);
 
-            Session session = ensureSshSession();
-            channel = (ChannelDirectTCPIP) session.openChannel("direct-tcpip");
-            channel.setHost(destHost);
-            channel.setPort(destPort);
-            channel.setOrgIPAddress("127.0.0.1");
-            channel.setOrgPort(client.getPort());
+            // Support RFC 1928 SOCKS5 UDP ASSOCIATE (0x03) via HevSocks5Pipeline
+            if (cmd == HevSocks5Pipeline.SOCKS5_CMD_UDP_ASSOCIATE) {
+                HevSocks5Pipeline.handleSocks5UdpAssociate(client, out, in, (udpHost, udpPort, payload, timeoutMs) ->
+                        forwardUdpDatagramViaSshOrProtectedSocket(udpHost, udpPort, payload, timeoutMs));
+                return;
+            }
 
-            InputStream chanIn = channel.getInputStream();
-            OutputStream chanOut = channel.getOutputStream();
-            channel.connect(15000);
+            if (cmd != HevSocks5Pipeline.SOCKS5_CMD_CONNECT) {
+                out.write(new byte[]{0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0});
+                out.flush();
+                return;
+            }
+
+            // Open SSH direct-tcpip channel with automatic failover across cylinders if a session just went stale
+            InputStream chanIn = null;
+            OutputStream chanOut = null;
+            Exception lastOpenEx = null;
+            for (int attempt = 0; attempt < 2; attempt++) {
+                try {
+                    Session session = acquireLeastLoadedCylinder(slotHolder);
+                    if (slotHolder[0] >= 0) {
+                        cylinderActiveChannels[slotHolder[0]].incrementAndGet();
+                    }
+                    channel = (ChannelDirectTCPIP) session.openChannel("direct-tcpip");
+                    channel.setHost(destHost);
+                    channel.setPort(destPort);
+                    channel.setOrgIPAddress("127.0.0.1");
+                    channel.setOrgPort(client.getPort());
+
+                    chanIn = channel.getInputStream();
+                    chanOut = channel.getOutputStream();
+                    channel.connect(15000);
+                    lastOpenEx = null;
+                    break;
+                } catch (Exception openEx) {
+                    lastOpenEx = openEx;
+                    if (channel != null) {
+                        try {
+                            channel.disconnect();
+                        } catch (Exception ignored) {
+                        }
+                        channel = null;
+                    }
+                    if (slotHolder[0] >= 0) {
+                        cylinderActiveChannels[slotHolder[0]].decrementAndGet();
+                        synchronized (sessionLock) {
+                            Session failedSess = sessionCylinders[slotHolder[0]];
+                            if (failedSess != null && !failedSess.isConnected()) {
+                                sessionCylinders[slotHolder[0]] = null;
+                                cylinderActiveChannels[slotHolder[0]].set(0);
+                            }
+                            lastFailureTimeMs = 0L;
+                        }
+                        slotHolder[0] = -1;
+                    }
+                }
+            }
+            if (lastOpenEx != null || channel == null || chanIn == null || chanOut == null) {
+                throw lastOpenEx != null ? lastOpenEx : new IOException("Failed to open SSH direct-tcpip channel");
+            }
 
             // Send SOCKS5 Success Reply
             out.write(new byte[]{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0});
             out.flush();
 
             final ChannelDirectTCPIP finalChannel = channel;
+            final InputStream finalIn = in;
+            final OutputStream finalChanOut = chanOut;
             Thread t1 = new Thread(() -> {
-                byte[] buf = LocalTunnelEngine.acquireRelayBuffer();
                 try {
-                    int n;
-                    while ((n = in.read(buf)) != -1) {
-                        chanOut.write(buf, 0, n);
-                        chanOut.flush();
-                    }
+                    HevSocks5Pipeline.pumpAdaptiveCoalesced(finalIn, finalChanOut, null);
                 } catch (IOException ignored) {
                 } finally {
-                    LocalTunnelEngine.releaseRelayBuffer(buf);
                     try {
                         finalChannel.disconnect();
                     } catch (Exception ignored) {
@@ -369,17 +572,11 @@ public class SshTunnelEngine {
             t1.setDaemon(true);
             t1.start();
 
-            // Run SSH-RemoteToClient directly on the current worker thread to halve thread creation
-            byte[] buf = LocalTunnelEngine.acquireRelayBuffer();
+            // Run SSH-RemoteToClient directly on the current worker thread with HevSocks5Pipeline adaptive coalescing
             try {
-                int n;
-                while ((n = chanIn.read(buf)) != -1) {
-                    out.write(buf, 0, n);
-                    out.flush();
-                }
+                HevSocks5Pipeline.pumpAdaptiveCoalesced(chanIn, out, null);
             } catch (IOException ignored) {
             } finally {
-                LocalTunnelEngine.releaseRelayBuffer(buf);
                 try {
                     finalChannel.disconnect();
                 } catch (Exception ignored) {
@@ -392,6 +589,9 @@ public class SshTunnelEngine {
         } catch (Exception e) {
             Log.e(TAG, "SSH SOCKS5 forward error: " + e.getMessage());
         } finally {
+            if (slotHolder[0] >= 0) {
+                cylinderActiveChannels[slotHolder[0]].updateAndGet(v -> Math.max(0, v - 1));
+            }
             if (channel != null) {
                 try {
                     channel.disconnect();
@@ -399,6 +599,63 @@ public class SshTunnelEngine {
                 }
             }
             closeQuietly(client);
+        }
+    }
+
+    private byte[] forwardUdpDatagramViaSshOrProtectedSocket(
+            String destHost,
+            int destPort,
+            byte[] payload,
+            int timeoutMs
+    ) throws IOException {
+        // For DNS (port 53) or length-prefixed UDP-over-TCP over SSH channel, tunnel inside direct-tcpip first
+        ChannelDirectTCPIP udpChannel = null;
+        int[] slot = new int[]{-1};
+        try {
+            Session session = acquireLeastLoadedCylinder(slot);
+            if (slot[0] >= 0) {
+                cylinderActiveChannels[slot[0]].incrementAndGet();
+            }
+            udpChannel = (ChannelDirectTCPIP) session.openChannel("direct-tcpip");
+            udpChannel.setHost(destHost);
+            udpChannel.setPort(destPort);
+            udpChannel.setOrgIPAddress("127.0.0.1");
+            udpChannel.setOrgPort(0);
+            InputStream cIn = udpChannel.getInputStream();
+            OutputStream cOut = udpChannel.getOutputStream();
+            udpChannel.connect(Math.min(5000, timeoutMs));
+            byte[] resp = HevSocks5Pipeline.forwardUdpPayloadOverTcpStream(cOut, cIn, payload);
+            if (resp != null && resp.length > 0) {
+                return resp;
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (slot[0] >= 0) {
+                cylinderActiveChannels[slot[0]].updateAndGet(v -> Math.max(0, v - 1));
+            }
+            if (udpChannel != null) {
+                try {
+                    udpChannel.disconnect();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+
+        // Protected UDP datagram fallback
+        try (DatagramSocket dg = new DatagramSocket()) {
+            if (socketProtect != null) {
+                socketProtect.protectDatagramSocket(dg);
+            }
+            dg.setSoTimeout(Math.max(1000, timeoutMs));
+            InetAddress targetAddr = LocalTunnelEngine.resolveHostAddress(destHost, socketProtect);
+            DatagramPacket req = new DatagramPacket(payload, payload.length, targetAddr, destPort);
+            dg.send(req);
+            byte[] recv = new byte[4096];
+            DatagramPacket resp = new DatagramPacket(recv, recv.length);
+            dg.receive(resp);
+            byte[] out = new byte[resp.getLength()];
+            System.arraycopy(resp.getData(), resp.getOffset(), out, 0, resp.getLength());
+            return out;
         }
     }
 

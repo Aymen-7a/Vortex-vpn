@@ -76,12 +76,12 @@ public class LocalTunnelEngine {
     private static final int HANDSHAKE_READ_TIMEOUT_MS = 12_000;
     public static final int DEFAULT_RELAY_IDLE_TIMEOUT_MS = 180_000;
     public static final int LONG_LIVED_RELAY_IDLE_TIMEOUT_MS = 300_000;
-    public static final int DEFAULT_MAX_IDLE_RENEWALS = 24; // Up to 120 minutes for idle SSH/OpenVPN/WS/Gaming TCP streams
+    public static final int DEFAULT_MAX_IDLE_RENEWALS = 72; // Up to 6 hours for idle SSH/OpenVPN/WS/Gaming TCP streams
     public static final long WS_KEEPALIVE_INTERVAL_MS = 10_000L;
     public static final long WS_ADAPTIVE_MIN_KEEPALIVE_MS = 6_000L;
     public static final long MAX_WARM_CONNECTION_AGE_MS = 10_000L;
-    public static final int MAX_WARM_POOL_SIZE = 2;
-    public static final int HIGH_SPEED_SOCKET_BUFFER_BYTES = 262_144; // 256 KB per socket direction
+    public static final int MAX_WARM_POOL_SIZE = 4;
+    public static final int HIGH_SPEED_SOCKET_BUFFER_BYTES = 524_288; // 512 KB per socket direction (V8 Turbo Buffer)
     public static final int KERNEL_TCP_KEEPIDLE_SECONDS = 8;
     public static final int KERNEL_TCP_KEEPINTVL_SECONDS = 4;
     public static final int KERNEL_TCP_KEEPCNT = 3;
@@ -758,6 +758,35 @@ public class LocalTunnelEngine {
         warmPoolCount.set(0);
     }
 
+    /**
+     * Performs a zero-downtime in-place soft heal of the upstream connection pool without
+     * interrupting active verified streams or stopping {@code libvortexcore.so}:
+     * 1. Rotates/invalidates the cached DNS entry for {@code serverHost}.
+     * 2. Drains stale standby sockets from the warm pool.
+     * 3. Re-applies aggressive kernel TCP keep-alive parameters on all active sockets.
+     * 4. Immediately pre-warms fresh upstream connections on the active physical network.
+     */
+    public void softHealUpstreamConnections() {
+        if (!isRunning) {
+            return;
+        }
+        reconnectingPaused.set(false);
+        reconnectNotified.set(false);
+        consecutiveFailures.set(0);
+        rotateOrInvalidateHostCache(serverHost);
+        drainWarmPool();
+        synchronized (activeSockets) {
+            for (Socket s : activeSockets) {
+                if (s != null && !s.isClosed() && s.isConnected()) {
+                    configureTcpKeepAlive(s);
+                }
+            }
+        }
+        if (preWarmEnabled && tunnelVerified.get()) {
+            replenishWarmPoolAsync();
+        }
+    }
+
     public void replenishWarmPoolAsync() {
         if (!preWarmEnabled || !isRunning || reconnectingPaused.get()) {
             return;
@@ -777,17 +806,18 @@ public class LocalTunnelEngine {
             pool.execute(() -> {
                 try {
                     evictExpiredWarmConnections(System.currentTimeMillis());
-                    if (!preWarmEnabled || !isRunning || reconnectingPaused.get() || warmPoolCount.get() >= MAX_WARM_POOL_SIZE) {
-                        return;
-                    }
-                    WarmUpstreamConnection warm = dialSingleUpstreamConnection(false);
-                    if (warm != null) {
+                    while (preWarmEnabled && isRunning && !reconnectingPaused.get() && warmPoolCount.get() < MAX_WARM_POOL_SIZE) {
+                        WarmUpstreamConnection warm = dialSingleUpstreamConnection(false);
+                        if (warm == null) {
+                            break;
+                        }
                         if (isRunning && !reconnectingPaused.get() && preWarmEnabled && warmPoolCount.get() < MAX_WARM_POOL_SIZE) {
                             warmConnectionPool.offer(warm);
                             warmPoolCount.incrementAndGet();
                             lastRelayActivityTimeMs.set(System.currentTimeMillis());
                         } else {
                             closeWarmConnection(warm);
+                            break;
                         }
                     }
                 } catch (Exception ignored) {
@@ -3246,7 +3276,7 @@ public class LocalTunnelEngine {
                 while (isRunning && !reconnectingPaused.get() && !clientSocket.isClosed() && !remoteSocket.isClosed()) {
                     int n;
                     try {
-                        n = in.read(buffer);
+                        n = HevSocks5Pipeline.readCoalescedBurst(in, buffer);
                     } catch (SocketTimeoutException ste) {
                         if (remoteEofReached.get() || !isRunning || reconnectingPaused.get()) {
                             break;
@@ -3304,7 +3334,7 @@ public class LocalTunnelEngine {
             while (isRunning && !reconnectingPaused.get() && !clientSocket.isClosed() && !remoteSocket.isClosed()) {
                 int n;
                 try {
-                    n = remoteIn.read(buffer);
+                    n = HevSocks5Pipeline.readCoalescedBurst(remoteIn, buffer);
                 } catch (SocketTimeoutException ste) {
                     if (clientEofReached.get() || !isRunning || reconnectingPaused.get()) {
                         break;
@@ -3417,13 +3447,14 @@ public class LocalTunnelEngine {
         Thread clientToRemote = new Thread(() -> {
             byte[] buffer = acquireRelayBuffer();
             byte[] maskKey = new byte[4];
+            byte[] headerScratch = new byte[14];
             int idleRenewals = 0;
             try {
                 InputStream clientIn = clientSocket.getInputStream();
                 while (streamAlive.get() && isRunning && !reconnectingPaused.get() && !clientSocket.isClosed() && !remoteSocket.isClosed()) {
                     int n;
                     try {
-                        n = clientIn.read(buffer);
+                        n = HevSocks5Pipeline.readCoalescedBurst(clientIn, buffer);
                     } catch (SocketTimeoutException ste) {
                         if (!streamAlive.get() || !isRunning || reconnectingPaused.get()) {
                             break;
@@ -3443,11 +3474,8 @@ public class LocalTunnelEngine {
                     lastRelayActivityTimeMs.set(now);
                     totalBytesUplink.addAndGet(n);
                     secureRandom.nextBytes(maskKey);
-                    byte[] frame = buildMaskedWebSocketFrame((byte) 0x82, buffer, 0, n, maskKey);
-                    synchronized (remoteWriteLock) {
-                        remoteOut.write(frame);
-                        remoteOut.flush();
-                    }
+                    HevSocks5Pipeline.writeMaskedWebSocketFrameDirect(
+                            remoteOut, remoteWriteLock, (byte) 0x82, buffer, 0, n, maskKey, headerScratch);
                 }
                 clientEofReached.set(true);
                 // Send masked WebSocket Close frame (0x88) on clean local EOF
@@ -3551,9 +3579,7 @@ public class LocalTunnelEngine {
                             throw new EOFException("Unexpected EOF in WebSocket data frame");
                         }
                         if (masked) {
-                            for (int i = 0; i < r; i++) {
-                                chunkBuf[i] ^= maskKey[(int) ((maskOffset + i) & 3)];
-                            }
+                            HevSocks5Pipeline.maskInPlaceFast(chunkBuf, 0, r, maskKey, (int) (maskOffset & 3));
                             maskOffset += r;
                         }
                         clientOut.write(chunkBuf, 0, r);
@@ -3561,7 +3587,9 @@ public class LocalTunnelEngine {
                         remaining -= r;
                     }
                     lastDownlinkActivityTimeMs.set(System.currentTimeMillis());
-                    clientOut.flush();
+                    if (in.available() <= 0) {
+                        clientOut.flush();
+                    }
                 } else if (opcode == 0x8) {
                     // Close frame -> reply with masked Close frame and exit loop
                     int closeLen = (int) Math.min(payloadLen, 125);
