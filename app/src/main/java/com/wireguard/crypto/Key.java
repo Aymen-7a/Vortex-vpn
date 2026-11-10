@@ -90,7 +90,11 @@ public final class Key {
      * @return the decoded key encapsulated in an immutable container
      */
     public static Key fromBase64(final String str) throws KeyFormatException {
-        final char[] input = str.toCharArray();
+        String normalized = str != null ? str.trim().replace('-', '+').replace('_', '/') : "";
+        if (normalized.length() == Format.BASE64.length - 1 && !normalized.endsWith("=")) {
+            normalized = normalized + "=";
+        }
+        final char[] input = normalized.toCharArray();
         if (input.length != Format.BASE64.length || input[Format.BASE64.length - 1] != '=')
             throw new KeyFormatException(Format.BASE64, Type.LENGTH);
         final byte[] key = new byte[Format.BINARY.length];

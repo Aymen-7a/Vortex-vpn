@@ -2029,4 +2029,188 @@ public class TunnelEngineOverhaulTest {
             }
         }
     }
+
+    @Test
+    public void testAll37UserProvidedLinksImportRoundTripAndConnectionPlanning() throws Exception {
+        String[] allUserLinksWithCopySuffix = new String[]{
+                // ━━━━ VLESS (17 links) ━━━━
+                "vless://7b15c4ec-6795-4763-afd9-c638f418bfb1@ben.northsmarty.co.uk:443?path=%2Fvless&security=tls&host=ben.northsmarty.co.uk&type=ws&sni=ben.northsmarty.co.uk#Trial-ALL573👆 Config to copy",
+                "vless://7b15c4ec-6795-4763-afd9-c638f418bfb1@ben.northsmarty.co.uk:80?path=%2Fvless&security=none&host=ben.northsmarty.co.uk&type=ws#Trial-ALL573👆 Config to copy",
+                "vless://7b15c4ec-6795-4763-afd9-c638f418bfb1@ben.northsmarty.co.uk:443?mode=gun&security=tls&type=grpc&serviceName=vless-grpc&sni=ben.northsmarty.co.uk#Trial-ALL573-gRPC👆 Config to copy",
+                "vless://7b15c4ec-6795-4763-afd9-c638f418bfb1@ben.northsmarty.co.uk:443?encryption=none&type=xhttp&path=%2Fvless-xhttp&security=tls&sni=ben.northsmarty.co.uk&mode=auto#Trial-ALL573-XHTTP👆 Config to copy",
+                "vless://7b15c4ec-6795-4763-afd9-c638f418bfb1@ben.northsmarty.co.uk:80?encryption=none&type=xhttp&path=%2Fvless-xhttp&mode=packet-up#Trial-ALL573-XHTTP-80👆 Config to copy",
+                "vless://7b15c4ec-6795-4763-afd9-c638f418bfb1@ben.northsmarty.co.uk:443?encryption=none&type=xhttp&path=%2Fvless-xhttp&security=tls&sni=ben.northsmarty.co.uk&mode=stream-up#Trial-ALL573-XHTTP-StreamUp👆 Config to copy",
+                "vless://7b15c4ec-6795-4763-afd9-c638f418bfb1@ben.northsmarty.co.uk:443?encryption=none&type=xhttp&path=%2Fvless-xhttp&security=tls&sni=ben.northsmarty.co.uk&mode=stream-one#Trial-ALL573-XHTTP-StreamOne👆 Config to copy",
+                "vless://7b15c4ec-6795-4763-afd9-c638f418bfb1@ben.northsmarty.co.uk:80?encryption=none&type=httpupgrade&path=%2Fvless-httpupgrade&host=ben.northsmarty.co.uk#Trial-ALL573-HTTPUpgrade👆 Config to copy",
+                "vless://7b15c4ec-6795-4763-afd9-c638f418bfb1@ben.northsmarty.co.uk:443?encryption=none&type=httpupgrade&path=%2Fvless-httpupgrade&security=tls&sni=ben.northsmarty.co.uk&host=ben.northsmarty.co.uk#Trial-ALL573-HTTPUpgrade-TLS👆 Config to copy",
+                "vless://7b15c4ec-6795-4763-afd9-c638f418bfb1@ben.northsmarty.co.uk:443?security=reality&pbk=5ygLowZPo0QesRttZc74xpXsDziQdrlrFmckxbfutiQ&fp=chrome&sni=www.apple.com&sid=60d2db58441ab7ac&spx=%2F&type=tcp&flow=xtls-rprx-vision#Trial-ALL573-Reality👆 Config to copy",
+                "vless://7b15c4ec-6795-4763-afd9-c638f418bfb1@ben.northsmarty.co.uk:443?security=reality&pbk=5ygLowZPo0QesRttZc74xpXsDziQdrlrFmckxbfutiQ&fp=chrome&sni=www.google.com&sid=7e75325d13fb8261&spx=%2F&type=xhttp&path=%2Fvless-reality-xhttp&mode=auto#Trial-ALL573-Reality-XHTTP👆 Config to copy",
+                "vless://7b15c4ec-6795-4763-afd9-c638f418bfb1@ben.northsmarty.co.uk:443?security=reality&pbk=5ygLowZPo0QesRttZc74xpXsDziQdrlrFmckxbfutiQ&fp=chrome&sni=ben.northsmarty.co.uk&sid=a1b2c3d4e5f60718&spx=%2F&type=tcp&flow=xtls-rprx-vision#Trial-ALL573-Reality-Decoy👆 Config to copy",
+                "vless://7b15c4ec-6795-4763-afd9-c638f418bfb1@ben.northsmarty.co.uk:40001?encryption=none&security=none&type=kcp&headerType=wechat-video&seed=mkcp-seed#Trial-ALL573-mKCP-WeChat👆 Config to copy",
+                "vless://7b15c4ec-6795-4763-afd9-c638f418bfb1@ben.northsmarty.co.uk:40002?encryption=none&security=none&type=kcp&headerType=srtp&seed=mkcp-seed#Trial-ALL573-mKCP-SRTP👆 Config to copy",
+                "vless://7b15c4ec-6795-4763-afd9-c638f418bfb1@ben.northsmarty.co.uk:40003?encryption=none&security=none&type=kcp&headerType=utp&seed=mkcp-seed#Trial-ALL573-mKCP-uTP👆 Config to copy",
+                "vless://7b15c4ec-6795-4763-afd9-c638f418bfb1@ben.northsmarty.co.uk:40004?encryption=none&security=none&type=kcp&headerType=dtls&seed=mkcp-seed#Trial-ALL573-mKCP-DTLS👆 Config to copy",
+                "vless://7b15c4ec-6795-4763-afd9-c638f418bfb1@ben.northsmarty.co.uk:40005?encryption=none&security=none&type=kcp&headerType=wireguard&seed=mkcp-seed#Trial-ALL573-mKCP-WG👆 Config to copy",
+
+                // ━━━━ VMESS (7 links) ━━━━
+                "vmess://eyJ2IjoiMiIsInBzIjoiVHJpYWwtQUxMNTczIiwiYWRkIjoiYmVuLm5vcnRoc21hcnR5LmNvLnVrIiwicG9ydCI6IjQ0MyIsImlkIjoiN2IxNWM0ZWMtNjc5NS00NzYzLWFmZDktYzYzOGY0MThiZmIxIiwiYWlkIjoiMCIsIm5ldCI6IndzIiwidHlwZSI6Im5vbmUiLCJob3N0IjoiYmVuLm5vcnRoc21hcnR5LmNvLnVrIiwicGF0aCI6Ii92bWVzcyIsInRscyI6InRscyJ9👆 Config to copy",
+                "vmess://eyJ2IjoiMiIsInBzIjoiVHJpYWwtQUxMNTczIiwiYWRkIjoiYmVuLm5vcnRoc21hcnR5LmNvLnVrIiwicG9ydCI6IjgwIiwiaWQiOiI3YjE1YzRlYy02Nzk1LTQ3NjMtYWZkOS1jNjM4ZjQxOGJmYjEiLCJhaWQiOiIwIiwibmV0Ijoid3MiLCJ0eXBlIjoibm9uZSIsImhvc3QiOiJiZW4ubm9ydGhzbWFydHkuY28udWsiLCJwYXRoIjoiL3ZtZXNzIiwidGxzIjoibm9uZSJ9👆 Config to copy",
+                "vmess://eyJ2IjoiMiIsInBzIjoiVHJpYWwtQUxMNTczLWdSUEMiLCJhZGQiOiJiZW4ubm9ydGhzbWFydHkuY28udWsiLCJwb3J0IjoiNDQzIiwiaWQiOiI3YjE1YzRlYy02Nzk1LTQ3NjMtYWZkOS1jNjM4ZjQxOGJmYjEiLCJhaWQiOiIwIiwibmV0IjoiZ3JwYyIsInR5cGUiOiJub25lIiwiaG9zdCI6IiIsInBhdGgiOiJ2bWVzcy1ncnBjIiwidGxzIjoidGxzIn0=👆 Config to copy",
+                "vmess://eyJ2IjoiMiIsInBzIjoiVHJpYWwtQUxMNTczLVhIVFRQIiwiYWRkIjoiYmVuLm5vcnRoc21hcnR5LmNvLnVrIiwicG9ydCI6IjQ0MyIsImlkIjoiN2IxNWM0ZWMtNjc5NS00NzYzLWFmZDktYzYzOGY0MThiZmIxIiwiYWlkIjoiMCIsIm5ldCI6InhodHRwIiwidHlwZSI6ImF1dG8iLCJob3N0IjoiYmVuLm5vcnRoc21hcnR5LmNvLnVrIiwicGF0aCI6Ii92bWVzcy14aHR0cCIsInRscyI6InRscyIsInNuaSI6ImJlbi5ub3J0aHNtYXJ0eS5jby51ayJ9👆 Config to copy",
+                "vmess://eyJ2IjoiMiIsInBzIjoiVHJpYWwtQUxMNTczLVhIVFRQLTgwIiwiYWRkIjoiYmVuLm5vcnRoc21hcnR5LmNvLnVrIiwicG9ydCI6IjgwIiwiaWQiOiI3YjE1YzRlYy02Nzk1LTQ3NjMtYWZkOS1jNjM4ZjQxOGJmYjEiLCJhaWQiOiIwIiwibmV0IjoieGh0dHAiLCJ0eXBlIjoicGFja2V0LXVwIiwiaG9zdCI6ImJlbi5ub3J0aHNtYXJ0eS5jby51ayIsInBhdGgiOiIvdnNlc3MteGh0dHAiLCJ0bHMiOiJub25lIn0=👆 Config to copy",
+                "vmess://eyJ2IjoiMiIsInBzIjoiVHJpYWwtQUxMNTczLUhUVFBVcGdyYWRlIiwiYWRkIjoiYmVuLm5vcnRoc21hcnR5LmNvLnVrIiwicG9ydCI6IjgwIiwiaWQiOiI3YjE1YzRlYy02Nzk1LTQ3NjMtYWZkOS1jNjM4ZjQxOGJmYjEiLCJhaWQiOiIwIiwibmV0IjoiaHR0cHVwZ3JhZGUiLCJ0eXBlIjoibm9uZSIsImhvc3QiOiJiZW4ubm9ydGhzbWFydHkuY28udWsiLCJwYXRoIjoiL3ZtZXNzLWh0dHB1cGdyYWRlIiwidGxzIjoibm9uZSJ9👆 Config to copy",
+                "vmess://eyJ2IjoiMiIsInBzIjoiVHJpYWwtQUxMNTczLUhUVFBVcGdyYWRlLVRMUyIsImFkZCI6ImJlbi5ub3J0aHNtYXJ0eS5jby51ayIsInBvcnQiOiI0NDMiLCJpZCI6IjdiMTVjNGVjLTY3OTUtNDc2My1hZmQ5LWM2MzhmNDE4YmZiMSIsImFpZCI6IjAiLCJuZXQiOiJodHRwdXBncmFkZSIsInR5cGUiOiJub25lIiwiaG9zdCI6ImJlbi5ub3J0aHNtYXJ0eS5jby51ayIsInBhdGgiOiIvdm1lc3MtaHR0cHVwZ3JhZGUiLCJ0bHMiOiJ0bHMiLCJzbmkiOiJiZW4ubm9ydGhzbWFydHkuY28udWsifQ==👆 Config to copy",
+
+                // ━━━━ TROJAN (9 links) ━━━━
+                "trojan://Gs2Dw9QGHP@ben.northsmarty.co.uk:443?path=%2Ftrojan&security=tls&host=ben.northsmarty.co.uk&type=ws&sni=ben.northsmarty.co.uk#Trial-ALL573👆 Config to copy",
+                "trojan://Gs2Dw9QGHP@ben.northsmarty.co.uk:80?path=%2Ftrojan&security=none&host=ben.northsmarty.co.uk&type=ws#Trial-ALL573👆 Config to copy",
+                "trojan://Gs2Dw9QGHP@ben.northsmarty.co.uk:443?security=tls&sni=ben.northsmarty.co.uk&type=tcp#Trial-ALL573-TCP👆 Config to copy",
+                "trojan://Gs2Dw9QGHP@ben.northsmarty.co.uk:80?security=none&type=tcp&headerType=http&path=%2Ftrojan-tcp-http&host=ben.northsmarty.co.uk#Trial-ALL573-TCP-HTTP👆 Config to copy",
+                "trojan://Gs2Dw9QGHP@ben.northsmarty.co.uk:443?mode=gun&security=tls&type=grpc&serviceName=trojan-grpc&sni=ben.northsmarty.co.uk#Trial-ALL573-gRPC👆 Config to copy",
+                "trojan://Gs2Dw9QGHP@ben.northsmarty.co.uk:443?type=xhttp&path=%2Ftrojan-xhttp&security=tls&sni=ben.northsmarty.co.uk&mode=auto#Trial-ALL573-XHTTP👆 Config to copy",
+                "trojan://Gs2Dw9QGHP@ben.northsmarty.co.uk:80?type=xhttp&path=%2Ftrojan-xhttp&security=none&mode=packet-up#Trial-ALL573-XHTTP-80👆 Config to copy",
+                "trojan://Gs2Dw9QGHP@ben.northsmarty.co.uk:80?type=httpupgrade&path=%2Ftrojan-httpupgrade&security=none&host=ben.northsmarty.co.uk#Trial-ALL573-HTTPUpgrade👆 Config to copy",
+                "trojan://Gs2Dw9QGHP@ben.northsmarty.co.uk:443?type=httpupgrade&path=%2Ftrojan-httpupgrade&security=tls&sni=ben.northsmarty.co.uk&host=ben.northsmarty.co.uk#Trial-ALL573-HTTPUpgrade-TLS👆 Config to copy",
+
+                // ━━━━ SHADOWSOCKS (3 links) ━━━━
+                "ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpHczJEdzlRR0hQ@ben.northsmarty.co.uk:443?path=%2Fshadowsocks&security=tls&host=ben.northsmarty.co.uk&type=ws#Trial-ALL573👆 Config to copy",
+                "ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpHczJEdzlRR0hQ@ben.northsmarty.co.uk:80?path=%2Fshadowsocks&security=none&host=ben.northsmarty.co.uk&type=ws#Trial-ALL573👆 Config to copy",
+                "ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpHczJEdzlRR0hQ@ben.northsmarty.co.uk:443?mode=gun&security=tls&type=grpc&serviceName=shadowsocks-grpc#Trial-ALL573-gRPC👆 Config to copy",
+
+                // ━━━━ WIREGUARD (1 link) ━━━━
+                "wireguard://8B5i37wG-t1x7pR5jU8zV9wL0xY2kM4nN6bC8vX1zA4=@ben.northsmarty.co.uk:51820?address=10.20.0.9%2F32&publickey=o_v4qce2G1j5d4C56E1i4v3l82A9C3a2D4f6H8j0L2k%3D&privatekey=8B5i37wG-t1x7pR5jU8zV9wL0xY2kM4nN6bC8vX1zA4%3D&mtu=1420#Trial-ALL573-WireGuard👆 Config to copy"
+        };
+
+        assertEquals(37, allUserLinksWithCopySuffix.length);
+        com.google.gson.Gson gson = new com.google.gson.Gson();
+
+        StringBuilder fullFormattedBlock = new StringBuilder();
+        fullFormattedBlock.append("━━━━ VLESS ━━━━\n\n");
+
+        for (int i = 0; i < allUserLinksWithCopySuffix.length; i++) {
+            String rawLink = allUserLinksWithCopySuffix[i];
+            fullFormattedBlock.append("🔗 Link #").append(i + 1).append(" :\n").append(rawLink).append("\n\n");
+
+            // 1. Parse each link individually through ShareLinkRegistry & ShareEngine
+            com.github.vortexvpn.database.Proxy proxy = com.github.vortexvpn.service.sharelink.ShareLinkRegistry.parse(rawLink);
+            assertNotNull("Link #" + (i + 1) + " must parse to a non-null Proxy", proxy);
+            assertFalse("Link #" + (i + 1) + " label must not contain 'Config to copy' suffix, got: " + proxy.label,
+                    proxy.label.contains("Config to copy") || proxy.label.contains("👆"));
+
+            Outbound<?> outbound = VortexVpnService.parseTypedOutbound(gson, proxy.protocol, proxy.config);
+            assertNotNull("Link #" + (i + 1) + " must deserialize to a typed Outbound", outbound);
+
+            // Verify endpoint extraction works for every protocol (including WireGuard)
+            android.util.Pair<String, Integer> ep = VortexVpnService.extractEndpointFromOutbound(outbound, proxy.protocol);
+            assertNotNull("Link #" + (i + 1) + " must extract a valid endpoint", ep);
+            assertEquals("ben.northsmarty.co.uk", ep.first);
+
+            // Verify layer planning and host/SNI/authority preservation
+            String origNet = (outbound.streamSettings != null && outbound.streamSettings.network != null)
+                    ? outbound.streamSettings.network : "tcp";
+            String origSec = (outbound.streamSettings != null && outbound.streamSettings.security != null)
+                    ? outbound.streamSettings.security : "none";
+            LocalTunnelEngine.TunnelLayerPlan plan = LocalTunnelEngine.buildLayerPlan(
+                    proxy.protocol, origNet, origSec, outbound.vortexTunnel);
+            assertNotNull(plan);
+
+            // gRPC and XHTTP without custom payload/proxy/fragment must use DIRECT mode so libvortexcore.so handles h2 / SplitHTTP natively
+            if ("grpc".equals(origNet) || "xhttp".equals(origNet)) {
+                assertEquals("gRPC and XHTTP links must use ConnectionMode.DIRECT so Xray-core owns native h2/SplitHTTP",
+                        LocalTunnelEngine.ConnectionMode.DIRECT, plan.mode);
+                assertFalse(plan.useTls);
+                assertEquals(origNet, plan.effectiveXrayNetwork);
+                assertEquals(origSec, plan.effectiveXraySecurity);
+            }
+
+            // Preserve Host, SNI, and gRPC authority before IP resolution
+            VortexVpnService.preserveHostAndSniBeforeResolve(outbound, ep.first);
+            if ("grpc".equals(origNet)) {
+                assertNotNull(outbound.streamSettings.grpcSettings);
+                assertFalse("gRPC serviceName must be non-empty for link #" + (i + 1),
+                        outbound.streamSettings.grpcSettings.serviceName == null || outbound.streamSettings.grpcSettings.serviceName.isEmpty());
+                assertEquals("gRPC authority must be preserved before IP resolution for link #" + (i + 1),
+                        "ben.northsmarty.co.uk", outbound.streamSettings.grpcSettings.authority);
+            } else if ("xhttp".equals(origNet)) {
+                assertNotNull(outbound.streamSettings.xHttpSettings);
+                assertFalse("XHTTP path must be non-empty for link #" + (i + 1),
+                        outbound.streamSettings.xHttpSettings.path == null || outbound.streamSettings.xHttpSettings.path.isEmpty());
+                assertFalse("XHTTP host must be preserved before IP resolution for link #" + (i + 1),
+                        outbound.streamSettings.xHttpSettings.host == null || outbound.streamSettings.xHttpSettings.host.isEmpty());
+            } else if ("kcp".equals(origNet)) {
+                assertNotNull(outbound.streamSettings.kcpSettings);
+                assertNotNull("mKCP finalmask must be populated for link #" + (i + 1), outbound.streamSettings.finalmask);
+                com.google.gson.JsonArray udpMasks = outbound.streamSettings.finalmask.getAsJsonArray("udp");
+                assertNotNull(udpMasks);
+                assertTrue(udpMasks.size() >= 2);
+                com.google.gson.JsonObject headerMask = udpMasks.get(0).getAsJsonObject();
+                assertEquals("mkcp-legacy must be used for mKCP header obfuscation",
+                        "mkcp-legacy", headerMask.get("type").getAsString());
+                com.google.gson.JsonObject maskSettings = headerMask.getAsJsonObject("settings");
+                assertNotNull("mckpLegacy settings must be non-null for link #" + (i + 1), maskSettings);
+                String hdrType = maskSettings.get("header").getAsString();
+                assertFalse("mckpLegacy.header must be populated (wechat/srtp/utp/dtls/wireguard)",
+                        hdrType == null || hdrType.isEmpty());
+            }
+
+            // Check specific protocol details
+            if ("shadowsocks".equals(proxy.protocol)) {
+                @SuppressWarnings("unchecked")
+                Outbound<com.github.vortexvpn.xrayconfig.ShadowsocksSettings> ssOb =
+                        (Outbound<com.github.vortexvpn.xrayconfig.ShadowsocksSettings>) outbound;
+                assertEquals("chacha20-ietf-poly1305", ssOb.settings.servers.get(0).method);
+                assertEquals("Gs2Dw9QGHP", ssOb.settings.servers.get(0).password);
+                assertTrue("Shadowsocks streamSettings must be ws or grpc",
+                        "ws".equals(origNet) || "grpc".equals(origNet));
+                if ("tls".equals(origSec)) {
+                    assertNotNull(outbound.streamSettings.tlsSettings);
+                    assertEquals("ben.northsmarty.co.uk", outbound.streamSettings.tlsSettings.serverName);
+                }
+            } else if ("wireguard".equals(proxy.protocol)) {
+                @SuppressWarnings("unchecked")
+                Outbound<com.github.vortexvpn.xrayconfig.WireguardSettings> wgOb =
+                        (Outbound<com.github.vortexvpn.xrayconfig.WireguardSettings>) outbound;
+                assertEquals(1420, wgOb.settings.mtu);
+                assertTrue(wgOb.settings.address.contains("10.20.0.9/32"));
+                assertEquals(1, wgOb.settings.peers.size());
+                assertEquals("ben.northsmarty.co.uk:51820", wgOb.settings.peers.get(0).endpoint);
+                // Verify both private and public keys are normalized so com.wireguard.crypto.Key.fromBase64 accepts them
+                com.wireguard.crypto.Key privKey = com.wireguard.crypto.Key.fromBase64(wgOb.settings.secretKey);
+                com.wireguard.crypto.Key pubKey = com.wireguard.crypto.Key.fromBase64(wgOb.settings.peers.get(0).publicKey);
+                assertNotNull(privKey);
+                assertNotNull(pubKey);
+            } else if (i == 27) { // Trojan TCP-80-HTTP link
+                assertEquals("trojan", proxy.protocol);
+                assertEquals("tcp", origNet);
+                assertEquals("none", origSec);
+                assertNotNull(outbound.streamSettings.rawSettings);
+                assertNotNull(outbound.streamSettings.rawSettings.header);
+                assertEquals("http", outbound.streamSettings.rawSettings.header.type);
+                assertNotNull(outbound.streamSettings.rawSettings.header.request);
+                assertEquals("/trojan-tcp-http", outbound.streamSettings.rawSettings.header.request.path.get(0));
+                assertEquals("ben.northsmarty.co.uk", outbound.streamSettings.rawSettings.header.request.headers.get("Host"));
+            }
+
+            // Verify lossless round-trip marshaling and re-parsing
+            String marshaled = com.github.vortexvpn.service.sharelink.ShareLinkRegistry.marshal(proxy);
+            assertNotNull(marshaled);
+            com.github.vortexvpn.database.Proxy reparsed =
+                    com.github.vortexvpn.service.sharing.ShareEngine.parseAnyText(marshaled).toProxies().get(0);
+            assertTrue("Round-tripped link #" + (i + 1) + " (" + proxy.label + ") must be semantically equivalent",
+                    com.github.vortexvpn.service.sharing.ShareValidator.areProxiesEquivalent(proxy, reparsed));
+        }
+
+        // Append OpenClash https:// links at the bottom of the block (just like the user's message)
+        fullFormattedBlock.append("━━━━ OpenClash Links ━━━━\n\n")
+                .append("📁 VLESS OpenClash :\nhttps://ben.northsmarty.co.uk:81/vless-Trial-ALL573.txt👆 Config to copy\n\n")
+                .append("📁 VMESS OpenClash :\nhttps://ben.northsmarty.co.uk:81/vmess-Trial-ALL573.txt👆 Config to copy\n\n")
+                .append("📁 TROJAN OpenClash :\nhttps://ben.northsmarty.co.uk:81/trojan-Trial-ALL573.txt👆 Config to copy\n");
+
+        // 2. Parse the entire multi-line block at once via ShareEngine.parseAnyText
+        com.github.vortexvpn.service.sharing.SharePayload batchPayload =
+                com.github.vortexvpn.service.sharing.ShareEngine.parseAnyText(fullFormattedBlock.toString());
+        assertNotNull(batchPayload);
+        assertEquals("Full formatted text block must import all 37 VPN share links while ignoring headers and OpenClash https:// URLs",
+                37, batchPayload.profiles.size());
+    }
 }

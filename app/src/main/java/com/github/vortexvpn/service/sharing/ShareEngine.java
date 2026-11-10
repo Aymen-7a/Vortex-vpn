@@ -248,8 +248,11 @@ public class ShareEngine {
         ShareFormatDetector.FormatType format = ShareFormatDetector.detectTextFormat(trimmed);
 
         switch (format) {
-            case VORTEX_URL:
-                return VortexLinkCodec.decode(context, trimmed, password);
+            case VORTEX_URL: {
+                List<String> extracted = ShareLinkRegistry.extractShareUrisFromText(trimmed);
+                String targetUri = !extracted.isEmpty() ? extracted.get(0) : ShareLinkRegistry.sanitizeShareUri(trimmed);
+                return VortexLinkCodec.decode(context, targetUri, password);
+            }
 
             case OVPN_RAW: {
                 OvpnParser.ParsedOvpn parsed = OvpnParser.parse(trimmed);
@@ -270,13 +273,12 @@ public class ShareEngine {
             }
 
             case MULTI_LINE_LINKS: {
-                String[] lines = trimmed.split("\\r?\\n");
+                List<String> extractedUris = ShareLinkRegistry.extractShareUrisFromText(trimmed);
                 List<Proxy> proxies = new ArrayList<>();
                 boolean anyLocked = false;
                 long minExpiry = 0L;
-                for (String line : lines) {
-                    String l = line.trim();
-                    if (l.isEmpty()) continue;
+                for (String l : extractedUris) {
+                    if (l == null || l.isEmpty()) continue;
                     if (l.toLowerCase(Locale.ROOT).startsWith("vortexvpn://")) {
                         SharePayload subPayload = VortexLinkCodec.decode(context, l, password);
                         if (subPayload.lockedReadOnly) anyLocked = true;
@@ -310,9 +312,12 @@ public class ShareEngine {
             case STANDARD_VMESS:
             case STANDARD_TROJAN:
             case STANDARD_SHADOWSOCKS:
+            case STANDARD_WIREGUARD:
             case DARKTUNNEL_URL: {
                 try {
-                    Proxy proxy = ShareLinkRegistry.parse(trimmed);
+                    List<String> extracted = ShareLinkRegistry.extractShareUrisFromText(trimmed);
+                    String targetUri = !extracted.isEmpty() ? extracted.get(0) : trimmed;
+                    Proxy proxy = ShareLinkRegistry.parse(targetUri);
                     if (proxy == null) {
                         throw new ShareException(ShareException.Code.UNSUPPORTED_FORMAT, "Unsupported share link");
                     }

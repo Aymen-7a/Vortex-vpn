@@ -6,4 +6,5 @@ public class RealitySettings {
     public String shortId;
     public String fingerprint;
     public String mldsa65Verify;
+    public String spiderX;
 }

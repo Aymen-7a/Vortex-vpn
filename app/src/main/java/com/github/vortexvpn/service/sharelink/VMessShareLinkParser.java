@@ -38,8 +38,15 @@ public class VMessShareLinkParser extends BaseVMessVLessParser {
 
     @Override
     public Proxy parse(String line) throws BadShareLinkException {
-        if (!line.startsWith("vmess://")) {
+        line = ShareLinkRegistry.sanitizeShareUri(line);
+        if (!line.toLowerCase(java.util.Locale.ROOT).startsWith("vmess://")) {
             throw new IllegalArgumentException("not a vmess URI: " + line);
+        }
+        String afterScheme = line.substring(8);
+        int hashIdx = afterScheme.indexOf('#');
+        String mainPart = hashIdx >= 0 ? afterScheme.substring(0, hashIdx) : afterScheme;
+        if (!mainPart.contains("@") || !mainPart.contains(":")) {
+            return new LegacyVmessShareLinkParser().parse(line);
         }
 
         try {

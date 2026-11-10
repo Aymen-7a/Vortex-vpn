@@ -28,7 +28,8 @@ public class TrojanShareLinkParser extends BaseVMessVLessParser {
 
     @Override
     public Proxy parse(String uri) throws BadShareLinkException {
-        if (uri == null || !uri.toLowerCase(Locale.ROOT).startsWith("trojan://")) {
+        uri = ShareLinkRegistry.sanitizeShareUri(uri);
+        if (uri.isEmpty() || !uri.toLowerCase(Locale.ROOT).startsWith("trojan://")) {
             throw new IllegalArgumentException("not a trojan URI: " + uri);
         }
 
@@ -70,9 +71,13 @@ public class TrojanShareLinkParser extends BaseVMessVLessParser {
                     query.put("sni", peer);
                 }
             }
-            // Standard Trojan links default to TLS unless explicitly set to none/reality
+            // Standard Trojan links default to TLS unless explicitly set to none/reality or using plain HTTP port 80 / HTTP header obfuscation
             if (!query.containsKey("security") || query.get("security") == null || query.get("security").trim().isEmpty()) {
-                query.put("security", "tls");
+                if (parsed.getPort() == 80 || "http".equalsIgnoreCase(query.get("headerType"))) {
+                    query.put("security", "none");
+                } else {
+                    query.put("security", "tls");
+                }
             }
 
             Outbound<TrojanSettings> outbound = new Outbound<>();
@@ -148,7 +153,7 @@ public class TrojanShareLinkParser extends BaseVMessVLessParser {
 
         queries.put("type", streamQueries.remove("type"));
 
-        for (String key : new String[]{"host", "path", "serviceName", "mode", "authority", "extra"}) {
+        for (String key : new String[]{"headerType", "host", "path", "seed", "serviceName", "mode", "authority", "extra"}) {
             if (streamQueries.containsKey(key)) {
                 queries.put(key, streamQueries.remove(key));
             }

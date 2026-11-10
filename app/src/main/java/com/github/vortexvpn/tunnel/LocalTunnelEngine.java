@@ -850,8 +850,15 @@ public class LocalTunnelEngine {
         String sec = (streamSecurity != null && !streamSecurity.trim().isEmpty())
                 ? streamSecurity.trim().toLowerCase(Locale.ROOT) : "none";
 
+        // Native HTTP/2 & SplitHTTP (gRPC and XHTTP):
+        // When transport is "grpc" or "xhttp" and no custom Payload, Proxy, TLS wrapper, or Fragment is enabled,
+        // let Xray-core (libvortexcore.so) own the connection directly so native HTTP/2 (h2) multiplexing,
+        // uTLS fingerprint (fp=chrome), and SplitHTTP multi-mode work natively without HTTP/1.1 vs h2 ALPN conflicts.
+        boolean isNativeH2OrSplitHttp = "grpc".equals(net) || "xhttp".equals(net);
+
         if (vt == null) {
-            if ("tls".equals(sec) && !"udp".equals(net) && !"wireguard".equals(proto)
+            if ("tls".equals(sec) && !"udp".equals(net) && !isNativeH2OrSplitHttp
+                    && !"wireguard".equals(proto)
                     && !"hysteria".equals(proto) && !"hysteria".equals(net) && !"kcp".equals(net)) {
                 vt = new VortexTunnelSettings();
             } else {
@@ -870,6 +877,16 @@ public class LocalTunnelEngine {
         boolean useProxy = vt.useProxy;
         boolean useTls = vt.useTls;
         boolean useFragment = vt.fragmentEnabled;
+
+        if (isNativeH2OrSplitHttp && !usePayload && !useProxy && !useTls && !useFragment) {
+            return new TunnelLayerPlan(
+                    ConnectionMode.DIRECT,
+                    false, false, false, false,
+                    PayloadFinalKind.NONE,
+                    false, false, false,
+                    net, sec
+            );
+        }
 
         // 1. Validate unsupported protocol/transport combinations
         if ("udp".equals(net) && (usePayload || useProxy || useTls)) {
@@ -2182,15 +2199,15 @@ public class LocalTunnelEngine {
             if ("ws".equalsIgnoreCase(transportNetwork)
                     || "ws-framed".equalsIgnoreCase(transportNetwork)
                     || "httpupgrade".equalsIgnoreCase(transportNetwork)
+                    || "xhttp".equalsIgnoreCase(transportNetwork)
                     || settings.usePayload) {
                 try {
                     sslParams.setApplicationProtocols(new String[]{"http/1.1"});
                 } catch (Exception ignored) {
                 }
-            } else if ("grpc".equalsIgnoreCase(transportNetwork)
-                    || "xhttp".equalsIgnoreCase(transportNetwork)) {
+            } else if ("grpc".equalsIgnoreCase(transportNetwork)) {
                 try {
-                    sslParams.setApplicationProtocols(new String[]{"h2", "http/1.1"});
+                    sslParams.setApplicationProtocols(new String[]{"h2"});
                 } catch (Exception ignored) {
                 }
             }

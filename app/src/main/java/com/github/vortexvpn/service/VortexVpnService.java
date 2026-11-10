@@ -99,7 +99,9 @@ import com.github.vortexvpn.ui.CrashLogActivity;
 import com.github.vortexvpn.ui.home.MainActivity;
 import com.github.vortexvpn.xrayconfig.Config;
 import com.github.vortexvpn.xrayconfig.DNSServer;
+import com.github.vortexvpn.xrayconfig.GRPCSettings;
 import com.github.vortexvpn.xrayconfig.HttpSettings;
+import com.github.vortexvpn.xrayconfig.HttpUpgradeSettings;
 import com.github.vortexvpn.xrayconfig.HysteriaSettings;
 import com.github.vortexvpn.xrayconfig.Inbound;
 import com.github.vortexvpn.xrayconfig.LabelSubscription;
@@ -125,6 +127,7 @@ import com.github.vortexvpn.xrayconfig.VlessSettings;
 import com.github.vortexvpn.xrayconfig.VmessSettings;
 import com.github.vortexvpn.xrayconfig.WireguardSettings;
 import com.github.vortexvpn.xrayconfig.WsSettings;
+import com.github.vortexvpn.xrayconfig.XHttpSettings;
 import com.github.vortexvpn.xrayconfig.XrayDNS;
 
 public class VortexVpnService extends VpnService implements SocketProtect {
@@ -2530,6 +2533,14 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         if (outbound.streamSettings == null) {
             outbound.streamSettings = new StreamSettings();
         }
+        String effectiveHost = (wsHost != null && !wsHost.trim().isEmpty()) ? wsHost.trim() : serverHost;
+        if (outbound.streamSettings.tlsSettings != null
+                && outbound.streamSettings.tlsSettings.serverName != null
+                && !outbound.streamSettings.tlsSettings.serverName.trim().isEmpty()
+                && (wsHost == null || wsHost.trim().isEmpty())) {
+            effectiveHost = outbound.streamSettings.tlsSettings.serverName.trim();
+        }
+
         outbound.streamSettings.network = plan.effectiveXrayNetwork;
         outbound.streamSettings.security = plan.effectiveXraySecurity;
 
@@ -2544,7 +2555,34 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 outbound.streamSettings.wsSettings.path = (wsPath != null && !wsPath.isEmpty()) ? wsPath : "/";
             }
             if (outbound.streamSettings.wsSettings.host == null || outbound.streamSettings.wsSettings.host.trim().isEmpty()) {
-                outbound.streamSettings.wsSettings.host = (wsHost != null && !wsHost.isEmpty()) ? wsHost : serverHost;
+                outbound.streamSettings.wsSettings.host = effectiveHost;
+            }
+        } else if ("httpupgrade".equals(plan.effectiveXrayNetwork)) {
+            if (outbound.streamSettings.httpupgradeSettings == null) {
+                outbound.streamSettings.httpupgradeSettings = new HttpUpgradeSettings();
+            }
+            if (outbound.streamSettings.httpupgradeSettings.path == null || outbound.streamSettings.httpupgradeSettings.path.trim().isEmpty()) {
+                outbound.streamSettings.httpupgradeSettings.path = (wsPath != null && !wsPath.isEmpty()) ? wsPath : "/";
+            }
+            if (outbound.streamSettings.httpupgradeSettings.host == null || outbound.streamSettings.httpupgradeSettings.host.trim().isEmpty()) {
+                outbound.streamSettings.httpupgradeSettings.host = effectiveHost;
+            }
+        } else if ("xhttp".equals(plan.effectiveXrayNetwork)) {
+            if (outbound.streamSettings.xHttpSettings == null) {
+                outbound.streamSettings.xHttpSettings = new XHttpSettings();
+            }
+            if (outbound.streamSettings.xHttpSettings.path == null || outbound.streamSettings.xHttpSettings.path.trim().isEmpty()) {
+                outbound.streamSettings.xHttpSettings.path = (wsPath != null && !wsPath.isEmpty()) ? wsPath : "/";
+            }
+            if (outbound.streamSettings.xHttpSettings.host == null || outbound.streamSettings.xHttpSettings.host.trim().isEmpty()) {
+                outbound.streamSettings.xHttpSettings.host = effectiveHost;
+            }
+        } else if ("grpc".equals(plan.effectiveXrayNetwork)) {
+            if (outbound.streamSettings.grpcSettings == null) {
+                outbound.streamSettings.grpcSettings = new GRPCSettings();
+            }
+            if (outbound.streamSettings.grpcSettings.authority == null || outbound.streamSettings.grpcSettings.authority.trim().isEmpty()) {
+                outbound.streamSettings.grpcSettings.authority = effectiveHost;
             }
         }
 
@@ -2566,7 +2604,22 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         }
     }
 
+    @SuppressWarnings("unchecked")
     private void configureOutboundWithTunnelOrResolve(Outbound<?> outbound, String protocol, XrayDNS dnsConfig) throws IOException {
+        if ("wireguard".equals(protocol) && outbound != null && outbound.settings instanceof WireguardSettings) {
+            WireguardSettings ws = (WireguardSettings) outbound.settings;
+            ws.secretKey = com.github.vortexvpn.service.sharelink.WireguardShareLinkParser.normalizeWireguardKey(ws.secretKey);
+            if (ws.peers != null) {
+                for (com.github.vortexvpn.xrayconfig.WireguardPeer peer : ws.peers) {
+                    if (peer == null) continue;
+                    peer.publicKey = com.github.vortexvpn.service.sharelink.WireguardShareLinkParser.normalizeWireguardKey(peer.publicKey);
+                    if (peer.preSharedKey != null && !peer.preSharedKey.isEmpty()) {
+                        peer.preSharedKey = com.github.vortexvpn.service.sharelink.WireguardShareLinkParser.normalizeWireguardKey(peer.preSharedKey);
+                    }
+                }
+            }
+        }
+
         Pair<String, Integer> targetEndpoint = extractEndpointFromOutbound(outbound, protocol);
         if (targetEndpoint == null || targetEndpoint.first == null || targetEndpoint.first.isEmpty()) {
             return;
@@ -2604,10 +2657,35 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 if (outbound.streamSettings.xHttpSettings.path != null && !outbound.streamSettings.xHttpSettings.path.trim().isEmpty()) {
                     wsPath = outbound.streamSettings.xHttpSettings.path.trim();
                 }
-            } else if ("tcp".equals(origNetwork) && ("vless".equals(protocol) || "vmess".equals(protocol) || "trojan".equals(protocol))) {
-                // On shared multiplexer ports (443, 80, 8080, etc.), V2Ray TCP over Payload/Proxy/SNI uses "/outlet/"
-                // in the HTTP request line so the server's front-end routes the stream internally to V2Ray TCP.
-                wsPath = "/outlet/";
+            } else if ("grpc".equals(origNetwork) && outbound.streamSettings.grpcSettings != null) {
+                if (outbound.streamSettings.grpcSettings.authority != null && !outbound.streamSettings.grpcSettings.authority.trim().isEmpty()) {
+                    wsHost = outbound.streamSettings.grpcSettings.authority.trim();
+                }
+                if (outbound.streamSettings.grpcSettings.serviceName != null && !outbound.streamSettings.grpcSettings.serviceName.trim().isEmpty()) {
+                    wsPath = "/" + outbound.streamSettings.grpcSettings.serviceName.trim();
+                }
+            } else if ("tcp".equals(origNetwork)) {
+                boolean hasHttpHeaderObfs = outbound.streamSettings.rawSettings != null
+                        && outbound.streamSettings.rawSettings.header != null
+                        && "http".equalsIgnoreCase(outbound.streamSettings.rawSettings.header.type);
+                if (hasHttpHeaderObfs && outbound.streamSettings.rawSettings.header.request != null) {
+                    if (outbound.streamSettings.rawSettings.header.request.headers != null) {
+                        String hVal = outbound.streamSettings.rawSettings.header.request.headers.get("Host");
+                        if (hVal != null && !hVal.trim().isEmpty()) {
+                            wsHost = hVal.trim();
+                        }
+                    }
+                    if (outbound.streamSettings.rawSettings.header.request.path != null
+                            && !outbound.streamSettings.rawSettings.header.request.path.isEmpty()
+                            && outbound.streamSettings.rawSettings.header.request.path.get(0) != null
+                            && !outbound.streamSettings.rawSettings.header.request.path.get(0).trim().isEmpty()) {
+                        wsPath = outbound.streamSettings.rawSettings.header.request.path.get(0).trim();
+                    }
+                } else if ("vless".equals(protocol) || "vmess".equals(protocol) || "trojan".equals(protocol)) {
+                    // On shared multiplexer ports (443, 80, 8080, etc.), V2Ray TCP over Payload/Proxy/SNI uses "/outlet/"
+                    // in the HTTP request line so the server's front-end routes the stream internally to V2Ray TCP.
+                    wsPath = "/outlet/";
+                }
             }
         } else if ("tcp".equals(origNetwork) && ("vless".equals(protocol) || "vmess".equals(protocol) || "trojan".equals(protocol))) {
             wsPath = "/outlet/";
@@ -2651,8 +2729,8 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             }
         } else {
             // Standard Xray direct mode:
-            // Preserve original domain in wsSettings.host / tlsSettings.serverName / realitySettings.serverName,
-            // then pre-resolve serverHost via Android's underlying network DNS so libxivpn does not fail trying to query 8.8.8.8:53 directly on restricted carrier networks.
+            // Preserve original domain in wsSettings.host / grpcSettings.authority / xHttpSettings.host / tlsSettings.serverName / realitySettings.serverName,
+            // then pre-resolve serverHost via Android's underlying network DNS so libvortexcore.so does not fail trying to query 8.8.8.8:53 directly on restricted carrier networks.
             preserveHostAndSniBeforeResolve(outbound, serverHost);
             if (!"127.0.0.1".equals(serverHost)
                     && !serverHost.matches("^\\d{1,3}(\\.\\d{1,3}){3}$")
@@ -2674,35 +2752,9 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     }
 
     public static void preserveHostAndSniBeforeResolve(Outbound<?> outbound, String originalHost) {
-        if (outbound.streamSettings == null || originalHost == null || originalHost.isEmpty()) {
+        if (outbound == null || outbound.streamSettings == null || originalHost == null || originalHost.isEmpty()) {
             return;
         }
-        if ("ws".equals(outbound.streamSettings.network)) {
-            if (outbound.streamSettings.wsSettings == null) {
-                outbound.streamSettings.wsSettings = new WsSettings();
-            }
-            if (outbound.streamSettings.wsSettings.host == null || outbound.streamSettings.wsSettings.host.trim().isEmpty()) {
-                outbound.streamSettings.wsSettings.host = originalHost;
-            }
-            if (outbound.streamSettings.wsSettings.path == null || outbound.streamSettings.wsSettings.path.trim().isEmpty()) {
-                outbound.streamSettings.wsSettings.path = "/";
-            }
-        } else if ("httpupgrade".equals(outbound.streamSettings.network) && outbound.streamSettings.httpupgradeSettings != null) {
-            if (outbound.streamSettings.httpupgradeSettings.host == null || outbound.streamSettings.httpupgradeSettings.host.trim().isEmpty()) {
-                outbound.streamSettings.httpupgradeSettings.host = originalHost;
-            }
-            if (outbound.streamSettings.httpupgradeSettings.path == null || outbound.streamSettings.httpupgradeSettings.path.trim().isEmpty()) {
-                outbound.streamSettings.httpupgradeSettings.path = "/";
-            }
-        } else if ("xhttp".equals(outbound.streamSettings.network) && outbound.streamSettings.xHttpSettings != null) {
-            if (outbound.streamSettings.xHttpSettings.host == null || outbound.streamSettings.xHttpSettings.host.trim().isEmpty()) {
-                outbound.streamSettings.xHttpSettings.host = originalHost;
-            }
-            if (outbound.streamSettings.xHttpSettings.path == null || outbound.streamSettings.xHttpSettings.path.trim().isEmpty()) {
-                outbound.streamSettings.xHttpSettings.path = "/";
-            }
-        }
-
         if ("tls".equals(outbound.streamSettings.security)) {
             if (outbound.streamSettings.tlsSettings == null) {
                 outbound.streamSettings.tlsSettings = new TLSSettings();
@@ -2717,6 +2769,62 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         } else if ("reality".equals(outbound.streamSettings.security) && outbound.streamSettings.realitySettings != null) {
             if (outbound.streamSettings.realitySettings.serverName == null || outbound.streamSettings.realitySettings.serverName.trim().isEmpty()) {
                 outbound.streamSettings.realitySettings.serverName = originalHost;
+            }
+        }
+
+        String effectiveHost = originalHost;
+        if ("tls".equals(outbound.streamSettings.security)
+                && outbound.streamSettings.tlsSettings != null
+                && outbound.streamSettings.tlsSettings.serverName != null
+                && !outbound.streamSettings.tlsSettings.serverName.trim().isEmpty()) {
+            effectiveHost = outbound.streamSettings.tlsSettings.serverName.trim();
+        } else if ("reality".equals(outbound.streamSettings.security)
+                && outbound.streamSettings.realitySettings != null
+                && outbound.streamSettings.realitySettings.serverName != null
+                && !outbound.streamSettings.realitySettings.serverName.trim().isEmpty()) {
+            effectiveHost = outbound.streamSettings.realitySettings.serverName.trim();
+        }
+
+        if ("ws".equals(outbound.streamSettings.network)) {
+            if (outbound.streamSettings.wsSettings == null) {
+                outbound.streamSettings.wsSettings = new WsSettings();
+            }
+            if (outbound.streamSettings.wsSettings.host == null || outbound.streamSettings.wsSettings.host.trim().isEmpty()) {
+                outbound.streamSettings.wsSettings.host = effectiveHost;
+            }
+            if (outbound.streamSettings.wsSettings.path == null || outbound.streamSettings.wsSettings.path.trim().isEmpty()) {
+                outbound.streamSettings.wsSettings.path = "/";
+            }
+        } else if ("httpupgrade".equals(outbound.streamSettings.network) && outbound.streamSettings.httpupgradeSettings != null) {
+            if (outbound.streamSettings.httpupgradeSettings.host == null || outbound.streamSettings.httpupgradeSettings.host.trim().isEmpty()) {
+                outbound.streamSettings.httpupgradeSettings.host = effectiveHost;
+            }
+            if (outbound.streamSettings.httpupgradeSettings.path == null || outbound.streamSettings.httpupgradeSettings.path.trim().isEmpty()) {
+                outbound.streamSettings.httpupgradeSettings.path = "/";
+            }
+        } else if ("xhttp".equals(outbound.streamSettings.network) && outbound.streamSettings.xHttpSettings != null) {
+            if (outbound.streamSettings.xHttpSettings.host == null || outbound.streamSettings.xHttpSettings.host.trim().isEmpty()) {
+                outbound.streamSettings.xHttpSettings.host = effectiveHost;
+            }
+            if (outbound.streamSettings.xHttpSettings.path == null || outbound.streamSettings.xHttpSettings.path.trim().isEmpty()) {
+                outbound.streamSettings.xHttpSettings.path = "/";
+            }
+        } else if ("grpc".equals(outbound.streamSettings.network)) {
+            if (outbound.streamSettings.grpcSettings == null) {
+                outbound.streamSettings.grpcSettings = new GRPCSettings();
+            }
+            if (outbound.streamSettings.grpcSettings.authority == null || outbound.streamSettings.grpcSettings.authority.trim().isEmpty()) {
+                outbound.streamSettings.grpcSettings.authority = effectiveHost;
+            }
+        } else if ("tcp".equals(outbound.streamSettings.network)
+                && outbound.streamSettings.rawSettings != null
+                && outbound.streamSettings.rawSettings.header != null
+                && "http".equalsIgnoreCase(outbound.streamSettings.rawSettings.header.type)
+                && outbound.streamSettings.rawSettings.header.request != null
+                && outbound.streamSettings.rawSettings.header.request.headers != null) {
+            String hostHeader = outbound.streamSettings.rawSettings.header.request.headers.get("Host");
+            if (hostHeader == null || hostHeader.trim().isEmpty()) {
+                outbound.streamSettings.rawSettings.header.request.headers.put("Host", effectiveHost);
             }
         }
     }
@@ -2765,6 +2873,17 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 case "hysteria": {
                     Outbound<HysteriaSettings> o = (Outbound<HysteriaSettings>) outbound;
                     return new Pair<>(o.settings.address, o.settings.port);
+                }
+                case "wireguard": {
+                    Outbound<WireguardSettings> o = (Outbound<WireguardSettings>) outbound;
+                    if (o.settings.peers != null && !o.settings.peers.isEmpty() && o.settings.peers.get(0) != null) {
+                        String ep = o.settings.peers.get(0).endpoint;
+                        if (ep != null && !ep.trim().isEmpty()) {
+                            OvpnParser.PairHostPort hp = OvpnParser.splitHostPort(ep.trim(), 51820);
+                            return new Pair<>(hp.host, hp.port);
+                        }
+                    }
+                    break;
                 }
             }
         } catch (Exception e) {
@@ -2825,6 +2944,15 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 Outbound<HysteriaSettings> o = (Outbound<HysteriaSettings>) outbound;
                 o.settings.address = newAddress;
                 o.settings.port = newPort;
+                break;
+            }
+            case "wireguard": {
+                Outbound<WireguardSettings> o = (Outbound<WireguardSettings>) outbound;
+                if (o.settings.peers != null && !o.settings.peers.isEmpty() && o.settings.peers.get(0) != null) {
+                    String formattedHost = (newAddress != null && newAddress.contains(":") && !newAddress.startsWith("["))
+                            ? "[" + newAddress + "]" : newAddress;
+                    o.settings.peers.get(0).endpoint = formattedHost + ":" + newPort;
+                }
                 break;
             }
         }

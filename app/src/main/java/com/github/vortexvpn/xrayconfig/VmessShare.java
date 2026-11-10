@@ -22,4 +22,6 @@ public class VmessShare {
     public String alpn = "h2,http/1,1";
     @SerializedName("fp")
     public String fingerprint = "";
+    public String mode = "";
+    public String seed = "";
 }

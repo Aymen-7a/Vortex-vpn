@@ -118,6 +118,29 @@ public abstract class BaseVMessVLessParser implements ShareLinkParser {
 
         switch (type) {
             case "tcp":
+                if ("http".equalsIgnoreCase(query.get("headerType"))) {
+                    ss.rawSettings = new com.github.vortexvpn.xrayconfig.RawSettings();
+                    ss.rawSettings.header = new com.github.vortexvpn.xrayconfig.RawHeader();
+                    ss.rawSettings.header.type = "http";
+                    ss.rawSettings.header.request = new com.github.vortexvpn.xrayconfig.RawHttpHeaderRequest();
+                    String httpHost = query.getOrDefault("host", "");
+                    if (httpHost != null && !httpHost.trim().isEmpty()) {
+                        ss.rawSettings.header.request.headers.put("Host", httpHost.trim());
+                    }
+                    String httpPath = query.getOrDefault("path", "");
+                    if (httpPath != null && !httpPath.trim().isEmpty()) {
+                        java.util.List<String> pathList = new java.util.ArrayList<>();
+                        for (String p : httpPath.split(",")) {
+                            String trimmed = p.trim();
+                            if (!trimmed.isEmpty()) {
+                                pathList.add(trimmed.startsWith("/") ? trimmed : ("/" + trimmed));
+                            }
+                        }
+                        if (!pathList.isEmpty()) {
+                            ss.rawSettings.header.request.path = pathList;
+                        }
+                    }
+                }
                 break;
 
             case "ws":
@@ -129,7 +152,11 @@ public abstract class BaseVMessVLessParser implements ShareLinkParser {
             case "grpc":
                 ss.grpcSettings = new GRPCSettings();
                 ss.grpcSettings.serviceName = query.getOrDefault("serviceName", "");
-                ss.grpcSettings.authority = nullable(query.get("authority"), "");
+                String grpcAuth = nullable(query.get("authority"), "");
+                if (grpcAuth.isEmpty()) {
+                    grpcAuth = nullable(query.get("host"), "");
+                }
+                ss.grpcSettings.authority = grpcAuth;
 
                 String grpcMode = query.getOrDefault("mode", "gun");
                 switch (Objects.requireNonNullElse(grpcMode, "gun")) {
@@ -173,9 +200,6 @@ public abstract class BaseVMessVLessParser implements ShareLinkParser {
 
                 FinalMask fm = new FinalMask();
 
-                // v2rayng logic
-                // https://github.com/2dust/v2rayNG/blob/f226ace30dd86aafff0a922854da02621d66f28f/V2rayNG/app/src/main/java/com/v2ray/ang/core/CoreOutboundBuilder.kt#L366
-
                 String headerTypeQuery = query.getOrDefault("headerType", "none");
                 if (!"none".equals(headerTypeQuery)) {
                     FinalMaskUDP e = new FinalMaskUDP();
@@ -188,7 +212,7 @@ public abstract class BaseVMessVLessParser implements ShareLinkParser {
                         mckpLegacy.header = "dns";
                         mckpLegacy.value = query.getOrDefault("host", "example.com");
                     } else {
-                        e.type = headerTypeQuery;
+                        mckpLegacy.header = headerTypeQuery;
                     }
                     fm.udp.add(e);
                 }
@@ -230,7 +254,14 @@ public abstract class BaseVMessVLessParser implements ShareLinkParser {
                 rejectUnsupportedParams(query, "ech");
 
                 ss.tlsSettings = new TLSSettings();
-                ss.tlsSettings.serverName = query.getOrDefault("sni", remoteHost);
+                String sni = query.get("sni");
+                if (sni == null || sni.trim().isEmpty()) {
+                    sni = query.get("host");
+                }
+                if (sni == null || sni.trim().isEmpty()) {
+                    sni = remoteHost;
+                }
+                ss.tlsSettings.serverName = sni;
                 ss.tlsSettings.fingerprint = query.getOrDefault("fp", "chrome");
 
                 if (query.containsKey("alpn")) {
@@ -271,6 +302,9 @@ public abstract class BaseVMessVLessParser implements ShareLinkParser {
                 ss.realitySettings.publicKey = query.getOrDefault("pbk", "");
                 ss.realitySettings.shortId = query.getOrDefault("sid", "");
 
+                String spx = nullable(query.get("spx"), "");
+                ss.realitySettings.spiderX = spx.isEmpty() ? null : spx;
+
                 // mldsa65Verify (pqv)
                 String pqv = nullable(query.get("pqv"), "");
                 ss.realitySettings.mldsa65Verify = pqv.isEmpty() ? null : pqv;
@@ -309,7 +343,7 @@ public abstract class BaseVMessVLessParser implements ShareLinkParser {
 
         // finalmask
         if (streamSettings.finalmask != null) {
-            queries.put("fm", new GsonBuilder().setPrettyPrinting().create().toJson(streamSettings.finalmask));
+            queries.put("fm", new Gson().toJson(streamSettings.finalmask));
         }
 
         return queries;
@@ -320,6 +354,22 @@ public abstract class BaseVMessVLessParser implements ShareLinkParser {
 
         switch (network) {
             case "tcp":
+                if (ss.rawSettings != null && ss.rawSettings.header != null
+                        && "http".equalsIgnoreCase(ss.rawSettings.header.type)) {
+                    queries.put("headerType", "http");
+                    if (ss.rawSettings.header.request != null) {
+                        if (ss.rawSettings.header.request.headers != null) {
+                            String h = ss.rawSettings.header.request.headers.get("Host");
+                            if (h != null && !h.isEmpty()) {
+                                queries.put("host", h);
+                            }
+                        }
+                        if (ss.rawSettings.header.request.path != null && !ss.rawSettings.header.request.path.isEmpty()) {
+                            queries.put("path", String.join(",", ss.rawSettings.header.request.path));
+                        }
+                    }
+                }
+                break;
             case "kcp":
                 break;
 
@@ -402,6 +452,7 @@ public abstract class BaseVMessVLessParser implements ShareLinkParser {
                     queries.put("fp", nullable(ss.realitySettings.fingerprint, "chrome"));
                     queries.put("pbk", nullable(ss.realitySettings.publicKey, ""));
                     queries.put("sid", nullable(ss.realitySettings.shortId, ""));
+                    queries.put("spx", nullable(ss.realitySettings.spiderX, ""));
                     queries.put("pqv", nullable(ss.realitySettings.mldsa65Verify, ""));
                 }
                 break;

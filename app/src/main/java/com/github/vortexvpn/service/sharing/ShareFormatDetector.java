@@ -5,13 +5,16 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
+import java.util.List;
 import java.util.Locale;
 
 import com.github.vortexvpn.database.Proxy;
+import com.github.vortexvpn.service.sharelink.ShareLinkRegistry;
 import com.github.vortexvpn.service.sharelink.ShadowsocksShareLinkParser;
 import com.github.vortexvpn.service.sharelink.TrojanShareLinkParser;
 import com.github.vortexvpn.service.sharelink.VLessShareLinkParser;
 import com.github.vortexvpn.service.sharelink.VMessShareLinkParser;
+import com.github.vortexvpn.service.sharelink.WireguardShareLinkParser;
 import com.github.vortexvpn.tunnel.OvpnParser;
 import com.github.vortexvpn.tunnel.VortexTunnelSettings;
 
@@ -27,6 +30,7 @@ public class ShareFormatDetector {
         STANDARD_VMESS,
         STANDARD_TROJAN,
         STANDARD_SHADOWSOCKS,
+        STANDARD_WIREGUARD,
         DARKTUNNEL_URL,
         OVPN_RAW,
         VORTEX_FILE_VTX,
@@ -39,6 +43,7 @@ public class ShareFormatDetector {
     private static final VMessShareLinkParser vmessParser = new VMessShareLinkParser();
     private static final TrojanShareLinkParser trojanParser = new TrojanShareLinkParser();
     private static final ShadowsocksShareLinkParser ssParser = new ShadowsocksShareLinkParser();
+    private static final WireguardShareLinkParser wgParser = new WireguardShareLinkParser();
 
     public static FormatType detectTextFormat(String rawText) {
         if (rawText == null) return FormatType.UNKNOWN;
@@ -49,18 +54,12 @@ public class ShareFormatDetector {
             return FormatType.OVPN_RAW;
         }
 
-        String[] lines = trimmed.split("\\r?\\n");
-        int validLineLinks = 0;
-        for (String line : lines) {
-            String l = line.trim();
-            if (l.isEmpty()) continue;
-            FormatType single = detectSingleUriScheme(l);
-            if (single != FormatType.UNKNOWN) {
-                validLineLinks++;
-            }
-        }
-        if (validLineLinks > 1) {
+        List<String> extracted = ShareLinkRegistry.extractShareUrisFromText(trimmed);
+        if (extracted.size() > 1) {
             return FormatType.MULTI_LINE_LINKS;
+        }
+        if (extracted.size() == 1) {
+            return detectSingleUriScheme(extracted.get(0));
         }
 
         return detectSingleUriScheme(trimmed);
@@ -68,7 +67,8 @@ public class ShareFormatDetector {
 
     public static FormatType detectSingleUriScheme(String uri) {
         if (uri == null) return FormatType.UNKNOWN;
-        String lower = uri.trim().toLowerCase(Locale.ROOT);
+        String sanitized = ShareLinkRegistry.sanitizeShareUri(uri);
+        String lower = sanitized.toLowerCase(Locale.ROOT);
         if (lower.startsWith("vortexvpn://")) {
             return FormatType.VORTEX_URL;
         } else if (lower.startsWith("vless://")) {
@@ -79,6 +79,8 @@ public class ShareFormatDetector {
             return FormatType.STANDARD_TROJAN;
         } else if (lower.startsWith("ss://")) {
             return FormatType.STANDARD_SHADOWSOCKS;
+        } else if (lower.startsWith("wireguard://") || lower.startsWith("wg://")) {
+            return FormatType.STANDARD_WIREGUARD;
         } else if (lower.startsWith("darktunnel://")) {
             return FormatType.DARKTUNNEL_URL;
         }
@@ -86,7 +88,7 @@ public class ShareFormatDetector {
     }
 
     /**
-     * Checks whether the given Proxy can be exported as a standard URI (vless://, vmess://, trojan://, ss://)
+     * Checks whether the given Proxy can be exported as a standard URI (vless://, vmess://, trojan://, ss://, wireguard://)
      * with ZERO loss of any active or disabled connection-affecting field.
      */
     public static boolean canExportAsStandardUri(Proxy proxy) {
@@ -94,7 +96,11 @@ public class ShareFormatDetector {
             return false;
         }
         String proto = proxy.protocol.trim().toLowerCase(Locale.ROOT);
-        if (!"vless".equals(proto) && !"vmess".equals(proto) && !"trojan".equals(proto) && !"shadowsocks".equals(proto)) {
+        if (!"vless".equals(proto)
+                && !"vmess".equals(proto)
+                && !"trojan".equals(proto)
+                && !"shadowsocks".equals(proto)
+                && !"wireguard".equals(proto)) {
             return false;
         }
 
@@ -111,25 +117,7 @@ public class ShareFormatDetector {
                 }
             }
 
-            // 2. Check TCP HTTP Header: standard URI format does not carry rawSettings.header
-            if (root.has("streamSettings") && root.get("streamSettings").isJsonObject()) {
-                JsonObject ss = root.getAsJsonObject("streamSettings");
-                if (ss.has("rawSettings") && ss.get("rawSettings").isJsonObject()) {
-                    JsonObject raw = ss.getAsJsonObject("rawSettings");
-                    if (raw.has("header") && !raw.get("header").isJsonNull()) {
-                        return false;
-                    }
-                }
-                if ("shadowsocks".equals(proto)) {
-                    String net = ss.has("network") && !ss.get("network").isJsonNull() ? ss.get("network").getAsString() : "tcp";
-                    String sec = ss.has("security") && !ss.get("security").isJsonNull() ? ss.get("security").getAsString() : "none";
-                    if (!"tcp".equalsIgnoreCase(net) || !"none".equalsIgnoreCase(sec)) {
-                        return false;
-                    }
-                }
-            }
-
-            // 3. Check VortexTunnelSettings (including disabled draft fields!)
+            // 2. Check VortexTunnelSettings (including disabled draft fields!)
             if (root.has("vortexTunnel") && root.get("vortexTunnel").isJsonObject()) {
                 VortexTunnelSettings vt = new Gson().fromJson(root.get("vortexTunnel"), VortexTunnelSettings.class);
                 if (vt != null) {
@@ -164,7 +152,7 @@ public class ShareFormatDetector {
                 }
             }
 
-            // 4. Perform actual round-trip verification to guarantee zero field loss
+            // 3. Perform actual round-trip verification to guarantee zero field loss
             String candidateUri = marshalStandardOnly(proxy);
             Proxy roundTripped = parseStandardOnly(candidateUri);
             return ShareValidator.areProxiesEquivalent(proxy, roundTripped);
@@ -223,17 +211,21 @@ public class ShareFormatDetector {
                 return trojanParser.marshal(proxy);
             case "shadowsocks":
                 return ssParser.marshal(proxy);
+            case "wireguard":
+                return wgParser.marshal(proxy);
             default:
                 throw new IllegalArgumentException("Protocol does not have a standard URI format: " + proto);
         }
     }
 
     public static Proxy parseStandardOnly(String uri) throws Exception {
-        String lower = uri.trim().toLowerCase(Locale.ROOT);
-        if (lower.startsWith("vless://")) return vlessParser.parse(uri);
-        if (lower.startsWith("vmess://")) return vmessParser.parse(uri);
-        if (lower.startsWith("trojan://")) return trojanParser.parse(uri);
-        if (lower.startsWith("ss://")) return ssParser.parse(uri);
+        String sanitized = ShareLinkRegistry.sanitizeShareUri(uri);
+        String lower = sanitized.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("vless://")) return vlessParser.parse(sanitized);
+        if (lower.startsWith("vmess://")) return ShareLinkRegistry.parse(sanitized);
+        if (lower.startsWith("trojan://")) return trojanParser.parse(sanitized);
+        if (lower.startsWith("ss://")) return ssParser.parse(sanitized);
+        if (lower.startsWith("wireguard://") || lower.startsWith("wg://")) return wgParser.parse(sanitized);
         throw new IllegalArgumentException("Not a standard protocol URI: " + uri);
     }
 }

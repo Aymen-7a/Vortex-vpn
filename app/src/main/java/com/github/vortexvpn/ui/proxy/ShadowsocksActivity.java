@@ -76,7 +76,7 @@ public class ShadowsocksActivity extends ProxyActivity<ShadowsocksSettings> {
         adapter.addInput("ADDRESS", "Address");
         adapter.addInput("PORT", "Port");
         adapter.addInput("PASSWORD", "Password");
-        adapter.addInput("METHOD", "Method", Arrays.asList("2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305", "aes-256-gcm", "aes-128-gcm", "chacha20-poly1305", "xchacha20-poly1305", "none"));
+        adapter.addInput("METHOD", "Method", Arrays.asList("2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305", "aes-256-gcm", "aes-128-gcm", "chacha20-ietf-poly1305", "chacha20-poly1305", "xchacha20-ietf-poly1305", "xchacha20-poly1305", "none"));
         adapter.addInput("UDP_OVER_TCP", "UDP over TCP", Arrays.asList("Disabled", "Version 1", "Version 2"));
     }
 

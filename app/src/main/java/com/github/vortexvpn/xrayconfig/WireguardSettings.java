@@ -10,4 +10,5 @@ public class WireguardSettings {
     public boolean kernelMode = false;
     public int[] reserved = new int[]{0, 0, 0};
     public int workers = 2;
+    public int mtu = 1420;
 }

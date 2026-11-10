@@ -27,7 +27,8 @@ public class VLessShareLinkParser extends BaseVMessVLessParser {
 
     @Override
     public Proxy parse(String uri) throws BadShareLinkException {
-        if (!uri.startsWith("vless://")) {
+        uri = ShareLinkRegistry.sanitizeShareUri(uri);
+        if (!uri.toLowerCase(java.util.Locale.ROOT).startsWith("vless://")) {
             throw new IllegalArgumentException("not a vless URI: " + uri);
         }
 
@@ -98,7 +99,7 @@ public class VLessShareLinkParser extends BaseVMessVLessParser {
         queries.put("type", streamQueries.remove("type"));
 
         // transport-specific params next
-        for (String key : new String[]{"host", "path", "serviceName", "mode", "authority", "extra"}) {
+        for (String key : new String[]{"headerType", "host", "path", "seed", "serviceName", "mode", "authority", "extra"}) {
             if (streamQueries.containsKey(key)) {
                 queries.put(key, streamQueries.remove(key));
             }
