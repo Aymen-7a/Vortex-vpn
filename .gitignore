@@ -33,3 +33,10 @@ app/src/main/jniLibs/
 app/src/main/cpp/vortex_generated_polymorphic.h
 app/src/main/java/com/github/vortexvpn/service/sharing/VortexPolymorphicGenerated.java
 app/src/test/jniLibs/
+
+# Agent/session artifacts and local preview files are not part of the Android app.
+/.agents/
+/.gemini/
+/.aistudio/
+/tmp/
+/public/assets/aistudio/
