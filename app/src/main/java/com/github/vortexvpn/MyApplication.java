@@ -61,6 +61,38 @@ public class MyApplication extends Application {
         androidx.appcompat.app.AppCompatDelegate.setApplicationLocales(locales);
     }
 
+    public static Context getLocalizedContext(Context context) {
+        if (context == null) return null;
+        String lang = getAppLanguage(context);
+        if (lang == null || lang.trim().isEmpty()) {
+            androidx.core.os.LocaleListCompat appLocales = androidx.appcompat.app.AppCompatDelegate.getApplicationLocales();
+            if (!appLocales.isEmpty() && appLocales.get(0) != null) {
+                lang = appLocales.get(0).toLanguageTag();
+            }
+        }
+        if (lang == null || lang.trim().isEmpty()) {
+            return context;
+        }
+        try {
+            android.content.res.Configuration config = new android.content.res.Configuration(
+                    context.getResources().getConfiguration());
+            java.util.Locale locale = java.util.Locale.forLanguageTag(lang.trim());
+            config.setLocale(locale);
+            return context.createConfigurationContext(config);
+        } catch (Throwable ignored) {
+            return context;
+        }
+    }
+
+    public static String getLocalizedString(Context context, int resId, Object... formatArgs) {
+        Context localized = getLocalizedContext(context);
+        if (localized == null) return "";
+        if (formatArgs == null || formatArgs.length == 0) {
+            return localized.getString(resId);
+        }
+        return localized.getString(resId, formatArgs);
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();

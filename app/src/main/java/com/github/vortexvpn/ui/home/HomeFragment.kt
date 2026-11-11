@@ -59,18 +59,22 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.ViewModelProvider
+import kotlinx.coroutines.delay
 import com.github.vortexvpn.R
 import com.github.vortexvpn.database.Proxy
 import com.github.vortexvpn.database.Rules
@@ -104,6 +108,13 @@ class HomeFragment : Fragment() {
 
         override fun onMessage(msg: String) {
             viewModel.updateMessage(msg)
+        }
+
+        override fun onQuickPopupEvent(
+            event: VortexVpnService.QuickPopupEvent,
+            attemptNumber: Int
+        ) {
+            viewModel.triggerQuickPopup(event, attemptNumber)
         }
     }
 
@@ -161,27 +172,31 @@ class HomeFragment : Fragment() {
     private fun HomeScreen() {
         val vpnState = viewModel.vpnState
         val message = viewModel.message
+        val quickPopup = viewModel.quickPopup
         val groups = viewModel.groups
         val activeTab = viewModel.activeTab
         val selectedProxy = viewModel.selectedProxy
 
-        val connected = vpnState != VortexVpnService.VPNState.DISCONNECTED
-
-        val enabled = vpnState == VortexVpnService.VPNState.CONNECTED ||
-            vpnState == VortexVpnService.VPNState.DISCONNECTED ||
-            vpnState == VortexVpnService.VPNState.STARTING_LIBXI ||
-            vpnState == VortexVpnService.VPNState.ESTABLISHING_VPN
-        val checked = when (vpnState) {
-            VortexVpnService.VPNState.CONNECTED -> true
-            VortexVpnService.VPNState.ESTABLISHING_VPN, VortexVpnService.VPNState.STARTING_LIBXI -> true
-            else -> false
+        LaunchedEffect(quickPopup?.id) {
+            val currentPopup = quickPopup ?: return@LaunchedEffect
+            delay(1000L)
+            viewModel.dismissQuickPopup(currentPopup.id)
         }
 
-        Column(
+        val connected = vpnState != VortexVpnService.VPNState.DISCONNECTED
+
+        val enabled = vpnState != VortexVpnService.VPNState.STOPPING_VPN
+        val checked = vpnState != VortexVpnService.VPNState.DISCONNECTED &&
+            vpnState != VortexVpnService.VPNState.STOPPING_VPN
+
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(MaterialTheme.colorScheme.background),
+                .background(MaterialTheme.colorScheme.background)
         ) {
+            Column(
+                modifier = Modifier.fillMaxSize(),
+            ) {
             if (connected && groups.isNotEmpty()) {
                 Column(
                     modifier = Modifier
@@ -298,6 +313,117 @@ class HomeFragment : Fragment() {
                         SelectedProfileCard(
                             proxy = selectedProxy,
                             onClick = { navigateToProxiesTab() }
+                        )
+                    }
+                }
+            }
+            }
+
+            QuickStatusPopupOverlay(
+                popup = quickPopup,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 24.dp, start = 20.dp, end = 20.dp)
+            )
+        }
+    }
+
+    @Composable
+    private fun QuickStatusPopupOverlay(
+        popup: HomeViewModel.QuickStatusPopupData?,
+        modifier: Modifier = Modifier
+    ) {
+        val darkTheme = isSystemInDarkTheme()
+        AnimatedVisibility(
+            visible = popup != null,
+            enter = fadeIn(animationSpec = tween(160)) + scaleIn(initialScale = 0.92f, animationSpec = tween(160)),
+            exit = fadeOut(animationSpec = tween(160)) + scaleOut(targetScale = 0.92f, animationSpec = tween(160)),
+            modifier = modifier
+        ) {
+            val current = popup ?: return@AnimatedVisibility
+            val isSuccess = current.event == VortexVpnService.QuickPopupEvent.CONNECTED_SUCCESS
+            val isFailure = current.event == VortexVpnService.QuickPopupEvent.CONNECTION_FAILED_RETRYING
+
+            val containerColor = when {
+                isSuccess -> if (darkTheme) Color(0xFF0A2E22) else Color(0xFFE6F8F0)
+                isFailure -> if (darkTheme) ExpiredRedContainerDark else ExpiredRedContainerLight
+                else -> MaterialTheme.colorScheme.secondaryContainer
+            }
+            val borderColor = when {
+                isSuccess -> if (darkTheme) Color(0xFF10B981) else Color(0xFF059669)
+                isFailure -> ExpiredRedBorder
+                else -> MaterialTheme.colorScheme.primary
+            }
+            val contentColor = when {
+                isSuccess -> if (darkTheme) Color(0xFF6EE7B7) else Color(0xFF065F46)
+                isFailure -> if (darkTheme) ExpiredRedTextDark else ExpiredRedTextLight
+                else -> MaterialTheme.colorScheme.onSecondaryContainer
+            }
+            val iconRes = when (current.event) {
+                VortexVpnService.QuickPopupEvent.CONNECTED_SUCCESS -> R.drawable.baseline_check_24
+                VortexVpnService.QuickPopupEvent.CONNECTION_FAILED_RETRYING -> R.drawable.baseline_refresh_24
+                VortexVpnService.QuickPopupEvent.PAUSED_AIRPLANE_MODE -> R.drawable.outline_info_24
+                VortexVpnService.QuickPopupEvent.NETWORK_RESTORED_RESUMING -> R.drawable.baseline_refresh_24
+            }
+            val titleText = when (current.event) {
+                VortexVpnService.QuickPopupEvent.CONNECTED_SUCCESS -> getString(R.string.quick_popup_connected_title)
+                VortexVpnService.QuickPopupEvent.CONNECTION_FAILED_RETRYING -> getString(R.string.quick_popup_failed_retrying_title)
+                VortexVpnService.QuickPopupEvent.PAUSED_AIRPLANE_MODE -> getString(R.string.quick_popup_airplane_paused_title)
+                VortexVpnService.QuickPopupEvent.NETWORK_RESTORED_RESUMING -> getString(R.string.quick_popup_network_restored_title)
+            }
+            val subtitleText = when (current.event) {
+                VortexVpnService.QuickPopupEvent.CONNECTED_SUCCESS -> getString(R.string.quick_popup_connected_subtitle)
+                VortexVpnService.QuickPopupEvent.CONNECTION_FAILED_RETRYING -> getString(R.string.quick_popup_failed_retrying_subtitle)
+                VortexVpnService.QuickPopupEvent.PAUSED_AIRPLANE_MODE -> getString(R.string.quick_popup_airplane_paused_subtitle)
+                VortexVpnService.QuickPopupEvent.NETWORK_RESTORED_RESUMING -> getString(R.string.quick_popup_network_restored_subtitle)
+            }
+
+            Card(
+                shape = RoundedCornerShape(18.dp),
+                border = BorderStroke(1.5.dp, borderColor),
+                colors = CardDefaults.cardColors(containerColor = containerColor),
+                elevation = CardDefaults.cardElevation(defaultElevation = 10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 380.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp)
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = borderColor.copy(alpha = 0.2f),
+                        modifier = Modifier.size(38.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                painter = painterResource(iconRes),
+                                tint = contentColor,
+                                contentDescription = null,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = titleText,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = contentColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = subtitleText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = contentColor.copy(alpha = 0.88f),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }

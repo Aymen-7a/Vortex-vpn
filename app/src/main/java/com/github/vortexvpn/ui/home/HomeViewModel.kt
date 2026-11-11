@@ -27,10 +27,19 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     private val TAG = "HomeViewModel"
 
+    data class QuickStatusPopupData(
+        val id: Long,
+        val event: VortexVpnService.QuickPopupEvent,
+        val attemptNumber: Int
+    )
+
     var vpnState by mutableStateOf(VortexVpnService.VPNState.DISCONNECTED)
         private set
 
     var message by mutableStateOf("")
+        private set
+
+    var quickPopup by mutableStateOf<QuickStatusPopupData?>(null)
         private set
 
     /**
@@ -51,10 +60,27 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateVpnState(state: VortexVpnService.VPNState) {
         vpnState = state
+        if (state == VortexVpnService.VPNState.DISCONNECTED) {
+            quickPopup = null
+        }
     }
 
     fun updateMessage(msg: String) {
         message = msg
+    }
+
+    fun triggerQuickPopup(event: VortexVpnService.QuickPopupEvent, attemptNumber: Int = 0) {
+        quickPopup = QuickStatusPopupData(
+            id = System.nanoTime(),
+            event = event,
+            attemptNumber = attemptNumber
+        )
+    }
+
+    fun dismissQuickPopup(id: Long) {
+        if (quickPopup?.id == id) {
+            quickPopup = null
+        }
     }
 
     fun updateActiveTab(tab: LabelSubscription?) {

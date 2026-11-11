@@ -2349,4 +2349,16 @@ public class TunnelEngineOverhaulTest {
                     new byte[]{0x1f, 0x20, 0x03, (byte) 0xd5}, b3);
         }
     }
+
+    @Test
+    public void testAirplaneModeAndCellularResilienceAndQuickPopupEvents() {
+        assertNotNull(VortexVpnService.ConnectionPhase.valueOf("PAUSED_AIRPLANE_MODE"));
+        assertNotNull(VortexVpnService.ConnectionPhase.valueOf("WAITING_FOR_NETWORK"));
+
+        assertNotNull(VortexVpnService.QuickPopupEvent.valueOf("CONNECTED_SUCCESS"));
+        assertNotNull(VortexVpnService.QuickPopupEvent.valueOf("CONNECTION_FAILED_RETRYING"));
+        assertNotNull(VortexVpnService.QuickPopupEvent.valueOf("PAUSED_AIRPLANE_MODE"));
+        assertNotNull(VortexVpnService.QuickPopupEvent.valueOf("NETWORK_RESTORED_RESUMING"));
+        assertFalse(VortexVpnService.isAirplaneModeActive(null));
+    }
 }

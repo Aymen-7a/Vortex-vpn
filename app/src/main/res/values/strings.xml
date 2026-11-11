@@ -338,4 +338,27 @@
     <string name="no_proxies_empty_subtitle">Tap the (+) button above to add a manual profile or import from clipboard/file</string>
     <string name="no_matching_proxies_title">No matching profiles</string>
     <string name="no_matching_proxies_subtitle">Try a different search term or switch the selected category</string>
+
+    <!-- Cellular Resilience, Airplane Mode IP Hunting & 1s Quick Status Popup -->
+    <string name="quick_popup_connected_title">Connected Successfully</string>
+    <string name="quick_popup_connected_subtitle">VPN tunnel is active and ready</string>
+    <string name="quick_popup_failed_retrying_title">Connection Failed — Retrying…</string>
+    <string name="quick_popup_failed_retrying_subtitle">Authentication not completed, retrying automatically</string>
+    <string name="quick_popup_airplane_paused_title">Airplane Mode Active — Paused</string>
+    <string name="quick_popup_airplane_paused_subtitle">Will resume automatically when network returns</string>
+    <string name="quick_popup_network_restored_title">Network Restored — Connecting…</string>
+    <string name="quick_popup_network_restored_subtitle">Reconnecting automatically on new carrier IP</string>
+
+    <string name="status_airplane_mode_paused">Airplane mode active — paused until network returns</string>
+    <string name="status_waiting_for_network">Waiting for cellular network…</string>
+    <string name="status_network_lost_waiting">Cellular network lost — waiting for connection…</string>
+    <string name="status_network_restored_reconnecting">Network restored — reconnecting automatically…</string>
+    <string name="status_auth_failed_auto_retrying">Connection failed — retrying automatically…</string>
+
+    <string name="log_airplane_mode_paused">Airplane mode detected — pausing tunnel and waiting for network</string>
+    <string name="log_airplane_mode_off_waiting_network">Airplane mode turned off — waiting for cellular IP attachment</string>
+    <string name="log_cellular_lost_paused">Cellular data interrupted — tunnel paused waiting for network return</string>
+    <string name="log_network_restored_reconnecting">Cellular network restored — resuming tunnel immediately on new IP</string>
+    <string name="log_auth_failed_auto_retrying">Authentication or tunnel verification did not complete — retrying automatically</string>
+    <string name="log_core_restarting_auto">Tunnel core stopped — restarting automatically</string>
 </resources>
