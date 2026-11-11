@@ -21,10 +21,10 @@ android {
     applicationId = "com.github.vortexvpn"
     minSdk = 28
     targetSdk = 36
-    // Local baseline: 56. Official GitHub signed builds use a monotonically increasing
+    // Local baseline: 57. Official GitHub signed builds use a monotonically increasing
     // VORTEX_VERSION_CODE derived from the release workflow run number.
-    versionCode = System.getenv("VORTEX_VERSION_CODE")?.toIntOrNull() ?: 56
-    versionName = "2.0.6"
+    versionCode = System.getenv("VORTEX_VERSION_CODE")?.toIntOrNull() ?: 57
+    versionName = "2.0.7"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -177,8 +177,8 @@ val ensureNativeLibs by tasks.registering {
   doLast {
     val expectedBaseArm64Sha256 = "21c1ff02f2252408c0435a3b09beeb95fb3229d96f1d36455fb603919cbc85a8"
     val expectedBaseX86Sha256 = "53f96a1aed7db5421399ba45a16f9183c92589c5247cfb3ba450f7f14605e74d"
-    val expectedVortexCoreArm64Sha256 = "2e7bb11f194a6257693e6f33e6740f642394cd6746af5f937b5c4e661d31673c"
-    val expectedVortexCoreX86Sha256 = "7324c662ff3f6181ca68e88ea399790a57149dde8e105a35ed8a2a19df8f7166"
+    val expectedVortexCoreArm64Sha256 = "fde1ccc5d82d1c319496999093cbe989af99204cade0e9334e95de24e6a17531"
+    val expectedVortexCoreX86Sha256 = "60e6e0ae0bbf8df847cf7f6fc196386342ac507fb4048dd4aaeafdf9e008f963"
 
     val sha256Hex = { target: File ->
       val digest = MessageDigest.getInstance("SHA-256")
@@ -221,8 +221,8 @@ val ensureNativeLibs by tasks.registering {
           i++
         }
       }
-      // Patch (*TLSConfig).Build and (*Config).GetTLSConfig so allowInsecure=1 / bug-host SNI
-      // never triggers PrintRemovedFeatureError and sets InsecureSkipVerify=true while preserving pcs/vcn
+      // Patch (*TLSConfig).Build, (*Config).GetTLSConfig, and (*RandCarrier).verifyPeerCert
+      // so pcs/vcn migration and bug-host SNI work seamlessly without Root CA mismatch errors
       if (isArm64) {
         val off1 = 0x1bf4588 - 0x4000
         val patch1 = hexToBytes("1f2003d5")
@@ -230,6 +230,9 @@ val ensureNativeLibs by tasks.registering {
         val off2 = 0x15f7c84 - 0x4000
         val patch2 = hexToBytes("e20340b222800239026440f9420000b4")
         System.arraycopy(patch2, 0, raw, off2, patch2.size)
+        val off3 = 0x15f73b8 - 0x4000
+        val patch3 = hexToBytes("1f2003d5")
+        System.arraycopy(patch3, 0, raw, off3, patch3.size)
       } else {
         val off1 = 0x1df1339 - 0x4000
         val patch1 = hexToBytes("909090909090")
@@ -237,6 +240,9 @@ val ensureNativeLibs by tasks.registering {
         val off2 = 0x1731598 - 0x4000
         val patch2 = hexToBytes("c681a0000000014883b8c8000000007402eb25")
         System.arraycopy(patch2, 0, raw, off2, patch2.size)
+        val off3 = 0x1730a41 - 0x4000
+        val patch3 = hexToBytes("909090909090")
+        System.arraycopy(patch3, 0, raw, off3, patch3.size)
       }
       dst.parentFile.mkdirs()
       dst.writeBytes(raw)

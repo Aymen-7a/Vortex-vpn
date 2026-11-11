@@ -2233,12 +2233,36 @@ public class TunnelEngineOverhaulTest {
         assertNotNull(resolved);
         assertEquals("172.239.124.4", resolved.getHostAddress());
 
-        // 2. Parse the user's Trojan gRPC carrier bug-host link
+        // 2. Parse the user's Trojan gRPC carrier bug-host link with allowInsecure=1
         com.github.vortexvpn.database.Proxy proxy =
                 com.github.vortexvpn.service.sharelink.ShareLinkRegistry.parse(userLink);
         assertNotNull(proxy);
         assertEquals("trojan", proxy.protocol);
         assertEquals("Trial-ALL573", proxy.label);
+
+        // Verify raw parsed JSON outbound streamSettings.tlsSettings has removed 'allowInsecure'
+        // and replaced it with 'pinnedPeerCertSha256' (pcs) and 'verifyPeerCertByName' (vcn)
+        com.google.gson.JsonObject parsedProxyJson = com.google.gson.JsonParser.parseString(proxy.config).getAsJsonObject();
+        com.google.gson.JsonObject parsedTlsJson = parsedProxyJson.getAsJsonObject("streamSettings").getAsJsonObject("tlsSettings");
+        assertFalse("Parsed JSON tlsSettings must not contain deprecated allowInsecure when allowInsecure=1 is detected",
+                parsedTlsJson.has("allowInsecure"));
+        assertTrue("Parsed JSON tlsSettings must contain pinnedPeerCertSha256 (pcs)",
+                parsedTlsJson.has("pinnedPeerCertSha256"));
+        assertEquals("", parsedTlsJson.get("pinnedPeerCertSha256").getAsString());
+        assertTrue("Parsed JSON tlsSettings must contain verifyPeerCertByName (vcn)",
+                parsedTlsJson.has("verifyPeerCertByName"));
+        assertEquals("eapi.stc.com.sa", parsedTlsJson.get("verifyPeerCertByName").getAsString());
+
+        // Also verify VLESS URI with allowInsecure=1 applies pinnedPeerCertSha256 (pcs) and verifyPeerCertByName (vcn)
+        String vlessInsecureLink = "vless://7b15c4ec-6795-4763-afd9-c638f418bfb1@eapi.stc.com.sa.172.239.124.4.sslip.io:443"
+                + "?type=grpc&serviceName=vless-grpc&mode=gun&security=tls&sni=eapi.stc.com.sa&allowInsecure=1#VLESS-STC";
+        com.github.vortexvpn.database.Proxy vlessProxy =
+                com.github.vortexvpn.service.sharelink.ShareLinkRegistry.parse(vlessInsecureLink);
+        com.google.gson.JsonObject vlessTlsJson = com.google.gson.JsonParser.parseString(vlessProxy.config)
+                .getAsJsonObject().getAsJsonObject("streamSettings").getAsJsonObject("tlsSettings");
+        assertFalse("VLESS JSON tlsSettings must not contain deprecated allowInsecure", vlessTlsJson.has("allowInsecure"));
+        assertEquals("", vlessTlsJson.get("pinnedPeerCertSha256").getAsString());
+        assertEquals("eapi.stc.com.sa", vlessTlsJson.get("verifyPeerCertByName").getAsString());
 
         Gson gson = new Gson();
         Outbound<?> outbound = VortexVpnService.parseTypedOutbound(gson, proxy.protocol, proxy.config);
@@ -2249,6 +2273,10 @@ public class TunnelEngineOverhaulTest {
         assertNotNull(outbound.streamSettings.tlsSettings);
         assertEquals("eapi.stc.com.sa", outbound.streamSettings.tlsSettings.serverName);
         assertEquals("chrome", outbound.streamSettings.tlsSettings.fingerprint);
+        assertNull("allowInsecure must be null when allowInsecure=1 is migrated to pcs and vcn",
+                outbound.streamSettings.tlsSettings.allowInsecure);
+        assertEquals("", outbound.streamSettings.tlsSettings.pinnedPeerCertSha256);
+        assertEquals("eapi.stc.com.sa", outbound.streamSettings.tlsSettings.verifyPeerCertByName);
 
         // 3. Preserve Host/SNI/gRPC authority and redirect endpoint to resolved IP (172.239.124.4)
         android.util.Pair<String, Integer> ep = VortexVpnService.extractEndpointFromOutbound(outbound, proxy.protocol);
@@ -2262,17 +2290,22 @@ public class TunnelEngineOverhaulTest {
         // Even though the URL had alpn=h2,http/1.1, runtime preparation for gRPC strictly enforces alpn=["h2"]
         assertArrayEquals(new String[]{"h2"}, outbound.streamSettings.tlsSettings.alpn);
         assertEquals("eapi.stc.com.sa", outbound.streamSettings.tlsSettings.serverName);
+        assertEquals("eapi.stc.com.sa", outbound.streamSettings.tlsSettings.verifyPeerCertByName);
+        assertEquals("", outbound.streamSettings.tlsSettings.pinnedPeerCertSha256);
         assertEquals("eapi.stc.com.sa", outbound.streamSettings.grpcSettings.authority);
         assertEquals("trojan-grpc", outbound.streamSettings.grpcSettings.serviceName);
         assertNull("allowInsecure must be stripped before Xray v26 JSON serialization",
                 outbound.streamSettings.tlsSettings.allowInsecure);
 
-        // 4. Verify sanitizeXrayV26RemovedFields strips allowInsecure, Trojan flow, and legacy http/h2/splithttp across any config
+        // 4. Verify sanitizeXrayV26RemovedFields replaces allowInsecure with pcs/vcn, strips Trojan flow, and migrates http/h2/splithttp
         com.google.gson.JsonObject rootConfig = new com.google.gson.JsonObject();
         com.google.gson.JsonArray outboundsArr = new com.google.gson.JsonArray();
         com.google.gson.JsonObject rawOb = gson.toJsonTree(outbound).getAsJsonObject();
-        // Simulate a legacy saved DB profile that still had "allowInsecure": true and Trojan "flow"
-        rawOb.getAsJsonObject("streamSettings").getAsJsonObject("tlsSettings").addProperty("allowInsecure", true);
+        // Simulate a legacy saved DB profile that still had "allowInsecure": true, no pcs/vcn, and Trojan "flow"
+        com.google.gson.JsonObject rawTls = rawOb.getAsJsonObject("streamSettings").getAsJsonObject("tlsSettings");
+        rawTls.addProperty("allowInsecure", true);
+        rawTls.remove("pinnedPeerCertSha256");
+        rawTls.remove("verifyPeerCertByName");
         rawOb.getAsJsonObject("settings").getAsJsonArray("servers").get(0).getAsJsonObject().addProperty("flow", "xtls-rprx-vision");
         outboundsArr.add(rawOb);
         rootConfig.add("outbounds", outboundsArr);
@@ -2281,10 +2314,16 @@ public class TunnelEngineOverhaulTest {
         com.google.gson.JsonObject sanitizedTls = rawOb.getAsJsonObject("streamSettings").getAsJsonObject("tlsSettings");
         assertFalse("sanitizeXrayV26RemovedFields must remove allowInsecure from tlsSettings",
                 sanitizedTls.has("allowInsecure"));
+        assertTrue("sanitizeXrayV26RemovedFields must populate pinnedPeerCertSha256",
+                sanitizedTls.has("pinnedPeerCertSha256"));
+        assertEquals("", sanitizedTls.get("pinnedPeerCertSha256").getAsString());
+        assertTrue("sanitizeXrayV26RemovedFields must populate verifyPeerCertByName",
+                sanitizedTls.has("verifyPeerCertByName"));
+        assertEquals("eapi.stc.com.sa", sanitizedTls.get("verifyPeerCertByName").getAsString());
         assertFalse("sanitizeXrayV26RemovedFields must remove flow from Trojan server settings",
                 rawOb.getAsJsonObject("settings").getAsJsonArray("servers").get(0).getAsJsonObject().has("flow"));
 
-        // 5. Verify native libvortexcore.so (arm64-v8a & x86_64) have the allowInsecure + InsecureSkipVerify binary patches applied
+        // 5. Verify native libvortexcore.so (arm64-v8a & x86_64) have the TLSConfig.Build, GetTLSConfig, and verifyPeerCert patches applied
         java.io.File arm64Core = new java.io.File("src/main/jniLibs/arm64-v8a/libvortexcore.so");
         if (!arm64Core.exists()) {
             arm64Core = new java.io.File("app/src/main/jniLibs/arm64-v8a/libvortexcore.so");
@@ -2302,6 +2341,12 @@ public class TunnelEngineOverhaulTest {
             raf.readFully(b2);
             assertArrayEquals("arm64-v8a GetTLSConfig must set InsecureSkipVerify=true",
                     new byte[]{(byte) 0xe2, 0x03, 0x40, (byte) 0xb2, 0x22, (byte) 0x80, 0x02, 0x39}, b2);
+
+            byte[] b3 = new byte[4];
+            raf.seek(0x15f73b8 - 0x4000);
+            raf.readFully(b3);
+            assertArrayEquals("arm64-v8a verifyPeerCert vcn RootCA check must be NOP for bug-host SNI",
+                    new byte[]{0x1f, 0x20, 0x03, (byte) 0xd5}, b3);
         }
     }
 }

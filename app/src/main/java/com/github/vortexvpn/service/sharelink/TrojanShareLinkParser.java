@@ -110,7 +110,13 @@ public class TrojanShareLinkParser extends BaseVMessVLessParser {
             }
 
             if (outbound.streamSettings != null && outbound.streamSettings.tlsSettings != null) {
-                outbound.streamSettings.tlsSettings.allowInsecure = allowInsecure;
+                if (insecureParam != null && !insecureParam.trim().isEmpty()) {
+                    if (allowInsecure) {
+                        outbound.streamSettings.tlsSettings.migrateAllowInsecureToPcsAndVcn(server.address);
+                    } else {
+                        outbound.streamSettings.tlsSettings.allowInsecure = false;
+                    }
+                }
             }
 
             VortexTunnelSettings vt = new VortexTunnelSettings();

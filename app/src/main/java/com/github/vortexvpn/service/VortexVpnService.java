@@ -2298,7 +2298,8 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     /**
      * Sanitizes any fields that were removed in Xray v26 (`xray-core@v1.260327.1`) across all outbounds
      * and inbounds in {@code configJsonObject}, preventing `PrintRemovedFeatureError` panics:
-     * 1. Removes `"allowInsecure"` from `streamSettings.tlsSettings` (while native `libvortexcore.so` handles `InsecureSkipVerify`).
+     * 1. Replaces deprecated `"allowInsecure"` in `streamSettings.tlsSettings` with `"pinnedPeerCertSha256"` (pcs)
+     *    and `"verifyPeerCertByName"` (vcn).
      * 2. Removes `"flow"` from Trojan outbound server entries (`"Flow for Trojan"` removed in Xray v26).
      * 3. Migrates legacy `"http"`, `"h2"`, `"splithttp"` network names in `streamSettings` to `"xhttp"`.
      */
@@ -2333,7 +2334,23 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                     }
                     if (ss.has("tlsSettings") && ss.get("tlsSettings").isJsonObject()) {
                         JsonObject tls = ss.getAsJsonObject("tlsSettings");
+                        boolean migrateInsecure = true;
+                        if (tls.has("allowInsecure") && !tls.get("allowInsecure").isJsonNull()
+                                && tls.get("allowInsecure").isJsonPrimitive()) {
+                            migrateInsecure = tls.get("allowInsecure").getAsBoolean();
+                        }
                         tls.remove("allowInsecure");
+                        if (migrateInsecure) {
+                            if (!tls.has("pinnedPeerCertSha256") || tls.get("pinnedPeerCertSha256").isJsonNull()) {
+                                tls.addProperty("pinnedPeerCertSha256", "");
+                            }
+                            if (!tls.has("verifyPeerCertByName") || tls.get("verifyPeerCertByName").isJsonNull()
+                                    || tls.get("verifyPeerCertByName").getAsString().trim().isEmpty()) {
+                                String sni = (tls.has("serverName") && !tls.get("serverName").isJsonNull())
+                                        ? tls.get("serverName").getAsString().trim() : "";
+                                tls.addProperty("verifyPeerCertByName", sni);
+                            }
+                        }
                         if ("grpc".equalsIgnoreCase(net)) {
                             JsonArray h2Alpn = new JsonArray();
                             h2Alpn.add("h2");
@@ -2386,12 +2403,19 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 type = Outbound.class;
                 break;
         }
-        return com.github.vortexvpn.service.sharing.LockedProfileVault.unsealAndParseWithGson(
+        Outbound<?> result = com.github.vortexvpn.service.sharing.LockedProfileVault.unsealAndParseWithGson(
                 null,
                 gson,
                 configJson,
                 type
         );
+        if (result != null && result.streamSettings != null && result.streamSettings.tlsSettings != null) {
+            if (result.streamSettings.tlsSettings.pinnedPeerCertSha256 != null
+                    || result.streamSettings.tlsSettings.verifyPeerCertByName != null) {
+                result.streamSettings.tlsSettings.allowInsecure = null;
+            }
+        }
+        return result;
     }
 
     /**
@@ -2658,8 +2682,8 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                     || "httpupgrade".equalsIgnoreCase(plan.effectiveXrayNetwork)) {
                 outbound.streamSettings.tlsSettings.alpn = new String[]{"http/1.1"};
             }
-            // Strip allowInsecure from Xray JSON serialization (Xray v26 removed the JSON key; native core handles InsecureSkipVerify)
-            outbound.streamSettings.tlsSettings.allowInsecure = null;
+            // Replace deprecated allowInsecure with pinnedPeerCertSha256 (pcs) and verifyPeerCertByName (vcn)
+            outbound.streamSettings.tlsSettings.migrateAllowInsecureToPcsAndVcn(effectiveHost);
         }
     }
 
@@ -2827,8 +2851,8 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                     || "httpupgrade".equalsIgnoreCase(outbound.streamSettings.network)) {
                 outbound.streamSettings.tlsSettings.alpn = new String[]{"http/1.1"};
             }
-            // Strip allowInsecure from Xray v26 JSON serialization while native core handles InsecureSkipVerify
-            outbound.streamSettings.tlsSettings.allowInsecure = null;
+            // Replace deprecated allowInsecure with pinnedPeerCertSha256 (pcs) and verifyPeerCertByName (vcn)
+            outbound.streamSettings.tlsSettings.migrateAllowInsecureToPcsAndVcn(originalHost);
         } else if ("reality".equals(outbound.streamSettings.security) && outbound.streamSettings.realitySettings != null) {
             if (outbound.streamSettings.realitySettings.serverName == null || outbound.streamSettings.realitySettings.serverName.trim().isEmpty()) {
                 outbound.streamSettings.realitySettings.serverName = originalHost;

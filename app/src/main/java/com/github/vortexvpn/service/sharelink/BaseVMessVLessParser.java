@@ -281,16 +281,18 @@ public abstract class BaseVMessVLessParser implements ShareLinkParser {
                 }
 
                 // pinnedPeerCertSha256 (pcs)
-                ss.tlsSettings.pinnedPeerCertSha256 = nullable(query.get("pcs"), "");
-                if (ss.tlsSettings.pinnedPeerCertSha256.isEmpty()) {
-                    ss.tlsSettings.pinnedPeerCertSha256 = null;
+                String pcs = nullable(query.get("pcs"), "");
+                if (pcs.isEmpty()) {
+                    pcs = nullable(query.get("pinnedPeerCertSha256"), "");
                 }
+                ss.tlsSettings.pinnedPeerCertSha256 = pcs.isEmpty() ? null : pcs;
 
                 // verifyPeerCertByName (vcn)
-                ss.tlsSettings.verifyPeerCertByName = nullable(query.get("vcn"), "");
-                if (ss.tlsSettings.verifyPeerCertByName.isEmpty()) {
-                    ss.tlsSettings.verifyPeerCertByName = null;
+                String vcn = nullable(query.get("vcn"), "");
+                if (vcn.isEmpty()) {
+                    vcn = nullable(query.get("verifyPeerCertByName"), "");
                 }
+                ss.tlsSettings.verifyPeerCertByName = vcn.isEmpty() ? null : vcn;
 
                 String insecureQuery = query.get("allowInsecure");
                 if (insecureQuery == null) {
@@ -298,7 +300,12 @@ public abstract class BaseVMessVLessParser implements ShareLinkParser {
                 }
                 if (insecureQuery != null && !insecureQuery.trim().isEmpty()) {
                     String trimmed = insecureQuery.trim();
-                    ss.tlsSettings.allowInsecure = "1".equals(trimmed) || "true".equalsIgnoreCase(trimmed);
+                    boolean isAllowInsecure = "1".equals(trimmed) || "true".equalsIgnoreCase(trimmed);
+                    if (isAllowInsecure) {
+                        ss.tlsSettings.migrateAllowInsecureToPcsAndVcn(remoteHost);
+                    } else {
+                        ss.tlsSettings.allowInsecure = false;
+                    }
                 } else {
                     ss.tlsSettings.allowInsecure = true;
                 }

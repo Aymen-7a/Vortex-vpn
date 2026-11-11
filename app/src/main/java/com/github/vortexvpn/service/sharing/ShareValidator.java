@@ -201,8 +201,23 @@ public class ShareValidator {
                 }
                 if (ss.has("tlsSettings") && ss.get("tlsSettings").isJsonObject()) {
                     JsonObject tls = ss.getAsJsonObject("tlsSettings");
-                    if (!tls.has("allowInsecure") || tls.get("allowInsecure").isJsonNull()) {
-                        tls.addProperty("allowInsecure", true);
+                    boolean isInsecure = !tls.has("allowInsecure")
+                            || tls.get("allowInsecure").isJsonNull()
+                            || tls.get("allowInsecure").getAsBoolean();
+                    tls.addProperty("allowInsecure", isInsecure);
+                    if (isInsecure) {
+                        if (tls.has("pinnedPeerCertSha256")
+                                && !tls.get("pinnedPeerCertSha256").isJsonNull()
+                                && tls.get("pinnedPeerCertSha256").getAsString().isEmpty()) {
+                            tls.remove("pinnedPeerCertSha256");
+                        }
+                        String sni = (tls.has("serverName") && !tls.get("serverName").isJsonNull())
+                                ? tls.get("serverName").getAsString() : "";
+                        if (tls.has("verifyPeerCertByName")
+                                && !tls.get("verifyPeerCertByName").isJsonNull()
+                                && tls.get("verifyPeerCertByName").getAsString().equals(sni)) {
+                            tls.remove("verifyPeerCertByName");
+                        }
                     }
                 }
             }
