@@ -2361,4 +2361,68 @@ public class TunnelEngineOverhaulTest {
         assertNotNull(VortexVpnService.QuickPopupEvent.valueOf("NETWORK_RESTORED_RESUMING"));
         assertFalse(VortexVpnService.isAirplaneModeActive(null));
     }
+
+    @Test
+    public void testFiveSecondVtxWatchdogAndAntiIdleTransportInjection() {
+        // 1. Verify 5-second VTX Watchdog & Anti-Idle constants
+        assertEquals("VTX Watchdog timer must validate tunnel state every 5 seconds",
+                5L, VortexVpnService.WATCHDOG_INTERVAL_SECONDS);
+        assertEquals("VTX Watchdog anti-idle quiet window must be 4000ms (4s)",
+                4_000L, VortexVpnService.WATCHDOG_ANTI_IDLE_QUIET_WINDOW_MS);
+        assertEquals(60, VortexVpnService.GRPC_ANTI_IDLE_TIMEOUT_SECONDS);
+        assertEquals(10, VortexVpnService.GRPC_HEALTH_CHECK_TIMEOUT_SECONDS);
+        assertEquals(5, VortexVpnService.WS_ANTI_IDLE_HEARTBEAT_SECONDS);
+
+        // 2. Verify 5s Watchdog triggers automatic reconnection when tunnel is down and active network is detected
+        VortexVpnService service = new VortexVpnService();
+        assertEquals(0L, service.getWatchdogValidationCount());
+        assertEquals(0L, service.getWatchdogAutoReconnectTriggers());
+
+        service.runWatchdogValidationCycle();
+        assertEquals("Watchdog validation count must increment on cycle",
+                1L, service.getWatchdogValidationCount());
+        assertEquals("Watchdog must trigger automatic reconnection when tunnel is down and active network is detected",
+                1L, service.getWatchdogAutoReconnectTriggers());
+        assertEquals("Service phase must transition to RECONNECTING when watchdog triggers auto-reconnect",
+                VortexVpnService.ConnectionPhase.RECONNECTING, service.getConnectionPhase());
+
+        // 3. Verify gRPC and WebSocket anti-idle injection in sanitizeXrayV26RemovedFields
+        com.google.gson.JsonObject rootConfig = new com.google.gson.JsonObject();
+        com.google.gson.JsonArray outbounds = new com.google.gson.JsonArray();
+
+        com.google.gson.JsonObject grpcOb = new com.google.gson.JsonObject();
+        grpcOb.addProperty("protocol", "trojan");
+        com.google.gson.JsonObject grpcStream = new com.google.gson.JsonObject();
+        grpcStream.addProperty("network", "grpc");
+        grpcStream.addProperty("security", "tls");
+        com.google.gson.JsonObject grpcSettings = new com.google.gson.JsonObject();
+        grpcSettings.addProperty("serviceName", "trojan-grpc");
+        grpcStream.add("grpcSettings", grpcSettings);
+        grpcOb.add("streamSettings", grpcStream);
+        outbounds.add(grpcOb);
+
+        com.google.gson.JsonObject wsOb = new com.google.gson.JsonObject();
+        wsOb.addProperty("protocol", "vless");
+        com.google.gson.JsonObject wsStream = new com.google.gson.JsonObject();
+        wsStream.addProperty("network", "ws");
+        com.google.gson.JsonObject wsSettings = new com.google.gson.JsonObject();
+        wsSettings.addProperty("path", "/vless");
+        wsSettings.addProperty("heartbeatPeriod", 8);
+        wsStream.add("wsSettings", wsSettings);
+        wsOb.add("streamSettings", wsStream);
+        outbounds.add(wsOb);
+
+        rootConfig.add("outbounds", outbounds);
+        VortexVpnService.sanitizeXrayV26RemovedFields(rootConfig);
+
+        com.google.gson.JsonObject sanitizedGrpc = grpcOb.getAsJsonObject("streamSettings").getAsJsonObject("grpcSettings");
+        assertEquals(60, sanitizedGrpc.get("idle_timeout").getAsInt());
+        assertEquals(10, sanitizedGrpc.get("health_check_timeout").getAsInt());
+        assertTrue("gRPC permit_without_stream must be true so HTTP/2 PING frames prevent idle state",
+                sanitizedGrpc.get("permit_without_stream").getAsBoolean());
+
+        com.google.gson.JsonObject sanitizedWs = wsOb.getAsJsonObject("streamSettings").getAsJsonObject("wsSettings");
+        assertEquals("WebSocket heartbeatPeriod must be tightened to 5s to prevent idle state",
+                5, sanitizedWs.get("heartbeatPeriod").getAsInt());
+    }
 }

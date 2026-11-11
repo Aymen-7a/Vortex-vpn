@@ -218,7 +218,11 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     private volatile String currentCatchAllProtocol = "";
     private volatile Socket activeVerifierSocket = null;
     private ScheduledFuture<?> keepAliveTask = null;
+    private ScheduledFuture<?> watchdogTask = null;
+    private volatile boolean stateWorkInProgress = false;
     private final AtomicInteger consecutiveKeepAliveFailures = new AtomicInteger(0);
+    private final java.util.concurrent.atomic.AtomicLong watchdogValidationCount = new java.util.concurrent.atomic.AtomicLong(0);
+    private final java.util.concurrent.atomic.AtomicLong watchdogAutoReconnectTriggers = new java.util.concurrent.atomic.AtomicLong(0);
     private PowerManager.WakeLock handshakeWakeLock = null;
     private PowerManager.WakeLock sessionWakeLock = null;
     private WifiManager.WifiLock sessionWifiLock = null;
@@ -542,8 +546,121 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     public static final int HEARTBEAT_RECONNECT_THRESHOLD = 4;
     public static final long ANTI_IDLE_PULSE_INTERVAL_SECONDS = 10L;
     public static final long ANTI_IDLE_QUIET_WINDOW_MS = 8_000L;
+    public static final long WATCHDOG_INTERVAL_SECONDS = 5L;
+    public static final long WATCHDOG_ANTI_IDLE_QUIET_WINDOW_MS = 4_000L;
+    public static final int GRPC_ANTI_IDLE_TIMEOUT_SECONDS = 60;
+    public static final int GRPC_HEALTH_CHECK_TIMEOUT_SECONDS = 10;
+    public static final int WS_ANTI_IDLE_HEARTBEAT_SECONDS = 5;
     private volatile long lastHeartbeatDownlinkBytes = 0L;
     private volatile long lastHeartbeatUplinkBytes = 0L;
+
+    public long getWatchdogValidationCount() {
+        return watchdogValidationCount.get();
+    }
+
+    public long getWatchdogAutoReconnectTriggers() {
+        return watchdogAutoReconnectTriggers.get();
+    }
+
+    /**
+     * Starts the 5-second VTX Watchdog Timer that continuously validates tunnel state every 5 seconds:
+     * 1. If the tunnel is down (or paused waiting for network) and an active network interface is detected,
+     *    immediately triggers the automatic reconnection logic to maintain continuous uptime.
+     * 2. If the tunnel is connected, enforces the 5-second Anti-Idle mechanism (pulsing warm socket pools,
+     *    refreshing IPC stats, and sending an in-tunnel micro-pulse whenever quiet for >= 4s) so the tunnel
+     *    never enters an idle state.
+     */
+    private synchronized void startVtxWatchdogTimer() {
+        if (watchdogTask != null && !watchdogTask.isCancelled() && !watchdogTask.isDone()) {
+            return;
+        }
+        ensureSessionLocksHeld();
+        watchdogTask = reconnectScheduler.scheduleWithFixedDelay(
+                this::runWatchdogValidationCycle,
+                WATCHDOG_INTERVAL_SECONDS,
+                WATCHDOG_INTERVAL_SECONDS,
+                TimeUnit.SECONDS
+        );
+    }
+
+    private synchronized void stopVtxWatchdogTimer() {
+        if (watchdogTask != null) {
+            watchdogTask.cancel(false);
+            watchdogTask = null;
+        }
+    }
+
+    /**
+     * Executes a single 5-second watchdog validation and anti-idle cycle.
+     */
+    public void runWatchdogValidationCycle() {
+        try {
+            watchdogValidationCount.incrementAndGet();
+            if (userRequestedDisconnect) {
+                return;
+            }
+
+            boolean airplaneOn = isAirplaneModeActive(this);
+            boolean activeNetwork = !airplaneOn && hasActiveUnderlyingNetwork();
+
+            if (!activeNetwork) {
+                if (vpnState != VPNState.DISCONNECTED
+                        && (!isWaitingForCellularNetwork || (airplaneOn && !isAirplaneModePaused))) {
+                    handleCellularNetworkLost(airplaneOn);
+                }
+                return;
+            }
+
+            // Active network interface is detected
+            ensureSessionLocksHeld();
+
+            // 1. If previously paused for Airplane Mode or waiting for cellular network, resume immediately
+            if (isAirplaneModePaused
+                    || isWaitingForCellularNetwork
+                    || connectionPhase == ConnectionPhase.PAUSED_AIRPLANE_MODE
+                    || connectionPhase == ConnectionPhase.WAITING_FOR_NETWORK) {
+                watchdogAutoReconnectTriggers.incrementAndGet();
+                VortexLogManager.log("Watchdog",
+                        "5s VTX Watchdog: active network interface detected while paused — triggering immediate resume");
+                triggerImmediateNetworkResume("5s VTX Watchdog detected active network interface");
+                return;
+            }
+
+            // 2. Check if the tunnel is down while an active network interface is available
+            boolean coreDead = (vortexCoreProcess == null || !vortexCoreProcess.isAlive());
+            boolean noPendingReconnect = (pendingReconnectTask == null || pendingReconnectTask.isDone());
+            boolean tunnelDown = (vpnState == VPNState.DISCONNECTED && !stateWorkInProgress && noPendingReconnect)
+                    || connectionPhase == ConnectionPhase.FAILED
+                    || (vpnState == VPNState.CONNECTED && coreDead)
+                    || (vpnState == VPNState.STARTING_LIBXI && !stateWorkInProgress && noPendingReconnect && coreDead);
+
+            if (tunnelDown) {
+                watchdogAutoReconnectTriggers.incrementAndGet();
+                VortexLogManager.log("Watchdog",
+                        "5s VTX Watchdog: tunnel is down with active network interface — triggering automatic reconnection");
+                scheduleAutoReconnect(
+                        VortexLogManager.ErrorCode.CORE_EXITED,
+                        "5s VTX Watchdog detected tunnel down with active network",
+                        0L
+                );
+                return;
+            }
+
+            // 3. Tunnel is up: actively prevent the tunnel from entering an idle state
+            if (vpnState == VPNState.CONNECTED && !coreDead) {
+                if (isScreenOff) {
+                    requestCoreStatsQuietly();
+                }
+                pulseAllActiveTunnelEngines();
+                int verifierPort = currentVerifierPort;
+                if (verifierPort > 0 && requiresTunnelVerification(currentCatchAllProtocol)) {
+                    evaluateTunnelHeartbeat(verifierPort, WATCHDOG_ANTI_IDLE_QUIET_WINDOW_MS);
+                }
+            }
+        } catch (Exception e) {
+            Log.d(TAG, "VTX 5s watchdog cycle error: " + e.getMessage());
+        }
+    }
 
     private synchronized void startKeepAliveHeartbeat() {
         stopKeepAliveHeartbeat();
@@ -551,6 +668,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         ensureSessionLocksHeld();
         lastHeartbeatDownlinkBytes = getCombinedDownlinkBytes();
         lastHeartbeatUplinkBytes = getCombinedUplinkBytes();
+        startVtxWatchdogTimer();
         keepAliveTask = reconnectScheduler.scheduleWithFixedDelay(() -> {
             try {
                 if (userRequestedDisconnect || vpnState != VPNState.CONNECTED
@@ -563,6 +681,11 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 }
                 ensureSessionLocksHeld();
                 if (vortexCoreProcess == null || !vortexCoreProcess.isAlive()) {
+                    scheduleAutoReconnect(
+                            VortexLogManager.ErrorCode.CORE_EXITED,
+                            "Keep-alive detected dead core with active network",
+                            0L
+                    );
                     return;
                 }
                 // Keep VortexCore IPC stats refreshed even when screen is off and notificationThread is paused
@@ -574,11 +697,11 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 if (verifierPort <= 0 || !requiresTunnelVerification(currentCatchAllProtocol)) {
                     return;
                 }
-                evaluateTunnelHeartbeat(verifierPort);
+                evaluateTunnelHeartbeat(verifierPort, WATCHDOG_ANTI_IDLE_QUIET_WINDOW_MS);
             } catch (Exception e) {
                 Log.d(TAG, "Keep-alive heartbeat error: " + e.getMessage());
             }
-        }, 8L, ANTI_IDLE_PULSE_INTERVAL_SECONDS, TimeUnit.SECONDS);
+        }, WATCHDOG_INTERVAL_SECONDS, ANTI_IDLE_PULSE_INTERVAL_SECONDS, TimeUnit.SECONDS);
     }
 
     private void requestCoreStatsQuietly() {
@@ -622,6 +745,10 @@ public class VortexVpnService extends VpnService implements SocketProtect {
      *   before counting a failure.
      */
     private void evaluateTunnelHeartbeat(int verifierPort) {
+        evaluateTunnelHeartbeat(verifierPort, WATCHDOG_ANTI_IDLE_QUIET_WINDOW_MS);
+    }
+
+    private void evaluateTunnelHeartbeat(int verifierPort, long quietWindowMs) {
         long now = System.currentTimeMillis();
         long currentDown = getCombinedDownlinkBytes();
         long currentUp = getCombinedUplinkBytes();
@@ -639,11 +766,11 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             }
         }
 
-        // 1. Passive health confirmation ONLY if user traffic arrived very recently (< 8s) AND screen is on.
-        // When screen is off or tunnel has been silent >= 8s, we MUST send an active micro-pulse so strict carrier proxies never idle out!
+        // 1. Passive health confirmation ONLY if user traffic arrived very recently (< quietWindowMs) AND screen is on.
+        // When screen is off or tunnel has been silent >= quietWindowMs, we MUST send an active micro-pulse so strict carrier proxies never idle out!
         boolean recentlyActive = downDelta > 0L
                 && !isScreenOff
-                && (latestDownlinkActivity == 0L || (now - latestDownlinkActivity) < ANTI_IDLE_QUIET_WINDOW_MS);
+                && (latestDownlinkActivity == 0L || (now - latestDownlinkActivity) < quietWindowMs);
         if (recentlyActive) {
             consecutiveKeepAliveFailures.set(0);
             reconnectAttempts.set(0);
@@ -1150,6 +1277,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 isAirplaneModePaused = false;
                 isWaitingForCellularNetwork = false;
                 isXrayConfigStale = false;
+                stopVtxWatchdogTimer();
                 stopKeepAliveHeartbeat();
                 cancelAutoReconnect();
                 closeSocketQuietly(activeVerifierSocket);
@@ -1160,6 +1288,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 isWaitingForCellularNetwork = false;
                 reconnectAttempts.set(0);
                 cancelAutoReconnect();
+                startVtxWatchdogTimer();
             }
             pendingCommand = command;
             vpnStateLock.notify();
@@ -1257,7 +1386,12 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             Runnable work = () -> { };
 
             while (true) {
-                work.run();
+                stateWorkInProgress = true;
+                try {
+                    work.run();
+                } finally {
+                    stateWorkInProgress = false;
+                }
                 work = () -> { };
 
                 synchronized (vpnStateLock) {
@@ -1276,6 +1410,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                         isXrayConfigStale = false;
                         isAirplaneModePaused = false;
                         isWaitingForCellularNetwork = false;
+                        stopVtxWatchdogTimer();
                         stopKeepAliveHeartbeat();
                         cancelAutoReconnect();
 
@@ -2037,6 +2172,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     }
 
     private void stopVPN() {
+        stopVtxWatchdogTimer();
         stopAllTunnelEngines();
 
         try {
@@ -2575,6 +2711,33 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                             h1Alpn.add("http/1.1");
                             tls.add("alpn", h1Alpn);
                         }
+                    }
+                    // Inject native Xray v26 transport-level anti-idle settings so gRPC HTTP/2 and WebSocket
+                    // connections send continuous PING frames and never enter an idle state
+                    if ("grpc".equalsIgnoreCase(net)) {
+                        JsonObject grpc = (ss.has("grpcSettings") && ss.get("grpcSettings").isJsonObject())
+                                ? ss.getAsJsonObject("grpcSettings")
+                                : new JsonObject();
+                        if (!grpc.has("idle_timeout") || grpc.get("idle_timeout").isJsonNull()) {
+                            grpc.addProperty("idle_timeout", GRPC_ANTI_IDLE_TIMEOUT_SECONDS);
+                        }
+                        if (!grpc.has("health_check_timeout") || grpc.get("health_check_timeout").isJsonNull()) {
+                            grpc.addProperty("health_check_timeout", GRPC_HEALTH_CHECK_TIMEOUT_SECONDS);
+                        }
+                        if (!grpc.has("permit_without_stream") || grpc.get("permit_without_stream").isJsonNull()) {
+                            grpc.addProperty("permit_without_stream", true);
+                        }
+                        ss.add("grpcSettings", grpc);
+                    } else if ("ws".equalsIgnoreCase(net)) {
+                        JsonObject ws = (ss.has("wsSettings") && ss.get("wsSettings").isJsonObject())
+                                ? ss.getAsJsonObject("wsSettings")
+                                : new JsonObject();
+                        int currentHb = (ws.has("heartbeatPeriod") && ws.get("heartbeatPeriod").isJsonPrimitive())
+                                ? ws.get("heartbeatPeriod").getAsInt() : 0;
+                        if (currentHb <= 0 || currentHb > WS_ANTI_IDLE_HEARTBEAT_SECONDS) {
+                            ws.addProperty("heartbeatPeriod", WS_ANTI_IDLE_HEARTBEAT_SECONDS);
+                        }
+                        ss.add("wsSettings", ws);
                     }
                 }
             }
