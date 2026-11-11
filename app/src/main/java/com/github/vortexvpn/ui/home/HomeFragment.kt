@@ -179,7 +179,7 @@ class HomeFragment : Fragment() {
 
         LaunchedEffect(quickPopup?.id) {
             val currentPopup = quickPopup ?: return@LaunchedEffect
-            delay(1000L)
+            delay(3000L)
             viewModel.dismissQuickPopup(currentPopup.id)
         }
 
@@ -211,7 +211,7 @@ class HomeFragment : Fragment() {
                         onCheckedChange = { onSwitchCheckedChange(it) }
                     )
 
-                    AnimatedVisibility(visible = message.isNotEmpty()) {
+                    AnimatedVisibility(visible = message.isNotEmpty() && quickPopup == null) {
                         Text(
                             text = message,
                             style = MaterialTheme.typography.bodySmall,
@@ -299,7 +299,7 @@ class HomeFragment : Fragment() {
                             onCheckedChange = { onSwitchCheckedChange(it) }
                         )
 
-                        AnimatedVisibility(visible = message.isNotEmpty()) {
+                        AnimatedVisibility(visible = message.isNotEmpty() && quickPopup == null) {
                             Text(
                                 text = message,
                                 color = MaterialTheme.colorScheme.onBackground,
@@ -322,8 +322,8 @@ class HomeFragment : Fragment() {
             QuickStatusPopupOverlay(
                 popup = quickPopup,
                 modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 24.dp, start = 20.dp, end = 20.dp)
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 16.dp, start = 24.dp, end = 24.dp)
             )
         }
     }
@@ -336,8 +336,8 @@ class HomeFragment : Fragment() {
         val darkTheme = isSystemInDarkTheme()
         AnimatedVisibility(
             visible = popup != null,
-            enter = fadeIn(animationSpec = tween(160)) + scaleIn(initialScale = 0.92f, animationSpec = tween(160)),
-            exit = fadeOut(animationSpec = tween(160)) + scaleOut(targetScale = 0.92f, animationSpec = tween(160)),
+            enter = fadeIn(animationSpec = tween(180)) + scaleIn(initialScale = 0.94f, animationSpec = tween(180)),
+            exit = fadeOut(animationSpec = tween(180)) + scaleOut(targetScale = 0.94f, animationSpec = tween(180)),
             modifier = modifier
         ) {
             val current = popup ?: return@AnimatedVisibility
@@ -371,61 +371,35 @@ class HomeFragment : Fragment() {
                 VortexVpnService.QuickPopupEvent.PAUSED_AIRPLANE_MODE -> getString(R.string.quick_popup_airplane_paused_title)
                 VortexVpnService.QuickPopupEvent.NETWORK_RESTORED_RESUMING -> getString(R.string.quick_popup_network_restored_title)
             }
-            val subtitleText = when (current.event) {
-                VortexVpnService.QuickPopupEvent.CONNECTED_SUCCESS -> getString(R.string.quick_popup_connected_subtitle)
-                VortexVpnService.QuickPopupEvent.CONNECTION_FAILED_RETRYING -> getString(R.string.quick_popup_failed_retrying_subtitle)
-                VortexVpnService.QuickPopupEvent.PAUSED_AIRPLANE_MODE -> getString(R.string.quick_popup_airplane_paused_subtitle)
-                VortexVpnService.QuickPopupEvent.NETWORK_RESTORED_RESUMING -> getString(R.string.quick_popup_network_restored_subtitle)
-            }
 
             Card(
-                shape = RoundedCornerShape(18.dp),
-                border = BorderStroke(1.5.dp, borderColor),
+                shape = RoundedCornerShape(50),
+                border = BorderStroke(1.2.dp, borderColor),
                 colors = CardDefaults.cardColors(containerColor = containerColor),
-                elevation = CardDefaults.cardElevation(defaultElevation = 10.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .widthIn(max = 380.dp)
+                elevation = CardDefaults.cardElevation(defaultElevation = 6.dp),
+                modifier = Modifier.widthIn(max = 340.dp)
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 14.dp)
+                    horizontalArrangement = Arrangement.Center,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
                 ) {
-                    Surface(
-                        shape = CircleShape,
-                        color = borderColor.copy(alpha = 0.2f),
-                        modifier = Modifier.size(38.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                painter = painterResource(iconRes),
-                                tint = contentColor,
-                                contentDescription = null,
-                                modifier = Modifier.size(22.dp)
-                            )
-                        }
-                    }
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = titleText,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = contentColor,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = subtitleText,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = contentColor.copy(alpha = 0.88f),
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
+                    Icon(
+                        painter = painterResource(iconRes),
+                        tint = contentColor,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = titleText,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = contentColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center
+                    )
                 }
             }
         }

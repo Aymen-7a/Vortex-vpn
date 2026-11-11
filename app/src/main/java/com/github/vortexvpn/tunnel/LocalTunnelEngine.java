@@ -96,6 +96,7 @@ public class LocalTunnelEngine {
     public static final long RAPID_KEY_EXCHANGE_WINDOW_MS = 3_500L;
     public static final int MIN_KEY_EXCHANGE_UPLINK_BYTES = 16;
     public static final int MIN_KEY_EXCHANGE_DOWNLINK_BYTES = 16;
+    public static final int MAX_ZERO_DROP_REPLAY_BYTES = 32_768;
     private static final AtomicLong GLOBAL_CONNECTION_SEQ = new AtomicLong(1L);
 
     private static final ConcurrentLinkedQueue<byte[]> RELAY_BUFFER_POOL = new ConcurrentLinkedQueue<>();
@@ -470,7 +471,9 @@ public class LocalTunnelEngine {
     private final AtomicBoolean warmReplenishInProgress = new AtomicBoolean(false);
     private final AtomicLong warmPoolHits = new AtomicLong(0L);
     private final AtomicLong antiIdlePulseCount = new AtomicLong(0L);
+    private final AtomicLong zeroDropReplayCount = new AtomicLong(0L);
     private volatile boolean preWarmEnabled = false;
+    private volatile boolean primaryLoggingEngine = true;
     private volatile int customRelayIdleTimeoutMs = 0;
     private volatile int maxIdleRenewals = DEFAULT_MAX_IDLE_RENEWALS;
     private volatile int connectTimeoutMs = CONNECT_TIMEOUT_MS;
@@ -808,11 +811,24 @@ public class LocalTunnelEngine {
         return antiIdlePulseCount.get();
     }
 
+    public long getZeroDropReplayCount() {
+        return zeroDropReplayCount.get();
+    }
+
+    public void setPrimaryLoggingEngine(boolean primary) {
+        this.primaryLoggingEngine = primary;
+    }
+
+    public boolean isPrimaryLoggingEngine() {
+        return this.primaryLoggingEngine;
+    }
+
     /**
      * Proactively prevents upstream carrier proxies and CGNAT tables from entering an idle state:
-     * 1. Evicts any warm standby connections older than MAX_WARM_CONNECTION_AGE_MS (10s).
+     * 1. Evicts any warm standby connections older than MAX_WARM_CONNECTION_AGE_MS.
      * 2. Re-applies kernel TCP keep-alive options on all currently active sockets.
-     * 3. Replenishes the pre-warmed upstream connection pool so a ready, handshaked socket is always waiting.
+     * 3. Avoids background pre-warm connection churn on HTTP Payload / 101 tunnels where origin
+     *    servers enforce a strict post-upgrade authentication timer.
      */
     public void triggerAntiIdlePulse() {
         if (!isRunning || reconnectingPaused.get()) {
@@ -828,7 +844,7 @@ public class LocalTunnelEngine {
                 }
             }
         }
-        if (preWarmEnabled && tunnelVerified.get()) {
+        if (preWarmEnabled && tunnelVerified.get() && !settings.usePayload) {
             replenishWarmPoolAsync();
         }
     }
@@ -890,8 +906,9 @@ public class LocalTunnelEngine {
         }
         reconnectingPaused.set(false);
         reconnectNotified.set(false);
-        consecutiveFailures.set(0);
-        rotateOrInvalidateHostCache(serverHost);
+        if (consecutiveFailures.getAndSet(0) > 0) {
+            rotateOrInvalidateHostCache(serverHost);
+        }
         drainWarmPool();
         synchronized (activeSockets) {
             for (Socket s : activeSockets) {
@@ -900,7 +917,7 @@ public class LocalTunnelEngine {
                 }
             }
         }
-        if (preWarmEnabled && tunnelVerified.get()) {
+        if (preWarmEnabled && tunnelVerified.get() && !settings.usePayload) {
             replenishWarmPoolAsync();
         }
     }
@@ -1403,7 +1420,7 @@ public class LocalTunnelEngine {
             connectHost = hasProxy ? proxyInfo.host : serverHost;
             int connectPort = hasProxy ? proxyInfo.port : serverPort;
 
-            boolean shouldLogVerbose = firstConnectLogged.compareAndSet(false, true);
+            boolean shouldLogVerbose = primaryLoggingEngine && firstConnectLogged.compareAndSet(false, true);
 
             notifyPhase(hasProxy ? "CONNECTING_PROXY" : "RESOLVING_DNS");
             if (shouldLogVerbose) {
@@ -1417,7 +1434,9 @@ public class LocalTunnelEngine {
             // without failing Xray's stream.
             String connId = "c" + GLOBAL_CONNECTION_SEQ.getAndIncrement();
             long handshakeStartMs = System.currentTimeMillis();
-            int maxHandshakeAttempts = (tunnelVerified.get() || firstHandshakeCompleted.get()) ? 3 : 1;
+            boolean isLoopbackFirstStream = ("127.0.0.1".equals(connectHost) || "localhost".equalsIgnoreCase(connectHost))
+                    && !tunnelVerified.get() && !firstHandshakeCompleted.get();
+            int maxHandshakeAttempts = isLoopbackFirstStream ? 1 : 3;
             PushbackInputStream relayIn = null;
             OutputStream relayOut = null;
             Socket relaySocket = null;
@@ -2911,9 +2930,14 @@ public class LocalTunnelEngine {
 
             if ("[instant_split]".equalsIgnoreCase(delimiter)) {
                 out.flush();
-            } else {
+            } else if ("[delay_split]".equalsIgnoreCase(delimiter)) {
                 out.flush();
-                Thread.sleep(150);
+                Thread.sleep(80);
+            } else {
+                // Standard [split]: flush immediately and yield 2ms so the kernel emits a separate TCP segment
+                // without stalling the handshake for 150ms per split.
+                out.flush();
+                Thread.sleep(2);
             }
         }
 
@@ -3590,13 +3614,27 @@ public class LocalTunnelEngine {
         final AtomicBoolean clientEofReached = new AtomicBoolean(false);
         final AtomicBoolean remoteEofReached = new AtomicBoolean(false);
         final int allowedRenewals = this.maxIdleRenewals;
+        final Object replayLock = new Object();
+        final ByteArrayOutputStream initialUplinkCapture = new ByteArrayOutputStream(2048);
+        final java.util.concurrent.atomic.AtomicReference<Socket> activeRemoteSocketRef =
+                new java.util.concurrent.atomic.AtomicReference<>(remoteSocket);
+        final java.util.concurrent.atomic.AtomicReference<OutputStream> activeRemoteOutRef =
+                new java.util.concurrent.atomic.AtomicReference<>(remoteOut);
 
         Thread t1 = new Thread(() -> {
             byte[] buffer = acquireRelayBuffer();
             int idleRenewals = 0;
             try {
                 InputStream in = clientSocket.getInputStream();
-                while (isRunning && !reconnectingPaused.get() && !clientSocket.isClosed() && !remoteSocket.isClosed()) {
+                while (isRunning && !reconnectingPaused.get() && !clientSocket.isClosed() && !remoteEofReached.get()) {
+                    Socket curRemoteSock = activeRemoteSocketRef.get();
+                    if (curRemoteSock == null || curRemoteSock.isClosed()) {
+                        if (streamDownlinkBytes.get() == 0L && !remoteEofReached.get()) {
+                            Thread.sleep(15);
+                            continue;
+                        }
+                        break;
+                    }
                     int n;
                     try {
                         n = HevSocks5Pipeline.readCoalescedBurst(in, buffer);
@@ -3610,9 +3648,9 @@ public class LocalTunnelEngine {
                             idleRenewals = 0;
                             continue;
                         }
-                        if (idleRenewals < allowedRenewals && !clientSocket.isInputShutdown() && !remoteSocket.isOutputShutdown()) {
+                        if (idleRenewals < allowedRenewals && !clientSocket.isInputShutdown() && !curRemoteSock.isOutputShutdown()) {
                             idleRenewals++;
-                            configureTcpKeepAlive(remoteSocket);
+                            configureTcpKeepAlive(curRemoteSock);
                             continue;
                         }
                         break;
@@ -3627,23 +3665,45 @@ public class LocalTunnelEngine {
                     lastRelayActivityTimeMs.set(now);
                     streamUplinkBytes.addAndGet(n);
                     totalBytesUplink.addAndGet(n);
-                    remoteOut.write(buffer, 0, n);
-                    if (in.available() <= 0) {
-                        remoteOut.flush();
+                    synchronized (replayLock) {
+                        if (streamDownlinkBytes.get() == 0L
+                                && initialUplinkCapture.size() + n <= MAX_ZERO_DROP_REPLAY_BYTES) {
+                            initialUplinkCapture.write(buffer, 0, n);
+                        }
+                        OutputStream curOut = activeRemoteOutRef.get();
+                        if (curOut != null) {
+                            curOut.write(buffer, 0, n);
+                            if (in.available() <= 0) {
+                                curOut.flush();
+                            }
+                        }
                     }
                 }
-                remoteOut.flush();
+                synchronized (replayLock) {
+                    OutputStream curOut = activeRemoteOutRef.get();
+                    if (curOut != null) {
+                        try {
+                            curOut.flush();
+                        } catch (IOException ignored) {
+                        }
+                    }
+                }
                 clientEofReached.set(true);
-                shutdownOutputQuietly(remoteSocket);
+                Socket curRemoteSock = activeRemoteSocketRef.get();
+                shutdownOutputQuietly(curRemoteSock);
                 // Give remoteSocket up to 5s to finish sending any remaining response bytes after client EOF,
                 // preventing half-open CDN sockets from hanging indefinitely.
                 try {
-                    remoteSocket.setSoTimeout(5_000);
+                    if (curRemoteSock != null) {
+                        curRemoteSock.setSoTimeout(5_000);
+                    }
                 } catch (Exception ignored) {
                 }
-            } catch (IOException ignored) {
-                clientEofReached.set(true);
-                closeQuietly(remoteSocket);
+            } catch (Exception ignored) {
+                if (streamDownlinkBytes.get() > 0L || remoteEofReached.get()) {
+                    clientEofReached.set(true);
+                    closeQuietly(activeRemoteSocketRef.get());
+                }
             } finally {
                 releaseRelayBuffer(buffer);
             }
@@ -3654,12 +3714,19 @@ public class LocalTunnelEngine {
         // Run RemoteToClient directly on the current worker thread to halve thread count per stream
         byte[] buffer = acquireRelayBuffer();
         int idleRenewals = 0;
+        int zeroDropReplayAttempts = 0;
+        PushbackInputStream currentRemoteIn = remoteIn;
+        List<WarmUpstreamConnection> failoverConnections = new ArrayList<>(2);
         try {
             OutputStream out = clientSocket.getOutputStream();
-            while (isRunning && !reconnectingPaused.get() && !clientSocket.isClosed() && !remoteSocket.isClosed()) {
+            while (isRunning && !reconnectingPaused.get() && !clientSocket.isClosed()) {
+                Socket curRemoteSock = activeRemoteSocketRef.get();
+                if (curRemoteSock == null || curRemoteSock.isClosed()) {
+                    break;
+                }
                 int n;
                 try {
-                    n = HevSocks5Pipeline.readCoalescedBurst(remoteIn, buffer);
+                    n = HevSocks5Pipeline.readCoalescedBurst(currentRemoteIn, buffer);
                 } catch (SocketTimeoutException ste) {
                     if (clientEofReached.get() || !isRunning || reconnectingPaused.get()) {
                         break;
@@ -3670,14 +3737,60 @@ public class LocalTunnelEngine {
                         idleRenewals = 0;
                         continue;
                     }
-                    if (idleRenewals < allowedRenewals && !remoteSocket.isInputShutdown() && !clientSocket.isOutputShutdown()) {
+                    if (idleRenewals < allowedRenewals && !curRemoteSock.isInputShutdown() && !clientSocket.isOutputShutdown()) {
                         idleRenewals++;
-                        configureTcpKeepAlive(remoteSocket);
+                        configureTcpKeepAlive(curRemoteSock);
                         continue;
                     }
                     break;
+                } catch (IOException readErr) {
+                    n = -1;
                 }
                 if (n == -1) {
+                    // Zero-Drop First-Packet Replay:
+                    // If the upstream Cloudflare/proxy socket closed with 0 downlink bytes right after Xray sent its
+                    // initial Trojan/VLESS handshake burst, transparently dial a fresh upstream connection and replay
+                    // the buffered initial uplink burst so Xray's stream succeeds without dropping!
+                    if (streamDownlinkBytes.get() == 0L
+                            && zeroDropReplayAttempts < 2
+                            && isRunning
+                            && !reconnectingPaused.get()
+                            && !clientSocket.isClosed()) {
+                        byte[] replayPayload;
+                        synchronized (replayLock) {
+                            replayPayload = initialUplinkCapture.toByteArray();
+                        }
+                        if (replayPayload.length == 0 && !clientEofReached.get()) {
+                            // Wait up to 80ms in case t1 is just reading the first burst from clientSocket
+                            Thread.sleep(40);
+                            synchronized (replayLock) {
+                                replayPayload = initialUplinkCapture.toByteArray();
+                            }
+                        }
+                        if (replayPayload.length > 0) {
+                            zeroDropReplayAttempts++;
+                            try {
+                                WarmUpstreamConnection replacement = dialSingleUpstreamConnection(false);
+                                if (replacement != null && replacement.relaySocket != null) {
+                                    failoverConnections.add(replacement);
+                                    replacement.relaySocket.setSoTimeout(effectiveIdleMs);
+                                    synchronized (replayLock) {
+                                        byte[] latestPayload = initialUplinkCapture.toByteArray();
+                                        replacement.relayOut.write(latestPayload);
+                                        replacement.relayOut.flush();
+                                        Socket oldSock = activeRemoteSocketRef.getAndSet(replacement.relaySocket);
+                                        activeRemoteOutRef.set(replacement.relayOut);
+                                        currentRemoteIn = replacement.relayIn;
+                                        closeQuietly(oldSock);
+                                    }
+                                    zeroDropReplayCount.incrementAndGet();
+                                    streamLastActivityMs.set(System.currentTimeMillis());
+                                    continue;
+                                }
+                            } catch (Exception ignoredReplayErr) {
+                            }
+                        }
+                    }
                     break;
                 }
                 idleRenewals = 0;
@@ -3702,7 +3815,7 @@ public class LocalTunnelEngine {
                     }
                 }
                 out.write(buffer, 0, n);
-                if (remoteIn.available() <= 0) {
+                if (currentRemoteIn.available() <= 0) {
                     out.flush();
                 }
             }
@@ -3717,12 +3830,17 @@ public class LocalTunnelEngine {
             remoteEofReached.set(true);
             closeQuietly(clientSocket);
         } finally {
+            remoteEofReached.set(true);
             releaseRelayBuffer(buffer);
         }
 
         t1.join(2_500);
         closeQuietly(clientSocket);
         closeQuietly(remoteSocket);
+        closeQuietly(activeRemoteSocketRef.get());
+        for (WarmUpstreamConnection fc : failoverConnections) {
+            closeWarmConnection(fc);
+        }
 
         long finalUp = streamUplinkBytes.get();
         long finalDown = streamDownlinkBytes.get();

@@ -339,14 +339,14 @@
     <string name="no_matching_proxies_title">No matching profiles</string>
     <string name="no_matching_proxies_subtitle">Try a different search term or switch the selected category</string>
 
-    <!-- Cellular Resilience, Airplane Mode IP Hunting & 1s Quick Status Popup -->
+    <!-- Cellular Resilience, Airplane Mode IP Hunting & Bottom Status Bar -->
     <string name="quick_popup_connected_title">Connected Successfully</string>
     <string name="quick_popup_connected_subtitle">VPN tunnel is active and ready</string>
     <string name="quick_popup_failed_retrying_title">Connection Failed — Retrying…</string>
     <string name="quick_popup_failed_retrying_subtitle">Authentication not completed, retrying automatically</string>
-    <string name="quick_popup_airplane_paused_title">Airplane Mode Active — Paused</string>
+    <string name="quick_popup_airplane_paused_title">Network Disconnected — Waiting to Connect</string>
     <string name="quick_popup_airplane_paused_subtitle">Will resume automatically when network returns</string>
-    <string name="quick_popup_network_restored_title">Network Restored — Connecting…</string>
+    <string name="quick_popup_network_restored_title">Reconnecting…</string>
     <string name="quick_popup_network_restored_subtitle">Reconnecting automatically on new carrier IP</string>
 
     <string name="status_airplane_mode_paused">Airplane mode active — paused until network returns</string>

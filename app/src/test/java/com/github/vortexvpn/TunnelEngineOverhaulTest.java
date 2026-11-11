@@ -2528,4 +2528,124 @@ public class TunnelEngineOverhaulTest {
                 inProgress.reconnectionNecessary);
         assertEquals("KEY_EXCHANGE_IN_PROGRESS", inProgress.reason);
     }
+
+    @Test
+    public void testMultiTunnelParallelBondingAndZeroDropFirstPacketReplayAndBottomNotificationBar() throws Exception {
+        // 1. Verify concise bottom status bar fallback strings in Arabic & English
+        assertEquals("تم انقطاع الشبكة — في انتظار الاتصال",
+                com.github.vortexvpn.service.VortexTransitionNotificationService.resolveFallbackTitleForLanguage(
+                        "ar", VortexVpnService.QuickPopupEvent.PAUSED_AIRPLANE_MODE));
+        assertEquals("Network Disconnected — Waiting to Connect",
+                com.github.vortexvpn.service.VortexTransitionNotificationService.resolveFallbackTitleForLanguage(
+                        "en", VortexVpnService.QuickPopupEvent.PAUSED_AIRPLANE_MODE));
+        assertEquals("تم إعادة الاتصال",
+                com.github.vortexvpn.service.VortexTransitionNotificationService.resolveFallbackTitleForLanguage(
+                        "ar", VortexVpnService.QuickPopupEvent.NETWORK_RESTORED_RESUMING));
+        assertEquals("Reconnecting…",
+                com.github.vortexvpn.service.VortexTransitionNotificationService.resolveFallbackTitleForLanguage(
+                        "en", VortexVpnService.QuickPopupEvent.NETWORK_RESTORED_RESUMING));
+
+        // 2. Verify Multi-Tunnel Parallel Bonding (PARALLEL_TUNNEL_COUNT = 3) for Trojan & VLESS
+        assertEquals(3, VortexVpnService.PARALLEL_TUNNEL_COUNT);
+        String trojanLink = "trojan://pass123@origin.example.com:443?type=ws&path=%2Ftrojan#TrojanParallel";
+        com.github.vortexvpn.database.Proxy trojanProxy =
+                com.github.vortexvpn.service.sharelink.ShareLinkRegistry.parse(trojanLink);
+        Gson gson = new Gson();
+        @SuppressWarnings("unchecked")
+        Outbound<com.github.vortexvpn.xrayconfig.TrojanSettings> trojanOb =
+                (Outbound<com.github.vortexvpn.xrayconfig.TrojanSettings>)
+                        VortexVpnService.parseTypedOutbound(gson, trojanProxy.protocol, trojanProxy.config);
+        java.util.List<Integer> bondedPorts = java.util.Arrays.asList(41001, 41002, 41003);
+        VortexVpnService.redirectOutboundToParallelEndpoints(trojanOb, "trojan", "127.0.0.1", bondedPorts);
+        assertEquals(3, trojanOb.settings.servers.size());
+        assertEquals(41001, trojanOb.settings.servers.get(0).port);
+        assertEquals(41002, trojanOb.settings.servers.get(1).port);
+        assertEquals(41003, trojanOb.settings.servers.get(2).port);
+        assertEquals("pass123", trojanOb.settings.servers.get(2).password);
+
+        // 3. Verify Zero-Drop First-Packet Replay when the first 101 Switching Protocols socket closes
+        // right after receiving Xray's initial Trojan handshake (0 downlink bytes), transparently replaying
+        // the handshake onto a fresh second connection without dropping the client socket!
+        final java.util.concurrent.atomic.AtomicInteger proxyConnections = new java.util.concurrent.atomic.AtomicInteger(0);
+        try (ServerSocket mockProxy = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))) {
+            int proxyPort = mockProxy.getLocalPort();
+            Thread serverThread = new Thread(() -> {
+                try {
+                    while (!mockProxy.isClosed()) {
+                        Socket s = mockProxy.accept();
+                        int connNum = proxyConnections.incrementAndGet();
+                        new Thread(() -> {
+                            try (Socket client = s) {
+                                client.setSoTimeout(3000);
+                                InputStream in = client.getInputStream();
+                                OutputStream out = client.getOutputStream();
+                                // Read initial HTTP payload up to \r\n\r\n
+                                byte[] buf = new byte[1024];
+                                int read = in.read(buf);
+                                if (read <= 0) return;
+                                String resp101 = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+                                out.write(resp101.getBytes(StandardCharsets.US_ASCII));
+                                out.flush();
+
+                                // Read Trojan auth + request burst
+                                int trojanLen = in.read(buf);
+                                if (connNum == 1) {
+                                    // First upstream connection drops immediately with 0 downlink bytes after Trojan header!
+                                    client.close();
+                                    return;
+                                }
+                                // Second connection receives the replayed Trojan burst and replies with HTTP 204!
+                                if (trojanLen > 0) {
+                                    String reply = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n";
+                                    out.write(reply.getBytes(StandardCharsets.US_ASCII));
+                                    out.flush();
+                                }
+                            } catch (Exception ignored) {
+                            }
+                        }).start();
+                    }
+                } catch (Exception ignored) {
+                }
+            });
+            serverThread.setDaemon(true);
+            serverThread.start();
+
+            VortexTunnelSettings vt = new VortexTunnelSettings();
+            vt.useProxy = true;
+            vt.proxyEnabled = true;
+            vt.remoteProxy = "127.0.0.1:" + proxyPort;
+            vt.usePayload = true;
+            vt.customPayload = "GET / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]";
+
+            LocalTunnelEngine engine = new LocalTunnelEngine(
+                    null,
+                    vt,
+                    "origin.example.com",
+                    80,
+                    "tcp",
+                    "origin.example.com",
+                    "/"
+            );
+            int localPort = engine.start();
+            try (Socket xrayClient = new Socket("127.0.0.1", localPort)) {
+                xrayClient.setSoTimeout(4000);
+                OutputStream xOut = xrayClient.getOutputStream();
+                InputStream xIn = xrayClient.getInputStream();
+                byte[] trojanFrame = "TROJAN_HASH_CRLF_GET_GENERATE_204".getBytes(StandardCharsets.US_ASCII);
+                xOut.write(trojanFrame);
+                xOut.flush();
+
+                byte[] replyBuf = new byte[256];
+                int n = xIn.read(replyBuf);
+                assertTrue("Zero-Drop First-Packet Replay must deliver server response without dropping Xray socket", n > 0);
+                String replyStr = new String(replyBuf, 0, n, StandardCharsets.US_ASCII);
+                assertTrue(replyStr.startsWith("HTTP/1.1 204"));
+                assertTrue("Zero-Drop replay count must be >= 1", engine.getZeroDropReplayCount() >= 1);
+                assertTrue("Proxy must have accepted 2 connections (1 dropped + 1 replayed)", proxyConnections.get() >= 2);
+            } finally {
+                engine.stop();
+            }
+        }
+    }
 }
+

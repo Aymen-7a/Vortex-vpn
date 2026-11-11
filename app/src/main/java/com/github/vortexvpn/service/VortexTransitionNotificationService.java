@@ -158,9 +158,9 @@ public final class VortexTransitionNotificationService {
             case CONNECTION_FAILED_RETRYING:
                 return isArabic ? "فشل الاتصال — جارٍ إعادة المحاولة…" : "Connection Failed — Retrying…";
             case PAUSED_AIRPLANE_MODE:
-                return isArabic ? "وضع الطيران مفعّل — إيقاف مؤقت" : "Airplane Mode Active — Paused";
+                return isArabic ? "تم انقطاع الشبكة — في انتظار الاتصال" : "Network Disconnected — Waiting to Connect";
             case NETWORK_RESTORED_RESUMING:
-                return isArabic ? "عادت الشبكة — جارٍ الاتصال…" : "Network Restored — Connecting…";
+                return isArabic ? "تم إعادة الاتصال" : "Reconnecting…";
             default:
                 return "";
         }
