@@ -93,6 +93,9 @@ public class LocalTunnelEngine {
     private static final int MAX_POOLED_BUFFERS = 96;
     private static final int BACKPRESSURE_QUEUE_CAPACITY = 256;
     private static final long BACKPRESSURE_OFFER_TIMEOUT_MS = 5_000L;
+    public static final long RAPID_KEY_EXCHANGE_WINDOW_MS = 3_500L;
+    public static final int MIN_KEY_EXCHANGE_UPLINK_BYTES = 16;
+    public static final int MIN_KEY_EXCHANGE_DOWNLINK_BYTES = 16;
     private static final AtomicLong GLOBAL_CONNECTION_SEQ = new AtomicLong(1L);
 
     private static final ConcurrentLinkedQueue<byte[]> RELAY_BUFFER_POOL = new ConcurrentLinkedQueue<>();
@@ -603,16 +606,131 @@ public class LocalTunnelEngine {
         );
     }
 
+    private final AtomicLong lastKeyExchangeLatencyMs = new AtomicLong(-1L);
+    private final AtomicBoolean keyExchangeVerified = new AtomicBoolean(false);
+    private final AtomicInteger stalledKeyExchangeCount = new AtomicInteger(0);
+
+    public static final class KeyExchangeAssessment {
+        public final boolean keysExchanged;
+        public final boolean rapidKeyExchange;
+        public final boolean reconnectionNecessary;
+        public final long keyExchangeLatencyMs;
+        public final long uplinkBytes;
+        public final long downlinkBytes;
+        public final String reason;
+
+        public KeyExchangeAssessment(
+                boolean keysExchanged,
+                boolean rapidKeyExchange,
+                boolean reconnectionNecessary,
+                long keyExchangeLatencyMs,
+                long uplinkBytes,
+                long downlinkBytes,
+                String reason) {
+            this.keysExchanged = keysExchanged;
+            this.rapidKeyExchange = rapidKeyExchange;
+            this.reconnectionNecessary = reconnectionNecessary;
+            this.keyExchangeLatencyMs = keyExchangeLatencyMs;
+            this.uplinkBytes = uplinkBytes;
+            this.downlinkBytes = downlinkBytes;
+            this.reason = reason;
+        }
+    }
+
+    /**
+     * Evaluates whether a tunnel connection has completed a genuine cryptographic key exchange
+     * (bidirectional inner protocol handshake where both uplink and downlink key material are exchanged
+     * rapidly), distinguishing it from fake/blackhole connections where keys are NOT exchanged and
+     * immediate reconnection is necessary.
+     */
+    public static KeyExchangeAssessment evaluateKeyExchange(
+            long uplinkBytes,
+            long downlinkBytes,
+            long elapsedMs,
+            boolean streamClosedOrTimedOut) {
+        long safeElapsed = Math.max(0L, elapsedMs);
+        if (uplinkBytes >= MIN_KEY_EXCHANGE_UPLINK_BYTES && downlinkBytes >= MIN_KEY_EXCHANGE_DOWNLINK_BYTES) {
+            boolean isRapid = safeElapsed <= RAPID_KEY_EXCHANGE_WINDOW_MS;
+            return new KeyExchangeAssessment(
+                    true,
+                    isRapid,
+                    false,
+                    safeElapsed,
+                    uplinkBytes,
+                    downlinkBytes,
+                    isRapid ? "GENUINE_RAPID_KEY_EXCHANGE" : "GENUINE_KEY_EXCHANGE"
+            );
+        }
+        if (uplinkBytes > 0L && downlinkBytes < MIN_KEY_EXCHANGE_DOWNLINK_BYTES
+                && (streamClosedOrTimedOut || safeElapsed >= RAPID_KEY_EXCHANGE_WINDOW_MS)) {
+            return new KeyExchangeAssessment(
+                    false,
+                    false,
+                    true,
+                    safeElapsed,
+                    uplinkBytes,
+                    downlinkBytes,
+                    "KEYS_NOT_EXCHANGED_ZERO_DOWNLINK_RECONNECT_REQUIRED"
+            );
+        }
+        if (uplinkBytes < MIN_KEY_EXCHANGE_UPLINK_BYTES && downlinkBytes < MIN_KEY_EXCHANGE_DOWNLINK_BYTES
+                && (streamClosedOrTimedOut || safeElapsed >= RAPID_KEY_EXCHANGE_WINDOW_MS)) {
+            return new KeyExchangeAssessment(
+                    false,
+                    false,
+                    true,
+                    safeElapsed,
+                    uplinkBytes,
+                    downlinkBytes,
+                    "KEYS_NOT_EXCHANGED_IDLE_HANDSHAKE_RECONNECT_REQUIRED"
+            );
+        }
+        return new KeyExchangeAssessment(
+                false,
+                false,
+                false,
+                safeElapsed,
+                uplinkBytes,
+                downlinkBytes,
+                "KEY_EXCHANGE_IN_PROGRESS"
+        );
+    }
+
+    public KeyExchangeAssessment assessCurrentKeyExchange(long elapsedMs, boolean streamClosedOrTimedOut) {
+        return evaluateKeyExchange(
+                totalBytesUplink.get(),
+                totalBytesDownlink.get(),
+                elapsedMs,
+                streamClosedOrTimedOut
+        );
+    }
+
+    public boolean isKeyExchangeVerified() {
+        return keyExchangeVerified.get();
+    }
+
+    public long getLastKeyExchangeLatencyMs() {
+        return lastKeyExchangeLatencyMs.get();
+    }
+
+    public int getStalledKeyExchangeCount() {
+        return stalledKeyExchangeCount.get();
+    }
+
     public void markProtocolAuthenticated() {
         transitionState(TunnelState.PROTOCOL_AUTHENTICATION);
     }
 
     public void markKeyExchangeCompleted() {
+        keyExchangeVerified.set(true);
+        stalledKeyExchangeCount.set(0);
         transitionState(TunnelState.KEY_EXCHANGE);
     }
 
     public void markTunnelVerified() {
         transitionState(TunnelState.PROTOCOL_AUTHENTICATION);
+        keyExchangeVerified.set(true);
+        stalledKeyExchangeCount.set(0);
         transitionState(TunnelState.KEY_EXCHANGE);
         transitionState(TunnelState.DATA_PLANE_VERIFICATION);
         tunnelVerified.set(true);
@@ -3463,7 +3581,12 @@ public class LocalTunnelEngine {
             PushbackInputStream remoteIn,
             OutputStream remoteOut,
             int effectiveIdleMs) throws InterruptedException {
-        final AtomicLong streamLastActivityMs = new AtomicLong(System.currentTimeMillis());
+        final long streamStartMs = System.currentTimeMillis();
+        final AtomicLong streamLastActivityMs = new AtomicLong(streamStartMs);
+        final AtomicLong firstUplinkTimeMs = new AtomicLong(0L);
+        final AtomicLong streamUplinkBytes = new AtomicLong(0L);
+        final AtomicLong streamDownlinkBytes = new AtomicLong(0L);
+        final AtomicBoolean streamKeyExchangeRecorded = new AtomicBoolean(false);
         final AtomicBoolean clientEofReached = new AtomicBoolean(false);
         final AtomicBoolean remoteEofReached = new AtomicBoolean(false);
         final int allowedRenewals = this.maxIdleRenewals;
@@ -3499,8 +3622,10 @@ public class LocalTunnelEngine {
                     }
                     idleRenewals = 0;
                     long now = System.currentTimeMillis();
+                    firstUplinkTimeMs.compareAndSet(0L, now);
                     streamLastActivityMs.set(now);
                     lastRelayActivityTimeMs.set(now);
+                    streamUplinkBytes.addAndGet(n);
                     totalBytesUplink.addAndGet(n);
                     remoteOut.write(buffer, 0, n);
                     if (in.available() <= 0) {
@@ -3560,8 +3685,22 @@ public class LocalTunnelEngine {
                 streamLastActivityMs.set(now);
                 lastRelayActivityTimeMs.set(now);
                 lastDownlinkActivityTimeMs.set(now);
+                long downTotal = streamDownlinkBytes.addAndGet(n);
+                long upTotal = streamUplinkBytes.get();
                 totalBytesDownlink.addAndGet(n);
                 consecutiveFailures.set(0);
+                if (!streamKeyExchangeRecorded.get()
+                        && upTotal >= MIN_KEY_EXCHANGE_UPLINK_BYTES
+                        && downTotal >= MIN_KEY_EXCHANGE_DOWNLINK_BYTES
+                        && streamKeyExchangeRecorded.compareAndSet(false, true)) {
+                    long baseMs = firstUplinkTimeMs.get() > 0L ? firstUplinkTimeMs.get() : streamStartMs;
+                    lastKeyExchangeLatencyMs.set(Math.max(0L, now - baseMs));
+                    keyExchangeVerified.set(true);
+                    stalledKeyExchangeCount.set(0);
+                    if (!tunnelVerified.get()) {
+                        transitionState(TunnelState.KEY_EXCHANGE);
+                    }
+                }
                 out.write(buffer, 0, n);
                 if (remoteIn.available() <= 0) {
                     out.flush();
@@ -3584,6 +3723,12 @@ public class LocalTunnelEngine {
         t1.join(2_500);
         closeQuietly(clientSocket);
         closeQuietly(remoteSocket);
+
+        long finalUp = streamUplinkBytes.get();
+        long finalDown = streamDownlinkBytes.get();
+        if (finalUp > 0L && finalDown < MIN_KEY_EXCHANGE_DOWNLINK_BYTES) {
+            stalledKeyExchangeCount.incrementAndGet();
+        }
     }
 
     /**
@@ -3597,9 +3742,14 @@ public class LocalTunnelEngine {
             OutputStream remoteOut,
             int effectiveIdleMs) throws InterruptedException {
         final Object remoteWriteLock = new Object();
+        final long streamStartMs = System.currentTimeMillis();
         final AtomicBoolean streamAlive = new AtomicBoolean(true);
         final AtomicBoolean clientEofReached = new AtomicBoolean(false);
-        final AtomicLong streamLastActivityMs = new AtomicLong(System.currentTimeMillis());
+        final AtomicLong streamLastActivityMs = new AtomicLong(streamStartMs);
+        final AtomicLong firstUplinkTimeMs = new AtomicLong(0L);
+        final AtomicLong streamUplinkBytes = new AtomicLong(0L);
+        final AtomicLong streamDownlinkBytes = new AtomicLong(0L);
+        final AtomicBoolean streamKeyExchangeRecorded = new AtomicBoolean(false);
         final int allowedRenewals = Math.max(DEFAULT_MAX_IDLE_RENEWALS, this.maxIdleRenewals);
 
         Thread wsKeepAlive = new Thread(() -> {
@@ -3670,8 +3820,10 @@ public class LocalTunnelEngine {
                     }
                     idleRenewals = 0;
                     long now = System.currentTimeMillis();
+                    firstUplinkTimeMs.compareAndSet(0L, now);
                     streamLastActivityMs.set(now);
                     lastRelayActivityTimeMs.set(now);
+                    streamUplinkBytes.addAndGet(n);
                     totalBytesUplink.addAndGet(n);
                     secureRandom.nextBytes(maskKey);
                     HevSocks5Pipeline.writeMaskedWebSocketFrameDirect(
@@ -3783,7 +3935,21 @@ public class LocalTunnelEngine {
                             maskOffset += r;
                         }
                         clientOut.write(chunkBuf, 0, r);
+                        long downTotal = streamDownlinkBytes.addAndGet(r);
+                        long upTotal = streamUplinkBytes.get();
                         totalBytesDownlink.addAndGet(r);
+                        if (!streamKeyExchangeRecorded.get()
+                                && upTotal >= MIN_KEY_EXCHANGE_UPLINK_BYTES
+                                && downTotal >= MIN_KEY_EXCHANGE_DOWNLINK_BYTES
+                                && streamKeyExchangeRecorded.compareAndSet(false, true)) {
+                            long baseMs = firstUplinkTimeMs.get() > 0L ? firstUplinkTimeMs.get() : streamStartMs;
+                            lastKeyExchangeLatencyMs.set(Math.max(0L, System.currentTimeMillis() - baseMs));
+                            keyExchangeVerified.set(true);
+                            stalledKeyExchangeCount.set(0);
+                            if (!tunnelVerified.get()) {
+                                transitionState(TunnelState.KEY_EXCHANGE);
+                            }
+                        }
                         remaining -= r;
                     }
                     lastDownlinkActivityTimeMs.set(System.currentTimeMillis());
@@ -3866,6 +4032,12 @@ public class LocalTunnelEngine {
         clientToRemote.join(2_500);
         closeQuietly(clientSocket);
         closeQuietly(remoteSocket);
+
+        long finalUp = streamUplinkBytes.get();
+        long finalDown = streamDownlinkBytes.get();
+        if (finalUp > 0L && finalDown < MIN_KEY_EXCHANGE_DOWNLINK_BYTES) {
+            stalledKeyExchangeCount.incrementAndGet();
+        }
     }
 
     public static byte[] buildMaskedWebSocketFrame(byte firstByte, byte[] data, int offset, int length, byte[] maskKey) {

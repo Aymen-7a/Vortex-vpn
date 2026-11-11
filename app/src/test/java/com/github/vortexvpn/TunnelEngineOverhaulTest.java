@@ -2425,4 +2425,107 @@ public class TunnelEngineOverhaulTest {
         assertEquals("WebSocket heartbeatPeriod must be tightened to 5s to prevent idle state",
                 5, sanitizedWs.get("heartbeatPeriod").getAsInt());
     }
+
+    @Test
+    public void testLocalizedOneSecondTransitionNotifierAndDynamicWatchdogBackoffAndAirplaneModeAndRapidKeyExchange() {
+        // 1. Verify 1-Second (1000ms) Localized Transition Notification Service (English & Arabic)
+        assertEquals(1_000L, com.github.vortexvpn.service.VortexTransitionNotificationService.NOTIFICATION_DURATION_MS);
+
+        assertEquals("Connected Successfully",
+                com.github.vortexvpn.service.VortexTransitionNotificationService.resolveFallbackTitleForLanguage(
+                        "en", VortexVpnService.QuickPopupEvent.CONNECTED_SUCCESS));
+        assertEquals("تم الاتصال بنجاح",
+                com.github.vortexvpn.service.VortexTransitionNotificationService.resolveFallbackTitleForLanguage(
+                        "ar", VortexVpnService.QuickPopupEvent.CONNECTED_SUCCESS));
+
+        assertEquals("Connection Failed — Retrying…",
+                com.github.vortexvpn.service.VortexTransitionNotificationService.resolveFallbackTitleForLanguage(
+                        "en", VortexVpnService.QuickPopupEvent.CONNECTION_FAILED_RETRYING));
+        assertEquals("فشل الاتصال — جارٍ إعادة المحاولة…",
+                com.github.vortexvpn.service.VortexTransitionNotificationService.resolveFallbackTitleForLanguage(
+                        "ar", VortexVpnService.QuickPopupEvent.CONNECTION_FAILED_RETRYING));
+
+        VortexVpnService service = new VortexVpnService();
+        service.dispatchQuickPopupEvent(VortexVpnService.QuickPopupEvent.CONNECTED_SUCCESS, 0);
+        com.github.vortexvpn.service.VortexTransitionNotificationService.TransitionNotificationRecord connectedRec =
+                service.getTransitionNotificationService().getLastRecord();
+        assertNotNull(connectedRec);
+        assertEquals(VortexVpnService.QuickPopupEvent.CONNECTED_SUCCESS, connectedRec.event);
+        assertEquals(1_000L, connectedRec.durationMs);
+
+        service.dispatchQuickPopupEvent(VortexVpnService.QuickPopupEvent.CONNECTION_FAILED_RETRYING, 2);
+        com.github.vortexvpn.service.VortexTransitionNotificationService.TransitionNotificationRecord failedRec =
+                service.getTransitionNotificationService().getLastRecord();
+        assertNotNull(failedRec);
+        assertEquals(VortexVpnService.QuickPopupEvent.CONNECTION_FAILED_RETRYING, failedRec.event);
+        assertEquals(1_000L, failedRec.durationMs);
+        assertEquals(2, failedRec.attemptNumber);
+
+        // 2. Verify 5-Second Watchdog Dynamic Backoff Strategy during consistent background operation
+        assertEquals("Foreground operation must always poll every 5s",
+                5L, VortexVpnService.computeDynamicWatchdogIntervalSeconds(false, true, 20));
+        assertEquals("Disconnected tunnel must always poll every 5s",
+                5L, VortexVpnService.computeDynamicWatchdogIntervalSeconds(true, false, 20));
+        assertEquals("Initial background cycles (<3) must poll every 5s",
+                5L, VortexVpnService.computeDynamicWatchdogIntervalSeconds(true, true, 2));
+        assertEquals("Consistent background operation (3..5 cycles) must back off to 10s",
+                10L, VortexVpnService.computeDynamicWatchdogIntervalSeconds(true, true, 3));
+        assertEquals("Consistent background operation (6..11 cycles) must back off to 15s",
+                15L, VortexVpnService.computeDynamicWatchdogIntervalSeconds(true, true, 6));
+        assertEquals("Long consistent background operation (12+ cycles) must back off to 30s to save battery",
+                30L, VortexVpnService.computeDynamicWatchdogIntervalSeconds(true, true, 12));
+
+        service.setBackgroundOperationState(true);
+        assertTrue(service.isInBackgroundOperation());
+        service.setBackgroundOperationState(false);
+        assertEquals(5L, service.getCurrentWatchdogIntervalSeconds());
+
+        // 3. Verify Specific Airplane Mode Event Monitoring: Pause on Toggle ON & Immediate Resume on Toggle OFF
+        service.onAirplaneModeEvent(true);
+        assertTrue("VTX service must pause reconnection attempts when user is explicitly in airplane mode",
+                service.isPausedForAirplaneMode());
+        assertEquals(VortexVpnService.ConnectionPhase.PAUSED_AIRPLANE_MODE, service.getConnectionPhase());
+        assertFalse("Pending reconnect task must be cancelled while in airplane mode",
+                service.hasPendingReconnectAttempt());
+
+        // While in airplane mode, watchdog cycles must NOT trigger reconnection attempts
+        long triggersBefore = service.getWatchdogAutoReconnectTriggers();
+        service.runWatchdogValidationCycle();
+        assertEquals("Watchdog must not trigger reconnect while paused in airplane mode",
+                triggersBefore, service.getWatchdogAutoReconnectTriggers());
+
+        // Toggle airplane mode OFF -> must immediately exit pause and resume connection
+        service.onAirplaneModeEvent(false);
+        assertFalse("VTX service must immediately clear airplane mode pause upon toggle off",
+                service.isPausedForAirplaneMode());
+        assertEquals("VTX service must immediately transition to RECONNECTING upon airplane mode toggle off",
+                VortexVpnService.ConnectionPhase.RECONNECTING, service.getConnectionPhase());
+
+        // 4. Verify Enhanced Rapid Key-Exchange Detection vs No-Key-Exchange Stalled Connection Detection
+        LocalTunnelEngine.KeyExchangeAssessment rapidGenuine =
+                LocalTunnelEngine.evaluateKeyExchange(128L, 256L, 180L, false);
+        assertTrue("Bidirectional key material exchange must be recognized as genuine",
+                rapidGenuine.keysExchanged);
+        assertTrue("Sub-3.5s key exchange must be recognized as rapid",
+                rapidGenuine.rapidKeyExchange);
+        assertFalse("Genuine connection must not require reconnection",
+                rapidGenuine.reconnectionNecessary);
+        assertEquals("GENUINE_RAPID_KEY_EXCHANGE", rapidGenuine.reason);
+
+        LocalTunnelEngine.KeyExchangeAssessment stalledNoDownlink =
+                LocalTunnelEngine.evaluateKeyExchange(128L, 0L, 4_000L, true);
+        assertFalse("Connection with 0 downlink bytes must not be marked as keys exchanged",
+                stalledNoDownlink.keysExchanged);
+        assertFalse(stalledNoDownlink.rapidKeyExchange);
+        assertTrue("Connection where keys are not exchanged must require immediate reconnection",
+                stalledNoDownlink.reconnectionNecessary);
+        assertEquals("KEYS_NOT_EXCHANGED_ZERO_DOWNLINK_RECONNECT_REQUIRED", stalledNoDownlink.reason);
+
+        LocalTunnelEngine.KeyExchangeAssessment inProgress =
+                LocalTunnelEngine.evaluateKeyExchange(64L, 0L, 300L, false);
+        assertFalse(inProgress.keysExchanged);
+        assertFalse("In-flight handshake under 3.5s on open socket must wait for server key reply",
+                inProgress.reconnectionNecessary);
+        assertEquals("KEY_EXCHANGE_IN_PROGRESS", inProgress.reason);
+    }
 }

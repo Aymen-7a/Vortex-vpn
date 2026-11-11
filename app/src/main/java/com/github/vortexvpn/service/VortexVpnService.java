@@ -193,6 +193,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     private final AtomicInteger reconnectAttempts = new AtomicInteger(0);
     private final SecureRandom jitterRandom = new SecureRandom();
     private ConnectivityManager.NetworkCallback networkCallback = null;
+    private android.database.ContentObserver airplaneModeContentObserver = null;
     private volatile Network lastActiveNetwork = null;
     private volatile boolean isAirplaneModePaused = false;
     private volatile boolean isWaitingForCellularNetwork = false;
@@ -221,8 +222,12 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     private ScheduledFuture<?> watchdogTask = null;
     private volatile boolean stateWorkInProgress = false;
     private final AtomicInteger consecutiveKeepAliveFailures = new AtomicInteger(0);
+    private final AtomicInteger consecutiveHealthyBackgroundCycles = new AtomicInteger(0);
+    private volatile long currentWatchdogIntervalSeconds = 5L;
+    private volatile boolean backgroundOperationDetected = false;
     private final java.util.concurrent.atomic.AtomicLong watchdogValidationCount = new java.util.concurrent.atomic.AtomicLong(0);
     private final java.util.concurrent.atomic.AtomicLong watchdogAutoReconnectTriggers = new java.util.concurrent.atomic.AtomicLong(0);
+    private final VortexTransitionNotificationService transitionNotificationService = new VortexTransitionNotificationService();
     private PowerManager.WakeLock handshakeWakeLock = null;
     private PowerManager.WakeLock sessionWakeLock = null;
     private WifiManager.WifiLock sessionWifiLock = null;
@@ -286,12 +291,15 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         public void onReceive(Context context, Intent intent) {
             String action = intent != null ? intent.getAction() : null;
             if (Intent.ACTION_AIRPLANE_MODE_CHANGED.equals(action)) {
-                boolean airplaneOn = intent.getBooleanExtra("state", false) || isAirplaneModeActive(context);
+                boolean airplaneOn = intent.hasExtra("state")
+                        ? intent.getBooleanExtra("state", false)
+                        : isAirplaneModeActive(context);
                 handleAirplaneModeChanged(airplaneOn);
                 return;
             }
             if (Intent.ACTION_SCREEN_ON.equals(action) || Intent.ACTION_USER_PRESENT.equals(action)) {
                 isScreenOff = false;
+                setBackgroundOperationState(false);
                 synchronized (vpnStateLock) {
                     if (vpnState == VPNState.DISCONNECTED) return;
                 }
@@ -314,6 +322,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                     || PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED.equals(action)) {
                 if (Intent.ACTION_SCREEN_OFF.equals(action)) {
                     isScreenOff = true;
+                    setBackgroundOperationState(true);
                     stopNotificationThread();
                 }
                 synchronized (vpnStateLock) {
@@ -442,10 +451,20 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         return connectionPhase;
     }
 
+    public VortexTransitionNotificationService getTransitionNotificationService() {
+        return transitionNotificationService;
+    }
+
     private void setConnectionPhase(ConnectionPhase phase) {
         if (phase == null || this.connectionPhase == phase) return;
+        ConnectionPhase prev = this.connectionPhase;
         this.connectionPhase = phase;
         Log.d(TAG, "Phase -> " + phase.name());
+        if (phase == ConnectionPhase.CONNECTED && prev != ConnectionPhase.CONNECTED) {
+            dispatchQuickPopupEvent(QuickPopupEvent.CONNECTED_SUCCESS, 0);
+        } else if (phase == ConnectionPhase.FAILED && prev != ConnectionPhase.FAILED && !userRequestedDisconnect) {
+            dispatchQuickPopupEvent(QuickPopupEvent.CONNECTION_FAILED_RETRYING, reconnectAttempts.get() + 1);
+        }
     }
 
     private void pauseAllTunnelEnginesForReconnect() {
@@ -547,6 +566,10 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     public static final long ANTI_IDLE_PULSE_INTERVAL_SECONDS = 10L;
     public static final long ANTI_IDLE_QUIET_WINDOW_MS = 8_000L;
     public static final long WATCHDOG_INTERVAL_SECONDS = 5L;
+    public static final long WATCHDOG_MAX_BACKGROUND_INTERVAL_SECONDS = 30L;
+    public static final int WATCHDOG_BACKGROUND_STREAK_STEP_1 = 3;
+    public static final int WATCHDOG_BACKGROUND_STREAK_STEP_2 = 6;
+    public static final int WATCHDOG_BACKGROUND_STREAK_STEP_3 = 12;
     public static final long WATCHDOG_ANTI_IDLE_QUIET_WINDOW_MS = 4_000L;
     public static final int GRPC_ANTI_IDLE_TIMEOUT_SECONDS = 60;
     public static final int GRPC_HEALTH_CHECK_TIMEOUT_SECONDS = 10;
@@ -562,28 +585,105 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         return watchdogAutoReconnectTriggers.get();
     }
 
+    public long getCurrentWatchdogIntervalSeconds() {
+        return currentWatchdogIntervalSeconds;
+    }
+
+    public int getConsecutiveHealthyBackgroundCycles() {
+        return consecutiveHealthyBackgroundCycles.get();
+    }
+
     /**
-     * Starts the 5-second VTX Watchdog Timer that continuously validates tunnel state every 5 seconds:
+     * Computes the dynamic watchdog polling interval in seconds:
+     * - Base interval is 5s (WATCHDOG_INTERVAL_SECONDS) during foreground operation, state transitions,
+     *   reconnections, or initial background stabilization.
+     * - When consistent background operation is detected (backgroundOperation == true && tunnelConnected == true),
+     *   progressively increases the polling interval (5s -> 10s -> 15s -> 30s) based on consecutive
+     *   healthy background cycles to save battery life.
+     */
+    public static long computeDynamicWatchdogIntervalSeconds(
+            boolean backgroundOperation,
+            boolean tunnelConnected,
+            int consecutiveHealthyBackgroundCycles) {
+        if (!backgroundOperation || !tunnelConnected || consecutiveHealthyBackgroundCycles < WATCHDOG_BACKGROUND_STREAK_STEP_1) {
+            return WATCHDOG_INTERVAL_SECONDS;
+        }
+        if (consecutiveHealthyBackgroundCycles < WATCHDOG_BACKGROUND_STREAK_STEP_2) {
+            return 10L;
+        }
+        if (consecutiveHealthyBackgroundCycles < WATCHDOG_BACKGROUND_STREAK_STEP_3) {
+            return 15L;
+        }
+        return WATCHDOG_MAX_BACKGROUND_INTERVAL_SECONDS;
+    }
+
+    public void setBackgroundOperationState(boolean inBackground) {
+        this.backgroundOperationDetected = inBackground;
+        if (!inBackground) {
+            resetWatchdogDynamicBackoff();
+        }
+    }
+
+    public boolean isInBackgroundOperation() {
+        if (backgroundOperationDetected || isScreenOff) {
+            return true;
+        }
+        synchronized (listeners) {
+            return listeners.isEmpty() && vpnState == VPNState.CONNECTED;
+        }
+    }
+
+    public synchronized void resetWatchdogDynamicBackoff() {
+        consecutiveHealthyBackgroundCycles.set(0);
+        if (currentWatchdogIntervalSeconds != WATCHDOG_INTERVAL_SECONDS) {
+            updateWatchdogPollingInterval(WATCHDOG_INTERVAL_SECONDS);
+        } else {
+            currentWatchdogIntervalSeconds = WATCHDOG_INTERVAL_SECONDS;
+        }
+    }
+
+    private synchronized void updateWatchdogPollingInterval(long newIntervalSeconds) {
+        long clamped = Math.max(WATCHDOG_INTERVAL_SECONDS, Math.min(WATCHDOG_MAX_BACKGROUND_INTERVAL_SECONDS, newIntervalSeconds));
+        if (this.currentWatchdogIntervalSeconds == clamped && watchdogTask != null && !watchdogTask.isCancelled() && !watchdogTask.isDone()) {
+            return;
+        }
+        this.currentWatchdogIntervalSeconds = clamped;
+        if (watchdogTask != null && !watchdogTask.isCancelled()) {
+            watchdogTask.cancel(false);
+            watchdogTask = reconnectScheduler.scheduleWithFixedDelay(
+                    this::runWatchdogValidationCycle,
+                    clamped,
+                    clamped,
+                    TimeUnit.SECONDS
+            );
+        }
+    }
+
+    /**
+     * Starts the 5-second VTX Watchdog Timer (with dynamic background backoff) that continuously validates
+     * tunnel state:
      * 1. If the tunnel is down (or paused waiting for network) and an active network interface is detected,
      *    immediately triggers the automatic reconnection logic to maintain continuous uptime.
-     * 2. If the tunnel is connected, enforces the 5-second Anti-Idle mechanism (pulsing warm socket pools,
-     *    refreshing IPC stats, and sending an in-tunnel micro-pulse whenever quiet for >= 4s) so the tunnel
-     *    never enters an idle state.
+     * 2. If the tunnel is connected, enforces the Anti-Idle mechanism and dynamically scales the polling
+     *    interval (5s -> 10s -> 15s -> 30s) during consistent background operation to save battery life.
      */
     private synchronized void startVtxWatchdogTimer() {
         if (watchdogTask != null && !watchdogTask.isCancelled() && !watchdogTask.isDone()) {
             return;
         }
+        currentWatchdogIntervalSeconds = WATCHDOG_INTERVAL_SECONDS;
         ensureSessionLocksHeld();
         watchdogTask = reconnectScheduler.scheduleWithFixedDelay(
                 this::runWatchdogValidationCycle,
-                WATCHDOG_INTERVAL_SECONDS,
-                WATCHDOG_INTERVAL_SECONDS,
+                currentWatchdogIntervalSeconds,
+                currentWatchdogIntervalSeconds,
                 TimeUnit.SECONDS
         );
     }
 
     private synchronized void stopVtxWatchdogTimer() {
+        consecutiveHealthyBackgroundCycles.set(0);
+        currentWatchdogIntervalSeconds = WATCHDOG_INTERVAL_SECONDS;
         if (watchdogTask != null) {
             watchdogTask.cancel(false);
             watchdogTask = null;
@@ -591,7 +691,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     }
 
     /**
-     * Executes a single 5-second watchdog validation and anti-idle cycle.
+     * Executes a single watchdog validation and anti-idle cycle.
      */
     public void runWatchdogValidationCycle() {
         try {
@@ -600,13 +700,18 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 return;
             }
 
-            boolean airplaneOn = isAirplaneModeActive(this);
-            boolean activeNetwork = !airplaneOn && hasActiveUnderlyingNetwork();
+            if (isAirplaneModePaused || isAirplaneModeActive(this)) {
+                if (vpnState != VPNState.DISCONNECTED && !isAirplaneModePaused) {
+                    handleCellularNetworkLost(true);
+                }
+                return;
+            }
 
+            boolean activeNetwork = hasActiveUnderlyingNetwork();
             if (!activeNetwork) {
-                if (vpnState != VPNState.DISCONNECTED
-                        && (!isWaitingForCellularNetwork || (airplaneOn && !isAirplaneModePaused))) {
-                    handleCellularNetworkLost(airplaneOn);
+                resetWatchdogDynamicBackoff();
+                if (vpnState != VPNState.DISCONNECTED && !isWaitingForCellularNetwork) {
+                    handleCellularNetworkLost(false);
                 }
                 return;
             }
@@ -615,10 +720,10 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             ensureSessionLocksHeld();
 
             // 1. If previously paused for Airplane Mode or waiting for cellular network, resume immediately
-            if (isAirplaneModePaused
-                    || isWaitingForCellularNetwork
+            if (isWaitingForCellularNetwork
                     || connectionPhase == ConnectionPhase.PAUSED_AIRPLANE_MODE
                     || connectionPhase == ConnectionPhase.WAITING_FOR_NETWORK) {
+                resetWatchdogDynamicBackoff();
                 watchdogAutoReconnectTriggers.incrementAndGet();
                 VortexLogManager.log("Watchdog",
                         "5s VTX Watchdog: active network interface detected while paused — triggering immediate resume");
@@ -635,6 +740,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                     || (vpnState == VPNState.STARTING_LIBXI && !stateWorkInProgress && noPendingReconnect && coreDead);
 
             if (tunnelDown) {
+                resetWatchdogDynamicBackoff();
                 watchdogAutoReconnectTriggers.incrementAndGet();
                 VortexLogManager.log("Watchdog",
                         "5s VTX Watchdog: tunnel is down with active network interface — triggering automatic reconnection");
@@ -646,7 +752,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 return;
             }
 
-            // 3. Tunnel is up: actively prevent the tunnel from entering an idle state
+            // 3. Tunnel is up: actively prevent the tunnel from entering an idle state and apply dynamic background backoff
             if (vpnState == VPNState.CONNECTED && !coreDead) {
                 if (isScreenOff) {
                     requestCoreStatsQuietly();
@@ -655,6 +761,14 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 int verifierPort = currentVerifierPort;
                 if (verifierPort > 0 && requiresTunnelVerification(currentCatchAllProtocol)) {
                     evaluateTunnelHeartbeat(verifierPort, WATCHDOG_ANTI_IDLE_QUIET_WINDOW_MS);
+                }
+                if (isInBackgroundOperation() && consecutiveKeepAliveFailures.get() == 0
+                        && connectionPhase == ConnectionPhase.CONNECTED) {
+                    int streak = consecutiveHealthyBackgroundCycles.incrementAndGet();
+                    long nextInterval = computeDynamicWatchdogIntervalSeconds(true, true, streak);
+                    updateWatchdogPollingInterval(nextInterval);
+                } else {
+                    resetWatchdogDynamicBackoff();
                 }
             }
         } catch (Exception e) {
@@ -812,12 +926,16 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         }
 
         int fails = consecutiveKeepAliveFailures.incrementAndGet();
+        resetWatchdogDynamicBackoff();
         LocalTunnelEngine.clearDnsCache();
-        String stallContext = (upDelta > 1024L && downDelta == 0L)
-                ? " (uplink +" + upDelta + "B but downlink=0 B/s)"
+        LocalTunnelEngine.KeyExchangeAssessment keAssessment = LocalTunnelEngine.evaluateKeyExchange(
+                upDelta, downDelta, LocalTunnelEngine.RAPID_KEY_EXCHANGE_WINDOW_MS, true);
+        String stallContext = (upDelta > 0L && downDelta == 0L)
+                ? " (uplink +" + upDelta + "B but downlink=0 B/s — " + keAssessment.reason + ")"
                 : " (idle/no response)";
 
-        if (fails >= HEARTBEAT_DEGRADED_THRESHOLD && connectionPhase == ConnectionPhase.CONNECTED) {
+        if ((fails >= HEARTBEAT_DEGRADED_THRESHOLD || (upDelta >= LocalTunnelEngine.MIN_KEY_EXCHANGE_UPLINK_BYTES && keAssessment.reconnectionNecessary))
+                && connectionPhase == ConnectionPhase.CONNECTED) {
             // Attempt V8 Stage-1 Zero-Downtime Soft Hot-Heal before declaring tunnel degraded
             if (performZeroDowntimeSoftHeal(verifierPort)) {
                 consecutiveKeepAliveFailures.set(0);
@@ -836,7 +954,10 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             return;
         }
 
-        if (fails >= HEARTBEAT_RECONNECT_THRESHOLD && !userRequestedDisconnect) {
+        boolean keyExchangeStalled = upDelta >= LocalTunnelEngine.MIN_KEY_EXCHANGE_UPLINK_BYTES
+                && downDelta == 0L
+                && keAssessment.reconnectionNecessary;
+        if ((fails >= HEARTBEAT_RECONNECT_THRESHOLD || keyExchangeStalled) && !userRequestedDisconnect) {
             consecutiveKeepAliveFailures.set(0);
             // Final zero-downtime soft-heal attempt before full core reload
             if (performZeroDowntimeSoftHeal(verifierPort)) {
@@ -846,8 +967,8 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 return;
             }
             scheduleAutoReconnect(
-                    VortexLogManager.ErrorCode.REMOTE_TIMEOUT,
-                    "Tunnel unresponsive after " + fails + " health checks" + stallContext);
+                    keyExchangeStalled ? VortexLogManager.ErrorCode.PROTOCOL_AUTH_FAILED : VortexLogManager.ErrorCode.REMOTE_TIMEOUT,
+                    "Tunnel unresponsive / keys not exchanged after " + fails + " health checks" + stallContext);
         }
     }
 
@@ -977,31 +1098,45 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         }
     }
 
-    private void handleAirplaneModeChanged(boolean airplaneOn) {
+    public boolean isPausedForAirplaneMode() {
+        return isAirplaneModePaused || connectionPhase == ConnectionPhase.PAUSED_AIRPLANE_MODE;
+    }
+
+    public boolean hasPendingReconnectAttempt() {
+        return pendingReconnectTask != null && !pendingReconnectTask.isDone();
+    }
+
+    public synchronized void onAirplaneModeEvent(boolean airplaneOn) {
+        handleAirplaneModeChanged(airplaneOn);
+    }
+
+    public synchronized void handleAirplaneModeChanged(boolean airplaneOn) {
         if (userRequestedDisconnect) return;
-        synchronized (vpnStateLock) {
-            if (vpnState == VPNState.DISCONNECTED) return;
-        }
+        resetWatchdogDynamicBackoff();
         if (airplaneOn) {
-            handleCellularNetworkLost(true);
+            handleCellularNetworkLost(true, true);
         } else {
             isAirplaneModePaused = false;
             VortexLogManager.log("Network", MyApplication.getLocalizedString(this, R.string.log_airplane_mode_off_waiting_network));
             sendMessage(MyApplication.getLocalizedString(this, R.string.status_waiting_for_network));
-            if (hasActiveUnderlyingNetwork()) {
-                triggerImmediateNetworkResume("Airplane mode disabled — cellular ready");
-            }
+            // Immediately resume reconnection upon Airplane Mode toggle off
+            triggerImmediateNetworkResume("Airplane mode toggled off — resuming immediately", true);
         }
     }
 
     private synchronized void handleCellularNetworkLost(boolean dueToAirplaneMode) {
+        handleCellularNetworkLost(dueToAirplaneMode, false);
+    }
+
+    private synchronized void handleCellularNetworkLost(boolean dueToAirplaneMode, boolean forceEvenIfDisconnected) {
         if (userRequestedDisconnect) return;
         synchronized (vpnStateLock) {
-            if (vpnState == VPNState.DISCONNECTED) return;
+            if (vpnState == VPNState.DISCONNECTED && !forceEvenIfDisconnected) return;
         }
         boolean wasAlreadyAirplanePaused = isAirplaneModePaused;
         isAirplaneModePaused = dueToAirplaneMode;
         isWaitingForCellularNetwork = true;
+        resetWatchdogDynamicBackoff();
         stopKeepAliveHeartbeat();
         cancelAutoReconnect();
         closeSocketQuietly(activeVerifierSocket);
@@ -1036,7 +1171,12 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     }
 
     private synchronized void triggerImmediateNetworkResume(String detail) {
-        if (userRequestedDisconnect || isAirplaneModeActive(this)) return;
+        triggerImmediateNetworkResume(detail, false);
+    }
+
+    private synchronized void triggerImmediateNetworkResume(String detail, boolean explicitAirplaneToggleOff) {
+        if (userRequestedDisconnect) return;
+        if (!explicitAirplaneToggleOff && isAirplaneModeActive(this)) return;
         boolean wasWaitingOrPaused = isAirplaneModePaused
                 || isWaitingForCellularNetwork
                 || connectionPhase == ConnectionPhase.PAUSED_AIRPLANE_MODE
@@ -1044,9 +1184,11 @@ public class VortexVpnService extends VpnService implements SocketProtect {
 
         isAirplaneModePaused = false;
         isWaitingForCellularNetwork = false;
+        resetWatchdogDynamicBackoff();
         LocalTunnelEngine.clearDnsCache();
         reconnectAttempts.set(0);
         cancelAutoReconnect();
+        setConnectionPhase(ConnectionPhase.RECONNECTING);
 
         if (wasWaitingOrPaused) {
             sendMessage(MyApplication.getLocalizedString(this, R.string.status_network_restored_reconnecting));
@@ -1208,6 +1350,24 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         } catch (Exception e) {
             Log.w(TAG, "Failed to register network callback: " + e.getMessage());
         }
+        try {
+            if (getContentResolver() != null) {
+                airplaneModeContentObserver = new android.database.ContentObserver(new Handler(Looper.getMainLooper())) {
+                    @Override
+                    public void onChange(boolean selfChange) {
+                        boolean airplaneOn = isAirplaneModeActive(VortexVpnService.this);
+                        handleAirplaneModeChanged(airplaneOn);
+                    }
+                };
+                getContentResolver().registerContentObserver(
+                        android.provider.Settings.Global.getUriFor(android.provider.Settings.Global.AIRPLANE_MODE_ON),
+                        false,
+                        airplaneModeContentObserver
+                );
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed to register airplane mode ContentObserver: " + t.getMessage());
+        }
     }
 
     private void unregisterNetworkMonitor() {
@@ -1222,6 +1382,13 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         } catch (Exception e) {
             Log.w(TAG, "Failed to unregister network callback: " + e.getMessage());
         }
+        try {
+            if (airplaneModeContentObserver != null && getContentResolver() != null) {
+                getContentResolver().unregisterContentObserver(airplaneModeContentObserver);
+                airplaneModeContentObserver = null;
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private void setStateRaw(VPNState newState) {
@@ -1232,13 +1399,30 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             VortexLogManager.log("VPN", "Disconnected");
         }
 
-        new Handler(Looper.getMainLooper()).post(() -> {
+        try {
+            Looper mainLooper = Looper.getMainLooper();
+            if (mainLooper != null) {
+                new Handler(mainLooper).post(() -> {
+                    synchronized (listeners) {
+                        for (VPNStateListener listener : listeners) {
+                            listener.onStateChanged(newState);
+                        }
+                    }
+                });
+            } else {
+                synchronized (listeners) {
+                    for (VPNStateListener listener : listeners) {
+                        listener.onStateChanged(newState);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
             synchronized (listeners) {
                 for (VPNStateListener listener : listeners) {
                     listener.onStateChanged(newState);
                 }
             }
-        });
+        }
 
         vpnState = newState;
     }
@@ -1250,24 +1434,66 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     }
 
     private void sendMessage(String msg) {
-        new Handler(Looper.getMainLooper()).post(() -> {
+        try {
+            Looper mainLooper = Looper.getMainLooper();
+            if (mainLooper != null) {
+                new Handler(mainLooper).post(() -> {
+                    synchronized (listeners) {
+                        for (VPNStateListener listener : listeners) {
+                            listener.onMessage(msg);
+                        }
+                    }
+                });
+            } else {
+                synchronized (listeners) {
+                    for (VPNStateListener listener : listeners) {
+                        listener.onMessage(msg);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
             synchronized (listeners) {
                 for (VPNStateListener listener : listeners) {
                     listener.onMessage(msg);
                 }
             }
-        });
+        }
     }
 
-    private void dispatchQuickPopupEvent(QuickPopupEvent event, int attemptNumber) {
+    private boolean hasBoundUiListeners() {
+        synchronized (listeners) {
+            return !listeners.isEmpty();
+        }
+    }
+
+    public void dispatchQuickPopupEvent(QuickPopupEvent event, int attemptNumber) {
         if (event == null) return;
-        new Handler(Looper.getMainLooper()).post(() -> {
+        boolean hasUi = hasBoundUiListeners();
+        transitionNotificationService.notifyStateTransition(this, event, attemptNumber, hasUi);
+        try {
+            Looper mainLooper = Looper.getMainLooper();
+            if (mainLooper != null) {
+                new Handler(mainLooper).post(() -> {
+                    synchronized (listeners) {
+                        for (VPNStateListener listener : listeners) {
+                            listener.onQuickPopupEvent(event, attemptNumber);
+                        }
+                    }
+                });
+            } else {
+                synchronized (listeners) {
+                    for (VPNStateListener listener : listeners) {
+                        listener.onQuickPopupEvent(event, attemptNumber);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
             synchronized (listeners) {
                 for (VPNStateListener listener : listeners) {
                     listener.onQuickPopupEvent(event, attemptNumber);
                 }
             }
-        });
+        }
     }
 
     private void updateCommand(Command command) {
@@ -1501,7 +1727,6 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                                 setConnectionPhase(ConnectionPhase.CONNECTED);
                                 setState(VPNState.CONNECTED);
                                 sendMessage("");
-                                dispatchQuickPopupEvent(QuickPopupEvent.CONNECTED_SUCCESS, 0);
                                 startKeepAliveHeartbeat();
                                 VortexLogManager.log("VPN", "Connected — تم الاتصال بنجاح");
                             } finally {
@@ -1570,7 +1795,6 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                                 setConnectionPhase(ConnectionPhase.CONNECTED);
                                 setState(VPNState.CONNECTED);
                                 sendMessage("");
-                                dispatchQuickPopupEvent(QuickPopupEvent.CONNECTED_SUCCESS, 0);
                                 startKeepAliveHeartbeat();
                                 VortexLogManager.log("VPN", "Connected — تم الاتصال بنجاح");
                             } finally {
@@ -2138,9 +2362,14 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     private synchronized void stopVortexCore() {
         stoppingCoreIntentionally = true;
         stopAllTunnelEngines();
-        com.github.vortexvpn.service.sharing.VortexNativeBridge.secureWipeAndDeleteFile(
-                new File(getFilesDir(), "config.json")
-        );
+        try {
+            if (getBaseContext() != null && getFilesDir() != null) {
+                com.github.vortexvpn.service.sharing.VortexNativeBridge.secureWipeAndDeleteFile(
+                        new File(getFilesDir(), "config.json")
+                );
+            }
+        } catch (Throwable ignored) {
+        }
 
         try {
             synchronized (ipcWriteLock) {
@@ -3587,6 +3816,10 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 {"www.google.com", "443", "/generate_204", "true"}
         };
 
+        long verifyStartMs = System.currentTimeMillis();
+        long initialUp = getCombinedUplinkBytes();
+        long initialDown = getCombinedDownlinkBytes();
+
         for (int attempt = 0; attempt < 2 && !userRequestedDisconnect && !isAirplaneModePaused && !isWaitingForCellularNetwork; attempt++) {
             for (String[] probe : probes) {
                 if (userRequestedDisconnect || isAirplaneModePaused || isWaitingForCellularNetwork) return false;
@@ -3596,7 +3829,24 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 String path = probe[2];
                 boolean useTls = Boolean.parseBoolean(probe[3]);
                 if (probeViaLocalSocks5(verifierPort, host, port, path, useTls, 5500)) {
-                    return true;
+                    long upDelta = Math.max(16L, getCombinedUplinkBytes() - initialUp);
+                    long downDelta = Math.max(16L, getCombinedDownlinkBytes() - initialDown);
+                    LocalTunnelEngine.KeyExchangeAssessment ke = LocalTunnelEngine.evaluateKeyExchange(
+                            upDelta, downDelta, System.currentTimeMillis() - verifyStartMs, false);
+                    if (ke.keysExchanged) {
+                        VortexLogManager.log("VPN", "Genuine key exchange verified (" + ke.reason + ", " + ke.keyExchangeLatencyMs + "ms)");
+                        return true;
+                    }
+                }
+                // Check if active tunnel engines detected stalled key exchange (uplink sent, 0 downlink received)
+                long curUpDelta = Math.max(0L, getCombinedUplinkBytes() - initialUp);
+                long curDownDelta = Math.max(0L, getCombinedDownlinkBytes() - initialDown);
+                LocalTunnelEngine.KeyExchangeAssessment stalledCheck = LocalTunnelEngine.evaluateKeyExchange(
+                        curUpDelta, curDownDelta, System.currentTimeMillis() - verifyStartMs, false);
+                if (stalledCheck.reconnectionNecessary) {
+                    VortexLogManager.logError("VPN", VortexLogManager.ErrorCode.PROTOCOL_AUTH_FAILED,
+                            "Keys not exchanged (" + stalledCheck.reason + ") — triggering fast reconnect");
+                    return false;
                 }
             }
             if (!userRequestedDisconnect && !isAirplaneModePaused && !isWaitingForCellularNetwork

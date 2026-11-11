@@ -45,8 +45,12 @@ public class MyApplication extends Application {
 
     public static String getAppLanguage(Context context) {
         if (context == null) return "";
-        SharedPreferences sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-        return sp.getString(PREF_APP_LANGUAGE, "");
+        try {
+            SharedPreferences sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            return sp != null ? sp.getString(PREF_APP_LANGUAGE, "") : "";
+        } catch (Throwable ignored) {
+            return "";
+        }
     }
 
     public static void setAppLanguage(Context context, String langTag) {
@@ -63,17 +67,17 @@ public class MyApplication extends Application {
 
     public static Context getLocalizedContext(Context context) {
         if (context == null) return null;
-        String lang = getAppLanguage(context);
-        if (lang == null || lang.trim().isEmpty()) {
-            androidx.core.os.LocaleListCompat appLocales = androidx.appcompat.app.AppCompatDelegate.getApplicationLocales();
-            if (!appLocales.isEmpty() && appLocales.get(0) != null) {
-                lang = appLocales.get(0).toLanguageTag();
-            }
-        }
-        if (lang == null || lang.trim().isEmpty()) {
-            return context;
-        }
         try {
+            String lang = getAppLanguage(context);
+            if (lang == null || lang.trim().isEmpty()) {
+                androidx.core.os.LocaleListCompat appLocales = androidx.appcompat.app.AppCompatDelegate.getApplicationLocales();
+                if (!appLocales.isEmpty() && appLocales.get(0) != null) {
+                    lang = appLocales.get(0).toLanguageTag();
+                }
+            }
+            if (lang == null || lang.trim().isEmpty()) {
+                return context;
+            }
             android.content.res.Configuration config = new android.content.res.Configuration(
                     context.getResources().getConfiguration());
             java.util.Locale locale = java.util.Locale.forLanguageTag(lang.trim());
@@ -85,12 +89,16 @@ public class MyApplication extends Application {
     }
 
     public static String getLocalizedString(Context context, int resId, Object... formatArgs) {
-        Context localized = getLocalizedContext(context);
-        if (localized == null) return "";
-        if (formatArgs == null || formatArgs.length == 0) {
-            return localized.getString(resId);
+        try {
+            Context localized = getLocalizedContext(context);
+            if (localized == null || localized.getResources() == null) return "";
+            if (formatArgs == null || formatArgs.length == 0) {
+                return localized.getString(resId);
+            }
+            return localized.getString(resId, formatArgs);
+        } catch (Throwable ignored) {
+            return "";
         }
-        return localized.getString(resId, formatArgs);
     }
 
     @Override
