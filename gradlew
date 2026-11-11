@@ -245,10 +245,4 @@ eval "set -- $(
         tr '\n' ' '
     )" '"$@"'
 
-if [ -f "$APP_HOME/docs/dev-preview-server.mjs" ] && command -v node >/dev/null 2>&1 ; then
-    if ! curl -fsS http://127.0.0.1:3000/health >/dev/null 2>&1 ; then
-        nohup node "$APP_HOME/docs/dev-preview-server.mjs" >/tmp/vortex-preview-server.log 2>&1 &
-    fi
-fi
-
 exec "$JAVACMD" "$@"
