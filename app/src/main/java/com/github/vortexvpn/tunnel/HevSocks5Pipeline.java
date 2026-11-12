@@ -357,7 +357,17 @@ public final class HevSocks5Pipeline {
 
     public static int readCoalescedBurst(@NonNull InputStream in, @NonNull byte[] buffer, int maxCoalesceBytes) throws IOException {
         int limit = Math.max(1, Math.min(buffer.length, maxCoalesceBytes));
-        int total = in.read(buffer, 0, buffer.length);
+        int initialReadMax = buffer.length;
+        if (in instanceof java.io.PushbackInputStream) {
+            try {
+                int avail = in.available();
+                if (avail > 0) {
+                    initialReadMax = Math.min(buffer.length, avail);
+                }
+            } catch (IOException ignored) {
+            }
+        }
+        int total = in.read(buffer, 0, initialReadMax);
         if (total <= 0) {
             return total;
         }

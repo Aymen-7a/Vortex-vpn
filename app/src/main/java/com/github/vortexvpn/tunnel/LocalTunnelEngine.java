@@ -82,6 +82,7 @@ public class LocalTunnelEngine {
     public static final long MAX_WARM_CONNECTION_AGE_MS = 10_000L;
     public static final int MAX_WARM_POOL_SIZE = 4;
     public static final int HIGH_SPEED_SOCKET_BUFFER_BYTES = 524_288; // 512 KB per socket direction (V8 Turbo Buffer)
+    public static final int MAX_TURBO_SOCKET_BUFFER_BYTES = HIGH_SPEED_SOCKET_BUFFER_BYTES * 2; // 1 MB per socket direction in Max Turbo Mode
     public static final int KERNEL_TCP_KEEPIDLE_SECONDS = 8;
     public static final int KERNEL_TCP_KEEPINTVL_SECONDS = 4;
     public static final int KERNEL_TCP_KEEPCNT = 3;
@@ -823,6 +824,10 @@ public class LocalTunnelEngine {
         return this.primaryLoggingEngine;
     }
 
+    public boolean isMuxTurboEnabled() {
+        return this.settings != null && this.settings.mux;
+    }
+
     /**
      * Proactively prevents upstream carrier proxies and CGNAT tables from entering an idle state:
      * 1. Evicts any warm standby connections older than MAX_WARM_CONNECTION_AGE_MS.
@@ -1354,7 +1359,7 @@ public class LocalTunnelEngine {
                     }
                 }
 
-                configureHighSpeedSocket(clientSocket);
+                configureHighSpeedSocket(clientSocket, isMuxTurboEnabled());
                 activeSockets.add(clientSocket);
                 ThreadPoolExecutor pool = this.threadPool;
                 if (pool != null && !pool.isShutdown()) {
@@ -2020,7 +2025,7 @@ public class LocalTunnelEngine {
             throw new TunnelException(ErrorCode.DNS_RESOLUTION_FAILED, "Failed to resolve " + host + ": " + e.getMessage(), e);
         }
         Socket socket = new Socket();
-        configureHighSpeedSocket(socket);
+        configureHighSpeedSocket(socket, isMuxTurboEnabled());
         // Bind explicitly to IPv4 0.0.0.0:0 when connecting to an IPv4 target so Android never binds to IPv6 wildcard /::
         if (targetAddress instanceof Inet4Address) {
             socket.bind(new InetSocketAddress(InetAddress.getByAddress(new byte[]{0, 0, 0, 0}), 0));
@@ -2046,7 +2051,12 @@ public class LocalTunnelEngine {
     }
 
     public static void configureHighSpeedSocket(Socket socket) {
+        configureHighSpeedSocket(socket, false);
+    }
+
+    public static void configureHighSpeedSocket(Socket socket, boolean muxTurbo) {
         if (socket == null) return;
+        int targetBufSize = muxTurbo ? MAX_TURBO_SOCKET_BUFFER_BYTES : HIGH_SPEED_SOCKET_BUFFER_BYTES;
         try {
             socket.setPerformancePreferences(0, 2, 1);
         } catch (Exception ignored) {
@@ -2057,8 +2067,8 @@ public class LocalTunnelEngine {
         } catch (Exception ignored) {
         }
         try {
-            socket.setReceiveBufferSize(HIGH_SPEED_SOCKET_BUFFER_BYTES);
-            socket.setSendBufferSize(HIGH_SPEED_SOCKET_BUFFER_BYTES);
+            socket.setReceiveBufferSize(targetBufSize);
+            socket.setSendBufferSize(targetBufSize);
         } catch (Exception ignored) {
         }
         try {
@@ -2385,7 +2395,7 @@ public class LocalTunnelEngine {
         socket.getOutputStream().write(connectStr.getBytes(StandardCharsets.US_ASCII));
         socket.getOutputStream().flush();
 
-        PushbackInputStream proxyIn = new PushbackInputStream(socket.getInputStream(), 8192);
+        PushbackInputStream proxyIn = new PushbackInputStream(socket.getInputStream(), 65536);
         FormattedPayloadResult fp = new FormattedPayloadResult(connectStr, 1, PayloadFinalKind.HTTP_CONNECT, null);
         consumeHttpHandshakeResponses(proxyIn, fp, shouldLogVerbose);
     }
@@ -2934,10 +2944,11 @@ public class LocalTunnelEngine {
                 out.flush();
                 Thread.sleep(80);
             } else {
-                // Standard [split]: flush immediately and yield 2ms so the kernel emits a separate TCP segment
-                // without stalling the handshake for 150ms per split.
+                // Standard [split]: flush immediately; in Max Turbo mode emit segment with 0ms delay
                 out.flush();
-                Thread.sleep(2);
+                if (!isMuxTurboEnabled()) {
+                    Thread.sleep(1);
+                }
             }
         }
 
@@ -3417,26 +3428,69 @@ public class LocalTunnelEngine {
      * so readSingleHttpHeader can read the next HTTP response cleanly even if an intermediate response
      * had uncounted body bytes.
      */
+    private static int readPushbackChunkWithoutBlockingOverrun(PushbackInputStream pIn, byte[] chunk) throws IOException {
+        int avail = 0;
+        try {
+            avail = pIn.available();
+        } catch (IOException ignored) {
+        }
+        if (avail > 0) {
+            return pIn.read(chunk, 0, Math.min(chunk.length, avail));
+        }
+        int first = pIn.read();
+        if (first == -1) {
+            return -1;
+        }
+        chunk[0] = (byte) first;
+        int moreAvail = 0;
+        try {
+            moreAvail = pIn.available();
+        } catch (IOException ignored) {
+        }
+        if (moreAvail > 0 && chunk.length > 1) {
+            int r = pIn.read(chunk, 1, Math.min(chunk.length - 1, moreAvail));
+            if (r > 0) {
+                return 1 + r;
+            }
+        }
+        return 1;
+    }
+
     private void skipUntilNextHttpHeader(PushbackInputStream in) throws IOException {
         final byte[] target = new byte[]{'H', 'T', 'T', 'P', '/', '1', '.'};
+        byte[] chunk = new byte[2048];
         int matched = 0;
         int scanned = 0;
         while (scanned < MAX_HTTP_HEADER_BYTES) {
-            int b = in.read();
-            if (b == -1) {
+            int r = readPushbackChunkWithoutBlockingOverrun(in, chunk);
+            if (r == -1) {
                 return;
             }
-            scanned++;
-            if (b == target[matched]) {
-                matched++;
-                if (matched == target.length) {
-                    in.unread(target);
+            for (int i = 0; i < r; i++) {
+                int b = chunk[i] & 0xFF;
+                scanned++;
+                if (b == target[matched]) {
+                    matched++;
+                    if (matched == target.length) {
+                        int unreadAfter = r - (i + 1);
+                        if (unreadAfter > 0) {
+                            in.unread(chunk, i + 1, unreadAfter);
+                        }
+                        in.unread(target);
+                        return;
+                    }
+                } else if (b == target[0]) {
+                    matched = 1;
+                } else {
+                    matched = 0;
+                }
+                if (scanned >= MAX_HTTP_HEADER_BYTES) {
+                    int unreadAfter = r - (i + 1);
+                    if (unreadAfter > 0) {
+                        in.unread(chunk, i + 1, unreadAfter);
+                    }
                     return;
                 }
-            } else if (b == target[0]) {
-                matched = 1;
-            } else {
-                matched = 0;
             }
         }
     }
@@ -3477,6 +3531,52 @@ public class LocalTunnelEngine {
     }
 
     private String readSingleHttpHeader(InputStream in) throws IOException {
+        if (in instanceof PushbackInputStream) {
+            PushbackInputStream pIn = (PushbackInputStream) in;
+            ByteArrayOutputStream headerBuf = new ByteArrayOutputStream(512);
+            byte[] chunk = new byte[4096];
+            int matched = 0;
+            boolean foundEnd = false;
+            while (!foundEnd) {
+                int r = readPushbackChunkWithoutBlockingOverrun(pIn, chunk);
+                if (r == -1) {
+                    break;
+                }
+                int consumeLen = r;
+                for (int i = 0; i < r; i++) {
+                    int b = chunk[i] & 0xFF;
+                    if ((matched == 0 || matched == 2) && b == '\r') {
+                        matched++;
+                    } else if ((matched == 1 || matched == 3) && b == '\n') {
+                        matched++;
+                        if (matched == 4) {
+                            consumeLen = i + 1;
+                            foundEnd = true;
+                            break;
+                        }
+                    } else if (b == '\r') {
+                        matched = 1;
+                    } else {
+                        matched = 0;
+                    }
+                }
+                headerBuf.write(chunk, 0, consumeLen);
+                if (consumeLen < r) {
+                    pIn.unread(chunk, consumeLen, r - consumeLen);
+                }
+                if (headerBuf.size() > MAX_HTTP_HEADER_BYTES) {
+                    throw new TunnelException(ErrorCode.PAYLOAD_INVALID, "HTTP response header exceeded maximum allowed size (64KB)");
+                }
+            }
+            if (headerBuf.size() == 0 && !foundEnd) {
+                throw new TunnelException(ErrorCode.PROXY_CONNECT_REJECTED, "Remote server closed connection (EOF) before HTTP handshake response");
+            }
+            if (!foundEnd) {
+                throw new TunnelException(ErrorCode.PROXY_CONNECT_REJECTED, "Truncated HTTP response header (EOF before CRLFCRLF)");
+            }
+            return headerBuf.toString(StandardCharsets.ISO_8859_1.name());
+        }
+
         ByteArrayOutputStream headerBuf = new ByteArrayOutputStream(512);
         int matched = 0;
         int b;
@@ -3665,15 +3765,21 @@ public class LocalTunnelEngine {
                     lastRelayActivityTimeMs.set(now);
                     streamUplinkBytes.addAndGet(n);
                     totalBytesUplink.addAndGet(n);
-                    synchronized (replayLock) {
-                        if (streamDownlinkBytes.get() == 0L
-                                && initialUplinkCapture.size() + n <= MAX_ZERO_DROP_REPLAY_BYTES) {
-                            initialUplinkCapture.write(buffer, 0, n);
-                        }
+                    if (streamDownlinkBytes.get() > 0L) {
+                        // Lock-free fast path once bidirectional stream is established (zero replayLock or ioctl contention)
                         OutputStream curOut = activeRemoteOutRef.get();
                         if (curOut != null) {
                             curOut.write(buffer, 0, n);
-                            if (in.available() <= 0) {
+                        }
+                    } else {
+                        synchronized (replayLock) {
+                            if (streamDownlinkBytes.get() == 0L
+                                    && initialUplinkCapture.size() + n <= MAX_ZERO_DROP_REPLAY_BYTES) {
+                                initialUplinkCapture.write(buffer, 0, n);
+                            }
+                            OutputStream curOut = activeRemoteOutRef.get();
+                            if (curOut != null) {
+                                curOut.write(buffer, 0, n);
                                 curOut.flush();
                             }
                         }
@@ -3815,9 +3921,6 @@ public class LocalTunnelEngine {
                     }
                 }
                 out.write(buffer, 0, n);
-                if (currentRemoteIn.available() <= 0) {
-                    out.flush();
-                }
             }
             out.flush();
             remoteEofReached.set(true);

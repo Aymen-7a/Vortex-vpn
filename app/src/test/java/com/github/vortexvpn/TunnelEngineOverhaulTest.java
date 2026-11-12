@@ -2659,5 +2659,82 @@ public class TunnelEngineOverhaulTest {
             }
         }
     }
+
+    @Test
+    public void testMaxTurboParallelModeEliminatesSingleSocketMuxThrottleAndBufferedChunkHttpParser() throws Exception {
+        // 1. Verify Max Turbo Mode (vt.mux = true) enables 1MB socket buffers in LocalTunnelEngine
+        // and sanitizeXrayV26RemovedFields strips legacy single-socket v1.mux.cool ("mux") from Xray outbounds
+        assertEquals(1_048_576, LocalTunnelEngine.MAX_TURBO_SOCKET_BUFFER_BYTES);
+
+        VortexTunnelSettings vtTurbo = new VortexTunnelSettings();
+        vtTurbo.usePayload = true;
+        vtTurbo.useProxy = true;
+        vtTurbo.proxyEnabled = true;
+        vtTurbo.remoteProxy = "104.18.32.137:80";
+        vtTurbo.customPayload = "POST / HTTP/1.1[crlf]Host: [host][crlf][crlf]CF-RAY / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]";
+        vtTurbo.mux = true;
+
+        LocalTunnelEngine turboEngine = new LocalTunnelEngine(
+                null, vtTurbo, "origin.example.com", 80, "ws", "origin.example.com", "/");
+        assertTrue("Enabling Mux in VortexTunnelSettings must activate Max Turbo parallel mode",
+                turboEngine.isMuxTurboEnabled());
+
+        com.google.gson.JsonObject rootCfg = new com.google.gson.JsonObject();
+        com.google.gson.JsonArray outbounds = new com.google.gson.JsonArray();
+        com.google.gson.JsonObject trojanOb = new com.google.gson.JsonObject();
+        trojanOb.addProperty("protocol", "trojan");
+        com.google.gson.JsonObject muxObj = new com.google.gson.JsonObject();
+        muxObj.addProperty("enabled", true);
+        muxObj.addProperty("concurrency", 8);
+        trojanOb.add("mux", muxObj);
+        outbounds.add(trojanOb);
+        rootCfg.add("outbounds", outbounds);
+
+        VortexVpnService.sanitizeXrayV26RemovedFields(rootCfg);
+        assertFalse("sanitizeXrayV26RemovedFields must strip legacy v1.mux.cool 'mux' block so Xray uses independent parallel sockets instead of a single 630Kbps multiplexed socket",
+                trojanOb.has("mux"));
+
+        // 2. Verify buffered chunk HTTP handshake parser completes 2-stage (409 Conflict + 101 Switching Protocols)
+        // in minimal read(byte[], off, len) syscalls while preserving trailing Trojan/VLESS stream bytes losslessly
+        LocalTunnelEngine.FormattedPayloadResult fp = turboEngine.buildFormattedPayload(
+                vtTurbo.customPayload, "origin.example.com", 80, "origin.example.com", null,
+                LocalTunnelEngine.PayloadFinalKind.WEBSOCKET_UPGRADE);
+        assertEquals(2, fp.expectedResponses);
+
+        String stage1Body = "<html><body>409 Conflict Cloudflare Edge</body></html>";
+        String combinedWire = "HTTP/1.1 409 Conflict\r\nContent-Length: " + stage1Body.length() + "\r\n\r\n"
+                + stage1Body
+                + "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+                + "TROJAN_FAST_PARALLEL_STREAM_PAYLOAD_9876543210";
+        final AtomicInteger bulkReadSyscalls = new AtomicInteger(0);
+        final AtomicInteger singleByteReadSyscalls = new AtomicInteger(0);
+        ByteArrayInputStream rawWireIn = new ByteArrayInputStream(combinedWire.getBytes(StandardCharsets.ISO_8859_1)) {
+            @Override
+            public synchronized int read() {
+                singleByteReadSyscalls.incrementAndGet();
+                return super.read();
+            }
+
+            @Override
+            public synchronized int read(byte[] b, int off, int len) {
+                bulkReadSyscalls.incrementAndGet();
+                return super.read(b, off, len);
+            }
+        };
+        PushbackInputStream pIn = new PushbackInputStream(rawWireIn, 65536);
+        LocalTunnelEngine.HandshakeResult hs = turboEngine.consumeHttpHandshakeResponses(pIn, fp, false);
+        assertEquals(101, hs.finalStatusCode);
+        assertEquals("Buffered chunk HTTP parser must not execute 1-byte-at-a-time read() syscalls on PushbackInputStream",
+                0, singleByteReadSyscalls.get());
+        assertTrue("Buffered chunk HTTP parser must complete 2-stage handshake in <= 3 bulk chunk reads",
+                bulkReadSyscalls.get() <= 3);
+
+        byte[] trailing = new byte["TROJAN_FAST_PARALLEL_STREAM_PAYLOAD_9876543210".length()];
+        int readTrailing = pIn.read(trailing);
+        assertEquals(trailing.length, readTrailing);
+        assertEquals("TROJAN_FAST_PARALLEL_STREAM_PAYLOAD_9876543210",
+                new String(trailing, StandardCharsets.ISO_8859_1));
+    }
 }
+
 

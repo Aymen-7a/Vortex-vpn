@@ -267,9 +267,9 @@ public class SshTunnelEngine {
                 if (outSlotIndex != null && outSlotIndex.length > 0) {
                     outSlotIndex[0] = bestIndex;
                 }
-                // Scale out an extra SSH cylinder in background when load crosses threshold or standby slot is empty
-                if ((connectedCount < 2 || lowestChannels >= CHANNELS_PER_CYLINDER_THRESHOLD)
-                        && connectedCount < MAX_SSH_CYLINDERS) {
+                // Scale out an extra SSH cylinder in background only when active channel load crosses threshold
+                // so single-user SSH accounts (MaxLogins 1) are never kicked by an eager second login.
+                if (lowestChannels >= CHANNELS_PER_CYLINDER_THRESHOLD && connectedCount < MAX_SSH_CYLINDERS) {
                     scheduleCylinderScaleOutAsync();
                 }
                 return sshSession;
@@ -290,7 +290,6 @@ public class SshTunnelEngine {
                 if (outSlotIndex != null && outSlotIndex.length > 0) {
                     outSlotIndex[0] = 0;
                 }
-                scheduleCylinderScaleOutAsync();
                 return primary;
             } catch (Exception e) {
                 lastFailureTimeMs = System.currentTimeMillis();

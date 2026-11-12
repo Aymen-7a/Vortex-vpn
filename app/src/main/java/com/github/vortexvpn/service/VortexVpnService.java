@@ -526,7 +526,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
      * across all active LocalTunnelEngine, SshTunnelEngine, and OpenVpnTunnelEngine instances
      * in-place WITHOUT tearing down or restarting `libvortexcore.so` or the TUN interface.
      */
-    private boolean performZeroDowntimeSoftHeal(int verifierPort) {
+    private void softHealAllActiveTunnelEnginesQuietly() {
         LocalTunnelEngine.clearDnsCache();
         synchronized (activeTunnelEngines) {
             for (LocalTunnelEngine engine : activeTunnelEngines) {
@@ -552,6 +552,10 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 }
             }
         }
+    }
+
+    private boolean performZeroDowntimeSoftHeal(int verifierPort) {
+        softHealAllActiveTunnelEnginesQuietly();
         if (verifierPort <= 0 || !requiresTunnelVerification(currentCatchAllProtocol)) {
             return true;
         }
@@ -857,8 +861,9 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             }
         }
 
-        long effectiveQuietThresholdMs = Math.max(quietWindowMs, 20_000L);
+        long effectiveQuietThresholdMs = Math.max(quietWindowMs, 45_000L);
         boolean recentlyActive = downDelta > 0L
+                || upDelta > 0L
                 || activeStreams > 0
                 || (latestDownlinkActivity > 0L && (now - latestDownlinkActivity) < effectiveQuietThresholdMs);
         if (recentlyActive) {
@@ -871,17 +876,11 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             return;
         }
 
-        // 2. Active Anti-Idle Micro-Pulse through the VPN tunnel only when genuinely idle
+        // 2. Active Anti-Idle Micro-Pulse through the VPN tunnel only when genuinely idle for >= 45s
         boolean domainProbeOk = probeViaLocalSocks5(
-                verifierPort, "connectivitycheck.gstatic.com", 80, "/generate_204", false, 3500);
+                verifierPort, "connectivitycheck.gstatic.com", 80, "/generate_204", false, 3000);
         if (!domainProbeOk) {
-            domainProbeOk = probeViaLocalSocks5(
-                    verifierPort, "connectivitycheck.gstatic.com", 443, "/generate_204", true, 3500);
-        }
-        if (!domainProbeOk) {
-            pulseAllActiveTunnelEngines();
-            domainProbeOk = probeViaLocalSocks5(
-                    verifierPort, "cp.cloudflare.com", 80, "/generate_204", false, 3500);
+            domainProbeOk = probeIpLiteralViaLocalSocks5(verifierPort, "1.1.1.1", 80, 2500);
         }
         if (domainProbeOk) {
             consecutiveKeepAliveFailures.set(0);
@@ -893,56 +892,35 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             return;
         }
 
-        // Distinguish remote DNS resolution failure from full tunnel/server failure by probing IP literal 1.1.1.1:80
-        boolean ipProbeOk = probeIpLiteralViaLocalSocks5(verifierPort, "1.1.1.1", 80, 3000);
-        if (ipProbeOk) {
-            consecutiveKeepAliveFailures.set(0);
-            LocalTunnelEngine.clearDnsCache();
-            return;
-        }
-
-        int fails = consecutiveKeepAliveFailures.incrementAndGet();
-        resetWatchdogDynamicBackoff();
-        LocalTunnelEngine.KeyExchangeAssessment keAssessment = LocalTunnelEngine.evaluateKeyExchange(
-                upDelta, downDelta, LocalTunnelEngine.RAPID_KEY_EXCHANGE_WINDOW_MS, true);
-        String stallContext = (upDelta > 0L && downDelta == 0L)
-                ? " (uplink +" + upDelta + "B but downlink=0 B/s — " + keAssessment.reason + ")"
-                : " (idle/no response)";
-
-        if (fails >= HEARTBEAT_DEGRADED_THRESHOLD && connectionPhase == ConnectionPhase.CONNECTED) {
-            // Attempt V8 Stage-1 Zero-Downtime Soft Hot-Heal before declaring tunnel degraded
-            if (performZeroDowntimeSoftHeal(verifierPort)) {
-                consecutiveKeepAliveFailures.set(0);
-                reconnectAttempts.set(0);
-                setConnectionPhase(ConnectionPhase.CONNECTED);
-                VortexLogManager.log("Health", "V8 Soft Hot-Heal restored upstream tunnel with zero downtime");
-                return;
-            }
-            setConnectionPhase(ConnectionPhase.DEGRADED);
-            VortexLogManager.logError("Health", VortexLogManager.ErrorCode.TUNNEL_DEGRADED,
-                    "Tunnel health degraded after " + fails + " consecutive failed checks" + stallContext);
-        }
-
         if (isAirplaneModeActive(this) || !hasActiveUnderlyingNetwork()) {
             handleCellularNetworkLost(isAirplaneModeActive(this));
             return;
         }
 
+        int fails = consecutiveKeepAliveFailures.incrementAndGet();
+        // When the tunnel is already verified & connected and libvortexcore.so is alive, perform non-disruptive
+        // in-place soft healing (refreshing TCP keep-alives, rotating stale DNS, and soft-healing SSH/OpenVPN pools)
+        // WITHOUT killing libvortexcore.so or tearing down active user streams!
+        if (vpnState == VPNState.CONNECTED && vortexCoreProcess != null && vortexCoreProcess.isAlive()) {
+            if (fails >= HEARTBEAT_DEGRADED_THRESHOLD) {
+                softHealAllActiveTunnelEnginesQuietly();
+                consecutiveKeepAliveFailures.set(0);
+            } else {
+                pulseAllActiveTunnelEngines();
+            }
+            return;
+        }
+
         if (fails >= HEARTBEAT_RECONNECT_THRESHOLD && !userRequestedDisconnect) {
             consecutiveKeepAliveFailures.set(0);
-            // Final zero-downtime soft-heal attempt before full core reload
             if (performZeroDowntimeSoftHeal(verifierPort)) {
                 reconnectAttempts.set(0);
                 setConnectionPhase(ConnectionPhase.CONNECTED);
-                VortexLogManager.log("Health", "V8 Soft Hot-Heal recovered tunnel prior to core reload");
                 return;
             }
-            boolean keyExchangeStalled = upDelta >= LocalTunnelEngine.MIN_KEY_EXCHANGE_UPLINK_BYTES
-                    && downDelta == 0L
-                    && keAssessment.reconnectionNecessary;
             scheduleAutoReconnect(
-                    keyExchangeStalled ? VortexLogManager.ErrorCode.PROTOCOL_AUTH_FAILED : VortexLogManager.ErrorCode.REMOTE_TIMEOUT,
-                    "Tunnel unresponsive after " + fails + " health checks" + stallContext);
+                    VortexLogManager.ErrorCode.REMOTE_TIMEOUT,
+                    "Tunnel unresponsive after " + fails + " health checks");
         }
     }
 
@@ -1060,6 +1038,26 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         try {
             ConnectivityManager cm = getSystemService(ConnectivityManager.class);
             if (cm == null) return true;
+            // Prioritize the system's active default data network first so Dual-SIM devices
+            // (SIM 1 + SIM 2 both registered) never flip-flop between SIM networks every 5 seconds.
+            Network activeDefault = cm.getActiveNetwork();
+            if (activeDefault != null) {
+                NetworkCapabilities activeCaps = cm.getNetworkCapabilities(activeDefault);
+                if (activeCaps != null
+                        && activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                        && activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
+                    lastActiveNetwork = activeDefault;
+                    return true;
+                }
+            }
+            if (lastActiveNetwork != null) {
+                NetworkCapabilities prevCaps = cm.getNetworkCapabilities(lastActiveNetwork);
+                if (prevCaps != null
+                        && prevCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                        && prevCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
+                    return true;
+                }
+            }
             for (Network net : cm.getAllNetworks()) {
                 if (net == null) continue;
                 NetworkCapabilities caps = cm.getNetworkCapabilities(net);
@@ -1266,17 +1264,32 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             networkCallback = new ConnectivityManager.NetworkCallback() {
                 @Override
                 public void onAvailable(@NonNull Network network) {
-                    Network prev = lastActiveNetwork;
-                    lastActiveNetwork = network;
                     if (userRequestedDisconnect || isAirplaneModeActive(VortexVpnService.this)) return;
 
                     if (isAirplaneModePaused
                             || isWaitingForCellularNetwork
                             || connectionPhase == ConnectionPhase.PAUSED_AIRPLANE_MODE
                             || connectionPhase == ConnectionPhase.WAITING_FOR_NETWORK) {
+                        lastActiveNetwork = network;
                         triggerImmediateNetworkResume("Cellular network available");
                         return;
                     }
+
+                    // On Dual-SIM devices, ignore secondary SIM/IMS network callbacks when the primary active network is unchanged
+                    Network prev = lastActiveNetwork;
+                    if (prev != null && !prev.equals(network)) {
+                        try {
+                            NetworkCapabilities prevCaps = cm.getNetworkCapabilities(prev);
+                            if (prevCaps != null
+                                    && prevCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                                    && prevCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                                    && vpnState == VPNState.CONNECTED) {
+                                return;
+                            }
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    lastActiveNetwork = network;
 
                     if (prev != null && !prev.equals(network)) {
                         LocalTunnelEngine.clearDnsCache();
@@ -1285,22 +1298,11 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                         synchronized (vpnStateLock) {
                             if (vpnState == VPNState.CONNECTED) {
                                 if (vortexCoreProcess != null && vortexCoreProcess.isAlive()) {
-                                    final int vPort = currentVerifierPort;
                                     reconnectScheduler.execute(() -> {
                                         if (userRequestedDisconnect) return;
-                                        if (performZeroDowntimeSoftHeal(vPort)) {
-                                            consecutiveKeepAliveFailures.set(0);
-                                            setConnectionPhase(ConnectionPhase.CONNECTED);
-                                            VortexLogManager.log("Network", "Network switched — V8 Soft Hot-Heal preserved active session");
-                                        } else if (!userRequestedDisconnect) {
-                                            synchronized (vpnStateLock) {
-                                                if (vpnState == VPNState.CONNECTED && !userRequestedDisconnect) {
-                                                    VortexLogManager.log("Network", "Network switched — reloading tunnel core...");
-                                                    isXrayConfigStale = true;
-                                                    vpnStateLock.notify();
-                                                }
-                                            }
-                                        }
+                                        softHealAllActiveTunnelEnginesQuietly();
+                                        consecutiveKeepAliveFailures.set(0);
+                                        setConnectionPhase(ConnectionPhase.CONNECTED);
                                     });
                                 } else {
                                     VortexLogManager.log("Network", "Network restored — reconnecting immediately...");
@@ -2922,6 +2924,9 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 JsonObject ob = outbounds.get(i).getAsJsonObject();
                 String protocol = (ob.has("protocol") && ob.get("protocol").isJsonPrimitive())
                         ? ob.get("protocol").getAsString() : "";
+                // Strip Xray's legacy v1.mux.cool single-socket TCP multiplexer from runtime config so Xray always
+                // dispatches independent parallel TCP streams instead of funneling all streams onto 1 throttled socket.
+                ob.remove("mux");
                 if (ob.has("settings") && ob.get("settings").isJsonObject()) {
                     JsonObject settings = ob.getAsJsonObject("settings");
                     if (settings.has("servers") && settings.get("servers").isJsonArray()) {
@@ -3449,18 +3454,13 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             redirectOutboundToEndpoint(outbound, protocol, "127.0.0.1", localPort);
             applyLayerPlanToOutboundStreamSettings(outbound, serverHost, wsHost, wsPath, plan);
 
-            if (outbound.mux != null && outbound.mux.enabled) {
-                if (outbound.mux.concurrency <= 0) outbound.mux.concurrency = 8;
-                if (outbound.mux.xudpConcurrency <= 0) outbound.mux.xudpConcurrency = 16;
-                if (outbound.mux.xudpProxyUDP443 == null || outbound.mux.xudpProxyUDP443.isEmpty()) {
-                    outbound.mux.xudpProxyUDP443 = "reject";
-                }
-            } else if (effectiveVt.mux && ("vmess".equals(protocol) || "trojan".equals(protocol) || "shadowsocks".equals(protocol))) {
-                outbound.mux = new MuxSettings();
-                outbound.mux.enabled = true;
-                outbound.mux.concurrency = 8;
-                outbound.mux.xudpConcurrency = 16;
-                outbound.mux.xudpProxyUDP443 = "reject";
+            // Never enable Xray's legacy v1.mux.cool single-socket TCP multiplexer (which funnels all 8 streams
+            // onto 1 TCP socket and drops speed from 10+ Mbps to ~630 Kbps due to TCP-over-TCP Head-of-Line blocking).
+            // Instead, when effectiveVt.mux (Max Turbo Mode) is enabled, LocalTunnelEngine activates 1 MB socket buffers
+            // and parallel multi-stream TCP dispatching across independent sockets.
+            if (outbound.mux != null) {
+                outbound.mux.enabled = false;
+                outbound.mux = null;
             }
         } else {
             // Standard Xray direct mode:
@@ -3742,6 +3742,22 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     public java.net.InetAddress[] resolveOnUnderlyingNetwork(String host) throws java.net.UnknownHostException {
         ConnectivityManager cm = getSystemService(ConnectivityManager.class);
         if (cm != null) {
+            Network activeDefault = cm.getActiveNetwork();
+            if (activeDefault != null) {
+                try {
+                    NetworkCapabilities caps = cm.getNetworkCapabilities(activeDefault);
+                    if (caps != null
+                            && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                            && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
+                        lastActiveNetwork = activeDefault;
+                        java.net.InetAddress[] addrs = activeDefault.getAllByName(host);
+                        if (addrs != null && addrs.length > 0) {
+                            return addrs;
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+            }
             Network net = lastActiveNetwork;
             if (net != null) {
                 try {
