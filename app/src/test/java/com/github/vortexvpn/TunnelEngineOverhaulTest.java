@@ -2735,6 +2735,35 @@ public class TunnelEngineOverhaulTest {
         assertEquals("TROJAN_FAST_PARALLEL_STREAM_PAYLOAD_9876543210",
                 new String(trailing, StandardCharsets.ISO_8859_1));
     }
+
+    @Test
+    public void testAntiIdleTunnelSustainerAndMinorFluctuationVsNearTotalDisconnectionReconnect() {
+        // 1. Verify Anti-Idle Sustainer and Transient Grace Window constants
+        assertEquals(10L, VortexVpnService.ANTI_IDLE_PULSE_INTERVAL_SECONDS);
+        assertEquals(8_000L, VortexVpnService.ANTI_IDLE_QUIET_WINDOW_MS);
+        assertEquals(3_500L, VortexVpnService.TRANSIENT_NETWORK_LOSS_GRACE_MS);
+        assertEquals(250L, VortexVpnService.NEAR_TOTAL_RECONNECT_IMMEDIATE_DELAY_MS);
+        assertEquals(4_500L, VortexVpnService.HEARTBEAT_MIN_EVAL_INTERVAL_MS);
+
+        // 2. Minor fluctuations (انقطاع خفيف) must NEVER trigger a full tunnel reconnection:
+        // - Single transient probe blip (fails == 1) with no one-way blackhole
+        assertFalse("Single probe timeout without blackhole is a minor fluctuation and must not trigger reconnect",
+                VortexVpnService.isNearTotalDisconnection(1, 0L, 0L, 0, false));
+        // - Any fluctuation where in-place zero-downtime soft-heal succeeds (softHealProbeSucceeded == true)
+        assertFalse("When zero-downtime soft-heal succeeds, tunnel must stay connected without reconnecting",
+                VortexVpnService.isNearTotalDisconnection(2, 512L, 0L, 3, true));
+
+        // 3. Near-total disconnections (انقطاع شبه كلي) must immediately trigger reconnection:
+        // - Consecutive failed probes (>= 2) where in-place soft-heal also failed
+        assertTrue("Consecutive failed probes with failed soft-heal is a near-total disconnection and must reconnect immediately",
+                VortexVpnService.isNearTotalDisconnection(2, 0L, 0L, 0, false));
+        // - One-way traffic blackhole (uplink bytes sent >= 16, 0 downlink bytes, and soft-heal failed)
+        assertTrue("One-way blackhole with failed soft-heal is a near-total disconnection and must reconnect immediately",
+                VortexVpnService.isNearTotalDisconnection(1, 128L, 0L, 0, false));
+        // - Multiple stalled key-exchange streams (>= 2) with 0 downlink bytes and failed soft-heal
+        assertTrue("Multiple stalled key-exchange streams with failed soft-heal must reconnect immediately",
+                VortexVpnService.isNearTotalDisconnection(1, 0L, 0L, 2, false));
+    }
 }
 
 

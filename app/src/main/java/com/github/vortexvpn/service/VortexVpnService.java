@@ -224,9 +224,14 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     private volatile Socket activeVerifierSocket = null;
     private ScheduledFuture<?> keepAliveTask = null;
     private ScheduledFuture<?> watchdogTask = null;
+    private ScheduledFuture<?> pendingNetworkLossGraceTask = null;
     private volatile boolean stateWorkInProgress = false;
     private final AtomicInteger consecutiveKeepAliveFailures = new AtomicInteger(0);
     private final AtomicInteger consecutiveHealthyBackgroundCycles = new AtomicInteger(0);
+    private final java.util.concurrent.atomic.AtomicBoolean heartbeatEvaluationInProgress = new java.util.concurrent.atomic.AtomicBoolean(false);
+    private volatile long lastHeartbeatEvaluationTimeMs = 0L;
+    private volatile long lastScreenPulseTimeMs = 0L;
+    private volatile long lastNearTotalReconnectTimeMs = 0L;
     private volatile long currentWatchdogIntervalSeconds = 5L;
     private volatile boolean backgroundOperationDetected = false;
     private final java.util.concurrent.atomic.AtomicLong watchdogValidationCount = new java.util.concurrent.atomic.AtomicLong(0);
@@ -309,18 +314,19 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 }
                 ensureSessionLocksHeld();
                 startNotificationThread();
-                // Trigger an immediate non-blocking anti-idle pulse & pre-warm when the screen turns on
+                // Debounce screen wake/unlock pulses so interacting with the device never triggers
+                // overlapping SOCKS5 probes or repeated reconnection attempts.
                 if (vpnState == VPNState.CONNECTED && !isAirplaneModePaused && !isWaitingForCellularNetwork) {
-                    final int vPort = currentVerifierPort;
-                    reconnectScheduler.execute(() -> {
-                        try {
-                            pulseAllActiveTunnelEngines();
-                            if (vPort > 0 && requiresTunnelVerification(currentCatchAllProtocol)) {
-                                evaluateTunnelHeartbeat(vPort);
+                    long now = System.currentTimeMillis();
+                    if (now - lastScreenPulseTimeMs >= 3_000L) {
+                        lastScreenPulseTimeMs = now;
+                        reconnectScheduler.execute(() -> {
+                            try {
+                                pulseAllActiveTunnelEngines();
+                            } catch (Exception ignored) {
                             }
-                        } catch (Exception ignored) {
-                        }
-                    });
+                        });
+                    }
                 }
             } else if (Intent.ACTION_SCREEN_OFF.equals(action)
                     || PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED.equals(action)) {
@@ -332,20 +338,20 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 synchronized (vpnStateLock) {
                     if (vpnState == VPNState.DISCONNECTED) return;
                 }
-                // Keep CPU and Wi-Fi radio in active low-latency state and fire an immediate anti-idle pulse
+                // Keep CPU and Wi-Fi radio in active low-latency state and fire a non-disruptive anti-idle pulse
                 // so carrier proxies never drop the tunnel when the screen is off or Android enters Doze mode.
                 ensureSessionLocksHeld();
                 if (vpnState == VPNState.CONNECTED && !isAirplaneModePaused && !isWaitingForCellularNetwork) {
-                    final int vPort = currentVerifierPort;
-                    reconnectScheduler.execute(() -> {
-                        try {
-                            pulseAllActiveTunnelEngines();
-                            if (vPort > 0 && requiresTunnelVerification(currentCatchAllProtocol)) {
-                                evaluateTunnelHeartbeat(vPort);
+                    long now = System.currentTimeMillis();
+                    if (now - lastScreenPulseTimeMs >= 3_000L) {
+                        lastScreenPulseTimeMs = now;
+                        reconnectScheduler.execute(() -> {
+                            try {
+                                pulseAllActiveTunnelEngines();
+                            } catch (Exception ignored) {
                             }
-                        } catch (Exception ignored) {
-                        }
-                    });
+                        });
+                    }
                 }
             }
         }
@@ -575,6 +581,9 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     public static final int HEARTBEAT_RECONNECT_THRESHOLD = 4;
     public static final long ANTI_IDLE_PULSE_INTERVAL_SECONDS = 10L;
     public static final long ANTI_IDLE_QUIET_WINDOW_MS = 8_000L;
+    public static final long TRANSIENT_NETWORK_LOSS_GRACE_MS = 3_500L;
+    public static final long NEAR_TOTAL_RECONNECT_IMMEDIATE_DELAY_MS = 250L;
+    public static final long HEARTBEAT_MIN_EVAL_INTERVAL_MS = 4_500L;
     public static final long WATCHDOG_INTERVAL_SECONDS = 5L;
     public static final long WATCHDOG_MAX_BACKGROUND_INTERVAL_SECONDS = 30L;
     public static final int WATCHDOG_BACKGROUND_STREAK_STEP_1 = 3;
@@ -586,6 +595,33 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     public static final int WS_ANTI_IDLE_HEARTBEAT_SECONDS = 5;
     private volatile long lastHeartbeatDownlinkBytes = 0L;
     private volatile long lastHeartbeatUplinkBytes = 0L;
+
+    /**
+     * Distinguishes between a minor/transient fluctuation (انقطاع خفيف) and a confirmed near-total
+     * disconnection (انقطاع شبه كلي):
+     * - If in-place zero-downtime soft-healing succeeded (`softHealProbeSucceeded == true`) or
+     *   `consecutiveFailedProbes <= 0`, it is a minor fluctuation and MUST NOT trigger a reconnect.
+     * - If `consecutiveFailedProbes >= HEARTBEAT_DEGRADED_THRESHOLD` (2) and soft-heal failed, OR
+     *   if there is a one-way traffic blackhole (`downDeltaBytes == 0` while `upDeltaBytes >= 16` or
+     *   `stalledKeyExchangeStreams >= 2`) and soft-heal failed, it is a confirmed near-total disconnection
+     *   and triggers an immediate reconnection.
+     */
+    public static boolean isNearTotalDisconnection(
+            int consecutiveFailedProbes,
+            long upDeltaBytes,
+            long downDeltaBytes,
+            int stalledKeyExchangeStreams,
+            boolean softHealProbeSucceeded) {
+        if (softHealProbeSucceeded || consecutiveFailedProbes <= 0) {
+            return false;
+        }
+        if (consecutiveFailedProbes >= HEARTBEAT_DEGRADED_THRESHOLD) {
+            return true;
+        }
+        boolean oneWayBlackhole = downDeltaBytes == 0L
+                && (upDeltaBytes >= LocalTunnelEngine.MIN_KEY_EXCHANGE_UPLINK_BYTES || stalledKeyExchangeStreams >= 2);
+        return oneWayBlackhole;
+    }
 
     public long getWatchdogValidationCount() {
         return watchdogValidationCount.get();
@@ -727,10 +763,12 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             if (!activeNetwork) {
                 resetWatchdogDynamicBackoff();
                 if (vpnState != VPNState.DISCONNECTED && !isWaitingForCellularNetwork) {
-                    handleCellularNetworkLost(false);
+                    scheduleTransientNetworkLossGraceCheck();
                 }
                 return;
             }
+
+            cancelPendingNetworkLossGraceTask();
 
             // Active network interface is detected
             ensureSessionLocksHeld();
@@ -774,7 +812,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 pulseAllActiveTunnelEngines();
                 int verifierPort = currentVerifierPort;
                 if (verifierPort > 0 && requiresTunnelVerification(currentCatchAllProtocol)) {
-                    evaluateTunnelHeartbeat(verifierPort, WATCHDOG_ANTI_IDLE_QUIET_WINDOW_MS);
+                    evaluateTunnelHeartbeat(verifierPort, ANTI_IDLE_QUIET_WINDOW_MS);
                 }
                 if (isInBackgroundOperation() && consecutiveKeepAliveFailures.get() == 0
                         && connectionPhase == ConnectionPhase.CONNECTED) {
@@ -796,6 +834,29 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         ensureSessionLocksHeld();
         lastHeartbeatDownlinkBytes = getCombinedDownlinkBytes();
         lastHeartbeatUplinkBytes = getCombinedUplinkBytes();
+        synchronized (taskLock) {
+            keepAliveTask = reconnectScheduler.scheduleWithFixedDelay(
+                    () -> {
+                        try {
+                            if (userRequestedDisconnect || isAirplaneModePaused || isWaitingForCellularNetwork) {
+                                return;
+                            }
+                            if (vpnState == VPNState.CONNECTED && vortexCoreProcess != null && vortexCoreProcess.isAlive()) {
+                                ensureSessionLocksHeld();
+                                pulseAllActiveTunnelEngines();
+                                int vPort = currentVerifierPort;
+                                if (vPort > 0 && requiresTunnelVerification(currentCatchAllProtocol)) {
+                                    evaluateTunnelHeartbeat(vPort, ANTI_IDLE_QUIET_WINDOW_MS);
+                                }
+                            }
+                        } catch (Exception ignored) {
+                        }
+                    },
+                    ANTI_IDLE_PULSE_INTERVAL_SECONDS,
+                    ANTI_IDLE_PULSE_INTERVAL_SECONDS,
+                    TimeUnit.SECONDS
+            );
+        }
         startVtxWatchdogTimer();
     }
 
@@ -833,94 +894,184 @@ public class VortexVpnService extends VpnService implements SocketProtect {
 
     /**
      * Evaluates tunnel health and enforces the Zero-Idle Always-Active policy without disrupting active browsing:
-     * - When active user traffic or relay streams are flowing (downDelta > 0, activeStreams > 0, or downlink activity within 20s),
+     * - When active user traffic or relay streams are flowing (downDelta > 0, activeStreams > 0, or downlink activity within 8s),
      *   zero extra SOCKS5 probe connections are opened so user traffic gets 100% of tunnel bandwidth.
-     * - When the tunnel has been genuinely silent for >= 20 seconds, sends a lightweight in-tunnel micro-pulse
-     *   through localVerifierPort (with HTTP 80, HTTPS 443, and IP literal fallbacks) so carrier NAT tables stay warm.
+     * - When the tunnel has been quiet for >= 8 seconds (`ANTI_IDLE_QUIET_WINDOW_MS`), sends a lightweight in-tunnel micro-pulse
+     *   through localVerifierPort so neither carrier CGNAT, proxy, server, nor OS ever places the tunnel into an idle state.
+     * - Distinguishes between minor transient fluctuations (`انقطاع خفيف`, absorbed in-place via soft-heal with zero teardown)
+     *   and confirmed near-total disconnections (`انقطاع شبه كلي`, which immediately trigger a unified reconnection).
      */
     private void evaluateTunnelHeartbeat(int verifierPort) {
-        evaluateTunnelHeartbeat(verifierPort, WATCHDOG_ANTI_IDLE_QUIET_WINDOW_MS);
+        evaluateTunnelHeartbeat(verifierPort, ANTI_IDLE_QUIET_WINDOW_MS);
     }
 
     private void evaluateTunnelHeartbeat(int verifierPort, long quietWindowMs) {
-        requestCoreStatsQuietly();
         long now = System.currentTimeMillis();
-        long currentDown = getCombinedDownlinkBytes();
-        long currentUp = getCombinedUplinkBytes();
-        long downDelta = Math.max(0L, currentDown - lastHeartbeatDownlinkBytes);
-        long upDelta = Math.max(0L, currentUp - lastHeartbeatUplinkBytes);
-        lastHeartbeatDownlinkBytes = currentDown;
-        lastHeartbeatUplinkBytes = currentUp;
-
-        long latestDownlinkActivity = 0L;
-        int activeStreams = 0;
-        synchronized (activeTunnelEngines) {
-            for (LocalTunnelEngine engine : activeTunnelEngines) {
-                latestDownlinkActivity = Math.max(latestDownlinkActivity, engine.getLastDownlinkActivityTimeMs());
-                activeStreams += engine.getActiveRelayStreams();
-            }
-        }
-
-        long effectiveQuietThresholdMs = Math.max(quietWindowMs, 45_000L);
-        boolean recentlyActive = downDelta > 0L
-                || upDelta > 0L
-                || activeStreams > 0
-                || (latestDownlinkActivity > 0L && (now - latestDownlinkActivity) < effectiveQuietThresholdMs);
-        if (recentlyActive) {
-            consecutiveKeepAliveFailures.set(0);
-            reconnectAttempts.set(0);
-            if (connectionPhase == ConnectionPhase.DEGRADED) {
-                setConnectionPhase(ConnectionPhase.CONNECTED);
-                VortexLogManager.log("Health", "Tunnel downlink traffic restored — phase -> CONNECTED");
-            }
+        if (now - lastHeartbeatEvaluationTimeMs < HEARTBEAT_MIN_EVAL_INTERVAL_MS) {
             return;
         }
-
-        // 2. Active Anti-Idle Micro-Pulse through the VPN tunnel only when genuinely idle for >= 45s
-        boolean domainProbeOk = probeViaLocalSocks5(
-                verifierPort, "connectivitycheck.gstatic.com", 80, "/generate_204", false, 3000);
-        if (!domainProbeOk) {
-            domainProbeOk = probeIpLiteralViaLocalSocks5(verifierPort, "1.1.1.1", 80, 2500);
+        if (!heartbeatEvaluationInProgress.compareAndSet(false, true)) {
+            return;
         }
-        if (domainProbeOk) {
-            consecutiveKeepAliveFailures.set(0);
-            reconnectAttempts.set(0);
-            if (connectionPhase == ConnectionPhase.DEGRADED) {
-                setConnectionPhase(ConnectionPhase.CONNECTED);
-                VortexLogManager.log("Health", "Keep-alive pulse succeeded — phase -> CONNECTED");
+        try {
+            lastHeartbeatEvaluationTimeMs = now;
+            requestCoreStatsQuietly();
+            long currentDown = getCombinedDownlinkBytes();
+            long currentUp = getCombinedUplinkBytes();
+            long downDelta = Math.max(0L, currentDown - lastHeartbeatDownlinkBytes);
+            long upDelta = Math.max(0L, currentUp - lastHeartbeatUplinkBytes);
+            lastHeartbeatDownlinkBytes = currentDown;
+            lastHeartbeatUplinkBytes = currentUp;
+
+            long latestDownlinkActivity = 0L;
+            int activeStreams = 0;
+            int stalledStreams = 0;
+            synchronized (activeTunnelEngines) {
+                for (LocalTunnelEngine engine : activeTunnelEngines) {
+                    latestDownlinkActivity = Math.max(latestDownlinkActivity, engine.getLastDownlinkActivityTimeMs());
+                    activeStreams += engine.getActiveRelayStreams();
+                    stalledStreams += engine.getStalledKeyExchangeCount();
+                }
             }
-            return;
-        }
 
-        if (isAirplaneModeActive(this) || !hasActiveUnderlyingNetwork()) {
-            handleCellularNetworkLost(isAirplaneModeActive(this));
-            return;
-        }
+            long effectiveQuietThresholdMs = Math.max(quietWindowMs, ANTI_IDLE_QUIET_WINDOW_MS);
+            boolean oneWayBlackholeSuspected = downDelta == 0L
+                    && (upDelta >= LocalTunnelEngine.MIN_KEY_EXCHANGE_UPLINK_BYTES || stalledStreams >= 2)
+                    && (latestDownlinkActivity == 0L || (now - latestDownlinkActivity) >= effectiveQuietThresholdMs);
 
-        int fails = consecutiveKeepAliveFailures.incrementAndGet();
-        // When the tunnel is already verified & connected and libvortexcore.so is alive, perform non-disruptive
-        // in-place soft healing (refreshing TCP keep-alives, rotating stale DNS, and soft-healing SSH/OpenVPN pools)
-        // WITHOUT killing libvortexcore.so or tearing down active user streams!
-        if (vpnState == VPNState.CONNECTED && vortexCoreProcess != null && vortexCoreProcess.isAlive()) {
-            if (fails >= HEARTBEAT_DEGRADED_THRESHOLD) {
-                softHealAllActiveTunnelEnginesQuietly();
+            boolean recentlyActive = !oneWayBlackholeSuspected && (downDelta > 0L
+                    || (activeStreams > 0 && latestDownlinkActivity > 0L && (now - latestDownlinkActivity) < effectiveQuietThresholdMs)
+                    || (latestDownlinkActivity > 0L && (now - latestDownlinkActivity) < effectiveQuietThresholdMs));
+            if (recentlyActive) {
                 consecutiveKeepAliveFailures.set(0);
-            } else {
-                pulseAllActiveTunnelEngines();
-            }
-            return;
-        }
-
-        if (fails >= HEARTBEAT_RECONNECT_THRESHOLD && !userRequestedDisconnect) {
-            consecutiveKeepAliveFailures.set(0);
-            if (performZeroDowntimeSoftHeal(verifierPort)) {
                 reconnectAttempts.set(0);
-                setConnectionPhase(ConnectionPhase.CONNECTED);
+                if (connectionPhase == ConnectionPhase.DEGRADED) {
+                    setConnectionPhase(ConnectionPhase.CONNECTED);
+                    VortexLogManager.log("Health", "Tunnel downlink traffic restored — phase -> CONNECTED");
+                }
                 return;
             }
-            scheduleAutoReconnect(
-                    VortexLogManager.ErrorCode.REMOTE_TIMEOUT,
-                    "Tunnel unresponsive after " + fails + " health checks");
+
+            // Active Anti-Idle Micro-Pulse through the VPN tunnel whenever quiet for >= 8s (or when a one-way blackhole is suspected)
+            boolean domainProbeOk = probeViaLocalSocks5(
+                    verifierPort, "connectivitycheck.gstatic.com", 80, "/generate_204", false, 3000);
+            if (!domainProbeOk) {
+                domainProbeOk = probeIpLiteralViaLocalSocks5(verifierPort, "1.1.1.1", 80, 2500);
+            }
+            if (domainProbeOk) {
+                consecutiveKeepAliveFailures.set(0);
+                reconnectAttempts.set(0);
+                if (connectionPhase == ConnectionPhase.DEGRADED) {
+                    setConnectionPhase(ConnectionPhase.CONNECTED);
+                    VortexLogManager.log("Health", "Keep-alive pulse succeeded — phase -> CONNECTED");
+                }
+                return;
+            }
+
+            if (isAirplaneModeActive(this)) {
+                handleCellularNetworkLost(true);
+                return;
+            }
+            if (!hasActiveUnderlyingNetwork()) {
+                scheduleTransientNetworkLossGraceCheck();
+                return;
+            }
+
+            int fails = consecutiveKeepAliveFailures.incrementAndGet();
+
+            // Tier 1: Minor fluctuation (انقطاع خفيف) — single probe blip without a multi-stream blackhole.
+            // Sustain and refresh the tunnel in-place without triggering a reconnect!
+            if (fails == 1 && !oneWayBlackholeSuspected) {
+                softHealAllActiveTunnelEnginesQuietly();
+                return;
+            }
+
+            // Tier 2: Test if in-place zero-downtime soft-healing recovers the tunnel immediately.
+            boolean softHealed = performZeroDowntimeSoftHeal(verifierPort);
+            if (softHealed) {
+                consecutiveKeepAliveFailures.set(0);
+                reconnectAttempts.set(0);
+                if (connectionPhase == ConnectionPhase.DEGRADED) {
+                    setConnectionPhase(ConnectionPhase.CONNECTED);
+                }
+                return;
+            }
+
+            // Tier 3: Confirmed near-total disconnection (انقطاع شبه كلي) — trigger immediate single-flight reconnection!
+            if (isNearTotalDisconnection(fails, upDelta, downDelta, stalledStreams, false) && !userRequestedDisconnect) {
+                consecutiveKeepAliveFailures.set(0);
+                triggerNearTotalDisconnectionReconnect(
+                        "Confirmed near-total tunnel disconnection (fails=" + fails + ", upDelta=" + upDelta + ", downDelta=" + downDelta + ")");
+            }
+        } finally {
+            heartbeatEvaluationInProgress.set(false);
+        }
+    }
+
+    private void triggerNearTotalDisconnectionReconnect(String detail) {
+        if (userRequestedDisconnect) return;
+        long now = System.currentTimeMillis();
+        if (now - lastNearTotalReconnectTimeMs < 10_000L) {
+            return;
+        }
+        synchronized (taskLock) {
+            if (pendingReconnectTask != null && !pendingReconnectTask.isDone()) {
+                return;
+            }
+            lastNearTotalReconnectTimeMs = now;
+            reconnectAttempts.set(0);
+        }
+        VortexLogManager.log("Reconnect",
+                "Near-total tunnel disconnection confirmed — reconnecting immediately (" + detail + ")");
+        scheduleAutoReconnect(
+                VortexLogManager.ErrorCode.REMOTE_TIMEOUT,
+                detail,
+                NEAR_TOTAL_RECONNECT_IMMEDIATE_DELAY_MS
+        );
+    }
+
+    private void cancelPendingNetworkLossGraceTask() {
+        synchronized (taskLock) {
+            if (pendingNetworkLossGraceTask != null) {
+                pendingNetworkLossGraceTask.cancel(false);
+                pendingNetworkLossGraceTask = null;
+            }
+        }
+    }
+
+    private void scheduleTransientNetworkLossGraceCheck() {
+        if (userRequestedDisconnect) return;
+        if (isAirplaneModeActive(this)) {
+            handleCellularNetworkLost(true);
+            return;
+        }
+        synchronized (taskLock) {
+            if (pendingNetworkLossGraceTask != null && !pendingNetworkLossGraceTask.isDone()) {
+                return;
+            }
+            // Sustain tunnel sockets in-place during brief cellular tower / LTE<->4G+ handoffs (انقطاع خفيف)
+            pulseAllActiveTunnelEngines();
+            pendingNetworkLossGraceTask = reconnectScheduler.schedule(() -> {
+                synchronized (taskLock) {
+                    pendingNetworkLossGraceTask = null;
+                }
+                if (userRequestedDisconnect) return;
+                if (isAirplaneModeActive(VortexVpnService.this)) {
+                    handleCellularNetworkLost(true);
+                    return;
+                }
+                if (!hasActiveUnderlyingNetwork()) {
+                    // Network remained lost past the 3.5s grace window (انقطاع شبه كلي)
+                    handleCellularNetworkLost(false);
+                } else {
+                    // Transient blip recovered within 3.5s — soft-heal in-place without tearing down the tunnel!
+                    softHealAllActiveTunnelEnginesQuietly();
+                    consecutiveKeepAliveFailures.set(0);
+                    if (vpnState == VPNState.CONNECTED) {
+                        setConnectionPhase(ConnectionPhase.CONNECTED);
+                    }
+                }
+            }, TRANSIENT_NETWORK_LOSS_GRACE_MS, TimeUnit.MILLISECONDS);
         }
     }
 
@@ -1121,6 +1272,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         synchronized (vpnStateLock) {
             if (vpnState == VPNState.DISCONNECTED && !forceEvenIfDisconnected) return;
         }
+        cancelPendingNetworkLossGraceTask();
         boolean wasAlreadyAirplanePaused = isAirplaneModePaused;
         isAirplaneModePaused = dueToAirplaneMode;
         isWaitingForCellularNetwork = true;
@@ -1165,6 +1317,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     private void triggerImmediateNetworkResume(String detail, boolean explicitAirplaneToggleOff) {
         if (userRequestedDisconnect) return;
         if (!explicitAirplaneToggleOff && isAirplaneModeActive(this)) return;
+        cancelPendingNetworkLossGraceTask();
         boolean wasWaitingOrPaused = isAirplaneModePaused
                 || isWaitingForCellularNetwork
                 || connectionPhase == ConnectionPhase.PAUSED_AIRPLANE_MODE
@@ -1220,9 +1373,14 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             pauseAllTunnelEnginesForReconnect();
 
             int attempt = Math.max(0, reconnectAttempts.getAndIncrement());
-            long delayMs = attempt == 0
-                    ? Math.max(1050L, retryAfterMs)
-                    : computeV8TurboReconnectDelayMs(attempt, jitterRandom.nextInt(400), retryAfterMs);
+            long delayMs;
+            if (attempt == 0 && retryAfterMs == NEAR_TOTAL_RECONNECT_IMMEDIATE_DELAY_MS) {
+                delayMs = NEAR_TOTAL_RECONNECT_IMMEDIATE_DELAY_MS;
+            } else if (attempt == 0) {
+                delayMs = Math.max(1050L, retryAfterMs);
+            } else {
+                delayMs = computeV8TurboReconnectDelayMs(attempt, jitterRandom.nextInt(400), retryAfterMs);
+            }
             setConnectionPhase(ConnectionPhase.RECONNECTING);
             VortexLogManager.log("Reconnect",
                     "V8 Immortal Reconnect (" + detail + ") — attempt #" + (attempt + 1) + " in " + delayMs + "ms...");
@@ -1265,6 +1423,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 @Override
                 public void onAvailable(@NonNull Network network) {
                     if (userRequestedDisconnect || isAirplaneModeActive(VortexVpnService.this)) return;
+                    cancelPendingNetworkLossGraceTask();
 
                     if (isAirplaneModePaused
                             || isWaitingForCellularNetwork
@@ -1300,9 +1459,12 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                                 if (vortexCoreProcess != null && vortexCoreProcess.isAlive()) {
                                     reconnectScheduler.execute(() -> {
                                         if (userRequestedDisconnect) return;
-                                        softHealAllActiveTunnelEnginesQuietly();
-                                        consecutiveKeepAliveFailures.set(0);
-                                        setConnectionPhase(ConnectionPhase.CONNECTED);
+                                        if (performZeroDowntimeSoftHeal(currentVerifierPort)) {
+                                            consecutiveKeepAliveFailures.set(0);
+                                            setConnectionPhase(ConnectionPhase.CONNECTED);
+                                        } else {
+                                            triggerNearTotalDisconnectionReconnect("Network switched and soft-heal probe failed");
+                                        }
                                     });
                                 } else {
                                     VortexLogManager.log("Network", "Network restored — reconnecting immediately...");
@@ -1328,14 +1490,18 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                     if (userRequestedDisconnect) return;
                     if (network.equals(lastActiveNetwork) || !hasActiveUnderlyingNetwork()) {
                         LocalTunnelEngine.clearDnsCache();
-                        if (isAirplaneModeActive(VortexVpnService.this) || !hasActiveUnderlyingNetwork()) {
-                            handleCellularNetworkLost(isAirplaneModeActive(VortexVpnService.this));
+                        if (isAirplaneModeActive(VortexVpnService.this)) {
+                            handleCellularNetworkLost(true);
+                        } else if (!hasActiveUnderlyingNetwork()) {
+                            // Absorb brief radio blips (<3.5s) without killing VortexCore; only pause/reconnect if loss persists
+                            scheduleTransientNetworkLossGraceCheck();
                         } else {
-                            synchronized (vpnStateLock) {
-                                if (vpnState == VPNState.CONNECTED) {
-                                    setConnectionPhase(ConnectionPhase.DEGRADED);
+                            // Another underlying network is already active; soft-heal in-place without disconnecting
+                            reconnectScheduler.execute(() -> {
+                                if (!userRequestedDisconnect && vpnState == VPNState.CONNECTED) {
+                                    softHealAllActiveTunnelEnginesQuietly();
                                 }
-                            }
+                            });
                         }
                     }
                 }
