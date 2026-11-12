@@ -2852,6 +2852,96 @@ public class TunnelEngineOverhaulTest {
             assertTrue(expected.getMessage().contains("Blocked contaminated Cloudflare/HTML challenge stream"));
         }
     }
+
+    @Test
+    public void testAllHttpResponseStatusCodesBefore101WebSocketAnd200TcpTunnel() throws Exception {
+        String twoStagePayload = "POST / HTTP/1.1[crlf]Host: api.braintreegateway.com [crlf][crlf]"
+                + "CF-RAY / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf]Connection: Keep-Alive[crlf]"
+                + "User-Agent: [ua][crlf]Upgrade: websocket[crlf][crlf]";
+
+        VortexTunnelSettings vt = new VortexTunnelSettings();
+        vt.usePayload = true;
+        vt.useProxy = true;
+        vt.proxyEnabled = true;
+        vt.remoteProxy = "api.braintreegateway.com:80";
+        vt.customPayload = twoStagePayload;
+
+        LocalTunnelEngine wsEngine = new LocalTunnelEngine(
+                null, vt, "origin.example.com", 80, "ws", "origin.example.com", "/");
+        LocalTunnelEngine.FormattedPayloadResult wsFp = wsEngine.buildFormattedPayload(
+                twoStagePayload, "origin.example.com", 80, "origin.example.com", null,
+                LocalTunnelEngine.PayloadFinalKind.WEBSOCKET_UPGRADE);
+
+        LocalTunnelEngine tcpEngine = new LocalTunnelEngine(
+                null, vt, "origin.example.com", 80, "tcp", "origin.example.com", "/");
+        LocalTunnelEngine.FormattedPayloadResult tcpFp = tcpEngine.buildFormattedPayload(
+                twoStagePayload, "origin.example.com", 80, "origin.example.com", null,
+                LocalTunnelEngine.PayloadFinalKind.HTTP_REQUEST);
+
+        int[] allIntermediateStatusCodes = new int[]{
+                100, 102, 103,
+                200, 201, 202, 203, 204, 205, 206,
+                300, 301, 302, 303, 304, 305, 307, 308,
+                400, 401, 402, 403, 404, 405, 406, 407, 408, 409,
+                410, 411, 412, 413, 414, 415, 416, 417, 418, 421, 422, 426, 429,
+                500, 501, 502, 503, 504, 505, 520, 521, 522, 524
+        };
+
+        String trailingPayload = "SSH-2.0-OpenSSH_9.2p1\r\n";
+
+        for (int code : allIntermediateStatusCodes) {
+            boolean is1xx = (code >= 100 && code < 200 && code != 101);
+            boolean isBodyless = is1xx || code == 204 || code == 205 || code == 304;
+            String stage1Body = isBodyless ? "" : "<html><body>Status " + code + " intermediate proxy response</body></html>";
+
+            // Case A: Intermediate status code (including Connection: close & uncounted body) -> HTTP/1.1 101 Switching Protocols
+            String wireTo101;
+            if (is1xx) {
+                // 1xx is informational before Stage 1 (403) and Stage 2 (101)
+                wireTo101 = "HTTP/1.1 " + code + " Informational\r\n\r\n"
+                        + "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n<html>403</html>"
+                        + "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+                        + trailingPayload;
+            } else {
+                wireTo101 = "HTTP/1.1 " + code + " StatusText\r\nConnection: close\r\n\r\n"
+                        + stage1Body
+                        + "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+                        + trailingPayload;
+            }
+
+            PushbackInputStream pIn101 = new PushbackInputStream(
+                    new ByteArrayInputStream(wireTo101.getBytes(StandardCharsets.ISO_8859_1)), 65536);
+            LocalTunnelEngine.HandshakeResult hs101 = wsEngine.consumeHttpHandshakeResponses(pIn101, wsFp, false);
+            assertEquals("Status code " + code + " followed by 101 Switching Protocols must succeed with 101",
+                    101, hs101.finalStatusCode);
+            byte[] buf101 = new byte[trailingPayload.length()];
+            assertEquals(trailingPayload.length(), pIn101.read(buf101));
+            assertEquals(trailingPayload, new String(buf101, StandardCharsets.ISO_8859_1));
+
+            // Case B: Intermediate status code -> HTTP/1.1 200 OK (Normal TCP tunnel response)
+            String wireTo200;
+            if (is1xx) {
+                wireTo200 = "HTTP/1.1 " + code + " Informational\r\n\r\n"
+                        + "HTTP/1.1 302 Found\r\nLocation: https://example.com\r\nConnection: close\r\n\r\n<html>Redirect</html>"
+                        + "HTTP/1.1 200 OK\r\n\r\n"
+                        + trailingPayload;
+            } else {
+                wireTo200 = "HTTP/1.1 " + code + " StatusText\r\nConnection: close\r\n\r\n"
+                        + stage1Body
+                        + "HTTP/1.1 200 OK\r\n\r\n"
+                        + trailingPayload;
+            }
+
+            PushbackInputStream pIn200 = new PushbackInputStream(
+                    new ByteArrayInputStream(wireTo200.getBytes(StandardCharsets.ISO_8859_1)), 65536);
+            LocalTunnelEngine.HandshakeResult hs200 = tcpEngine.consumeHttpHandshakeResponses(pIn200, tcpFp, false);
+            assertEquals("Status code " + code + " followed by 200 OK TCP tunnel must succeed with 200",
+                    200, hs200.finalStatusCode);
+            byte[] buf200 = new byte[trailingPayload.length()];
+            assertEquals(trailingPayload.length(), pIn200.read(buf200));
+            assertEquals(trailingPayload, new String(buf200, StandardCharsets.ISO_8859_1));
+        }
+    }
 }
 
 

@@ -3184,16 +3184,11 @@ public class LocalTunnelEngine {
             int statusCode = parseHttpStatusCode(firstLine);
             lastStatusCode = statusCode;
 
-            // 1xx Informational responses (100 Continue, 102 Processing, 103 Early Hints):
+            // 1xx Informational responses (100 Continue, 102 Processing, 103 Early Hints, 104..199):
             // Consume headers only and continue reading the actual response for the same request slot.
-            if (statusCode == 100 || statusCode == 102 || statusCode == 103) {
+            if (statusCode >= 100 && statusCode < 200 && statusCode != 101) {
                 r--;
                 continue;
-            }
-
-            // 407 Proxy Authentication Required is always fatal and non-retryable
-            if (statusCode == 407) {
-                throw new TunnelException(ErrorCode.PROXY_AUTH_REQUIRED, "Proxy authentication required (407): " + firstLine, 407, 0L);
             }
 
             String lowerHeader = headerStr.toLowerCase(Locale.ROOT);
@@ -3272,8 +3267,12 @@ public class LocalTunnelEngine {
 
             boolean isLastRequest = (r == expectedRequests - 1);
             if (!isLastRequest) {
-                // If an intermediate response in a multi-block payload is a bodyless 200 OK (and not a HEAD warmup),
-                // check within 350ms whether a second HTTP response is coming. If not, the proxy established the tunnel on the first 200!
+                // Universal Intermediate Stage Bypass:
+                // Any HTTP status code (200..599: e.g. 200, 201, 202, 203, 204, 205, 206,
+                // 300, 301, 302, 303, 304, 305, 307, 308, 400, 401, 402, 403, 404, 405, 406, 407,
+                // 408, 409, 410, 411, 412, 413, 414, 415, 416, 417, 429, 500, 501, 502, 503, 504, 520..599)
+                // on an intermediate payload stage is bypassed and its body drained by skipUntilNextHttpHeader(in)
+                // so the engine always reaches the subsequent 101 Switching Protocols or 200 OK TCP tunnel response!
                 if (statusCode == 200 && contentLength == 0 && !isChunked && !"HEAD".equalsIgnoreCase(reqMethod)) {
                     if (!waitForNextHttpHeader(remoteSocket, in, 350)) {
                         inspectBufferedPostHandshakeStreamForContamination(in, 200);
@@ -3281,44 +3280,36 @@ public class LocalTunnelEngine {
                         return new HandshakeResult(false, 200, lastHttpVer, responseLayer, lastWsVerifyStatus);
                     }
                 }
-                // If an intermediate response (e.g. 403 Forbidden / 409 Conflict / 503) explicitly carries "Connection: close"
-                // and no subsequent HTTP response header arrives within 200ms, fail fast so the caller immediately retries (<25ms)
-                // instead of stalling on a dead socket or leaking an uncounted HTML challenge body.
-                if (isConnectionCloseHeader(headerStr) && statusCode >= 400) {
-                    if (!waitForNextHttpHeader(remoteSocket, in, 200)) {
-                        throw new TunnelException(
-                                ErrorCode.PROXY_CONNECT_REJECTED,
-                                "Intermediate stage [" + (r + 1) + "/" + expectedRequests + "] (" + statusCode + ") closed connection before upgrade",
-                                statusCode,
-                                0L
-                        );
-                    }
-                }
                 continue;
             }
 
-            // Only allow an extra queued response when the current response is 200 OK (e.g. proxy 200 + server 101).
+            // 407 Proxy Authentication Required on the final response is fatal and non-retryable
+            if (statusCode == 407) {
+                throw new TunnelException(ErrorCode.PROXY_AUTH_REQUIRED, "Proxy authentication required (407): " + firstLine, 407, 0L);
+            }
+
+            // Only allow an extra queued response when the current response is 200..203 (e.g. proxy 200 + server 101/200).
             // Never allow a terminal 3xx/4xx/5xx error on a single request to be ignored in favor of a trailing 101!
-            if (statusCode == 200 && hasBufferedNextHttpHeader(in)) {
+            if ((statusCode >= 200 && statusCode <= 203) && hasBufferedNextHttpHeader(in)) {
                 expectedRequests++;
                 continue;
             }
 
-            // HTTP 200 OK / 200 Connection established:
+            // HTTP 200 OK / 200 Connection established (and 201 Created / 202 Accepted / 203 Non-Authoritative on raw TCP tunnels):
             // Accepted for all CONNECT requests (even when Upgrade: websocket headers are present in the CONNECT block),
             // and for TCP/tunnel modes with bodyless 200 responses.
             // Rejected when transportNetwork is "ws" on a non-CONNECT request AND server returned a static webpage (Content-Length > 0 or chunked) or strict WS mode is set.
-            if (statusCode == 200) {
+            if (statusCode >= 200 && statusCode <= 203) {
                 boolean isConnectMethod = "CONNECT".equalsIgnoreCase(reqMethod) || fp.finalKind == PayloadFinalKind.HTTP_CONNECT;
                 if (!isConnectMethod
                         && "ws".equalsIgnoreCase(transportNetwork)
                         && fp.finalKind == PayloadFinalKind.WEBSOCKET_UPGRADE
-                        && (contentLength > 0 || isChunked || strictWebSocketHandshake)) {
-                    lastWsVerifyStatus = "REJECTED_STATIC_200";
+                        && (statusCode != 200 || contentLength > 0 || isChunked || strictWebSocketHandshake)) {
+                    lastWsVerifyStatus = "REJECTED_STATIC_" + statusCode;
                     throw new TunnelException(ErrorCode.WS_UPGRADE_REJECTED,
-                            "Expected HTTP 101 Switching Protocols for WebSocket, but received 200 response (" + firstLine + ")", 200, 0L);
+                            "Expected HTTP 101 Switching Protocols for WebSocket, but received " + statusCode + " response (" + firstLine + ")", statusCode, 0L);
                 }
-                inspectBufferedPostHandshakeStreamForContamination(in, 200);
+                inspectBufferedPostHandshakeStreamForContamination(in, statusCode);
                 lastWsVerifyStatus = isConnectMethod ? "CONNECT_200_OK" : "TUNNEL_200_OK";
                 return new HandshakeResult(false, 200, lastHttpVer, responseLayer, lastWsVerifyStatus);
             }
@@ -3402,8 +3393,8 @@ public class LocalTunnelEngine {
      * Pre-Flight Protocol & Challenge Contamination Detector:
      * Identifies leaked Cloudflare JavaScript Detections (JSD) challenge scripts
      * (`window.__CF$cv$params`, `/cdn-cgi/challenge-platform/scripts/jsd/main.js`, `(function(){function c(){`),
-     * raw HTML error pages (`<!DOCTYPE html`, `<html`, `<script`, `<head`), or raw HTTP 4xx/5xx error responses
-     * so they are never passed into JSch (SSH) or Xray (Trojan/VLESS/VMess/Shadowsocks).
+     * raw HTML error pages (`<!DOCTYPE html`, `<html`, `<script`, `<head`), or ANY raw HTTP 3xx/4xx/5xx error response
+     * (`HTTP/1.x 300..599`) leaking after tunnel establishment so they are never passed into JSch (SSH) or Xray.
      */
     public static boolean isContaminatedChallengeOrHtmlPayload(byte[] data, int off, int len) {
         if (data == null || len <= 0 || off < 0 || off + len > data.length) {
@@ -3427,22 +3418,20 @@ public class LocalTunnelEngine {
                 || snippet.startsWith("<html")
                 || snippet.startsWith("<head")
                 || snippet.startsWith("<script")
-                || snippet.startsWith("<body")) {
+                || snippet.startsWith("<body")
+                || snippet.startsWith("<iframe")
+                || snippet.startsWith("<title")) {
             return true;
         }
-        if (snippet.startsWith("http/1.1 400 ")
-                || snippet.startsWith("http/1.1 403 ")
-                || snippet.startsWith("http/1.1 404 ")
-                || snippet.startsWith("http/1.1 409 ")
-                || snippet.startsWith("http/1.1 429 ")
-                || snippet.startsWith("http/1.1 500 ")
-                || snippet.startsWith("http/1.1 502 ")
-                || snippet.startsWith("http/1.1 503 ")
-                || snippet.startsWith("http/1.1 504 ")
-                || snippet.startsWith("http/1.1 52")
-                || snippet.startsWith("http/1.0 40")
-                || snippet.startsWith("http/1.0 50")) {
-            return true;
+        // Detect any raw HTTP/1.0 or HTTP/1.1 3xx/4xx/5xx response status line (300..599) leaking into the tunnel stream
+        if (snippet.length() >= 12
+                && (snippet.startsWith("http/1.1 ") || snippet.startsWith("http/1.0 "))) {
+            char c0 = snippet.charAt(9);
+            char c1 = snippet.charAt(10);
+            char c2 = snippet.charAt(11);
+            if ((c0 >= '3' && c0 <= '5') && (c1 >= '0' && c1 <= '9') && (c2 >= '0' && c2 <= '9')) {
+                return true;
+            }
         }
         return false;
     }
@@ -3547,7 +3536,7 @@ public class LocalTunnelEngine {
         int d0 = buf[off + 9] & 0xFF;
         int d1 = buf[off + 10] & 0xFF;
         int d2 = buf[off + 11] & 0xFF;
-        return (d0 >= '1' && d0 <= '5') && (d1 >= '0' && d1 <= '9') && (d2 >= '0' && d2 <= '9');
+        return (d0 >= '1' && d0 <= '9') && (d1 >= '0' && d1 <= '9') && (d2 >= '0' && d2 <= '9');
     }
 
     /**
@@ -3605,22 +3594,31 @@ public class LocalTunnelEngine {
     }
 
     /**
-     * Checks without blocking if another "HTTP/1.x NNN" response is already buffered in the stream.
+     * Checks without blocking if another "HTTP/1.x NNN" response is already buffered in the stream
+     * (either immediately at byte 0 or following an uncounted intermediate stage body).
      */
     private boolean hasBufferedNextHttpHeader(PushbackInputStream in) throws IOException {
-        if (in.available() < 12) {
+        int avail = in.available();
+        if (avail < 12) {
             return false;
         }
-        byte[] peek = new byte[12];
-        int n = in.read(peek, 0, 12);
+        int inspectLen = Math.min(avail, MAX_STAGE_BODY_DRAIN_BYTES);
+        byte[] peek = new byte[inspectLen];
+        int n = in.read(peek, 0, inspectLen);
         if (n <= 0) {
             return false;
         }
-        in.unread(peek, 0, n);
-        if (n < 12) {
-            return false;
+        if (n >= 12) {
+            int limit = n - 12;
+            for (int i = 0; i <= limit; i++) {
+                if (isValidHttpStatusLinePrefix(peek, i, n - i)) {
+                    in.unread(peek, i, n - i);
+                    return true;
+                }
+            }
         }
-        return isValidHttpStatusLinePrefix(peek, 0, 12);
+        in.unread(peek, 0, n);
+        return false;
     }
 
     public static int parseHttpStatusCode(String statusLine) throws TunnelException {
