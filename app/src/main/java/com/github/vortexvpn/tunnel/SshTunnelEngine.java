@@ -41,7 +41,9 @@ public class SshTunnelEngine {
      */
     public static final int MAX_SSH_CYLINDERS = 4;
     public static final int CHANNELS_PER_CYLINDER_THRESHOLD = 6;
-    private static final long RECONNECT_COOLDOWN_MS = 1500L;
+    public static final int SSH_SEND_BUFFER_BYTES = 262_144;
+    public static final int SSH_RECV_BUFFER_BYTES = 524_288;
+    private static final long RECONNECT_COOLDOWN_MS = 300L;
 
     private final SocketProtect socketProtect;
     private final SshSettings sshSettings;
@@ -79,6 +81,71 @@ public class SshTunnelEngine {
             cylinderActiveChannels[i] = new AtomicInteger(0);
         }
         JschConfigHelper.ensureInitialized();
+    }
+
+    /**
+     * RFC 4253 §4.2 Pre-Flight SSH Banner Gate:
+     * Inspects the incoming stream before JSch reads the server identification string ("SSH-2.0-...").
+     * - Strips any leading HTTP 101/200 proxy preamble lines so JSch receives "SSH-2.0-..." at byte 0.
+     * - Immediately rejects contaminated Cloudflare JSD / HTML challenge bodies
+     *   (e.g. "window.__CF$cv$params", "/cdn-cgi/challenge-platform/", "(function(){function c(){")
+     *   so JSch NEVER crashes with "The server sent a too long line".
+     */
+    public static java.io.PushbackInputStream verifyAndAlignSshBannerStream(InputStream rawIn) throws IOException {
+        java.io.PushbackInputStream pIn = (rawIn instanceof java.io.PushbackInputStream)
+                ? (java.io.PushbackInputStream) rawIn
+                : new java.io.PushbackInputStream(rawIn, 16384);
+        java.io.ByteArrayOutputStream inspected = new java.io.ByteArrayOutputStream(512);
+        byte[] buf = new byte[1024];
+        while (inspected.size() < 8192) {
+            int avail = 0;
+            try {
+                avail = pIn.available();
+            } catch (IOException ignored) {
+            }
+            int r;
+            if (avail > 0) {
+                r = pIn.read(buf, 0, Math.min(buf.length, avail));
+            } else {
+                int first = pIn.read();
+                if (first == -1) {
+                    break;
+                }
+                buf[0] = (byte) first;
+                int more = 0;
+                try {
+                    more = pIn.available();
+                } catch (IOException ignored) {
+                }
+                int extra = (more > 0) ? pIn.read(buf, 1, Math.min(buf.length - 1, more)) : 0;
+                r = 1 + Math.max(0, extra);
+            }
+            if (r <= 0) {
+                break;
+            }
+            inspected.write(buf, 0, r);
+            byte[] acc = inspected.toByteArray();
+            String str = new String(acc, StandardCharsets.ISO_8859_1);
+            int sshIdx = str.indexOf("SSH-2.0-");
+            if (sshIdx < 0) {
+                sshIdx = str.indexOf("SSH-1.99-");
+            }
+            if (sshIdx >= 0) {
+                pIn.unread(acc, sshIdx, acc.length - sshIdx);
+                return pIn;
+            }
+            if (LocalTunnelEngine.isContaminatedChallengeOrHtmlPayload(acc, 0, acc.length)) {
+                throw new IOException("SSH Pre-Flight Gate: rejected contaminated proxy HTML/Cloudflare challenge before JSch");
+            }
+        }
+        byte[] remaining = inspected.toByteArray();
+        if (remaining.length > 0) {
+            if (LocalTunnelEngine.isContaminatedChallengeOrHtmlPayload(remaining, 0, remaining.length)) {
+                throw new IOException("SSH Pre-Flight Gate: rejected contaminated proxy HTML/Cloudflare challenge before JSch");
+            }
+            pIn.unread(remaining, 0, remaining.length);
+        }
+        return pIn;
     }
 
     public synchronized int start() throws IOException {
@@ -200,13 +267,18 @@ public class SshTunnelEngine {
                 }
                 socket.connect(new InetSocketAddress(addr, port), 15000);
                 LocalTunnelEngine.configureHighSpeedSocket(socket);
+                try {
+                    socket.setSendBufferSize(SSH_SEND_BUFFER_BYTES);
+                    socket.setReceiveBufferSize(SSH_RECV_BUFFER_BYTES);
+                } catch (Exception ignored) {
+                }
                 activeSockets.add(socket);
                 return socket;
             }
 
             @Override
             public InputStream getInputStream(Socket socket) throws IOException {
-                return socket.getInputStream();
+                return verifyAndAlignSshBannerStream(socket.getInputStream());
             }
 
             @Override
@@ -280,23 +352,35 @@ public class SshTunnelEngine {
                 throw new IOException("SSH reconnect cooldown active (" + lastFailureMessage + ")");
             }
 
-            try {
-                Session primary = createConnectedSshSession(true);
-                sessionCylinders[0] = primary;
-                cylinderActiveChannels[0].set(0);
-                sshSession = primary;
-                lastFailureTimeMs = 0L;
-                lastFailureMessage = null;
-                if (outSlotIndex != null && outSlotIndex.length > 0) {
-                    outSlotIndex[0] = 0;
+            Exception lastErr = null;
+            for (int attempt = 0; attempt < 2; attempt++) {
+                try {
+                    Session primary = createConnectedSshSession(attempt == 0);
+                    sessionCylinders[0] = primary;
+                    cylinderActiveChannels[0].set(0);
+                    sshSession = primary;
+                    lastFailureTimeMs = 0L;
+                    lastFailureMessage = null;
+                    if (outSlotIndex != null && outSlotIndex.length > 0) {
+                        outSlotIndex[0] = 0;
+                    }
+                    return primary;
+                } catch (Exception e) {
+                    lastErr = e;
+                    if (attempt == 0 && isRunning) {
+                        try {
+                            Thread.sleep(40L);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                    }
                 }
-                return primary;
-            } catch (Exception e) {
-                lastFailureTimeMs = System.currentTimeMillis();
-                lastFailureMessage = e.getMessage();
-                VortexLogManager.log("SSH", "SSH connection failed: " + e.getMessage());
-                throw e;
             }
+            lastFailureTimeMs = System.currentTimeMillis();
+            lastFailureMessage = lastErr != null ? lastErr.getMessage() : "SSH handshake failed";
+            VortexLogManager.log("SSH", "SSH connection failed: " + lastFailureMessage);
+            throw lastErr != null ? lastErr : new IOException("SSH connection failed");
         }
     }
 

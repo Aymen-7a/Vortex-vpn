@@ -3248,6 +3248,9 @@ public class LocalTunnelEngine {
                             "Unrequested WebSocket extension returned by server: " + extVal, 101, 0L);
                 }
                 boolean framed = (useRfc6455Framing && hasWsAccept) || "ws-framed".equalsIgnoreCase(transportNetwork);
+                if (!framed) {
+                    inspectBufferedPostHandshakeStreamForContamination(in, 101);
+                }
                 lastWsVerifyStatus = framed ? "RFC6455_VERIFIED" : "RAW_101_UPGRADE";
                 return new HandshakeResult(framed, 101, lastHttpVer, responseLayer, lastWsVerifyStatus);
             }
@@ -3255,7 +3258,7 @@ public class LocalTunnelEngine {
             // Consume any body attached to a non-101 response unless the request was HEAD or CONNECT,
             // or status is 204/205/304, or it is a bodyless "200 Connection established" response.
             long contentLength = 0;
-            boolean isChunked = lowerHeader.contains("transfer-encoding: chunked");
+            boolean isChunked = isChunkedTransferEncoding(headerStr);
             boolean isHeadOrConnect = "HEAD".equalsIgnoreCase(reqMethod) || "CONNECT".equalsIgnoreCase(reqMethod);
             boolean isBodylessStatus = (statusCode == 204 || statusCode == 205 || statusCode == 304);
             if (!isHeadOrConnect && !isBodylessStatus && !lowerHeader.contains("connection established")) {
@@ -3273,8 +3276,22 @@ public class LocalTunnelEngine {
                 // check within 350ms whether a second HTTP response is coming. If not, the proxy established the tunnel on the first 200!
                 if (statusCode == 200 && contentLength == 0 && !isChunked && !"HEAD".equalsIgnoreCase(reqMethod)) {
                     if (!waitForNextHttpHeader(remoteSocket, in, 350)) {
+                        inspectBufferedPostHandshakeStreamForContamination(in, 200);
                         lastWsVerifyStatus = "TUNNEL_200_EARLY";
                         return new HandshakeResult(false, 200, lastHttpVer, responseLayer, lastWsVerifyStatus);
+                    }
+                }
+                // If an intermediate response (e.g. 403 Forbidden / 409 Conflict / 503) explicitly carries "Connection: close"
+                // and no subsequent HTTP response header arrives within 200ms, fail fast so the caller immediately retries (<25ms)
+                // instead of stalling on a dead socket or leaking an uncounted HTML challenge body.
+                if (isConnectionCloseHeader(headerStr) && statusCode >= 400) {
+                    if (!waitForNextHttpHeader(remoteSocket, in, 200)) {
+                        throw new TunnelException(
+                                ErrorCode.PROXY_CONNECT_REJECTED,
+                                "Intermediate stage [" + (r + 1) + "/" + expectedRequests + "] (" + statusCode + ") closed connection before upgrade",
+                                statusCode,
+                                0L
+                        );
                     }
                 }
                 continue;
@@ -3301,6 +3318,7 @@ public class LocalTunnelEngine {
                     throw new TunnelException(ErrorCode.WS_UPGRADE_REJECTED,
                             "Expected HTTP 101 Switching Protocols for WebSocket, but received 200 response (" + firstLine + ")", 200, 0L);
                 }
+                inspectBufferedPostHandshakeStreamForContamination(in, 200);
                 lastWsVerifyStatus = isConnectMethod ? "CONNECT_200_OK" : "TUNNEL_200_OK";
                 return new HandshakeResult(false, 200, lastHttpVer, responseLayer, lastWsVerifyStatus);
             }
@@ -3366,6 +3384,95 @@ public class LocalTunnelEngine {
         return new HandshakeResult(useRfc6455Framing && hasWsAccept, lastStatusCode, lastHttpVer, "ORIGIN", lastWsVerifyStatus);
     }
 
+    public static final int MAX_STAGE_BODY_DRAIN_BYTES = 65_536;
+
+    public static boolean isChunkedTransferEncoding(String headers) {
+        if (headers == null || headers.isEmpty()) return false;
+        String te = extractHeaderValue(headers, "Transfer-Encoding");
+        return te != null && te.toLowerCase(Locale.ROOT).contains("chunked");
+    }
+
+    public static boolean isConnectionCloseHeader(String headers) {
+        if (headers == null || headers.isEmpty()) return false;
+        String conn = extractHeaderValue(headers, "Connection");
+        return conn != null && conn.toLowerCase(Locale.ROOT).contains("close");
+    }
+
+    /**
+     * Pre-Flight Protocol & Challenge Contamination Detector:
+     * Identifies leaked Cloudflare JavaScript Detections (JSD) challenge scripts
+     * (`window.__CF$cv$params`, `/cdn-cgi/challenge-platform/scripts/jsd/main.js`, `(function(){function c(){`),
+     * raw HTML error pages (`<!DOCTYPE html`, `<html`, `<script`, `<head`), or raw HTTP 4xx/5xx error responses
+     * so they are never passed into JSch (SSH) or Xray (Trojan/VLESS/VMess/Shadowsocks).
+     */
+    public static boolean isContaminatedChallengeOrHtmlPayload(byte[] data, int off, int len) {
+        if (data == null || len <= 0 || off < 0 || off + len > data.length) {
+            return false;
+        }
+        int inspectLen = Math.min(len, 1024);
+        String snippet = new String(data, off, inspectLen, StandardCharsets.ISO_8859_1)
+                .trim()
+                .toLowerCase(Locale.ROOT);
+        if (snippet.isEmpty()) {
+            return false;
+        }
+        if (snippet.startsWith("ssh-2.0-") || snippet.startsWith("ssh-1.99-")) {
+            return false;
+        }
+        if (snippet.contains("window.__cf$cv$params")
+                || snippet.contains("/cdn-cgi/challenge-platform/")
+                || snippet.contains("cf-chl-bypass")
+                || snippet.startsWith("(function(){function c(){")
+                || snippet.startsWith("<!doctype html")
+                || snippet.startsWith("<html")
+                || snippet.startsWith("<head")
+                || snippet.startsWith("<script")
+                || snippet.startsWith("<body")) {
+            return true;
+        }
+        if (snippet.startsWith("http/1.1 400 ")
+                || snippet.startsWith("http/1.1 403 ")
+                || snippet.startsWith("http/1.1 404 ")
+                || snippet.startsWith("http/1.1 409 ")
+                || snippet.startsWith("http/1.1 429 ")
+                || snippet.startsWith("http/1.1 500 ")
+                || snippet.startsWith("http/1.1 502 ")
+                || snippet.startsWith("http/1.1 503 ")
+                || snippet.startsWith("http/1.1 504 ")
+                || snippet.startsWith("http/1.1 52")
+                || snippet.startsWith("http/1.0 40")
+                || snippet.startsWith("http/1.0 50")) {
+            return true;
+        }
+        return false;
+    }
+
+    private void inspectBufferedPostHandshakeStreamForContamination(PushbackInputStream in, int statusCode) throws IOException {
+        int avail = 0;
+        try {
+            avail = in.available();
+        } catch (IOException ignored) {
+        }
+        if (avail <= 0) {
+            return;
+        }
+        int peekLen = Math.min(avail, 512);
+        byte[] peek = new byte[peekLen];
+        int r = in.read(peek, 0, peekLen);
+        if (r <= 0) {
+            return;
+        }
+        if (isContaminatedChallengeOrHtmlPayload(peek, 0, r)) {
+            throw new TunnelException(
+                    ErrorCode.WS_UPGRADE_REJECTED,
+                    "Blocked contaminated Cloudflare/HTML challenge stream after HTTP " + statusCode,
+                    statusCode,
+                    0L
+            );
+        }
+        in.unread(peek, 0, r);
+    }
+
     public static long parseRetryAfterMs(String headers) {
         if (headers == null || headers.isEmpty()) return 0L;
         String val = extractHeaderValue(headers, "Retry-After");
@@ -3394,11 +3501,11 @@ public class LocalTunnelEngine {
             prevTimeout = socket.getSoTimeout();
         } catch (Exception ignored) {
         }
-        byte[] peek = new byte[7];
+        byte[] peek = new byte[12];
         int readCount = 0;
         try {
             socket.setSoTimeout(waitTimeoutMs);
-            while (readCount < 7) {
+            while (readCount < 12) {
                 int b = in.read();
                 if (b == -1) {
                     break;
@@ -3416,17 +3523,37 @@ public class LocalTunnelEngine {
         if (readCount > 0) {
             in.unread(peek, 0, readCount);
         }
-        if (readCount < 7) {
+        if (readCount < 12) {
             return false;
         }
-        String prefix = new String(peek, 0, 7, StandardCharsets.US_ASCII);
-        return "HTTP/1.".equalsIgnoreCase(prefix);
+        return isValidHttpStatusLinePrefix(peek, 0, readCount);
+    }
+
+    private static boolean isValidHttpStatusLinePrefix(byte[] buf, int off, int len) {
+        if (buf == null || len < 12 || off < 0 || off + 12 > buf.length) {
+            return false;
+        }
+        if ((buf[off] != 'H' && buf[off] != 'h')
+                || (buf[off + 1] != 'T' && buf[off + 1] != 't')
+                || (buf[off + 2] != 'T' && buf[off + 2] != 't')
+                || (buf[off + 3] != 'P' && buf[off + 3] != 'p')
+                || buf[off + 4] != '/'
+                || buf[off + 5] != '1'
+                || buf[off + 6] != '.'
+                || (buf[off + 7] != '0' && buf[off + 7] != '1')
+                || buf[off + 8] != ' ') {
+            return false;
+        }
+        int d0 = buf[off + 9] & 0xFF;
+        int d1 = buf[off + 10] & 0xFF;
+        int d2 = buf[off + 11] & 0xFF;
+        return (d0 >= '1' && d0 <= '5') && (d1 >= '0' && d1 <= '9') && (d2 >= '0' && d2 <= '9');
     }
 
     /**
-     * Scans forward in the PushbackInputStream until "HTTP/1." is encountered, then pushes "HTTP/1." back
-     * so readSingleHttpHeader can read the next HTTP response cleanly even if an intermediate response
-     * had uncounted body bytes.
+     * Scans forward in the PushbackInputStream until a genuine "HTTP/1.x NNN" status line is encountered,
+     * then pushes it back so readSingleHttpHeader can read the next HTTP response cleanly even if an intermediate
+     * 403/409 response had uncounted HTML/JS challenge body bytes (such as Cloudflare JSD scripts).
      */
     private static int readPushbackChunkWithoutBlockingOverrun(PushbackInputStream pIn, byte[] chunk) throws IOException {
         int avail = 0;
@@ -3457,38 +3584,20 @@ public class LocalTunnelEngine {
     }
 
     private void skipUntilNextHttpHeader(PushbackInputStream in) throws IOException {
-        final byte[] target = new byte[]{'H', 'T', 'T', 'P', '/', '1', '.'};
+        ByteArrayOutputStream window = new ByteArrayOutputStream(1024);
         byte[] chunk = new byte[2048];
-        int matched = 0;
-        int scanned = 0;
-        while (scanned < MAX_HTTP_HEADER_BYTES) {
+        while (window.size() < MAX_STAGE_BODY_DRAIN_BYTES) {
             int r = readPushbackChunkWithoutBlockingOverrun(in, chunk);
             if (r == -1) {
                 return;
             }
-            for (int i = 0; i < r; i++) {
-                int b = chunk[i] & 0xFF;
-                scanned++;
-                if (b == target[matched]) {
-                    matched++;
-                    if (matched == target.length) {
-                        int unreadAfter = r - (i + 1);
-                        if (unreadAfter > 0) {
-                            in.unread(chunk, i + 1, unreadAfter);
-                        }
-                        in.unread(target);
-                        return;
-                    }
-                } else if (b == target[0]) {
-                    matched = 1;
-                } else {
-                    matched = 0;
-                }
-                if (scanned >= MAX_HTTP_HEADER_BYTES) {
-                    int unreadAfter = r - (i + 1);
-                    if (unreadAfter > 0) {
-                        in.unread(chunk, i + 1, unreadAfter);
-                    }
+            window.write(chunk, 0, r);
+            byte[] acc = window.toByteArray();
+            int limit = acc.length - 12;
+            for (int i = 0; i <= limit; i++) {
+                if (isValidHttpStatusLinePrefix(acc, i, acc.length - i)) {
+                    int remainingFromHeader = acc.length - i;
+                    in.unread(acc, i, remainingFromHeader);
                     return;
                 }
             }
@@ -3496,23 +3605,22 @@ public class LocalTunnelEngine {
     }
 
     /**
-     * Checks without blocking if another "HTTP/1." response is already buffered in the stream.
+     * Checks without blocking if another "HTTP/1.x NNN" response is already buffered in the stream.
      */
     private boolean hasBufferedNextHttpHeader(PushbackInputStream in) throws IOException {
-        if (in.available() < 7) {
+        if (in.available() < 12) {
             return false;
         }
-        byte[] peek = new byte[7];
-        int n = in.read(peek, 0, 7);
+        byte[] peek = new byte[12];
+        int n = in.read(peek, 0, 12);
         if (n <= 0) {
             return false;
         }
         in.unread(peek, 0, n);
-        if (n < 7) {
+        if (n < 12) {
             return false;
         }
-        String prefix = new String(peek, StandardCharsets.US_ASCII);
-        return "HTTP/1.".equalsIgnoreCase(prefix);
+        return isValidHttpStatusLinePrefix(peek, 0, 12);
     }
 
     public static int parseHttpStatusCode(String statusLine) throws TunnelException {
@@ -3637,7 +3745,13 @@ public class LocalTunnelEngine {
                 break;
             }
             if (chunkSize == 0) {
-                readAsciiLineCrlf(in);
+                // Consume RFC 9112 §7.1 optional trailer fields until the terminating empty CRLF line
+                while (true) {
+                    String trailer = readAsciiLineCrlf(in);
+                    if (trailer.isEmpty()) {
+                        break;
+                    }
+                }
                 break;
             }
             discardBytes(in, chunkSize);
@@ -3852,11 +3966,14 @@ public class LocalTunnelEngine {
                 } catch (IOException readErr) {
                     n = -1;
                 }
-                if (n == -1) {
-                    // Zero-Drop First-Packet Replay:
-                    // If the upstream Cloudflare/proxy socket closed with 0 downlink bytes right after Xray sent its
-                    // initial Trojan/VLESS handshake burst, transparently dial a fresh upstream connection and replay
-                    // the buffered initial uplink burst so Xray's stream succeeds without dropping!
+
+                // Pre-Flight Protocol & Challenge Contamination Gate on first downlink packet:
+                // If the remote proxy leaked a Cloudflare challenge script (e.g. window.__CF$cv$params,
+                // /cdn-cgi/challenge-platform/scripts/jsd/main.js, <!DOCTYPE html) instead of genuine protocol bytes,
+                // intercept it BEFORE writing to clientSocket (SSH / Xray) and trigger instant Zero-Drop failover!
+                boolean contaminatedFirstChunk = (n > 0 && streamDownlinkBytes.get() == 0L
+                        && isContaminatedChallengeOrHtmlPayload(buffer, 0, n));
+                if (n == -1 || contaminatedFirstChunk) {
                     if (streamDownlinkBytes.get() == 0L
                             && zeroDropReplayAttempts < 2
                             && isRunning
@@ -3866,14 +3983,14 @@ public class LocalTunnelEngine {
                         synchronized (replayLock) {
                             replayPayload = initialUplinkCapture.toByteArray();
                         }
-                        if (replayPayload.length == 0 && !clientEofReached.get()) {
-                            // Wait up to 80ms in case t1 is just reading the first burst from clientSocket
+                        if (replayPayload.length == 0 && !contaminatedFirstChunk && !clientEofReached.get()) {
+                            // Wait up to 40ms in case t1 is just reading the first burst from clientSocket
                             Thread.sleep(40);
                             synchronized (replayLock) {
                                 replayPayload = initialUplinkCapture.toByteArray();
                             }
                         }
-                        if (replayPayload.length > 0) {
+                        if (replayPayload.length > 0 || contaminatedFirstChunk) {
                             zeroDropReplayAttempts++;
                             try {
                                 WarmUpstreamConnection replacement = dialSingleUpstreamConnection(false);
@@ -3882,8 +3999,10 @@ public class LocalTunnelEngine {
                                     replacement.relaySocket.setSoTimeout(effectiveIdleMs);
                                     synchronized (replayLock) {
                                         byte[] latestPayload = initialUplinkCapture.toByteArray();
-                                        replacement.relayOut.write(latestPayload);
-                                        replacement.relayOut.flush();
+                                        if (latestPayload.length > 0) {
+                                            replacement.relayOut.write(latestPayload);
+                                            replacement.relayOut.flush();
+                                        }
                                         Socket oldSock = activeRemoteSocketRef.getAndSet(replacement.relaySocket);
                                         activeRemoteOutRef.set(replacement.relayOut);
                                         currentRemoteIn = replacement.relayIn;

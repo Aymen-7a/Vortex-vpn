@@ -56,7 +56,8 @@ public final class JschConfigHelper {
 
         Properties config = new Properties();
         config.put("StrictHostKeyChecking", "no");
-        config.put("PreferredAuthentications", "password,keyboard-interactive");
+        config.put("PreferredAuthentications", "password,publickey,keyboard-interactive");
+        config.put("MaxAuthTries", "2");
         config.put("Compression", "none");
 
         // Ensure BouncyCastle backed Ed25519 & XDH implementations on session config
@@ -71,12 +72,18 @@ public final class JschConfigHelper {
         config.put("server_host_key", hostKeyAlgs);
         config.put("PubkeyAcceptedAlgorithms", hostKeyAlgs);
 
-        // Support modern Curve25519, ECDH, and DH KEX algorithms
+        // Prioritize modern Curve25519 KEX and AEAD ciphers (chacha20-poly1305 & aes128-gcm) for fastest handshake & ARM64 throughput
         String kexAlgs = "curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521,diffie-hellman-group-exchange-sha256,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512,diffie-hellman-group14-sha256,diffie-hellman-group14-sha1,diffie-hellman-group1-sha1,diffie-hellman-group-exchange-sha1";
+        String fastCiphers = "chacha20-poly1305@openssh.com,aes128-gcm@openssh.com,aes256-gcm@openssh.com,aes128-ctr,aes256-ctr,aes192-ctr,aes256-cbc,aes128-cbc,3des-ctr,3des-cbc";
+        String fastMacs = "hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,hmac-sha2-256,hmac-sha2-512,hmac-sha1-etm@openssh.com,hmac-sha1";
         config.put("kex", kexAlgs);
+        config.put("cipher.s2c", fastCiphers);
+        config.put("cipher.c2s", fastCiphers);
+        config.put("mac.s2c", fastMacs);
+        config.put("mac.c2s", fastMacs);
         config.put("CheckKexes", "curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512,diffie-hellman-group14-sha256");
         config.put("CheckSignatures", "ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256");
-        config.put("CheckCiphers", "chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr,aes256-cbc,aes128-cbc,3des-ctr,3des-cbc");
+        config.put("CheckCiphers", fastCiphers);
 
         session.setConfig(config);
 

@@ -2764,6 +2764,94 @@ public class TunnelEngineOverhaulTest {
         assertTrue("Multiple stalled key-exchange streams with failed soft-heal must reconnect immediately",
                 VortexVpnService.isNearTotalDisconnection(1, 0L, 0L, 2, false));
     }
+
+    @Test
+    public void testCloudflare403ChallengeDrainAndPreFlightSshBannerGateAndZeroDropChallengeFailover() throws Exception {
+        // 1. Reproduce exact user log payload:
+        // POST / HTTP/1.1[crlf]Host: api.braintreegateway.com [crlf][crlf]CF-RAY / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf]Connection: Keep-Alive[crlf]User-Agent: [ua][crlf]Upgrade: websocket[crlf][crlf]
+        String userPayload = "POST / HTTP/1.1[crlf]Host: api.braintreegateway.com [crlf][crlf]"
+                + "CF-RAY / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf]Connection: Keep-Alive[crlf]"
+                + "User-Agent: [ua][crlf]Upgrade: websocket[crlf][crlf]";
+
+        VortexTunnelSettings vt = new VortexTunnelSettings();
+        vt.usePayload = true;
+        vt.useProxy = true;
+        vt.proxyEnabled = true;
+        vt.remoteProxy = "api.braintreegateway.com:80";
+        vt.customPayload = userPayload;
+
+        LocalTunnelEngine engine = new LocalTunnelEngine(
+                null, vt, "ssh.origin.example.com", 80, "ws", "ssh.origin.example.com", "/");
+        LocalTunnelEngine.FormattedPayloadResult formatted = engine.buildFormattedPayload(
+                userPayload, "ssh.origin.example.com", 80, "ssh.origin.example.com", null,
+                LocalTunnelEngine.PayloadFinalKind.WEBSOCKET_UPGRADE);
+        assertEquals("Pipelined POST + CF-RAY payload must expect 2 HTTP response stages",
+                2, formatted.expectedResponses);
+
+        // Exact Cloudflare JSD challenge script from user's log (plus embedded fake "HTTP/1.1" literal inside JS string to test strict status-line scanner)
+        String cfJsdChallengeBody = "<html><head></head><body><script>"
+                + "(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');"
+                + "d.innerHTML=\"window.__CF$cv$params={r:'a597a3fd1ae2ced6',t:'MTc5NDUwODU2OQ=='};var proto='HTTP/1.1 fake';var l=window.parent.location,o;"
+                + "try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}"
+                + "var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a597a3fd1ae2ced6',a=document.createElement('script');"
+                + "a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);\";b.getElementsByTagName('head')[0].appendChild(d)}}"
+                + "if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;"
+                + "a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();"
+                + "else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};"
+                + "document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();"
+                + "</script></body></html>";
+
+        // Verify contamination detector identifies Cloudflare JSD challenge script immediately
+        byte[] cfBytes = cfJsdChallengeBody.getBytes(StandardCharsets.ISO_8859_1);
+        assertTrue("isContaminatedChallengeOrHtmlPayload must detect Cloudflare JSD challenge script",
+                LocalTunnelEngine.isContaminatedChallengeOrHtmlPayload(cfBytes, 0, cfBytes.length));
+
+        // 2. Test Stage 1 (403 Forbidden WITHOUT Content-Length, draining via skipUntilNextHttpHeader past embedded 'HTTP/1.1 fake' JS string)
+        // followed by Stage 2 (101 Switching Protocols) and clean SSH-2.0 banner
+        String sshServerBanner = "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.10\r\n";
+        String wireStream = "HTTP/1.1 403 Forbidden\r\nServer: cloudflare\r\nCF-Ray: a597a3fd1ae2ced6-RUH\r\n\r\n"
+                + cfJsdChallengeBody
+                + "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+                + sshServerBanner;
+
+        PushbackInputStream pIn = new PushbackInputStream(
+                new ByteArrayInputStream(wireStream.getBytes(StandardCharsets.ISO_8859_1)), 65536);
+        LocalTunnelEngine.HandshakeResult hs = engine.consumeHttpHandshakeResponses(pIn, formatted, false);
+        assertEquals("Engine must drain 403 Cloudflare JSD body and land cleanly on 101 Switching Protocols",
+                101, hs.finalStatusCode);
+
+        // Pass the post-handshake stream through SshTunnelEngine.verifyAndAlignSshBannerStream (RFC 4253 Pre-Flight Gate)
+        InputStream alignedSshIn = com.github.vortexvpn.tunnel.SshTunnelEngine.verifyAndAlignSshBannerStream(pIn);
+        byte[] bannerBuf = new byte[sshServerBanner.length()];
+        int readLen = alignedSshIn.read(bannerBuf);
+        assertEquals(sshServerBanner.length(), readLen);
+        assertEquals("JSch must receive the exact clean SSH-2.0 banner with zero Cloudflare JS leakage",
+                sshServerBanner, new String(bannerBuf, StandardCharsets.ISO_8859_1));
+
+        // 3. Test RFC 4253 Pre-Flight SSH Banner Gate rejecting a stream where proxy returned 200 OK + raw Cloudflare JSD challenge instead of SSH-2.0-
+        ByteArrayInputStream poisonedSshStream = new ByteArrayInputStream(cfBytes);
+        try {
+            com.github.vortexvpn.tunnel.SshTunnelEngine.verifyAndAlignSshBannerStream(poisonedSshStream);
+            fail("verifyAndAlignSshBannerStream must throw IOException when stream is contaminated with Cloudflare JSD script instead of SSH-2.0-");
+        } catch (java.io.IOException expected) {
+            assertTrue(expected.getMessage().contains("SSH Pre-Flight Gate: rejected contaminated proxy HTML/Cloudflare challenge"));
+        }
+
+        // 4. Test consumeHttpHandshakeResponses rejecting post-handshake buffered Cloudflare JSD contamination
+        String poisonedSingleStage = "HTTP/1.1 200 OK\r\nServer: cloudflare\r\n\r\n" + cfJsdChallengeBody;
+        LocalTunnelEngine.FormattedPayloadResult singleStage = engine.buildFormattedPayload(
+                "GET / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf][crlf]",
+                "ssh.origin.example.com", 80, "ssh.origin.example.com", null,
+                LocalTunnelEngine.PayloadFinalKind.WEBSOCKET_UPGRADE);
+        PushbackInputStream poisonedPIn = new PushbackInputStream(
+                new ByteArrayInputStream(poisonedSingleStage.getBytes(StandardCharsets.ISO_8859_1)), 65536);
+        try {
+            engine.consumeHttpHandshakeResponses(poisonedPIn, singleStage, false);
+            fail("consumeHttpHandshakeResponses must reject 200 OK followed immediately by Cloudflare JSD challenge HTML/JS");
+        } catch (java.io.IOException expected) {
+            assertTrue(expected.getMessage().contains("Blocked contaminated Cloudflare/HTML challenge stream"));
+        }
+    }
 }
 
 
