@@ -2545,9 +2545,8 @@ public class TunnelEngineOverhaulTest {
                 com.github.vortexvpn.service.VortexTransitionNotificationService.resolveFallbackTitleForLanguage(
                         "en", VortexVpnService.QuickPopupEvent.NETWORK_RESTORED_RESUMING));
 
-        // 2. Verify Multi-Tunnel Parallel Bonding (PARALLEL_TUNNEL_COUNT = 3) for Trojan & VLESS
-        assertEquals(3, VortexVpnService.PARALLEL_TUNNEL_COUNT);
-        String trojanLink = "trojan://pass123@origin.example.com:443?type=ws&path=%2Ftrojan#TrojanParallel";
+        // 2. Verify Xray v26 single-member "servers" enforcement ("servers" should have one and only one member)
+        String trojanLink = "trojan://pass123@origin.example.com:443?type=ws&path=%2Ftrojan#TrojanSingleServer";
         com.github.vortexvpn.database.Proxy trojanProxy =
                 com.github.vortexvpn.service.sharelink.ShareLinkRegistry.parse(trojanLink);
         Gson gson = new Gson();
@@ -2557,11 +2556,24 @@ public class TunnelEngineOverhaulTest {
                         VortexVpnService.parseTypedOutbound(gson, trojanProxy.protocol, trojanProxy.config);
         java.util.List<Integer> bondedPorts = java.util.Arrays.asList(41001, 41002, 41003);
         VortexVpnService.redirectOutboundToParallelEndpoints(trojanOb, "trojan", "127.0.0.1", bondedPorts);
-        assertEquals(3, trojanOb.settings.servers.size());
+        assertEquals("Xray v26 requires Trojan settings.servers to have 1 and only 1 member",
+                1, trojanOb.settings.servers.size());
         assertEquals(41001, trojanOb.settings.servers.get(0).port);
-        assertEquals(41002, trojanOb.settings.servers.get(1).port);
-        assertEquals(41003, trojanOb.settings.servers.get(2).port);
-        assertEquals("pass123", trojanOb.settings.servers.get(2).password);
+        assertEquals("pass123", trojanOb.settings.servers.get(0).password);
+
+        // Also verify sanitizeXrayV26RemovedFields trims any multi-entry "servers" or "vnext" array to 1 element
+        com.google.gson.JsonObject cfgRoot = new com.google.gson.JsonObject();
+        com.google.gson.JsonArray obs = new com.google.gson.JsonArray();
+        com.google.gson.JsonObject obJson = gson.toJsonTree(trojanOb).getAsJsonObject();
+        com.google.gson.JsonArray serversArr = obJson.getAsJsonObject("settings").getAsJsonArray("servers");
+        serversArr.add(serversArr.get(0).deepCopy());
+        serversArr.add(serversArr.get(0).deepCopy());
+        assertEquals(3, serversArr.size());
+        obs.add(obJson);
+        cfgRoot.add("outbounds", obs);
+        VortexVpnService.sanitizeXrayV26RemovedFields(cfgRoot);
+        assertEquals("sanitizeXrayV26RemovedFields must trim servers to 1 member so Xray v26 never panics",
+                1, obJson.getAsJsonObject("settings").getAsJsonArray("servers").size());
 
         // 3. Verify Zero-Drop First-Packet Replay when the first 101 Switching Protocols socket closes
         // right after receiving Xray's initial Trojan handshake (0 downlink bytes), transparently replaying

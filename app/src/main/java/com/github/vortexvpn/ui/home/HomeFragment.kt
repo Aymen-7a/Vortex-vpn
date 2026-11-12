@@ -696,6 +696,7 @@ class HomeFragment : Fragment() {
             requireContext().startForegroundService(intent2)
 
         } else {
+            viewModel.updateVpnState(VortexVpnService.VPNState.STOPPING_VPN)
             val intent2 = Intent(requireContext(), VortexVpnService::class.java)
             intent2.action = VortexVpnService.ACTION_STOP
             intent2.putExtra("always-on", false)
