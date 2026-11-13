@@ -272,8 +272,9 @@ public abstract class BaseVMessVLessParser implements ShareLinkParser {
                 ss.tlsSettings.serverName = sni;
                 ss.tlsSettings.fingerprint = query.getOrDefault("fp", "chrome");
 
-                if (query.containsKey("alpn") && query.get("alpn") != null && !query.get("alpn").trim().isEmpty()) {
-                    ss.tlsSettings.alpn = query.get("alpn").trim().split(",");
+                String[] parsedAlpn = TLSSettings.parseAlpnCsv(query.get("alpn"));
+                if (parsedAlpn != null && parsedAlpn.length > 0) {
+                    ss.tlsSettings.alpn = parsedAlpn;
                 } else if ("grpc".equalsIgnoreCase(ss.network)) {
                     ss.tlsSettings.alpn = new String[]{"h2"};
                 } else {

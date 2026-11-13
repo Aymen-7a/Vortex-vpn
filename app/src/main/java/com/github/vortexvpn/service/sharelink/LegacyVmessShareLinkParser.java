@@ -197,8 +197,9 @@ public class LegacyVmessShareLinkParser implements ShareLinkParser{
                 outbound.streamSettings.security = "tls";
                 outbound.streamSettings.tlsSettings = new TLSSettings();
                 outbound.streamSettings.tlsSettings.allowInsecure = true;
-                if (vmessShare.alpn != null && !vmessShare.alpn.isBlank()) {
-                    outbound.streamSettings.tlsSettings.alpn = vmessShare.alpn.split(",");
+                String[] parsedAlpn = TLSSettings.parseAlpnCsv(vmessShare.alpn);
+                if (parsedAlpn != null && parsedAlpn.length > 0) {
+                    outbound.streamSettings.tlsSettings.alpn = parsedAlpn;
                 } else if ("grpc".equals(outbound.streamSettings.network)) {
                     outbound.streamSettings.tlsSettings.alpn = new String[]{"h2"};
                 } else {

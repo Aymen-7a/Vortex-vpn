@@ -2941,7 +2941,147 @@ public class TunnelEngineOverhaulTest {
             assertEquals(trailingPayload.length(), pIn200.read(buf200));
             assertEquals(trailingPayload, new String(buf200, StandardCharsets.ISO_8859_1));
         }
+
+        // Verify OpenVPN TCP control frame validation & rejection of leaked Cloudflare/HTML challenges
+        byte[] validOvpnServerReset = new byte[]{
+                0x00, 0x1A, // 2-byte big-endian length = 26 bytes
+                0x40,       // P_CONTROL_HARD_RESET_SERVER_V2 (8 << 3 = 0x40)
+                0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, // server session id
+                0x01, 0x00, 0x00, 0x00, 0x00
+        };
+        assertTrue("Valid OpenVPN TCP P_CONTROL_HARD_RESET_SERVER_V2 frame must be accepted",
+                com.github.vortexvpn.tunnel.OpenVpnTunnelEngine.isValidOpenVpnTcpServerControlPacket(
+                        validOvpnServerReset, 0, validOvpnServerReset.length));
+
+        byte[] leakedHtmlIntoOvpn = "<html><body>403 Forbidden</body></html>".getBytes(StandardCharsets.ISO_8859_1);
+        assertFalse("Leaked HTML/Cloudflare challenge must NEVER be mistaken for an OpenVPN TCP control frame",
+                com.github.vortexvpn.tunnel.OpenVpnTunnelEngine.isValidOpenVpnTcpServerControlPacket(
+                        leakedHtmlIntoOvpn, 0, leakedHtmlIntoOvpn.length));
+    }
+
+    @Test
+    public void testSniOnlyBugHostHandshakeAndStandardV2RayFragmentationAndH3Alpn() throws Exception {
+        // 1. Verify VortexTunnelSettings normalization:
+        //    - Empty fragmentPackets falls back to "tlshello"
+        //    - Custom fragmentPackets ("1-3", "1", "2-5") is preserved
+        //    - payloadFragmentation is forced to false whenever usePayload is false
+        VortexTunnelSettings vtNorm = new VortexTunnelSettings();
+        vtNorm.usePayload = false;
+        vtNorm.useTls = true;
+        vtNorm.sni = "smarty.uk";
+        vtNorm.fragmentEnabled = true;
+        vtNorm.fragmentPackets = "   ";
+        vtNorm.payloadFragmentation = true;
+        vtNorm.normalizeAndMigrate();
+        assertEquals("Empty fragmentPackets must automatically fall back to tlshello", "tlshello", vtNorm.fragmentPackets);
+        assertFalse("payloadFragmentation must be forced false when usePayload is false", vtNorm.payloadFragmentation);
+
+        vtNorm.fragmentPackets = "1-3";
+        vtNorm.normalizeAndMigrate();
+        assertEquals("Custom fragmentPackets range 1-3 must be preserved", "1-3", vtNorm.fragmentPackets);
+
+        // 2. Verify SNI-Only Mode (useTls=true, usePayload=false) with spoofed bug-host SNI ("smarty.uk")
+        //    even if allowInsecure=false or remoteProxy was stale/equal to serverHost:serverPort
+        VortexTunnelSettings sniOnlyVt = new VortexTunnelSettings();
+        sniOnlyVt.useTls = true;
+        sniOnlyVt.usePayload = false;
+        sniOnlyVt.useProxy = true;
+        sniOnlyVt.proxyEnabled = true;
+        sniOnlyVt.remoteProxy = "1smarty.uk.myclaude.co.uk:443";
+        sniOnlyVt.sni = "smarty.uk";
+        sniOnlyVt.allowInsecure = false;
+
+        LocalTunnelEngine.TunnelLayerPlan sniPlan = LocalTunnelEngine.buildLayerPlan(
+                "ssh", "tcp", "none", sniOnlyVt);
+        assertTrue(sniPlan.useTls);
+        assertFalse(sniPlan.usePayload);
+        assertTrue(sniPlan.engineOwnsTls);
+
+        com.github.vortexvpn.xrayconfig.Outbound<com.github.vortexvpn.xrayconfig.SshSettings> sshOutbound =
+                new com.github.vortexvpn.xrayconfig.Outbound<>();
+        sshOutbound.protocol = "ssh";
+        sshOutbound.settings = new com.github.vortexvpn.xrayconfig.SshSettings();
+        sshOutbound.settings.hostPort = "1smarty.uk.myclaude.co.uk:443";
+        sshOutbound.vortexTunnel = sniOnlyVt;
+        VortexTunnelSettings effectiveSshVt = VortexVpnService.prepareEffectiveTunnelSettings(sshOutbound, sniPlan);
+        assertTrue(effectiveSshVt.useTls);
+        assertFalse(effectiveSshVt.usePayload);
+        assertEquals("smarty.uk", effectiveSshVt.sni);
+
+        // 3. Verify Standard V2Ray Fragmentation WITHOUT requiring top TLS/SNI chip:
+        //    When fragmentEnabled=true and useTls=false, usePayload=false, useProxy=false on a VLESS/VMess/Trojan TLS or REALITY profile:
+        //    - LocalTunnelEngine.buildLayerPlan must choose ConnectionMode.DIRECT with useFragment=true and useTls=false
+        //    - VortexVpnService.applyLayerPlanToOutboundStreamSettings must preserve Xray's native security="tls" or "reality"
+        VortexTunnelSettings fragOnlyVt = new VortexTunnelSettings();
+        fragOnlyVt.fragmentEnabled = true;
+        fragOnlyVt.fragmentPackets = "1-3";
+        fragOnlyVt.fragmentLength = "4-4";
+        fragOnlyVt.fragmentInterval = "0-0";
+        fragOnlyVt.useTls = false;
+        fragOnlyVt.usePayload = false;
+        fragOnlyVt.useProxy = false;
+
+        for (String net : new String[]{"ws", "grpc", "xhttp", "httpupgrade", "tcp"}) {
+            LocalTunnelEngine.TunnelLayerPlan fragTlsPlan = LocalTunnelEngine.buildLayerPlan(
+                    "vless", net, "tls", fragOnlyVt);
+            assertEquals("Standard V2Ray + Fragmentation (" + net + "+tls) must use DIRECT mode so Xray performs its own TLS/ALPN handshake",
+                    LocalTunnelEngine.ConnectionMode.DIRECT, fragTlsPlan.mode);
+            assertFalse("LocalTunnelEngine must NOT strip or terminate TLS when top TLS chip is unchecked in Fragmentation-only mode",
+                    fragTlsPlan.useTls);
+            assertFalse("engineOwnsTls must be false so Xray keeps its native tlsSettings",
+                    fragTlsPlan.engineOwnsTls);
+            assertTrue("Fragmentation must be active on the local tunnel", fragTlsPlan.useFragment);
+
+            com.github.vortexvpn.xrayconfig.Outbound<Object> outTls = new com.github.vortexvpn.xrayconfig.Outbound<>();
+            outTls.protocol = "vless";
+            outTls.streamSettings = new StreamSettings();
+            outTls.streamSettings.network = net;
+            outTls.streamSettings.security = "tls";
+            outTls.streamSettings.tlsSettings = new TLSSettings();
+            outTls.streamSettings.tlsSettings.serverName = "v2ray.example.com";
+            outTls.streamSettings.tlsSettings.alpn = new String[]{"h3", "h2", "http/1.1"};
+            VortexVpnService.applyLayerPlanToOutboundStreamSettings(
+                    outTls, "v2ray.example.com", "v2ray.example.com", "/path", fragTlsPlan);
+            assertEquals("Xray native security=tls must be preserved when Fragmentation is enabled without top TLS chip",
+                    "tls", outTls.streamSettings.security);
+            assertNotNull("Xray native tlsSettings must be preserved", outTls.streamSettings.tlsSettings);
+            assertArrayEquals("h3 ALPN must be preserved in Xray tlsSettings",
+                    new String[]{"h3", "h2", "http/1.1"}, outTls.streamSettings.tlsSettings.alpn);
+
+            // Also verify REALITY + Fragmentation
+            LocalTunnelEngine.TunnelLayerPlan fragRealityPlan = LocalTunnelEngine.buildLayerPlan(
+                    "vless", net, "reality", fragOnlyVt);
+            assertEquals(LocalTunnelEngine.ConnectionMode.DIRECT, fragRealityPlan.mode);
+            assertFalse(fragRealityPlan.useTls);
+            assertFalse(fragRealityPlan.engineOwnsTls);
+            assertTrue(fragRealityPlan.useFragment);
+            assertEquals("reality", fragRealityPlan.effectiveXraySecurity);
+        }
+
+        // 4. Verify custom packet range fragmentation ("1-3") in FragmentingOutputStream
+        ByteArrayOutputStream sink = new ByteArrayOutputStream();
+        LocalTunnelEngine.FragmentingOutputStream fragOut =
+                new LocalTunnelEngine.FragmentingOutputStream(sink, fragOnlyVt);
+        byte[] p1 = "PACKET_ONE_12".getBytes(StandardCharsets.US_ASCII);
+        byte[] p2 = "PACKET_TWO_12".getBytes(StandardCharsets.US_ASCII);
+        byte[] p3 = "PACKET_THR_12".getBytes(StandardCharsets.US_ASCII);
+        byte[] p4 = "PACKET_FOU_12".getBytes(StandardCharsets.US_ASCII);
+        fragOut.write(p1);
+        fragOut.write(p2);
+        fragOut.write(p3);
+        fragOut.write(p4);
+        String combined = sink.toString(StandardCharsets.US_ASCII.name());
+        assertEquals("PACKET_ONE_12PACKET_TWO_12PACKET_THR_12PACKET_FOU_12", combined);
+
+        // 5. Verify full h3 ALPN support across TLSSettings and VortexVpnService
+        assertArrayEquals(new String[]{"h3"}, TLSSettings.parseAlpnCsv("h3"));
+        assertArrayEquals(new String[]{"h3", "h2", "http/1.1"}, TLSSettings.parseAlpnCsv("h3, h2, http/1.1"));
+        assertNull(TLSSettings.parseAlpnCsv("  ,  "));
+        assertArrayEquals(new String[]{"h3"}, TLSSettings.normalizeAlpnForNetwork("ws", new String[]{"h3"}));
+        assertArrayEquals(new String[]{"h3", "h2"}, TLSSettings.normalizeAlpnForNetwork("grpc", new String[]{"h3", "h2"}));
+        assertArrayEquals(new String[]{"h3", "h2", "http/1.1"}, TLSSettings.normalizeAlpnForNetwork("xhttp", new String[]{"h3", "h2", "http/1.1"}));
     }
 }
+
 
 

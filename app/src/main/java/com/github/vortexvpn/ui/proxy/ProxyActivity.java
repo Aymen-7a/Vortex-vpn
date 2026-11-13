@@ -258,13 +258,11 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
         editFragPackets = findViewById(R.id.edit_frag_packets);
         if (editFragPackets != null) {
             editFragPackets.setText("tlshello");
-            editFragPackets.setKeyListener(null);
-            editFragPackets.setFocusable(false);
-            editFragPackets.setFocusableInTouchMode(false);
-            editFragPackets.setClickable(false);
-            editFragPackets.setLongClickable(false);
-            editFragPackets.setCursorVisible(false);
-            editFragPackets.setEnabled(false);
+            editFragPackets.setOnFocusChangeListener((v, hasFocus) -> {
+                if (!hasFocus && (editFragPackets.getText() == null || editFragPackets.getText().toString().trim().isEmpty())) {
+                    editFragPackets.setText("tlshello");
+                }
+            });
         }
         editFragLength = findViewById(R.id.edit_frag_length);
         editFragInterval = findViewById(R.id.edit_frag_interval);
@@ -280,11 +278,12 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
         chipTls.setOnCheckedChangeListener((btn, isChecked) -> updateTunnelCardVisibility());
 
         switchFragment.setOnCheckedChangeListener((btn, isChecked) -> {
-            if (editFragPackets != null) {
+            if (editFragPackets != null && (editFragPackets.getText() == null || editFragPackets.getText().toString().trim().isEmpty())) {
                 editFragPackets.setText("tlshello");
             }
             layoutFragmentFields.setVisibility(isChecked ? View.VISIBLE : View.GONE);
         });
+        updateTunnelCardVisibility();
     }
 
     private void updateTunnelCardVisibility() {
@@ -292,12 +291,17 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
         boolean useProxy = chipProxy != null && chipProxy.isChecked();
         boolean useTls = chipTls != null && chipTls.isChecked();
 
-        cardTunnel.setVisibility((usePayload || useProxy || useTls) ? View.VISIBLE : View.GONE);
+        if (cardTunnel != null) {
+            cardTunnel.setVisibility(hasStreamSettings() ? View.VISIBLE : View.GONE);
+        }
         layoutPayloadFields.setVisibility(usePayload ? View.VISIBLE : View.GONE);
         if (layoutProxyFields != null) {
             layoutProxyFields.setVisibility(useProxy ? View.VISIBLE : View.GONE);
         }
         layoutTlsFields.setVisibility(useTls ? View.VISIBLE : View.GONE);
+        if (switchFragPayload != null) {
+            switchFragPayload.setVisibility(usePayload ? View.VISIBLE : View.GONE);
+        }
     }
 
     /**
@@ -619,10 +623,12 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
             vt.allowInsecure = allowInsecure;
             vt.mux = switchMux != null && switchMux.isChecked();
             vt.fragmentEnabled = fragmentEnabled;
-            vt.fragmentPackets = "tlshello";
+            String fragPackets = (editFragPackets != null && editFragPackets.getText() != null)
+                    ? editFragPackets.getText().toString().trim() : "";
+            vt.fragmentPackets = fragPackets.isEmpty() ? "tlshello" : fragPackets;
             vt.fragmentLength = editFragLength.getText() != null ? editFragLength.getText().toString().trim() : "100-200";
             vt.fragmentInterval = editFragInterval.getText() != null ? editFragInterval.getText().toString().trim() : "10-20";
-            vt.payloadFragmentation = switchFragPayload != null && switchFragPayload.isChecked();
+            vt.payloadFragmentation = usePayload && switchFragPayload != null && switchFragPayload.isChecked();
 
             if (vt.hasAnyConfiguredValues() || !vt.allowInsecure) {
                 outbound.vortexTunnel = vt;
@@ -789,7 +795,7 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                 }
             }
             outbound.streamSettings.tlsSettings.serverName = tlsSni;
-            outbound.streamSettings.tlsSettings.alpn = adapter.getValue("SECURITY_TLS_ALPN").split(",");
+            outbound.streamSettings.tlsSettings.alpn = TLSSettings.parseAlpnCsv(adapter.getValue("SECURITY_TLS_ALPN"));
             boolean allowInsecure = true;
             if (adapter.exists("SECURITY_TLS_ALLOW_INSECURE")) {
                 allowInsecure = !"False".equalsIgnoreCase(adapter.getValue("SECURITY_TLS_ALLOW_INSECURE"));
@@ -885,7 +891,8 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
             spinnerTlsVersion.setText(outbound.vortexTunnel.tlsVersion, false);
             switchMux.setChecked(outbound.vortexTunnel.mux);
             switchFragment.setChecked(outbound.vortexTunnel.fragmentEnabled);
-            editFragPackets.setText("tlshello");
+            editFragPackets.setText((outbound.vortexTunnel.fragmentPackets != null && !outbound.vortexTunnel.fragmentPackets.trim().isEmpty())
+                    ? outbound.vortexTunnel.fragmentPackets.trim() : "tlshello");
             editFragLength.setText(outbound.vortexTunnel.fragmentLength);
             editFragInterval.setText(outbound.vortexTunnel.fragmentInterval);
             switchFragPayload.setChecked(outbound.vortexTunnel.payloadFragmentation);
@@ -905,6 +912,12 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                 syncingTlsControls = false;
             }
             switchFragment.setChecked(false);
+            if (editFragPackets != null) {
+                editFragPackets.setText("tlshello");
+            }
+            if (switchFragPayload != null) {
+                switchFragPayload.setChecked(false);
+            }
             layoutFragmentFields.setVisibility(View.GONE);
             updateTunnelCardVisibility();
         }

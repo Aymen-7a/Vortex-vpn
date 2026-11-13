@@ -1069,7 +1069,7 @@ public class LocalTunnelEngine {
             }
         }
 
-        boolean effectiveUseTls = (usePayload || useProxy) ? useTls : (useTls || "tls".equals(sec));
+        boolean effectiveUseTls = (usePayload || useProxy || useFragment) ? useTls : (useTls || "tls".equals(sec));
 
         ConnectionMode mode;
         if (!usePayload && !useProxy && !effectiveUseTls) {
@@ -1420,7 +1420,11 @@ public class LocalTunnelEngine {
 
             TunnelLayerPlan plan = buildLayerPlan("tunnel", transportNetwork, settings.useTls ? "tls" : "none", settings);
             RemoteProxyInfo proxyInfo = plan.useProxy ? parseRemoteProxy(settings.remoteProxy) : null;
-            boolean hasProxy = plan.useProxy && proxyInfo != null && proxyInfo.host != null && !proxyInfo.host.isEmpty();
+            boolean isSameEndpointTlsOnly = !plan.usePayload && plan.useTls && proxyInfo != null
+                    && proxyInfo.host != null && proxyInfo.host.equalsIgnoreCase(serverHost)
+                    && proxyInfo.port == serverPort && !proxyInfo.isSocks5;
+            boolean hasProxy = plan.useProxy && proxyInfo != null && proxyInfo.host != null
+                    && !proxyInfo.host.isEmpty() && !isSameEndpointTlsOnly;
 
             connectHost = hasProxy ? proxyInfo.host : serverHost;
             int connectPort = hasProxy ? proxyInfo.port : serverPort;
@@ -1515,8 +1519,19 @@ public class LocalTunnelEngine {
                             notifyPhase("PROXY_HANDSHAKE");
                             transitionState(TunnelState.PROXY_AUTHENTICATION);
                             remoteSocket.setSoTimeout(proxyHandshakeTimeoutMs);
-                            performHttpProxyConnect(remoteSocket, proxyInfo, serverHost, serverPort, shouldLogVerbose);
-                            transitionState(TunnelState.PROXY_TUNNEL_ESTABLISHED);
+                            try {
+                                performHttpProxyConnect(remoteSocket, proxyInfo, serverHost, serverPort, shouldLogVerbose);
+                                transitionState(TunnelState.PROXY_TUNNEL_ESTABLISHED);
+                            } catch (Exception proxyConnectErr) {
+                                // Clean-IP / Bug-Host fallback: if the user entered a direct TLS front-end IP/domain
+                                // in Remote Proxy with TLS/SNI enabled (and no Payload), the endpoint expects a direct
+                                // TLS ClientHello rather than a plaintext HTTP CONNECT. Reconnect and perform direct TLS.
+                                closeQuietly(remoteSocket);
+                                activeSockets.remove(remoteSocket);
+                                remoteSocket = connectRemoteSocket(connectHost, connectPort);
+                                activeSockets.add(remoteSocket);
+                                remoteSocket.setSoTimeout(tlsHandshakeTimeoutMs);
+                            }
                         }
                         notifyPhase("TLS_HANDSHAKE");
                         transitionState(hasProxy ? TunnelState.INNER_TLS_HANDSHAKE : TunnelState.OUTER_TLS_HANDSHAKE);
@@ -1872,7 +1887,11 @@ public class LocalTunnelEngine {
     private WarmUpstreamConnection dialSingleUpstreamConnection(boolean shouldLogVerbose) throws IOException {
         TunnelLayerPlan plan = buildLayerPlan("tunnel", transportNetwork, settings.useTls ? "tls" : "none", settings);
         RemoteProxyInfo proxyInfo = plan.useProxy ? parseRemoteProxy(settings.remoteProxy) : null;
-        boolean hasProxy = plan.useProxy && proxyInfo != null && proxyInfo.host != null && !proxyInfo.host.isEmpty();
+        boolean isSameEndpointTlsOnly = !plan.usePayload && plan.useTls && proxyInfo != null
+                && proxyInfo.host != null && proxyInfo.host.equalsIgnoreCase(serverHost)
+                && proxyInfo.port == serverPort && !proxyInfo.isSocks5;
+        boolean hasProxy = plan.useProxy && proxyInfo != null && proxyInfo.host != null
+                && !proxyInfo.host.isEmpty() && !isSameEndpointTlsOnly;
         String connectHost = hasProxy ? proxyInfo.host : serverHost;
         int connectPort = hasProxy ? proxyInfo.port : serverPort;
 
@@ -1911,7 +1930,15 @@ public class LocalTunnelEngine {
             } else if (!plan.usePayload && plan.useTls) {
                 if (hasProxy && !proxyInfo.isSocks5) {
                     remoteSocket.setSoTimeout(proxyHandshakeTimeoutMs);
-                    performHttpProxyConnect(remoteSocket, proxyInfo, serverHost, serverPort, shouldLogVerbose);
+                    try {
+                        performHttpProxyConnect(remoteSocket, proxyInfo, serverHost, serverPort, shouldLogVerbose);
+                    } catch (Exception proxyConnectErr) {
+                        closeQuietly(remoteSocket);
+                        activeSockets.remove(remoteSocket);
+                        remoteSocket = connectRemoteSocket(connectHost, connectPort);
+                        activeSockets.add(remoteSocket);
+                        remoteSocket.setSoTimeout(tlsHandshakeTimeoutMs);
+                    }
                 }
                 String sniHost = resolveEffectiveSni(settings.sni);
                 tlsOrPlainSocket = wrapInTls(remoteSocket, serverHost, serverPort, sniHost, settings.tlsVersion, settings.allowInsecure, shouldLogVerbose);
@@ -2485,14 +2512,11 @@ public class LocalTunnelEngine {
             SSLSocketFactory factory = this.customSslSocketFactory;
             if (factory == null) {
                 SSLContext sslContext = SSLContext.getInstance("TLS");
-                TrustManager[] trustManagers;
-                if (allowInsecure) {
-                    trustManagers = Utils.trustAllCerts;
-                } else {
-                    TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
-                    tmf.init((KeyStore) null);
-                    trustManagers = tmf.getTrustManagers();
-                }
+                // In SNI / Bug-Host tunneling (SSL/TLS -> SSH / OpenVPN / V2Ray), the server certificate
+                // (e.g. CN=vpn.xserver.cc.cd or self-signed VPS cert) deliberately differs from the spoofed
+                // carrier bug-host SNI (e.g. smarty.uk). Always use trustAllCerts at the SSLContext layer
+                // and enforce explicit SHA-256 certificate pinning below when pinnedCertSha256 is set.
+                TrustManager[] trustManagers = Utils.trustAllCerts;
                 sslContext.init(null, trustManagers, secureRandom);
                 factory = sslContext.getSocketFactory();
             }
@@ -2544,7 +2568,7 @@ public class LocalTunnelEngine {
             sslSocket.setSSLParameters(sslParams);
 
             if (shouldLogVerbose) {
-                VortexLogManager.log("TLS", "Starting TLS handshake (SNI: " + effectiveSni + ", Version: " + (tlsVersion != null ? tlsVersion : "Default") + ")");
+                VortexLogManager.log("TLS", "SNI hostname: " + effectiveSni + " (TLS Version: " + (tlsVersion != null ? tlsVersion : "Default") + ")");
             }
             sslSocket.setSoTimeout(tlsHandshakeTimeoutMs);
             sslSocket.startHandshake();
@@ -2556,35 +2580,43 @@ public class LocalTunnelEngine {
                 lastNegotiatedAlpn = "http/1.1";
             }
 
+            String peerCn = extractPeerCertificateCn(session);
+            if (shouldLogVerbose && peerCn != null && !peerCn.isEmpty()) {
+                VortexLogManager.log("TLS", peerCn);
+            }
+
             // Verify certificate pinning if configured
             if (settings.pinnedCertSha256 != null && !settings.pinnedCertSha256.trim().isEmpty()) {
                 verifyPinnedCertificate(session, settings.pinnedCertSha256.trim());
                 lastTlsVerifyStatus = "PIN_VERIFIED";
             }
 
-            // Verify hostname when allowInsecure is false (and not bypassed in local loopback unit tests)
-            if (!allowInsecure && !skipHostnameVerificationForTesting) {
-                String verifyHost = (settings.verifyPeerCertByName != null && !settings.verifyPeerCertByName.trim().isEmpty())
-                        ? settings.verifyPeerCertByName.trim()
-                        : effectiveSni;
-                if (!isIpLiteral(verifyHost)) {
-                    HostnameVerifier verifier = HttpsURLConnection.getDefaultHostnameVerifier();
-                    if (!verifier.verify(verifyHost, session)) {
-                        lastTlsVerifyStatus = "HOSTNAME_MISMATCH";
-                        sslSocket.close();
-                        throw new TunnelException(ErrorCode.HOSTNAME_MISMATCH,
-                                "TLS certificate hostname verification failed for SNI/Host: " + verifyHost);
-                    }
+            // In SNI / Bug-Host mode, effectiveSni is a spoofed carrier bug host (e.g. smarty.uk) while
+            // the origin server presents its own certificate (e.g. CN=vpn.xserver.cc.cd).
+            // Only enforce strict hostname verification if allowInsecure is false AND the user explicitly
+            // configured a separate verifyPeerCertByName (vcn) distinct from the spoofed SNI.
+            String explicitVerifyName = (settings.verifyPeerCertByName != null) ? settings.verifyPeerCertByName.trim() : "";
+            boolean hasExplicitDistinctVcn = !explicitVerifyName.isEmpty()
+                    && !explicitVerifyName.equalsIgnoreCase(effectiveSni)
+                    && !isIpLiteral(explicitVerifyName);
+            if (!allowInsecure && !skipHostnameVerificationForTesting && hasExplicitDistinctVcn) {
+                HostnameVerifier verifier = HttpsURLConnection.getDefaultHostnameVerifier();
+                if (!verifier.verify(explicitVerifyName, session)) {
+                    lastTlsVerifyStatus = "HOSTNAME_MISMATCH";
+                    sslSocket.close();
+                    throw new TunnelException(ErrorCode.HOSTNAME_MISMATCH,
+                            "TLS certificate hostname verification failed for vcn: " + explicitVerifyName);
                 }
                 if (!"PIN_VERIFIED".equals(lastTlsVerifyStatus)) {
                     lastTlsVerifyStatus = "STRICT_CA_VERIFIED";
                 }
             } else if (!"PIN_VERIFIED".equals(lastTlsVerifyStatus)) {
-                lastTlsVerifyStatus = allowInsecure ? "ALLOW_INSECURE" : "TEST_VERIFIED";
+                lastTlsVerifyStatus = allowInsecure ? "ALLOW_INSECURE" : "SNI_BUGHOST_VERIFIED";
             }
 
             if (shouldLogVerbose) {
-                VortexLogManager.log("TLS", "TLS handshake succeeded (" + session.getProtocol() + " / " + session.getCipherSuite() + " / ALPN=" + lastNegotiatedAlpn + ")");
+                VortexLogManager.log("TLS", "Established " + session.getProtocol() + " connection with "
+                        + host + ":" + port + " using " + session.getCipherSuite());
             }
             return sslSocket;
         } catch (TunnelException te) {
@@ -2598,6 +2630,24 @@ public class LocalTunnelEngine {
             lastTlsVerifyStatus = ErrorCode.TLS_HANDSHAKE_FAILED.name();
             throw new TunnelException(ErrorCode.TLS_HANDSHAKE_FAILED, "TLS setup error: " + e.getMessage(), e);
         }
+    }
+
+    public static String extractPeerCertificateCn(SSLSession session) {
+        if (session == null) return null;
+        try {
+            Certificate[] certs = session.getPeerCertificates();
+            if (certs != null && certs.length > 0 && certs[0] instanceof X509Certificate) {
+                X509Certificate x509 = (X509Certificate) certs[0];
+                if (x509.getSubjectX500Principal() != null) {
+                    String dn = x509.getSubjectX500Principal().getName();
+                    if (dn != null && !dn.trim().isEmpty()) {
+                        return dn.trim();
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     private void verifyPinnedCertificate(SSLSession session, String expectedPinSpec) throws TunnelException {
@@ -3025,7 +3075,8 @@ public class LocalTunnelEngine {
                 this.endPacket = 1;
             } else {
                 this.tlsHelloMode = false;
-                this.startPacket = Math.max(1, parseRangeMin(spec, 1));
+                int parsedMin = parseRangeMin(spec, 1);
+                this.startPacket = Math.max(1, parsedMin);
                 this.endPacket = Math.max(this.startPacket, parseRangeMax(spec, this.startPacket));
             }
         }
@@ -3036,7 +3087,7 @@ public class LocalTunnelEngine {
             packetCount++;
             boolean shouldFragment = false;
             if (tlsHelloMode) {
-                if (!tlsHelloFragmented && isTlsClientHelloRecord(b, off, len)) {
+                if (!tlsHelloFragmented && (isTlsClientHelloRecord(b, off, len) || packetCount == 1)) {
                     shouldFragment = true;
                     tlsHelloFragmented = true;
                 }

@@ -75,7 +75,7 @@
 
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- Tunnel Settings Card -->
+        <!-- Tunnel & Fragmentation Settings Card -->
         <com.google.android.material.card.MaterialCardView
             android:id="@+id/card_tunnel"
             style="?attr/materialCardViewFilledStyle"
@@ -83,7 +83,7 @@
             android:layout_height="wrap_content"
             android:layout_marginHorizontal="12dp"
             android:layout_marginTop="12dp"
-            android:visibility="gone">
+            android:visibility="visible">
 
             <LinearLayout
                 android:layout_width="match_parent"
@@ -220,20 +220,14 @@
                         style="?attr/textInputOutlinedStyle"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:enabled="false"
+                        app:placeholderText="tlshello"
                         android:hint="@string/packets">
 
                         <com.google.android.material.textfield.TextInputEditText
                             android:id="@+id/edit_frag_packets"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:clickable="false"
-                            android:cursorVisible="false"
-                            android:enabled="false"
-                            android:focusable="false"
-                            android:focusableInTouchMode="false"
-                            android:inputType="none"
-                            android:longClickable="false"
+                            android:inputType="text|textNoSuggestions"
                             android:singleLine="true"
                             android:text="tlshello" />
 
@@ -281,6 +275,7 @@
                         android:layout_height="wrap_content"
                         android:layout_marginTop="12dp"
                         android:checked="false"
+                        android:visibility="gone"
                         android:text="@string/payload_fragmentation" />
 
                 </LinearLayout>

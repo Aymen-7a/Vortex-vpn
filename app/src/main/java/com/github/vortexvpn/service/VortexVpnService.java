@@ -3146,14 +3146,24 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                                 tls.addProperty("verifyPeerCertByName", sni);
                             }
                         }
-                        if ("grpc".equalsIgnoreCase(net)) {
-                            JsonArray h2Alpn = new JsonArray();
-                            h2Alpn.add("h2");
-                            tls.add("alpn", h2Alpn);
-                        } else if ("ws".equalsIgnoreCase(net) || "httpupgrade".equalsIgnoreCase(net)) {
-                            JsonArray h1Alpn = new JsonArray();
-                            h1Alpn.add("http/1.1");
-                            tls.add("alpn", h1Alpn);
+                        String[] existingAlpn = null;
+                        if (tls.has("alpn") && tls.get("alpn").isJsonArray()) {
+                            JsonArray arr = tls.getAsJsonArray("alpn");
+                            existingAlpn = new String[arr.size()];
+                            for (int k = 0; k < arr.size(); k++) {
+                                existingAlpn[k] = (!arr.get(k).isJsonNull() && arr.get(k).isJsonPrimitive())
+                                        ? arr.get(k).getAsString() : "";
+                            }
+                        }
+                        String[] normalizedAlpn = TLSSettings.normalizeAlpnForNetwork(net, existingAlpn);
+                        if (normalizedAlpn != null && normalizedAlpn.length > 0) {
+                            JsonArray alpnArr = new JsonArray();
+                            for (String a : normalizedAlpn) {
+                                alpnArr.add(a);
+                            }
+                            tls.add("alpn", alpnArr);
+                        } else {
+                            tls.remove("alpn");
                         }
                     }
                     // Inject native Xray v26 transport-level anti-idle settings so gRPC HTTP/2 and WebSocket
@@ -3280,9 +3290,10 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         boolean isTunnelActive = plan.usePayload || plan.useProxy || plan.useTls || plan.useFragment;
 
         if (isTunnelActive && !serverHost.isEmpty()) {
+            VortexTunnelSettings effectiveVt = prepareEffectiveTunnelSettings(sshOutbound, plan);
             LocalTunnelEngine localTunnel = new LocalTunnelEngine(
                     this,
-                    sshOutbound.vortexTunnel,
+                    effectiveVt,
                     serverHost,
                     serverPort,
                     "tcp",
@@ -3341,9 +3352,10 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         boolean isTunnelActive = !isUdp && (plan.usePayload || plan.useProxy || plan.useTls || plan.useFragment);
 
         if (isTunnelActive && !serverHost.isEmpty()) {
+            VortexTunnelSettings effectiveVt = prepareEffectiveTunnelSettings(ovpnOutbound, plan);
             LocalTunnelEngine localTunnel = new LocalTunnelEngine(
                     this,
-                    ovpnOutbound.vortexTunnel,
+                    effectiveVt,
                     serverHost,
                     serverPort,
                     "tcp",
@@ -3498,14 +3510,17 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                     || outbound.streamSettings.tlsSettings.serverName.trim().isEmpty()) {
                 outbound.streamSettings.tlsSettings.serverName = serverHost;
             }
-            if ("grpc".equalsIgnoreCase(plan.effectiveXrayNetwork)) {
-                outbound.streamSettings.tlsSettings.alpn = new String[]{"h2"};
-            } else if ("ws".equalsIgnoreCase(plan.effectiveXrayNetwork)
-                    || "httpupgrade".equalsIgnoreCase(plan.effectiveXrayNetwork)) {
-                outbound.streamSettings.tlsSettings.alpn = new String[]{"http/1.1"};
-            }
+            outbound.streamSettings.tlsSettings.alpn = TLSSettings.normalizeAlpnForNetwork(
+                    plan.effectiveXrayNetwork,
+                    outbound.streamSettings.tlsSettings.alpn
+            );
             // Replace deprecated allowInsecure with pinnedPeerCertSha256 (pcs) and verifyPeerCertByName (vcn)
             outbound.streamSettings.tlsSettings.migrateAllowInsecureToPcsAndVcn(effectiveHost);
+        } else if ("reality".equals(plan.effectiveXraySecurity) && outbound.streamSettings.realitySettings != null) {
+            if (outbound.streamSettings.realitySettings.serverName == null
+                    || outbound.streamSettings.realitySettings.serverName.trim().isEmpty()) {
+                outbound.streamSettings.realitySettings.serverName = serverHost;
+            }
         }
     }
 
@@ -3663,12 +3678,10 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             if (outbound.streamSettings.tlsSettings.serverName == null || outbound.streamSettings.tlsSettings.serverName.trim().isEmpty()) {
                 outbound.streamSettings.tlsSettings.serverName = originalHost;
             }
-            if ("grpc".equalsIgnoreCase(outbound.streamSettings.network)) {
-                outbound.streamSettings.tlsSettings.alpn = new String[]{"h2"};
-            } else if ("ws".equalsIgnoreCase(outbound.streamSettings.network)
-                    || "httpupgrade".equalsIgnoreCase(outbound.streamSettings.network)) {
-                outbound.streamSettings.tlsSettings.alpn = new String[]{"http/1.1"};
-            }
+            outbound.streamSettings.tlsSettings.alpn = TLSSettings.normalizeAlpnForNetwork(
+                    outbound.streamSettings.network,
+                    outbound.streamSettings.tlsSettings.alpn
+            );
             // Replace deprecated allowInsecure with pinnedPeerCertSha256 (pcs) and verifyPeerCertByName (vcn)
             outbound.streamSettings.tlsSettings.migrateAllowInsecureToPcsAndVcn(originalHost);
         } else if ("reality".equals(outbound.streamSettings.security) && outbound.streamSettings.realitySettings != null) {

@@ -158,13 +158,11 @@ public class OpenVpnActivity extends AppCompatActivity {
         editFragPackets = findViewById(R.id.edit_frag_packets);
         if (editFragPackets != null) {
             editFragPackets.setText("tlshello");
-            editFragPackets.setKeyListener(null);
-            editFragPackets.setFocusable(false);
-            editFragPackets.setFocusableInTouchMode(false);
-            editFragPackets.setClickable(false);
-            editFragPackets.setLongClickable(false);
-            editFragPackets.setCursorVisible(false);
-            editFragPackets.setEnabled(false);
+            editFragPackets.setOnFocusChangeListener((v, hasFocus) -> {
+                if (!hasFocus && (editFragPackets.getText() == null || editFragPackets.getText().toString().trim().isEmpty())) {
+                    editFragPackets.setText("tlshello");
+                }
+            });
         }
         editFragLength = findViewById(R.id.edit_frag_length);
         editFragInterval = findViewById(R.id.edit_frag_interval);
@@ -172,7 +170,7 @@ public class OpenVpnActivity extends AppCompatActivity {
 
         if (switchFragment != null) {
             switchFragment.setOnCheckedChangeListener((btn, isChecked) -> {
-                if (editFragPackets != null) {
+                if (editFragPackets != null && (editFragPackets.getText() == null || editFragPackets.getText().toString().trim().isEmpty())) {
                     editFragPackets.setText("tlshello");
                 }
                 if (layoutFragmentFields != null) {
@@ -218,6 +216,7 @@ public class OpenVpnActivity extends AppCompatActivity {
             chipProxy.setOnCheckedChangeListener((btn, isChecked) -> updateTunnelCardVisibility());
         }
         chipTls.setOnCheckedChangeListener((btn, isChecked) -> updateTunnelCardVisibility());
+        updateTunnelCardVisibility();
 
         switchOvpnCustomOptions.setOnCheckedChangeListener((btn, isChecked) -> {
             layoutOvpnCustomOptions.setVisibility(isChecked ? View.VISIBLE : View.GONE);
@@ -265,7 +264,8 @@ public class OpenVpnActivity extends AppCompatActivity {
                         switchFragment.setChecked(outbound.vortexTunnel.fragmentEnabled);
                     }
                     if (editFragPackets != null) {
-                        editFragPackets.setText("tlshello");
+                        editFragPackets.setText((outbound.vortexTunnel.fragmentPackets != null && !outbound.vortexTunnel.fragmentPackets.trim().isEmpty())
+                                ? outbound.vortexTunnel.fragmentPackets.trim() : "tlshello");
                     }
                     if (editFragLength != null) {
                         editFragLength.setText(outbound.vortexTunnel.fragmentLength);
@@ -324,12 +324,15 @@ public class OpenVpnActivity extends AppCompatActivity {
         boolean usePayload = chipPayload != null && chipPayload.isChecked();
         boolean useProxy = chipProxy != null && chipProxy.isChecked();
         boolean useTls = chipTls != null && chipTls.isChecked();
-        cardTunnel.setVisibility((usePayload || useProxy || useTls) ? View.VISIBLE : View.GONE);
+        cardTunnel.setVisibility(View.VISIBLE);
         layoutPayloadFields.setVisibility(usePayload ? View.VISIBLE : View.GONE);
         if (layoutProxyFields != null) {
             layoutProxyFields.setVisibility(useProxy ? View.VISIBLE : View.GONE);
         }
         layoutTlsFields.setVisibility(useTls ? View.VISIBLE : View.GONE);
+        if (switchFragPayload != null) {
+            switchFragPayload.setVisibility(usePayload ? View.VISIBLE : View.GONE);
+        }
     }
 
     private void applyParsedOvpn(String rawOvpnText) {
@@ -593,12 +596,14 @@ public class OpenVpnActivity extends AppCompatActivity {
             vt.tlsVersion = spinnerTlsVersion.getText() != null ? spinnerTlsVersion.getText().toString() : "Default";
             vt.allowInsecure = switchAllowInsecure == null || switchAllowInsecure.isChecked();
             vt.fragmentEnabled = fragmentEnabled;
-            vt.fragmentPackets = "tlshello";
+            String fragPackets = (editFragPackets != null && editFragPackets.getText() != null)
+                    ? editFragPackets.getText().toString().trim() : "";
+            vt.fragmentPackets = fragPackets.isEmpty() ? "tlshello" : fragPackets;
             vt.fragmentLength = (editFragLength != null && editFragLength.getText() != null)
                     ? editFragLength.getText().toString().trim() : "100-200";
             vt.fragmentInterval = (editFragInterval != null && editFragInterval.getText() != null)
                     ? editFragInterval.getText().toString().trim() : "10-20";
-            vt.payloadFragmentation = switchFragPayload != null && switchFragPayload.isChecked();
+            vt.payloadFragmentation = usePayload && switchFragPayload != null && switchFragPayload.isChecked();
 
             if (vt.hasAnyConfiguredValues() || !vt.allowInsecure) {
                 outbound.vortexTunnel = vt;

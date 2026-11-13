@@ -65,9 +65,16 @@ public class VortexTunnelSettings {
         if (remoteProxy == null) remoteProxy = "";
         if (sni == null) sni = "";
         if (tlsVersion == null || tlsVersion.trim().isEmpty()) tlsVersion = "Default";
-        if (fragmentPackets == null || fragmentPackets.trim().isEmpty()) fragmentPackets = "tlshello";
+        if (fragmentPackets == null || fragmentPackets.trim().isEmpty()) {
+            fragmentPackets = "tlshello";
+        } else {
+            fragmentPackets = fragmentPackets.trim();
+        }
         if (fragmentLength == null || fragmentLength.trim().isEmpty()) fragmentLength = "100-200";
         if (fragmentInterval == null || fragmentInterval.trim().isEmpty()) fragmentInterval = "10-20";
+        if (!usePayload) {
+            payloadFragmentation = false;
+        }
         if (pinnedCertSha256 == null) pinnedCertSha256 = "";
         if (verifyPeerCertByName == null) verifyPeerCertByName = "";
 

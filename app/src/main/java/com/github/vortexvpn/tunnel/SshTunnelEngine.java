@@ -296,6 +296,16 @@ public class SshTunnelEngine {
 
         if (logPrimaryBanner) {
             String serverVersion = session.getServerVersion();
+            try {
+                com.jcraft.jsch.HostKey hk = session.getHostKey();
+                if (hk != null) {
+                    String fp = hk.getFingerPrint(jsch);
+                    if (fp != null && !fp.isEmpty()) {
+                        VortexLogManager.log("SSH", "Host key fingerprint: " + fp);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
             VortexLogManager.log("SSH", "Handshake complete (" + serverVersion + ")");
             VortexLogManager.log("SSH", "Authenticated successfully as '" + user + "'. SSH tunnel established.");
             VortexLogManager.log("VPN", "Connected — تم الاتصال بنجاح");
