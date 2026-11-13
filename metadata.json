@@ -1,8 +1,0 @@
-{
-  "name": "Remix Vortex VPN",
-  "description": "Secure, high-performance VPN with advanced custom payload, TLS, and SNI configuration support for reliable and private connectivity.",
-  "requestFramePermissions": [],
-  "majorCapabilities": [
-    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
-  ]
-}
