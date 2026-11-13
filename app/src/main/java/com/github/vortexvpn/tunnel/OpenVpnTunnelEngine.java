@@ -28,6 +28,8 @@ import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import com.github.vortexvpn.service.SocketProtect;
 import com.github.vortexvpn.xrayconfig.OpenVpnSettings;
@@ -50,6 +52,10 @@ public class OpenVpnTunnelEngine {
     private Session fallbackSshSession;
     private volatile boolean nativeOpenVpnDetected = false;
     private final java.util.concurrent.CountDownLatch initialHandshakeLatch = new java.util.concurrent.CountDownLatch(1);
+    private final AtomicLong totalBytesUplink = new AtomicLong(0L);
+    private final AtomicLong totalBytesDownlink = new AtomicLong(0L);
+    private final AtomicLong lastDownlinkActivityTimeMs = new AtomicLong(0L);
+    private final AtomicInteger activeRelayStreams = new AtomicInteger(0);
     private long lastFailureTimeMs = 0L;
     private String lastFailureMessage = null;
     private final Object sessionLock = new Object();
@@ -68,6 +74,25 @@ public class OpenVpnTunnelEngine {
         this.tunnelSettings = tunnelSettings;
         this.connectHost = connectHost;
         this.connectPort = connectPort;
+        if (this.settings != null && this.settings.ovpnConfig != null && !this.settings.ovpnConfig.trim().isEmpty()) {
+            OvpnParser.ParsedOvpn parsed = OvpnParser.parse(this.settings.ovpnConfig);
+            if ((this.settings.remoteHostPort == null || this.settings.remoteHostPort.trim().isEmpty())
+                    && !parsed.remoteHost.isEmpty()) {
+                this.settings.remoteHostPort = parsed.remoteHost + ":" + parsed.remotePort;
+            }
+            if ((this.settings.proto == null || this.settings.proto.trim().isEmpty())
+                    && parsed.proto != null && !parsed.proto.isEmpty()) {
+                this.settings.proto = parsed.proto;
+            }
+            if ((this.settings.username == null || this.settings.username.trim().isEmpty())
+                    && !parsed.username.isEmpty()) {
+                this.settings.username = parsed.username;
+            }
+            if ((this.settings.password == null || this.settings.password.isEmpty())
+                    && !parsed.password.isEmpty()) {
+                this.settings.password = parsed.password;
+            }
+        }
         JschConfigHelper.ensureInitialized();
     }
 
@@ -87,6 +112,22 @@ public class OpenVpnTunnelEngine {
             Thread.currentThread().interrupt();
         }
         return isSessionReady();
+    }
+
+    public long getTotalBytesUplink() {
+        return totalBytesUplink.get();
+    }
+
+    public long getTotalBytesDownlink() {
+        return totalBytesDownlink.get();
+    }
+
+    public long getLastDownlinkActivityTimeMs() {
+        return lastDownlinkActivityTimeMs.get();
+    }
+
+    public int getActiveRelayStreams() {
+        return Math.max(0, activeRelayStreams.get());
     }
 
     public synchronized int start() throws IOException {
@@ -503,8 +544,9 @@ public class OpenVpnTunnelEngine {
         }
         try {
             synchronized (activeSockets) {
+                activeSockets.removeIf(s -> s == null || s.isClosed());
                 for (Socket s : activeSockets) {
-                    if (s != null && !s.isClosed() && s.isConnected()) {
+                    if (s.isConnected()) {
                         LocalTunnelEngine.configureTcpKeepAlive(s);
                     }
                 }
@@ -599,23 +641,8 @@ public class OpenVpnTunnelEngine {
 
             // Support RFC 1928 SOCKS5 UDP ASSOCIATE (0x03) via HevSocks5Pipeline
             if (cmd == HevSocks5Pipeline.SOCKS5_CMD_UDP_ASSOCIATE) {
-                HevSocks5Pipeline.handleSocks5UdpAssociate(client, out, in, (udpHost, udpPort, payload, timeoutMs) -> {
-                    try (DatagramSocket dg = new DatagramSocket()) {
-                        if (socketProtect != null) {
-                            socketProtect.protectDatagramSocket(dg);
-                        }
-                        dg.setSoTimeout(Math.max(1000, timeoutMs));
-                        InetAddress targetAddr = LocalTunnelEngine.resolveHostAddress(udpHost, socketProtect);
-                        DatagramPacket req = new DatagramPacket(payload, payload.length, targetAddr, udpPort);
-                        dg.send(req);
-                        byte[] recv = new byte[4096];
-                        DatagramPacket resp = new DatagramPacket(recv, recv.length);
-                        dg.receive(resp);
-                        byte[] outBytes = new byte[resp.getLength()];
-                        System.arraycopy(resp.getData(), resp.getOffset(), outBytes, 0, resp.getLength());
-                        return outBytes;
-                    }
-                });
+                HevSocks5Pipeline.handleSocks5UdpAssociate(client, out, in, (udpHost, udpPort, payload, timeoutMs) ->
+                        forwardUdpDatagramViaTunnelOrProtectedSocket(udpHost, udpPort, payload, timeoutMs));
                 return;
             }
 
@@ -644,11 +671,13 @@ public class OpenVpnTunnelEngine {
                 out.write(new byte[]{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0});
                 out.flush();
 
+                activeRelayStreams.incrementAndGet();
+                lastDownlinkActivityTimeMs.set(System.currentTimeMillis());
                 InputStream remIn = directRemote.getInputStream();
                 OutputStream remOut = directRemote.getOutputStream();
                 Thread t1 = new Thread(() -> {
                     try {
-                        HevSocks5Pipeline.pumpAdaptiveCoalesced(in, remOut, null);
+                        HevSocks5Pipeline.pumpAdaptiveCoalesced(in, remOut, totalBytesUplink);
                     } catch (IOException ignored) {
                     } finally {
                         closeQuietly(directRemote);
@@ -659,9 +688,11 @@ public class OpenVpnTunnelEngine {
                 t1.start();
 
                 try {
-                    HevSocks5Pipeline.pumpAdaptiveCoalesced(remIn, out, null);
+                    OutputStream trackedOut = wrapDownlinkActivityOutputStream(out);
+                    HevSocks5Pipeline.pumpAdaptiveCoalesced(remIn, trackedOut, totalBytesDownlink);
                 } catch (IOException ignored) {
                 } finally {
+                    activeRelayStreams.updateAndGet(v -> Math.max(0, v - 1));
                     closeQuietly(directRemote);
                     closeQuietly(client);
                 }
@@ -670,24 +701,54 @@ public class OpenVpnTunnelEngine {
                 return;
             }
 
-            Session session = ensureAuthenticatedSession();
-            channel = (ChannelDirectTCPIP) session.openChannel("direct-tcpip");
-            channel.setHost(destHost);
-            channel.setPort(destPort);
-            channel.setOrgIPAddress("127.0.0.1");
-            channel.setOrgPort(client.getPort());
+            InputStream chanIn = null;
+            OutputStream chanOut = null;
+            Exception lastOpenEx = null;
+            for (int attempt = 0; attempt < 2; attempt++) {
+                try {
+                    Session session = ensureAuthenticatedSession();
+                    channel = (ChannelDirectTCPIP) session.openChannel("direct-tcpip");
+                    channel.setHost(destHost);
+                    channel.setPort(destPort);
+                    channel.setOrgIPAddress("127.0.0.1");
+                    channel.setOrgPort(client.getPort());
 
-            InputStream chanIn = channel.getInputStream();
-            OutputStream chanOut = channel.getOutputStream();
-            channel.connect(15000);
+                    chanIn = channel.getInputStream();
+                    chanOut = channel.getOutputStream();
+                    channel.connect(15000);
+                    lastOpenEx = null;
+                    break;
+                } catch (Exception openEx) {
+                    lastOpenEx = openEx;
+                    if (channel != null) {
+                        try {
+                            channel.disconnect();
+                        } catch (Exception ignored) {
+                        }
+                        channel = null;
+                    }
+                    synchronized (sessionLock) {
+                        if (fallbackSshSession != null && !fallbackSshSession.isConnected()) {
+                            fallbackSshSession = null;
+                        }
+                        lastFailureTimeMs = 0L;
+                    }
+                }
+            }
+            if (lastOpenEx != null || channel == null || chanIn == null || chanOut == null) {
+                throw lastOpenEx != null ? lastOpenEx : new IOException("Failed to open OpenVPN direct-tcpip channel");
+            }
 
             out.write(new byte[]{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0});
             out.flush();
 
+            activeRelayStreams.incrementAndGet();
+            lastDownlinkActivityTimeMs.set(System.currentTimeMillis());
             final ChannelDirectTCPIP finalChannel = channel;
+            final OutputStream finalChanOut = chanOut;
             Thread t1 = new Thread(() -> {
                 try {
-                    HevSocks5Pipeline.pumpAdaptiveCoalesced(in, chanOut, null);
+                    HevSocks5Pipeline.pumpAdaptiveCoalesced(in, finalChanOut, totalBytesUplink);
                 } catch (IOException ignored) {
                 } finally {
                     try {
@@ -701,9 +762,11 @@ public class OpenVpnTunnelEngine {
             t1.start();
 
             try {
-                HevSocks5Pipeline.pumpAdaptiveCoalesced(chanIn, out, null);
+                OutputStream trackedOut = wrapDownlinkActivityOutputStream(out);
+                HevSocks5Pipeline.pumpAdaptiveCoalesced(chanIn, trackedOut, totalBytesDownlink);
             } catch (IOException ignored) {
             } finally {
+                activeRelayStreams.updateAndGet(v -> Math.max(0, v - 1));
                 try {
                     finalChannel.disconnect();
                 } catch (Exception ignored) {
@@ -721,6 +784,85 @@ public class OpenVpnTunnelEngine {
                 }
             }
             closeQuietly(client);
+        }
+    }
+
+    private OutputStream wrapDownlinkActivityOutputStream(OutputStream out) {
+        return new OutputStream() {
+            @Override
+            public void write(int b) throws IOException {
+                out.write(b);
+                lastDownlinkActivityTimeMs.set(System.currentTimeMillis());
+            }
+
+            @Override
+            public void write(byte[] b, int off, int len) throws IOException {
+                out.write(b, off, len);
+                if (len > 0) {
+                    lastDownlinkActivityTimeMs.set(System.currentTimeMillis());
+                }
+            }
+
+            @Override
+            public void flush() throws IOException {
+                out.flush();
+            }
+        };
+    }
+
+    private byte[] forwardUdpDatagramViaTunnelOrProtectedSocket(
+            String destHost,
+            int destPort,
+            byte[] payload,
+            int timeoutMs
+    ) throws IOException {
+        if (!nativeOpenVpnDetected) {
+            ChannelDirectTCPIP udpChannel = null;
+            try {
+                Session session = ensureAuthenticatedSession();
+                udpChannel = (ChannelDirectTCPIP) session.openChannel("direct-tcpip");
+                udpChannel.setHost(destHost);
+                udpChannel.setPort(destPort);
+                udpChannel.setOrgIPAddress("127.0.0.1");
+                udpChannel.setOrgPort(0);
+                InputStream cIn = udpChannel.getInputStream();
+                OutputStream cOut = udpChannel.getOutputStream();
+                udpChannel.connect(Math.min(5000, timeoutMs));
+                byte[] resp = HevSocks5Pipeline.forwardUdpPayloadOverTcpStream(cOut, cIn, payload);
+                if (resp != null && resp.length > 0) {
+                    totalBytesUplink.addAndGet(payload.length);
+                    totalBytesDownlink.addAndGet(resp.length);
+                    lastDownlinkActivityTimeMs.set(System.currentTimeMillis());
+                    return resp;
+                }
+            } catch (Exception ignored) {
+            } finally {
+                if (udpChannel != null) {
+                    try {
+                        udpChannel.disconnect();
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }
+
+        try (DatagramSocket dg = new DatagramSocket()) {
+            if (socketProtect != null) {
+                socketProtect.protectDatagramSocket(dg);
+            }
+            dg.setSoTimeout(Math.max(1000, timeoutMs));
+            InetAddress targetAddr = LocalTunnelEngine.resolveHostAddress(destHost, socketProtect);
+            DatagramPacket req = new DatagramPacket(payload, payload.length, targetAddr, destPort);
+            dg.send(req);
+            byte[] recv = new byte[4096];
+            DatagramPacket resp = new DatagramPacket(recv, recv.length);
+            dg.receive(resp);
+            byte[] outBytes = new byte[resp.getLength()];
+            System.arraycopy(resp.getData(), resp.getOffset(), outBytes, 0, resp.getLength());
+            totalBytesUplink.addAndGet(payload.length);
+            totalBytesDownlink.addAndGet(outBytes.length);
+            lastDownlinkActivityTimeMs.set(System.currentTimeMillis());
+            return outBytes;
         }
     }
 

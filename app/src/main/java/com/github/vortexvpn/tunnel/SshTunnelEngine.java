@@ -24,6 +24,7 @@ import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import com.github.vortexvpn.service.SocketProtect;
 import com.github.vortexvpn.xrayconfig.SshSettings;
@@ -60,6 +61,10 @@ public class SshTunnelEngine {
     private final AtomicInteger[] cylinderActiveChannels = new AtomicInteger[MAX_SSH_CYLINDERS];
     private final AtomicBoolean standbyScaleInFlight = new AtomicBoolean(false);
     private final java.util.concurrent.CountDownLatch initialHandshakeLatch = new java.util.concurrent.CountDownLatch(1);
+    private final AtomicLong totalBytesUplink = new AtomicLong(0L);
+    private final AtomicLong totalBytesDownlink = new AtomicLong(0L);
+    private final AtomicLong lastDownlinkActivityTimeMs = new AtomicLong(0L);
+    private final AtomicInteger activeRelayStreams = new AtomicInteger(0);
     private Session sshSession;
     private long lastFailureTimeMs = 0L;
     private String lastFailureMessage = null;
@@ -240,6 +245,22 @@ public class SshTunnelEngine {
             Thread.currentThread().interrupt();
         }
         return isAnySessionConnected();
+    }
+
+    public long getTotalBytesUplink() {
+        return totalBytesUplink.get();
+    }
+
+    public long getTotalBytesDownlink() {
+        return totalBytesDownlink.get();
+    }
+
+    public long getLastDownlinkActivityTimeMs() {
+        return lastDownlinkActivityTimeMs.get();
+    }
+
+    public int getActiveRelayStreams() {
+        return Math.max(0, activeRelayStreams.get());
     }
 
     public synchronized int start() throws IOException {
@@ -571,6 +592,14 @@ public class SshTunnelEngine {
             return false;
         }
         try {
+            synchronized (activeSockets) {
+                activeSockets.removeIf(s -> s == null || s.isClosed());
+                for (Socket s : activeSockets) {
+                    if (s.isConnected()) {
+                        LocalTunnelEngine.configureTcpKeepAlive(s);
+                    }
+                }
+            }
             boolean anyAlive = false;
             synchronized (sessionLock) {
                 for (int i = 0; i < MAX_SSH_CYLINDERS; i++) {
@@ -744,12 +773,14 @@ public class SshTunnelEngine {
             out.write(new byte[]{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0});
             out.flush();
 
+            activeRelayStreams.incrementAndGet();
+            lastDownlinkActivityTimeMs.set(System.currentTimeMillis());
             final ChannelDirectTCPIP finalChannel = channel;
             final InputStream finalIn = in;
             final OutputStream finalChanOut = chanOut;
             Thread t1 = new Thread(() -> {
                 try {
-                    HevSocks5Pipeline.pumpAdaptiveCoalesced(finalIn, finalChanOut, null);
+                    HevSocks5Pipeline.pumpAdaptiveCoalesced(finalIn, finalChanOut, totalBytesUplink);
                 } catch (IOException ignored) {
                 } finally {
                     try {
@@ -764,9 +795,30 @@ public class SshTunnelEngine {
 
             // Run SSH-RemoteToClient directly on the current worker thread with HevSocks5Pipeline adaptive coalescing
             try {
-                HevSocks5Pipeline.pumpAdaptiveCoalesced(chanIn, out, null);
+                OutputStream trackedOut = new OutputStream() {
+                    @Override
+                    public void write(int b) throws IOException {
+                        out.write(b);
+                        lastDownlinkActivityTimeMs.set(System.currentTimeMillis());
+                    }
+
+                    @Override
+                    public void write(byte[] b, int off, int len) throws IOException {
+                        out.write(b, off, len);
+                        if (len > 0) {
+                            lastDownlinkActivityTimeMs.set(System.currentTimeMillis());
+                        }
+                    }
+
+                    @Override
+                    public void flush() throws IOException {
+                        out.flush();
+                    }
+                };
+                HevSocks5Pipeline.pumpAdaptiveCoalesced(chanIn, trackedOut, totalBytesDownlink);
             } catch (IOException ignored) {
             } finally {
+                activeRelayStreams.updateAndGet(v -> Math.max(0, v - 1));
                 try {
                     finalChannel.disconnect();
                 } catch (Exception ignored) {

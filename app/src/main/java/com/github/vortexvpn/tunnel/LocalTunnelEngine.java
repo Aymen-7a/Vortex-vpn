@@ -843,8 +843,9 @@ public class LocalTunnelEngine {
         long now = System.currentTimeMillis();
         evictExpiredWarmConnections(now);
         synchronized (activeSockets) {
+            activeSockets.removeIf(s -> s == null || s.isClosed());
             for (Socket s : activeSockets) {
-                if (s != null && !s.isClosed() && s.isConnected()) {
+                if (s.isConnected()) {
                     configureTcpKeepAlive(s);
                 }
             }
@@ -1518,7 +1519,10 @@ public class LocalTunnelEngine {
                         if (hasProxy && !proxyInfo.isSocks5) {
                             notifyPhase("PROXY_HANDSHAKE");
                             transitionState(TunnelState.PROXY_AUTHENTICATION);
-                            remoteSocket.setSoTimeout(proxyHandshakeTimeoutMs);
+                            int probeProxyTimeoutMs = (proxyInfo.authHeader == null)
+                                    ? Math.min(proxyHandshakeTimeoutMs, 2500)
+                                    : proxyHandshakeTimeoutMs;
+                            remoteSocket.setSoTimeout(probeProxyTimeoutMs);
                             try {
                                 performHttpProxyConnect(remoteSocket, proxyInfo, serverHost, serverPort, shouldLogVerbose);
                                 transitionState(TunnelState.PROXY_TUNNEL_ESTABLISHED);
@@ -1929,7 +1933,10 @@ public class LocalTunnelEngine {
                 isWsFramed = hs.isWebSocketFramed;
             } else if (!plan.usePayload && plan.useTls) {
                 if (hasProxy && !proxyInfo.isSocks5) {
-                    remoteSocket.setSoTimeout(proxyHandshakeTimeoutMs);
+                    int probeProxyTimeoutMs = (proxyInfo.authHeader == null)
+                            ? Math.min(proxyHandshakeTimeoutMs, 2500)
+                            : proxyHandshakeTimeoutMs;
+                    remoteSocket.setSoTimeout(probeProxyTimeoutMs);
                     try {
                         performHttpProxyConnect(remoteSocket, proxyInfo, serverHost, serverPort, shouldLogVerbose);
                     } catch (Exception proxyConnectErr) {
@@ -3037,6 +3044,58 @@ public class LocalTunnelEngine {
         }
     }
 
+    /**
+     * Locates the exact byte offset of the midpoint of the TLS ClientHello SNI (server_name, 0x0000)
+     * hostname so that packet fragmentation mathematically guarantees splitting the SNI across two
+     * separate TCP segments even when {@code fragmentLength} is large (e.g. "100-200").
+     * Returns -1 if {@code data} is not a TLS ClientHello or does not contain an SNI extension.
+     */
+    public static int findTlsClientHelloSniSplitOffset(byte[] data) {
+        if (data == null || data.length < 48) {
+            return -1;
+        }
+        // TLS Handshake record (0x16), version 0x03 0x00..0x04, ClientHello (0x01)
+        if ((data[0] & 0xFF) != 0x16 || (data[1] & 0xFF) != 0x03 || (data[5] & 0xFF) != 0x01) {
+            return -1;
+        }
+        int sessionIdLen = data[43] & 0xFF;
+        int pos = 44 + sessionIdLen;
+        if (pos + 2 > data.length) {
+            return -1;
+        }
+        int cipherLen = ((data[pos] & 0xFF) << 8) | (data[pos + 1] & 0xFF);
+        pos += 2 + cipherLen;
+        if (pos + 1 > data.length) {
+            return -1;
+        }
+        int compLen = data[pos] & 0xFF;
+        pos += 1 + compLen;
+        if (pos + 2 > data.length) {
+            return -1;
+        }
+        int extTotalLen = ((data[pos] & 0xFF) << 8) | (data[pos + 1] & 0xFF);
+        pos += 2;
+        int extEnd = Math.min(data.length, pos + extTotalLen);
+        while (pos + 4 <= extEnd) {
+            int extType = ((data[pos] & 0xFF) << 8) | (data[pos + 1] & 0xFF);
+            int extLen = ((data[pos + 2] & 0xFF) << 8) | (data[pos + 3] & 0xFF);
+            pos += 4;
+            if (extLen < 0 || pos + extLen > extEnd) {
+                break;
+            }
+            if (extType == 0x0000 && extLen >= 5) {
+                int nameType = data[pos + 2] & 0xFF;
+                int nameLen = ((data[pos + 3] & 0xFF) << 8) | (data[pos + 4] & 0xFF);
+                int nameStart = pos + 5;
+                if (nameType == 0x00 && nameLen >= 2 && nameStart + nameLen <= extEnd) {
+                    return nameStart + (nameLen / 2);
+                }
+            }
+            pos += extLen;
+        }
+        return -1;
+    }
+
     public static void sendFragmented(OutputStream out, byte[] data, VortexTunnelSettings settings) throws IOException, InterruptedException {
         int offset = 0;
         Random rnd = new Random();
@@ -3044,12 +3103,16 @@ public class LocalTunnelEngine {
         int maxLen = Math.max(minLen, parseRangeMax(settings.fragmentLength, 200));
         int minInterval = Math.max(0, parseRangeMin(settings.fragmentInterval, 10));
         int maxInterval = Math.max(minInterval, parseRangeMax(settings.fragmentInterval, 20));
+        int sniSplitOffset = findTlsClientHelloSniSplitOffset(data);
 
         while (offset < data.length) {
             int span = (maxLen > minLen) ? (maxLen - minLen + 1) : 1;
             int chunkSize = minLen + rnd.nextInt(span);
             if (offset + chunkSize > data.length) {
                 chunkSize = data.length - offset;
+            }
+            if (sniSplitOffset > offset && offset + chunkSize > sniSplitOffset) {
+                chunkSize = sniSplitOffset - offset;
             }
             out.write(data, offset, chunkSize);
             out.flush();

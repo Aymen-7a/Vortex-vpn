@@ -3144,8 +3144,114 @@ public class TunnelEngineOverhaulTest {
             serverThread.join(2000);
         }
     }
+
+    @Test
+    public void testTlsClientHelloSniMidpointFragmentationSplitAndOvpnAutoExtraction() throws Exception {
+        // 1. Build a valid RFC 5246 / 8446 TLS ClientHello containing SNI "smarty.uk"
+        String sni = "smarty.uk";
+        byte[] sniBytes = sni.getBytes(StandardCharsets.US_ASCII);
+        ByteArrayOutputStream extBody = new ByteArrayOutputStream();
+        // ServerNameList length = sniBytes.length + 3
+        int listLen = sniBytes.length + 3;
+        extBody.write((listLen >> 8) & 0xFF);
+        extBody.write(listLen & 0xFF);
+        extBody.write(0x00); // NameType = host_name (0)
+        extBody.write((sniBytes.length >> 8) & 0xFF);
+        extBody.write(sniBytes.length & 0xFF);
+        extBody.write(sniBytes);
+        byte[] sniExtPayload = extBody.toByteArray();
+
+        ByteArrayOutputStream extensions = new ByteArrayOutputStream();
+        // Extension type 0x0000 (server_name)
+        extensions.write(0x00);
+        extensions.write(0x00);
+        extensions.write((sniExtPayload.length >> 8) & 0xFF);
+        extensions.write(sniExtPayload.length & 0xFF);
+        extensions.write(sniExtPayload);
+        byte[] allExts = extensions.toByteArray();
+
+        ByteArrayOutputStream chBody = new ByteArrayOutputStream();
+        chBody.write(0x03);
+        chBody.write(0x03); // TLS 1.2 legacy version
+        chBody.write(new byte[32]); // 32-byte Random
+        chBody.write(0x00); // SessionID len = 0
+        chBody.write(0x00);
+        chBody.write(0x02); // CipherSuites len = 2
+        chBody.write(0x13);
+        chBody.write(0x01); // TLS_AES_128_GCM_SHA256
+        chBody.write(0x01); // CompressionMethods len = 1
+        chBody.write(0x00); // null compression
+        chBody.write((allExts.length >> 8) & 0xFF);
+        chBody.write(allExts.length & 0xFF);
+        chBody.write(allExts);
+        byte[] chBytes = chBody.toByteArray();
+
+        ByteArrayOutputStream record = new ByteArrayOutputStream();
+        record.write(0x16); // Handshake
+        record.write(0x03);
+        record.write(0x01);
+        int handshakeLen = chBytes.length + 4;
+        record.write((handshakeLen >> 8) & 0xFF);
+        record.write(handshakeLen & 0xFF);
+        record.write(0x01); // ClientHello
+        record.write((chBytes.length >> 16) & 0xFF);
+        record.write((chBytes.length >> 8) & 0xFF);
+        record.write(chBytes.length & 0xFF);
+        record.write(chBytes);
+        byte[] fullClientHello = record.toByteArray();
+
+        int splitOffset = LocalTunnelEngine.findTlsClientHelloSniSplitOffset(fullClientHello);
+        assertTrue("SNI split offset must be detected inside TLS ClientHello", splitOffset > 44 && splitOffset < fullClientHello.length);
+
+        // Verify that even with a large fragmentLength ("100-200") that would normally swallow the entire record,
+        // sendFragmented splits the write right at the SNI midpoint so no single chunk contains "smarty.uk".
+        java.util.List<byte[]> writtenChunks = new java.util.ArrayList<>();
+        ByteArrayOutputStream reassembled = new ByteArrayOutputStream();
+        OutputStream chunkRecorder = new OutputStream() {
+            @Override
+            public void write(int b) {
+                writtenChunks.add(new byte[]{(byte) b});
+                reassembled.write(b);
+            }
+
+            @Override
+            public void write(byte[] b, int off, int len) {
+                byte[] copy = new byte[len];
+                System.arraycopy(b, off, copy, 0, len);
+                writtenChunks.add(copy);
+                reassembled.write(b, off, len);
+            }
+        };
+
+        VortexTunnelSettings fragSettings = new VortexTunnelSettings();
+        fragSettings.fragmentEnabled = true;
+        fragSettings.fragmentLength = "150-200";
+        fragSettings.fragmentInterval = "0-0";
+        LocalTunnelEngine.sendFragmented(chunkRecorder, fullClientHello, fragSettings);
+
+        assertArrayEquals("Reassembled fragmented ClientHello must match original byte-for-byte",
+                fullClientHello, reassembled.toByteArray());
+        assertTrue("ClientHello must be split into at least 2 chunks across the SNI midpoint", writtenChunks.size() >= 2);
+        for (byte[] chunk : writtenChunks) {
+            String chunkStr = new String(chunk, StandardCharsets.ISO_8859_1);
+            assertFalse("No single fragmented TCP chunk may contain the complete unsplit SNI hostname",
+                    chunkStr.contains("smarty.uk"));
+        }
+
+        // 2. Verify OpenVpnTunnelEngine auto-extracts remoteHostPort, proto, and inline credentials from ovpnConfig
+        com.github.vortexvpn.xrayconfig.OpenVpnSettings ovpnSettings = new com.github.vortexvpn.xrayconfig.OpenVpnSettings();
+        ovpnSettings.remoteHostPort = "";
+        ovpnSettings.username = "";
+        ovpnSettings.password = "";
+        ovpnSettings.ovpnConfig = "client\nproto tcp-client\nremote 1smarty.uk.myclaude.co.uk 443\n<auth-user-pass>\nay\nsecret123\n</auth-user-pass>\n";
+
+        com.github.vortexvpn.tunnel.OpenVpnTunnelEngine ovpnEngine =
+                new com.github.vortexvpn.tunnel.OpenVpnTunnelEngine(null, ovpnSettings, fragSettings, "127.0.0.1", 443);
+        assertEquals("1smarty.uk.myclaude.co.uk:443", ovpnSettings.remoteHostPort);
+        assertEquals("tcp", ovpnSettings.proto);
+        assertEquals("ay", ovpnSettings.username);
+        assertEquals("secret123", ovpnSettings.password);
+        assertEquals(0L, ovpnEngine.getTotalBytesDownlink());
+        assertEquals(0L, ovpnEngine.getTotalBytesUplink());
+    }
 }
-
-
-
-

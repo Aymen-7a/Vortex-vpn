@@ -879,7 +879,19 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 engineDown += engine.getTotalBytesDownlink();
             }
         }
-        return Math.max(downLinkCounter, engineDown);
+        long sshDown = 0L;
+        synchronized (activeSshEngines) {
+            for (SshTunnelEngine ssh : activeSshEngines) {
+                sshDown += ssh.getTotalBytesDownlink();
+            }
+        }
+        long ovpnDown = 0L;
+        synchronized (activeOpenVpnEngines) {
+            for (OpenVpnTunnelEngine ovpn : activeOpenVpnEngines) {
+                ovpnDown += ovpn.getTotalBytesDownlink();
+            }
+        }
+        return Math.max(downLinkCounter, Math.max(engineDown, Math.max(sshDown, ovpnDown)));
     }
 
     private long getCombinedUplinkBytes() {
@@ -889,7 +901,19 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 engineUp += engine.getTotalBytesUplink();
             }
         }
-        return Math.max(uplinkCounter, engineUp);
+        long sshUp = 0L;
+        synchronized (activeSshEngines) {
+            for (SshTunnelEngine ssh : activeSshEngines) {
+                sshUp += ssh.getTotalBytesUplink();
+            }
+        }
+        long ovpnUp = 0L;
+        synchronized (activeOpenVpnEngines) {
+            for (OpenVpnTunnelEngine ovpn : activeOpenVpnEngines) {
+                ovpnUp += ovpn.getTotalBytesUplink();
+            }
+        }
+        return Math.max(uplinkCounter, Math.max(engineUp, Math.max(sshUp, ovpnUp)));
     }
 
     /**
@@ -931,6 +955,18 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                     latestDownlinkActivity = Math.max(latestDownlinkActivity, engine.getLastDownlinkActivityTimeMs());
                     activeStreams += engine.getActiveRelayStreams();
                     stalledStreams += engine.getStalledKeyExchangeCount();
+                }
+            }
+            synchronized (activeSshEngines) {
+                for (SshTunnelEngine ssh : activeSshEngines) {
+                    latestDownlinkActivity = Math.max(latestDownlinkActivity, ssh.getLastDownlinkActivityTimeMs());
+                    activeStreams += ssh.getActiveRelayStreams();
+                }
+            }
+            synchronized (activeOpenVpnEngines) {
+                for (OpenVpnTunnelEngine ovpn : activeOpenVpnEngines) {
+                    latestDownlinkActivity = Math.max(latestDownlinkActivity, ovpn.getLastDownlinkActivityTimeMs());
+                    activeStreams += ovpn.getActiveRelayStreams();
                 }
             }
 
