@@ -2507,7 +2507,10 @@ public class LocalTunnelEngine {
         }
     }
 
+    private final AtomicBoolean autoFragmentOnTlsReset = new AtomicBoolean(false);
+
     private SSLSocket wrapInTls(Socket plainSocket, String host, int port, String sniHost, String tlsVersion, boolean allowInsecure, boolean shouldLogVerbose) throws IOException {
+        boolean isRemoteHost = host != null && !"127.0.0.1".equals(host) && !"localhost".equalsIgnoreCase(host);
         try {
             SSLSocketFactory factory = this.customSslSocketFactory;
             if (factory == null) {
@@ -2521,10 +2524,18 @@ public class LocalTunnelEngine {
                 factory = sslContext.getSocketFactory();
             }
 
-            // If TLS ClientHello fragmentation is enabled, wrap the underlying plainSocket in a Socket delegating to FragmentingOutputStream
+            // If TLS ClientHello fragmentation is enabled (or auto-triggered after a carrier DPI reset on attempt #1),
+            // wrap the underlying plainSocket in a Socket delegating to FragmentingOutputStream
             Socket baseSocket = plainSocket;
             if (settings.fragmentEnabled) {
                 baseSocket = new FragmentingSocketWrapper(plainSocket, settings);
+            } else if (isRemoteHost && autoFragmentOnTlsReset.get()) {
+                VortexTunnelSettings autoFrag = new VortexTunnelSettings();
+                autoFrag.fragmentEnabled = true;
+                autoFrag.fragmentPackets = "tlshello";
+                autoFrag.fragmentLength = "25-50";
+                autoFrag.fragmentInterval = "5-10";
+                baseSocket = new FragmentingSocketWrapper(plainSocket, autoFrag);
             }
 
             String effectiveSni = (sniHost != null && !sniHost.isEmpty()) ? sniHost : host;
@@ -2550,11 +2561,12 @@ public class LocalTunnelEngine {
                 }
             } catch (IllegalArgumentException ignored) {
             }
-            if ("ws".equalsIgnoreCase(transportNetwork)
+            boolean offerHttpAlpn = "ws".equalsIgnoreCase(transportNetwork)
                     || "ws-framed".equalsIgnoreCase(transportNetwork)
                     || "httpupgrade".equalsIgnoreCase(transportNetwork)
                     || "xhttp".equalsIgnoreCase(transportNetwork)
-                    || settings.usePayload) {
+                    || settings.usePayload;
+            if (offerHttpAlpn) {
                 try {
                     sslParams.setApplicationProtocols(new String[]{"http/1.1"});
                 } catch (Exception ignored) {
@@ -2573,11 +2585,12 @@ public class LocalTunnelEngine {
             sslSocket.setSoTimeout(tlsHandshakeTimeoutMs);
             sslSocket.startHandshake();
             SSLSession session = sslSocket.getSession();
+            String defaultAlpnFallback = offerHttpAlpn ? "http/1.1" : ("grpc".equalsIgnoreCase(transportNetwork) ? "h2" : "-");
             try {
                 String alpn = sslSocket.getApplicationProtocol();
-                lastNegotiatedAlpn = (alpn != null && !alpn.isEmpty()) ? alpn : "http/1.1";
+                lastNegotiatedAlpn = (alpn != null && !alpn.isEmpty()) ? alpn : defaultAlpnFallback;
             } catch (Throwable ignored) {
-                lastNegotiatedAlpn = "http/1.1";
+                lastNegotiatedAlpn = defaultAlpnFallback;
             }
 
             String peerCn = extractPeerCertificateCn(session);
@@ -2624,9 +2637,15 @@ public class LocalTunnelEngine {
             throw te;
         } catch (SSLException ssle) {
             ErrorCode code = classifySslError(ssle);
+            if (isRemoteHost && code == ErrorCode.TLS_HANDSHAKE_FAILED) {
+                autoFragmentOnTlsReset.set(true);
+            }
             lastTlsVerifyStatus = code.name();
             throw new TunnelException(code, "TLS handshake failed: " + ssle.getMessage(), ssle);
         } catch (Exception e) {
+            if (isRemoteHost) {
+                autoFragmentOnTlsReset.set(true);
+            }
             lastTlsVerifyStatus = ErrorCode.TLS_HANDSHAKE_FAILED.name();
             throw new TunnelException(ErrorCode.TLS_HANDSHAKE_FAILED, "TLS setup error: " + e.getMessage(), e);
         }
@@ -3158,8 +3177,43 @@ public class LocalTunnelEngine {
         }
 
         @Override
+        public boolean isInputShutdown() {
+            return delegate.isInputShutdown();
+        }
+
+        @Override
+        public boolean isOutputShutdown() {
+            return delegate.isOutputShutdown();
+        }
+
+        @Override
+        public void shutdownInput() throws IOException {
+            delegate.shutdownInput();
+        }
+
+        @Override
+        public void shutdownOutput() throws IOException {
+            delegate.shutdownOutput();
+        }
+
+        @Override
         public InetAddress getInetAddress() {
             return delegate.getInetAddress();
+        }
+
+        @Override
+        public InetAddress getLocalAddress() {
+            return delegate.getLocalAddress();
+        }
+
+        @Override
+        public java.net.SocketAddress getRemoteSocketAddress() {
+            return delegate.getRemoteSocketAddress();
+        }
+
+        @Override
+        public java.net.SocketAddress getLocalSocketAddress() {
+            return delegate.getLocalSocketAddress();
         }
 
         @Override
@@ -3180,6 +3234,46 @@ public class LocalTunnelEngine {
         @Override
         public synchronized int getSoTimeout() throws java.net.SocketException {
             return delegate.getSoTimeout();
+        }
+
+        @Override
+        public void setTcpNoDelay(boolean on) throws java.net.SocketException {
+            delegate.setTcpNoDelay(on);
+        }
+
+        @Override
+        public boolean getTcpNoDelay() throws java.net.SocketException {
+            return delegate.getTcpNoDelay();
+        }
+
+        @Override
+        public void setKeepAlive(boolean on) throws java.net.SocketException {
+            delegate.setKeepAlive(on);
+        }
+
+        @Override
+        public boolean getKeepAlive() throws java.net.SocketException {
+            return delegate.getKeepAlive();
+        }
+
+        @Override
+        public synchronized void setSendBufferSize(int size) throws java.net.SocketException {
+            delegate.setSendBufferSize(size);
+        }
+
+        @Override
+        public synchronized int getSendBufferSize() throws java.net.SocketException {
+            return delegate.getSendBufferSize();
+        }
+
+        @Override
+        public synchronized void setReceiveBufferSize(int size) throws java.net.SocketException {
+            delegate.setReceiveBufferSize(size);
+        }
+
+        @Override
+        public synchronized int getReceiveBufferSize() throws java.net.SocketException {
+            return delegate.getReceiveBufferSize();
         }
     }
 
@@ -4039,7 +4133,12 @@ public class LocalTunnelEngine {
                                 replayPayload = initialUplinkCapture.toByteArray();
                             }
                         }
-                        if (replayPayload.length > 0 || contaminatedFirstChunk) {
+                        boolean isOpenVpnProbeReset = !contaminatedFirstChunk
+                                && replayPayload.length == 16
+                                && replayPayload[0] == 0x00
+                                && replayPayload[1] == 0x0E
+                                && (replayPayload[2] & 0xF8) == 0x38;
+                        if (!isOpenVpnProbeReset && (replayPayload.length > 0 || contaminatedFirstChunk)) {
                             zeroDropReplayAttempts++;
                             try {
                                 WarmUpstreamConnection replacement = dialSingleUpstreamConnection(false);

@@ -59,6 +59,7 @@ public class SshTunnelEngine {
     private final Session[] sessionCylinders = new Session[MAX_SSH_CYLINDERS];
     private final AtomicInteger[] cylinderActiveChannels = new AtomicInteger[MAX_SSH_CYLINDERS];
     private final AtomicBoolean standbyScaleInFlight = new AtomicBoolean(false);
+    private final java.util.concurrent.CountDownLatch initialHandshakeLatch = new java.util.concurrent.CountDownLatch(1);
     private Session sshSession;
     private long lastFailureTimeMs = 0L;
     private String lastFailureMessage = null;
@@ -84,6 +85,78 @@ public class SshTunnelEngine {
     }
 
     /**
+     * PushbackInputStream subclass that returns unread pushed-back bytes immediately from its internal
+     * buffer without blocking on an additional underlying stream read when {@code len > pushedBackAvail}.
+     */
+    private static final class NonBlockingPushbackInputStream extends java.io.PushbackInputStream {
+        NonBlockingPushbackInputStream(InputStream in, int size) {
+            super(in, size);
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            if (len <= 0) {
+                return 0;
+            }
+            int pushedBackAvail = this.buf.length - this.pos;
+            if (pushedBackAvail > 0) {
+                int toCopy = Math.min(len, pushedBackAvail);
+                System.arraycopy(this.buf, this.pos, b, off, toCopy);
+                this.pos += toCopy;
+                return toCopy;
+            }
+            return super.read(b, off, len);
+        }
+    }
+
+    /**
+     * Wraps {@code rawIn} in a lazy pre-flight stream that defers {@link #verifyAndAlignSshBannerStream(InputStream)}
+     * until JSch's first actual {@code read()} call.
+     *
+     * CRITICAL: JSch's {@code Session.connect()} calls {@code SocketFactory.getInputStream(socket)} BEFORE
+     * calling {@code SocketFactory.getOutputStream(socket)} and BEFORE sending the client identification
+     * string ({@code "SSH-2.0-JSCH_...\r\n"}). On port-443 TLS multiplexers ({@code sslh}, HAProxy, {@code SSH-2.0-Go}),
+     * the server waits for the client to send {@code "SSH-2.0-..."} first and closes the connection after 2-5s if
+     * the client blocks in {@code getInputStream()} without speaking first.
+     */
+    public static InputStream createLazySshBannerStream(InputStream rawIn) {
+        return new InputStream() {
+            private java.io.PushbackInputStream alignedIn = null;
+
+            private java.io.PushbackInputStream ensureAligned() throws IOException {
+                if (alignedIn == null) {
+                    alignedIn = verifyAndAlignSshBannerStream(rawIn);
+                }
+                return alignedIn;
+            }
+
+            @Override
+            public int read() throws IOException {
+                return ensureAligned().read();
+            }
+
+            @Override
+            public int read(byte[] b, int off, int len) throws IOException {
+                return ensureAligned().read(b, off, len);
+            }
+
+            @Override
+            public int available() throws IOException {
+                return alignedIn != null ? alignedIn.available() : rawIn.available();
+            }
+
+            @Override
+            public void close() throws IOException {
+                if (alignedIn != null) {
+                    alignedIn.close();
+                } else {
+                    rawIn.close();
+                }
+            }
+        };
+    }
+
+    /**
      * RFC 4253 §4.2 Pre-Flight SSH Banner Gate:
      * Inspects the incoming stream before JSch reads the server identification string ("SSH-2.0-...").
      * - Strips any leading HTTP 101/200 proxy preamble lines so JSch receives "SSH-2.0-..." at byte 0.
@@ -92,9 +165,9 @@ public class SshTunnelEngine {
      *   so JSch NEVER crashes with "The server sent a too long line".
      */
     public static java.io.PushbackInputStream verifyAndAlignSshBannerStream(InputStream rawIn) throws IOException {
-        java.io.PushbackInputStream pIn = (rawIn instanceof java.io.PushbackInputStream)
+        java.io.PushbackInputStream pIn = (rawIn instanceof NonBlockingPushbackInputStream)
                 ? (java.io.PushbackInputStream) rawIn
-                : new java.io.PushbackInputStream(rawIn, 16384);
+                : new NonBlockingPushbackInputStream(rawIn, 16384);
         java.io.ByteArrayOutputStream inspected = new java.io.ByteArrayOutputStream(512);
         byte[] buf = new byte[1024];
         while (inspected.size() < 8192) {
@@ -148,6 +221,27 @@ public class SshTunnelEngine {
         return pIn;
     }
 
+    public boolean isAnySessionConnected() {
+        synchronized (sessionLock) {
+            for (int i = 0; i < MAX_SSH_CYLINDERS; i++) {
+                Session s = sessionCylinders[i];
+                if (s != null && s.isConnected()) {
+                    return true;
+                }
+            }
+            return sshSession != null && sshSession.isConnected();
+        }
+    }
+
+    public boolean waitForInitialHandshake(long maxWaitMs) {
+        try {
+            initialHandshakeLatch.await(Math.max(0L, maxWaitMs), java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
+        return isAnySessionConnected();
+    }
+
     public synchronized int start() throws IOException {
         socksServerSocket = new ServerSocket();
         socksServerSocket.setReuseAddress(true);
@@ -171,6 +265,8 @@ public class SshTunnelEngine {
                 ensureSshSession();
             } catch (Exception e) {
                 // Already logged inside ensureSshSession
+            } finally {
+                initialHandshakeLatch.countDown();
             }
         });
 
@@ -182,6 +278,7 @@ public class SshTunnelEngine {
 
     public synchronized void stop() {
         isRunning = false;
+        initialHandshakeLatch.countDown();
         if (socksServerSocket != null) {
             try {
                 socksServerSocket.close();
@@ -278,7 +375,7 @@ public class SshTunnelEngine {
 
             @Override
             public InputStream getInputStream(Socket socket) throws IOException {
-                return verifyAndAlignSshBannerStream(socket.getInputStream());
+                return createLazySshBannerStream(socket.getInputStream());
             }
 
             @Override

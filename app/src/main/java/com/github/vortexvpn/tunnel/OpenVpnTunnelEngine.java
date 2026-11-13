@@ -49,6 +49,7 @@ public class OpenVpnTunnelEngine {
     private static final long RECONNECT_COOLDOWN_MS = 300L;
     private Session fallbackSshSession;
     private volatile boolean nativeOpenVpnDetected = false;
+    private final java.util.concurrent.CountDownLatch initialHandshakeLatch = new java.util.concurrent.CountDownLatch(1);
     private long lastFailureTimeMs = 0L;
     private String lastFailureMessage = null;
     private final Object sessionLock = new Object();
@@ -68,6 +69,24 @@ public class OpenVpnTunnelEngine {
         this.connectHost = connectHost;
         this.connectPort = connectPort;
         JschConfigHelper.ensureInitialized();
+    }
+
+    public boolean isSessionReady() {
+        if (nativeOpenVpnDetected) {
+            return true;
+        }
+        synchronized (sessionLock) {
+            return fallbackSshSession != null && fallbackSshSession.isConnected();
+        }
+    }
+
+    public boolean waitForInitialHandshake(long maxWaitMs) {
+        try {
+            initialHandshakeLatch.await(Math.max(0L, maxWaitMs), java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
+        return isSessionReady();
     }
 
     public synchronized int start() throws IOException {
@@ -101,7 +120,13 @@ public class OpenVpnTunnelEngine {
         OvpnParser.PairHostPort remoteTarget = OvpnParser.splitHostPort(settings.remoteHostPort, 1194);
         VortexLogManager.log("OpenVPN", "Starting V8 OpenVPN (" + protoUpper + ") engine for " + remoteTarget.host + ":" + remoteTarget.port);
 
-        threadPool.execute(this::initiateOpenVpnSession);
+        threadPool.execute(() -> {
+            try {
+                initiateOpenVpnSession();
+            } finally {
+                initialHandshakeLatch.countDown();
+            }
+        });
 
         acceptThread = new Thread(this::acceptLoop, "OpenVpnTunnelEngine-Accept");
         acceptThread.start();
@@ -111,6 +136,7 @@ public class OpenVpnTunnelEngine {
 
     public synchronized void stop() {
         isRunning = false;
+        initialHandshakeLatch.countDown();
         if (socksServerSocket != null) {
             try {
                 socksServerSocket.close();
@@ -225,10 +251,10 @@ public class OpenVpnTunnelEngine {
                 byte[] peek = new byte[64];
                 int n = 0;
                 try {
-                    tcpSocket.setSoTimeout(1000);
+                    tcpSocket.setSoTimeout(250);
                     n = in.read(peek);
                 } catch (java.net.SocketTimeoutException ignored) {
-                    // Timeout is expected for pure OpenVPN TCP servers because OpenVPN client speaks first
+                    // Timeout is expected for pure OpenVPN TCP servers or client-speaks-first multiplexers
                 }
 
                 if (n > 0) {
@@ -248,7 +274,7 @@ public class OpenVpnTunnelEngine {
                 }
 
                 // Step 2: Send OpenVPN P_CONTROL_HARD_RESET_CLIENT_V2
-                tcpSocket.setSoTimeout(6000);
+                tcpSocket.setSoTimeout(2500);
                 byte[] resetPacket = buildOpenVpnHardResetPacket();
                 ByteArrayOutputStream framed = new ByteArrayOutputStream();
                 DataOutputStream dos = new DataOutputStream(framed);
@@ -260,7 +286,11 @@ public class OpenVpnTunnelEngine {
                 VortexLogManager.log("OpenVPN", "Sent P_CONTROL_HARD_RESET_CLIENT_V2 (" + resetPacket.length + " bytes)");
 
                 if (n <= 0) {
-                    n = in.read(peek);
+                    try {
+                        n = in.read(peek);
+                    } catch (IOException ignored) {
+                        n = -1;
+                    }
                 }
                 if (n > 0) {
                     if (LocalTunnelEngine.isContaminatedChallengeOrHtmlPayload(peek, 0, n)) {
@@ -404,7 +434,7 @@ public class OpenVpnTunnelEngine {
 
                         @Override
                         public InputStream getInputStream(Socket socket) throws IOException {
-                            return SshTunnelEngine.verifyAndAlignSshBannerStream(socket.getInputStream());
+                            return SshTunnelEngine.createLazySshBannerStream(socket.getInputStream());
                         }
 
                         @Override

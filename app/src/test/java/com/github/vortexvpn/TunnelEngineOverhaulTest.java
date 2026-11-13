@@ -3081,7 +3081,71 @@ public class TunnelEngineOverhaulTest {
         assertArrayEquals(new String[]{"h3", "h2"}, TLSSettings.normalizeAlpnForNetwork("grpc", new String[]{"h3", "h2"}));
         assertArrayEquals(new String[]{"h3", "h2", "http/1.1"}, TLSSettings.normalizeAlpnForNetwork("xhttp", new String[]{"h3", "h2", "http/1.1"}));
     }
+
+    @Test
+    public void testClientSpeaksFirstLazySshBannerStreamAndNonBlockingPushback() throws Exception {
+        // Simulate a client-speaks-first SSH/TLS server (like 1smarty.uk.myclaude.co.uk:443 / SSH-2.0-Go):
+        // The server does NOT send "SSH-2.0-Go\r\n" until the client first writes "SSH-2.0-JSCH_0.2.21\r\n".
+        // JSch's Session.connect() calls SocketFactory.getInputStream(socket) BEFORE writing its client banner.
+        // Verify that SshTunnelEngine.createLazySshBannerStream(in) returns immediately without blocking on
+        // getInputStream(), allows the client to send "SSH-2.0-JSCH_0.2.21\r\n" first, and then aligns and
+        // returns "SSH-2.0-Go\r\n" on the first read() call.
+        try (ServerSocket server = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))) {
+            int port = server.getLocalPort();
+            AtomicReference<String> receivedClientBanner = new AtomicReference<>();
+            Thread serverThread = new Thread(() -> {
+                try (Socket client = server.accept()) {
+                    client.setSoTimeout(3000);
+                    InputStream sIn = client.getInputStream();
+                    OutputStream sOut = client.getOutputStream();
+                    // Wait for client to send its SSH banner first!
+                    byte[] buf = new byte[64];
+                    int n = sIn.read(buf);
+                    if (n > 0) {
+                        String clientBanner = new String(buf, 0, n, StandardCharsets.US_ASCII);
+                        receivedClientBanner.set(clientBanner);
+                        if (clientBanner.startsWith("SSH-2.0-")) {
+                            // Send server SSH banner ONLY after receiving client banner
+                            sOut.write("SSH-2.0-Go\r\n".getBytes(StandardCharsets.US_ASCII));
+                            sOut.flush();
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+            });
+            serverThread.setDaemon(true);
+            serverThread.start();
+
+            try (Socket sock = new Socket("127.0.0.1", port)) {
+                sock.setSoTimeout(3000);
+                // Step 1: JSch calls getInputStream(sock) BEFORE getOutputStream(sock) and BEFORE writing its banner.
+                long t0 = System.currentTimeMillis();
+                InputStream lazyIn = com.github.vortexvpn.tunnel.SshTunnelEngine.createLazySshBannerStream(sock.getInputStream());
+                long elapsedConstructMs = System.currentTimeMillis() - t0;
+                assertTrue("createLazySshBannerStream must return immediately without blocking on socket read",
+                        elapsedConstructMs < 200);
+
+                // Step 2: JSch sends its client SSH banner to OutputStream first.
+                OutputStream out = sock.getOutputStream();
+                out.write("SSH-2.0-JSCH_0.2.21\r\n".getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+
+                // Step 3: JSch reads the server SSH banner byte-by-byte (or into a buffer) from lazyIn.
+                ByteArrayOutputStream serverBannerBuf = new ByteArrayOutputStream();
+                int b;
+                while ((b = lazyIn.read()) != -1) {
+                    serverBannerBuf.write(b);
+                    if (b == '\n') break;
+                }
+                String serverBanner = serverBannerBuf.toString(StandardCharsets.US_ASCII.name());
+                assertEquals("SSH-2.0-Go\r\n", serverBanner);
+                assertEquals("SSH-2.0-JSCH_0.2.21\r\n", receivedClientBanner.get());
+            }
+            serverThread.join(2000);
+        }
+    }
 }
+
 
 
 

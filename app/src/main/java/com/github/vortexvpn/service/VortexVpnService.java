@@ -4064,6 +4064,25 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             return false;
         }
 
+        // Wait up to 8000ms for any active SSH or OpenVPN engine to complete its initial session handshake
+        // before sending SOCKS5 connectivity probes or starting the stalled key-exchange timer.
+        List<SshTunnelEngine> sshSnapshot;
+        synchronized (activeSshEngines) {
+            sshSnapshot = new ArrayList<>(activeSshEngines);
+        }
+        for (SshTunnelEngine sshEngine : sshSnapshot) {
+            if (userRequestedDisconnect || isAirplaneModePaused || isWaitingForCellularNetwork) return false;
+            sshEngine.waitForInitialHandshake(8000L);
+        }
+        List<OpenVpnTunnelEngine> ovpnSnapshot;
+        synchronized (activeOpenVpnEngines) {
+            ovpnSnapshot = new ArrayList<>(activeOpenVpnEngines);
+        }
+        for (OpenVpnTunnelEngine ovpnEngine : ovpnSnapshot) {
+            if (userRequestedDisconnect || isAirplaneModePaused || isWaitingForCellularNetwork) return false;
+            ovpnEngine.waitForInitialHandshake(8000L);
+        }
+
         String[][] probes = new String[][]{
                 {"connectivitycheck.gstatic.com", "80", "/generate_204", "false"},
                 {"cp.cloudflare.com", "80", "/generate_204", "false"},
@@ -4094,11 +4113,26 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                     }
                 }
                 // Check if active tunnel engines detected stalled key exchange (uplink sent, 0 downlink received)
+                boolean backendSessionConnected = false;
+                for (SshTunnelEngine sshEngine : sshSnapshot) {
+                    if (sshEngine.isAnySessionConnected()) {
+                        backendSessionConnected = true;
+                        break;
+                    }
+                }
+                if (!backendSessionConnected) {
+                    for (OpenVpnTunnelEngine ovpnEngine : ovpnSnapshot) {
+                        if (ovpnEngine.isSessionReady()) {
+                            backendSessionConnected = true;
+                            break;
+                        }
+                    }
+                }
                 long curUpDelta = Math.max(0L, getCombinedUplinkBytes() - initialUp);
                 long curDownDelta = Math.max(0L, getCombinedDownlinkBytes() - initialDown);
                 LocalTunnelEngine.KeyExchangeAssessment stalledCheck = LocalTunnelEngine.evaluateKeyExchange(
                         curUpDelta, curDownDelta, System.currentTimeMillis() - verifyStartMs, false);
-                if (stalledCheck.reconnectionNecessary) {
+                if (stalledCheck.reconnectionNecessary && !backendSessionConnected) {
                     VortexLogManager.logError("VPN", VortexLogManager.ErrorCode.PROTOCOL_AUTH_FAILED,
                             "Keys not exchanged (" + stalledCheck.reason + ") — triggering fast reconnect");
                     return false;
