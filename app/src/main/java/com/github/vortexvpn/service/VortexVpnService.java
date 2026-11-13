@@ -488,6 +488,26 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         }
     }
 
+    private void abortAllEnginesForDisconnect() {
+        pauseAllTunnelEnginesForReconnect();
+        synchronized (activeSshEngines) {
+            for (SshTunnelEngine ssh : activeSshEngines) {
+                try {
+                    ssh.abortInFlightHandshake();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        synchronized (activeOpenVpnEngines) {
+            for (OpenVpnTunnelEngine ovpn : activeOpenVpnEngines) {
+                try {
+                    ovpn.abortInFlightHandshake();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
     private void markAllTunnelEnginesVerified() {
         synchronized (activeTunnelEngines) {
             for (LocalTunnelEngine engine : activeTunnelEngines) {
@@ -1112,7 +1132,9 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     }
 
     public boolean probeIpLiteralViaLocalSocks5(int socksPort, String ipLiteral, int port, int timeoutMs) {
-        try (Socket sock = new Socket()) {
+        Socket sock = new Socket();
+        this.activeVerifierSocket = sock;
+        try {
             sock.connect(new InetSocketAddress("127.0.0.1", socksPort), Math.min(2000, timeoutMs));
             sock.setSoTimeout(timeoutMs);
             sock.setTcpNoDelay(true);
@@ -1150,6 +1172,9 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             return statusLine.toString().startsWith("HTTP/1.");
         } catch (Exception e) {
             return false;
+        } finally {
+            this.activeVerifierSocket = null;
+            closeSocketQuietly(sock);
         }
     }
 
@@ -1703,7 +1728,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             stopKeepAliveHeartbeat();
             cancelAutoReconnect();
             closeSocketQuietly(activeVerifierSocket);
-            pauseAllTunnelEnginesForReconnect();
+            abortAllEnginesForDisconnect();
             Process proc = vortexCoreProcess;
             if (proc != null) {
                 try {
@@ -1747,7 +1772,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         if (notificationThread != null) {
             try {
                 notificationThread.interrupt();
-                notificationThread.join();
+                notificationThread.join(300);
                 notificationThread = null;
             } catch (InterruptedException e) {
                 Log.e(TAG, "stop notification thread interrupted", e);

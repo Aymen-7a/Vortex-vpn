@@ -3254,4 +3254,78 @@ public class TunnelEngineOverhaulTest {
         assertEquals(0L, ovpnEngine.getTotalBytesDownlink());
         assertEquals(0L, ovpnEngine.getTotalBytesUplink());
     }
+
+    @Test
+    public void testIncompleteDirectSshAndOpenVpnTcpInstantStopWithoutDeadlock() throws Exception {
+        // Simulate a blackhole / incomplete server that accepts TCP connections and hangs forever without sending bytes
+        try (ServerSocket hangingServer = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))) {
+            int hangingPort = hangingServer.getLocalPort();
+            java.util.List<Socket> accepted = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+            Thread acceptLoop = new Thread(() -> {
+                while (!hangingServer.isClosed()) {
+                    try {
+                        Socket s = hangingServer.accept();
+                        accepted.add(s);
+                    } catch (Exception ignored) {
+                        break;
+                    }
+                }
+            });
+            acceptLoop.setDaemon(true);
+            acceptLoop.start();
+
+            try {
+                // 1. Direct SSH incomplete connection -> abortInFlightHandshake() + stop() must finish in < 500ms
+                com.github.vortexvpn.xrayconfig.SshSettings sshSettings = new com.github.vortexvpn.xrayconfig.SshSettings();
+                sshSettings.hostPort = "127.0.0.1:" + hangingPort;
+                sshSettings.username = "ay";
+                sshSettings.password = "pass";
+                VortexTunnelSettings directSettings = new VortexTunnelSettings();
+
+                com.github.vortexvpn.tunnel.SshTunnelEngine sshEngine =
+                        new com.github.vortexvpn.tunnel.SshTunnelEngine(null, sshSettings, directSettings, "127.0.0.1", hangingPort);
+                sshEngine.start();
+                Thread.sleep(120); // Let background handshake thread enter session.connect() and hold sessionLock
+
+                long t0 = System.currentTimeMillis();
+                sshEngine.abortInFlightHandshake();
+                boolean waitResult = sshEngine.waitForInitialHandshake(8000L);
+                sshEngine.stop();
+                long sshStopElapsedMs = System.currentTimeMillis() - t0;
+
+                assertFalse("Incomplete SSH session must not report connected", waitResult);
+                assertTrue("Stopping an incomplete Direct SSH connection must complete in < 500ms (took " + sshStopElapsedMs + "ms)",
+                        sshStopElapsedMs < 500L);
+
+                // 2. Direct OpenVPN TCP incomplete connection -> abortInFlightHandshake() + stop() must finish in < 500ms
+                com.github.vortexvpn.xrayconfig.OpenVpnSettings ovpnSettings = new com.github.vortexvpn.xrayconfig.OpenVpnSettings();
+                ovpnSettings.remoteHostPort = "127.0.0.1:" + hangingPort;
+                ovpnSettings.proto = "tcp";
+                ovpnSettings.username = "ay";
+                ovpnSettings.password = "pass";
+
+                com.github.vortexvpn.tunnel.OpenVpnTunnelEngine ovpnEngine =
+                        new com.github.vortexvpn.tunnel.OpenVpnTunnelEngine(null, ovpnSettings, directSettings, "127.0.0.1", hangingPort);
+                ovpnEngine.start();
+                Thread.sleep(120); // Let background handshake thread enter initiateOpenVpnSession()
+
+                long t1 = System.currentTimeMillis();
+                ovpnEngine.abortInFlightHandshake();
+                boolean ovpnWaitResult = ovpnEngine.waitForInitialHandshake(8000L);
+                ovpnEngine.stop();
+                long ovpnStopElapsedMs = System.currentTimeMillis() - t1;
+
+                assertFalse("Incomplete OpenVPN TCP session must not report connected", ovpnWaitResult);
+                assertTrue("Stopping an incomplete Direct OpenVPN TCP connection must complete in < 500ms (took " + ovpnStopElapsedMs + "ms)",
+                        ovpnStopElapsedMs < 500L);
+            } finally {
+                for (Socket s : accepted) {
+                    try {
+                        s.close();
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }
+    }
 }

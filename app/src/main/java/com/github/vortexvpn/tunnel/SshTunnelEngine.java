@@ -65,7 +65,8 @@ public class SshTunnelEngine {
     private final AtomicLong totalBytesDownlink = new AtomicLong(0L);
     private final AtomicLong lastDownlinkActivityTimeMs = new AtomicLong(0L);
     private final AtomicInteger activeRelayStreams = new AtomicInteger(0);
-    private Session sshSession;
+    private volatile Session sshSession;
+    private volatile Session connectingSession;
     private long lastFailureTimeMs = 0L;
     private String lastFailureMessage = null;
     private final Object sessionLock = new Object();
@@ -297,9 +298,31 @@ public class SshTunnelEngine {
         return localPort;
     }
 
-    public synchronized void stop() {
+    /**
+     * Immediately aborts any in-flight SSH socket connection or handshake without blocking on sessionLock.
+     * Ensures pressing Stop during an incomplete Direct SSH connection returns in < 50ms.
+     */
+    public void abortInFlightHandshake() {
         isRunning = false;
         initialHandshakeLatch.countDown();
+        synchronized (activeSockets) {
+            for (Socket s : activeSockets) {
+                closeQuietly(s);
+            }
+            activeSockets.clear();
+        }
+        Session pending = connectingSession;
+        if (pending != null) {
+            try {
+                pending.disconnect();
+            } catch (Exception ignored) {
+            }
+            connectingSession = null;
+        }
+    }
+
+    public synchronized void stop() {
+        abortInFlightHandshake();
         if (socksServerSocket != null) {
             try {
                 socksServerSocket.close();
@@ -313,37 +336,27 @@ public class SshTunnelEngine {
             acceptThread = null;
         }
 
-        synchronized (activeSockets) {
-            for (Socket s : activeSockets) {
+        for (int i = 0; i < MAX_SSH_CYLINDERS; i++) {
+            Session s = sessionCylinders[i];
+            sessionCylinders[i] = null;
+            cylinderActiveChannels[i].set(0);
+            if (s != null) {
                 try {
-                    s.close();
-                } catch (IOException ignored) {
-                }
-            }
-            activeSockets.clear();
-        }
-
-        synchronized (sessionLock) {
-            for (int i = 0; i < MAX_SSH_CYLINDERS; i++) {
-                if (sessionCylinders[i] != null) {
-                    try {
-                        sessionCylinders[i].disconnect();
-                    } catch (Exception ignored) {
-                    }
-                    sessionCylinders[i] = null;
-                }
-                cylinderActiveChannels[i].set(0);
-            }
-            if (sshSession != null) {
-                try {
-                    sshSession.disconnect();
+                    s.disconnect();
                 } catch (Exception ignored) {
                 }
-                sshSession = null;
             }
-            lastFailureTimeMs = 0L;
-            lastFailureMessage = null;
         }
+        Session primary = sshSession;
+        sshSession = null;
+        if (primary != null) {
+            try {
+                primary.disconnect();
+            } catch (Exception ignored) {
+            }
+        }
+        lastFailureTimeMs = 0L;
+        lastFailureMessage = null;
 
         if (threadPool != null) {
             threadPool.shutdownNow();
@@ -354,6 +367,9 @@ public class SshTunnelEngine {
     }
 
     private Session createConnectedSshSession(boolean logPrimaryBanner) throws Exception {
+        if (!isRunning) {
+            throw new IOException("SSH engine stopped");
+        }
         OvpnParser.PairHostPort target = OvpnParser.splitHostPort(sshSettings.hostPort, 22);
         String displayTarget = target.host + ":" + target.port;
         String user = (sshSettings.username != null && !sshSettings.username.trim().isEmpty())
@@ -371,27 +387,41 @@ public class SshTunnelEngine {
         session.setSocketFactory(new SocketFactory() {
             @Override
             public Socket createSocket(String host, int port) throws IOException {
+                if (!isRunning) {
+                    throw new IOException("SSH engine stopped");
+                }
                 Socket socket = new Socket();
-                InetAddress addr = ("127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host))
-                        ? InetAddress.getByName("127.0.0.1")
-                        : LocalTunnelEngine.resolveHostAddress(host, socketProtect);
-                if (addr instanceof java.net.Inet4Address) {
-                    socket.bind(new InetSocketAddress(InetAddress.getByAddress(new byte[]{0, 0, 0, 0}), 0));
-                } else {
-                    socket.bind(new InetSocketAddress(0));
-                }
-                if (!"127.0.0.1".equals(host) && !"localhost".equalsIgnoreCase(host) && socketProtect != null) {
-                    socketProtect.protectSocket(socket);
-                }
-                socket.connect(new InetSocketAddress(addr, port), 15000);
-                LocalTunnelEngine.configureHighSpeedSocket(socket);
-                try {
-                    socket.setSendBufferSize(SSH_SEND_BUFFER_BYTES);
-                    socket.setReceiveBufferSize(SSH_RECV_BUFFER_BYTES);
-                } catch (Exception ignored) {
-                }
+                // Register in activeSockets BEFORE DNS & connect() so abortInFlightHandshake()/stop()
+                // can close the socket mid-SYN immediately if the user cancels an incomplete connection.
                 activeSockets.add(socket);
-                return socket;
+                try {
+                    InetAddress addr = ("127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host))
+                            ? InetAddress.getByName("127.0.0.1")
+                            : LocalTunnelEngine.resolveHostAddress(host, socketProtect);
+                    if (!isRunning) {
+                        throw new IOException("SSH engine stopped");
+                    }
+                    if (addr instanceof java.net.Inet4Address) {
+                        socket.bind(new InetSocketAddress(InetAddress.getByAddress(new byte[]{0, 0, 0, 0}), 0));
+                    } else {
+                        socket.bind(new InetSocketAddress(0));
+                    }
+                    if (!"127.0.0.1".equals(host) && !"localhost".equalsIgnoreCase(host) && socketProtect != null) {
+                        socketProtect.protectSocket(socket);
+                    }
+                    socket.connect(new InetSocketAddress(addr, port), 10000);
+                    LocalTunnelEngine.configureHighSpeedSocket(socket);
+                    try {
+                        socket.setSendBufferSize(SSH_SEND_BUFFER_BYTES);
+                        socket.setReceiveBufferSize(SSH_RECV_BUFFER_BYTES);
+                    } catch (Exception ignored) {
+                    }
+                    return socket;
+                } catch (IOException e) {
+                    activeSockets.remove(socket);
+                    closeQuietly(socket);
+                    throw e;
+                }
             }
 
             @Override
@@ -407,7 +437,14 @@ public class SshTunnelEngine {
 
         session.setServerAliveInterval(8000);
         session.setServerAliveCountMax(8);
-        session.connect(20000);
+        connectingSession = session;
+        try {
+            session.connect(15000);
+        } finally {
+            if (connectingSession == session) {
+                connectingSession = null;
+            }
+        }
         if (!"127.0.0.1".equals(connectHost) && !"localhost".equalsIgnoreCase(connectHost)) {
             LocalTunnelEngine.pinVerifiedHostAddress(connectHost);
         }

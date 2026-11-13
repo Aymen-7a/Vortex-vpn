@@ -2052,13 +2052,20 @@ public class LocalTunnelEngine {
     }
 
     private Socket connectRemoteSocket(String host, int port) throws IOException {
+        if (!isRunning || reconnectingPaused.get()) {
+            throw new IOException("Tunnel engine stopped or paused");
+        }
         InetAddress targetAddress;
         try {
             targetAddress = resolveHostAddress(host, socketProtect);
         } catch (IOException e) {
             throw new TunnelException(ErrorCode.DNS_RESOLUTION_FAILED, "Failed to resolve " + host + ": " + e.getMessage(), e);
         }
+        if (!isRunning || reconnectingPaused.get()) {
+            throw new IOException("Tunnel engine stopped or paused");
+        }
         Socket socket = new Socket();
+        activeSockets.add(socket);
         configureHighSpeedSocket(socket, isMuxTurboEnabled());
         // Bind explicitly to IPv4 0.0.0.0:0 when connecting to an IPv4 target so Android never binds to IPv6 wildcard /::
         if (targetAddress instanceof Inet4Address) {
@@ -2072,10 +2079,12 @@ public class LocalTunnelEngine {
         try {
             socket.connect(new InetSocketAddress(targetAddress, port), connectTimeoutMs);
         } catch (SocketTimeoutException ste) {
+            activeSockets.remove(socket);
             closeQuietly(socket);
             rotateOrInvalidateHostCache(host);
             throw new TunnelException(ErrorCode.REMOTE_TIMEOUT, "Connection timed out to " + host + ":" + port, ste);
         } catch (IOException ioe) {
+            activeSockets.remove(socket);
             closeQuietly(socket);
             rotateOrInvalidateHostCache(host);
             throw new TunnelException(ErrorCode.PROXY_CONNECT_REJECTED, "Failed to connect to " + host + ":" + port + " (" + ioe.getMessage() + ")", ioe);
