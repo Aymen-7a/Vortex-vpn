@@ -113,6 +113,16 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Cache Robolectric Android artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.robolectric
+            ~/.m2/repository/org/robolectric
+          key: robolectric-${{ runner.os }}-${{ hashFiles('gradle/libs.versions.toml', 'app/build.gradle.kts') }}
+          restore-keys: |
+            robolectric-${{ runner.os }}-
+
       - name: Recover signing key securely
         shell: bash
         env:
@@ -213,7 +223,27 @@ jobs:
           chmod +x gradlew
           if [[ -f .env.example && ! -f .env ]]; then cp .env.example .env; fi
           # Run unit, protocol, and concurrency stress tests prior to assembling the signed Release APK.
-          ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
+          # Robolectric resolves its Android platform jar at test runtime. Use Maven Central explicitly,
+          # then retry transient HTTP/connection failures without ever allowing a failed test run to pass.
+          robolectric_repo_url="https://repo.maven.apache.org/maven2"
+          test_succeeded=0
+          for attempt in 1 2 3; do
+            if ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace \
+                -Drobolectric.dependency.repo.url="$robolectric_repo_url"; then
+              test_succeeded=1
+              break
+            fi
+            if (( attempt < 3 )); then
+              echo "Robolectric/unit tests failed on attempt $attempt; retrying dependency resolution..."
+              find "$HOME/.robolectric" "$HOME/.m2/repository/org/robolectric" \
+                -type f \( -name '*.part' -o -name '*.tmp' \) -delete 2>/dev/null || true
+              sleep 15
+            fi
+          done
+          if (( test_succeeded != 1 )); then
+            echo "::error::Robolectric/unit tests failed after 3 attempts; refusing to build or publish an APK."
+            exit 1
+          fi
           ./gradlew :app:assembleRelease --no-daemon --stacktrace
 
       - name: Verify APK signature, certificate, package identity, and versionCode

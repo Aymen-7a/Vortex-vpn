@@ -81,7 +81,16 @@ android {
       useLegacyPackaging = true
     }
   }
-  testOptions { unitTests { isIncludeAndroidResources = true } }
+  testOptions {
+    unitTests {
+      isIncludeAndroidResources = true
+      // Robolectric downloads the Android platform jar lazily during test runtime.
+      // Pin the resolver to Maven Central so local and CI runs use the same source.
+      all {
+        it.systemProperty("robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2")
+      }
+    }
+  }
   lint {
     abortOnError = false
     checkReleaseBuilds = false
@@ -514,4 +523,3 @@ tasks.matching { it.name == "validateSigningRelease" }.configureEach {
     }
   }
 }
-
