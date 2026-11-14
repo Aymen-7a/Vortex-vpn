@@ -13,22 +13,26 @@ OUTPUT_DIR="${3:-$SCRIPT_DIR/../../app/build/generated/jniLibs}"
 
 # 1. Ensure patched Go 1.26.4 toolchain is available
 GO_VERSION="$(sed -n -E 's/^go (.*)/\1/p' ./go.mod | tr -d '\r')"
+GO_CACHE_DIR="/tmp/vortexcore-go-${GO_VERSION}"
 if [ -x "/opt/go-xivpn/go/bin/go" ]; then
   export PATH="/opt/go-xivpn/go/bin:$PATH"
-elif [ "$PATCH_MODE" = "patch" ] || ! command -v go >/dev/null 2>&1; then
-  if [ ! -d ".go" ]; then
-    echo "Downloading Go $GO_VERSION to .go..."
-    curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" -o "go${GO_VERSION}.linux-amd64.tar.gz"
-    tar -C ./ -xzf "go${GO_VERSION}.linux-amd64.tar.gz"
-    rm -f "go${GO_VERSION}.linux-amd64.tar.gz"
-    mv go .go
-    if command -v patch >/dev/null 2>&1; then
-      patch -d .go -p1 -b < goruntime-boottime-over-monotonic.diff
-    else
-      git -C .go apply "$SCRIPT_DIR/goruntime-boottime-over-monotonic.diff"
-    fi
-  fi
+elif [ -x "$GO_CACHE_DIR/go/bin/go" ]; then
+  export PATH="$GO_CACHE_DIR/go/bin:$PATH"
+elif [ -x "$SCRIPT_DIR/.go/bin/go" ]; then
   export PATH="$SCRIPT_DIR/.go/bin:$PATH"
+elif [ "$PATCH_MODE" = "patch" ] || ! command -v go >/dev/null 2>&1 || ! go version | grep -q "go${GO_VERSION}"; then
+  echo "Provisioning patched Go $GO_VERSION toolchain in $GO_CACHE_DIR..."
+  rm -rf "$GO_CACHE_DIR"
+  mkdir -p "$GO_CACHE_DIR"
+  curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" -o "$GO_CACHE_DIR/go.tar.gz"
+  tar -C "$GO_CACHE_DIR" -xzf "$GO_CACHE_DIR/go.tar.gz"
+  rm -f "$GO_CACHE_DIR/go.tar.gz"
+  if command -v patch >/dev/null 2>&1; then
+    patch -d "$GO_CACHE_DIR/go" -p1 -b < "$SCRIPT_DIR/goruntime-boottime-over-monotonic.diff"
+  else
+    git -C "$GO_CACHE_DIR/go" apply "$SCRIPT_DIR/goruntime-boottime-over-monotonic.diff"
+  fi
+  export PATH="$GO_CACHE_DIR/go/bin:$PATH"
 fi
 
 if ! command -v go >/dev/null 2>&1; then
@@ -55,8 +59,11 @@ if [ -z "${NDK:-}" ]; then
   fi
   if [ -z "${NDK:-}" ] && [ -x "$SDK_CANDIDATE/cmdline-tools/latest/bin/sdkmanager" ]; then
     echo "Installing Android NDK 27.0.12077973 via sdkmanager..."
+    set +o pipefail
     yes | "$SDK_CANDIDATE/cmdline-tools/latest/bin/sdkmanager" "ndk;27.0.12077973" >/dev/null
-    if [ -d "$SDK_CANDIDATE/ndk/27.0.12077973/toolchains/llvm/prebuilt/linux-x86_64" ]; then
+    sdkmanager_status=${PIPESTATUS[1]}
+    set -o pipefail
+    if [ "$sdkmanager_status" -eq 0 ] && [ -d "$SDK_CANDIDATE/ndk/27.0.12077973/toolchains/llvm/prebuilt/linux-x86_64" ]; then
       NDK="$SDK_CANDIDATE/ndk/27.0.12077973/toolchains/llvm/prebuilt/linux-x86_64"
     fi
   fi
@@ -106,7 +113,7 @@ is_so_up_to_date() {
     "$SCRIPT_DIR/go.mod" \
     "$SCRIPT_DIR/go.sum" \
     "$SCRIPT_DIR/main.go" \
-    "$SCRIPT_DIR/libxivpn.go" \
+    "$SCRIPT_DIR/vortexcore.go" \
     "$SCRIPT_DIR/overlays/transport_security.go" \
     "$SCRIPT_DIR/overlays/tls_config.go"; do
     if [ "$src_file" -nt "$so_file" ]; then

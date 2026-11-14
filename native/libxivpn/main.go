@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -23,16 +24,49 @@ import (
 var ipcConn *net.UnixConn
 
 func log(msg string) {
-	fmt.Fprintln(os.Stderr, "vtx_core", time.Now().Format(time.DateTime), msg)
+	fmt.Fprintln(os.Stderr, "VortexCore", time.Now().Format(time.DateTime), msg)
 }
 
 func ipcFd() int {
-	ipcfile, _ := ipcConn.File()
+	ipcfile, err := ipcConn.File()
+	if err != nil || ipcfile == nil {
+		return -1
+	}
 	return int(ipcfile.Fd())
 }
 
-// Receive fd from ipcConn
-// https://stackoverflow.com/questions/47644667/is-it-possible-to-use-go-to-send-and-receive-file-descriptors-over-unix-domain-s
+// secureWipeAndDeleteConfig overwrites the ephemeral config.json file with zeros before unlinking it.
+func secureWipeAndDeleteConfig(path string) {
+	if path == "" {
+		return
+	}
+	if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
+		size := info.Size()
+		if size > 0 && size <= 16*1024*1024 {
+			if f, err := os.OpenFile(path, os.O_WRONLY, 0600); err == nil {
+				zeros := make([]byte, 4096)
+				var written int64
+				for written < size {
+					chunk := size - written
+					if chunk > int64(len(zeros)) {
+						chunk = int64(len(zeros))
+					}
+					n, wErr := f.Write(zeros[:chunk])
+					if n > 0 {
+						written += int64(n)
+					}
+					if wErr != nil {
+						break
+					}
+				}
+				_ = f.Sync()
+				_ = f.Close()
+			}
+		}
+	}
+	_ = os.Remove(path)
+}
+
 func recvFd() int {
 	buffer := syscall.CmsgSpace(1 * 4)
 	buf := make([]byte, buffer)
@@ -64,46 +98,52 @@ var (
 	ipcWriteLock sync.Mutex
 
 	protectLock     sync.Mutex
-	protectDone     = make(chan int)
+	protectDone     = make(chan int, 1)
 	findProcessLock sync.Mutex
-	findProcessDone = make(chan int) // uid
+	findProcessDone = make(chan int, 1) // uid
 )
 
 func protectFd(fd uintptr) {
 	protectLock.Lock()
 	defer protectLock.Unlock()
 
-	ipcWriteLock.Lock()
-
-	log(fmt.Sprintf("protectFd %d start", fd))
-
-	rights := syscall.UnixRights(int(fd))
-
-	err := syscall.Sendmsg(ipcFd(), []byte("protect\n"), rights, nil, 0)
-	if err != nil {
-		panic(fmt.Errorf("send to ipc conn: %w", err))
+	sockFd := ipcFd()
+	if sockFd < 0 {
+		return
 	}
 
-	log(fmt.Sprintf("protectFd %d waiting ack", fd))
-
+	ipcWriteLock.Lock()
+	rights := syscall.UnixRights(int(fd))
+	err := syscall.Sendmsg(sockFd, []byte("protect\n"), rights, nil, 0)
 	ipcWriteLock.Unlock()
+	if err != nil {
+		log(fmt.Sprintf("protectFd %d send error: %v", fd, err))
+		return
+	}
 
-	<-protectDone // wait for protect to finish
-
-	log(fmt.Sprintf("protectFd %d end", fd))
-
+	select {
+	case <-protectDone:
+	case <-time.After(5 * time.Second):
+		log(fmt.Sprintf("protectFd %d ack timeout", fd))
+	}
 }
 
 func main() {
-	log("vtx_core")
-	log(libxivpn_version())
+	log("vortexcore native engine starting")
+	log(vortexcoreVersion())
 
-	// find process
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, syscall.SIGTERM, syscall.SIGINT)
+	go func() {
+		sig := <-sigChan
+		log(fmt.Sprintf("received signal %v, shutting down vortexcore", sig))
+		vortexcoreStop()
+		os.Exit(0)
+	}()
+
 	xraynet.RegisterAndroidProcessFinder(func(network, srcIP string, srcPort uint16, destIP string, destPort uint16) (int, string, string, error) {
 		findProcessLock.Lock()
 		defer findProcessLock.Unlock()
-
-		log(fmt.Sprintf("find process %s:%d -> %s:%d", srcIP, srcPort, destIP, destPort))
 
 		if network != "tcp" && network != "udp" {
 			return 0, "", "", fmt.Errorf("unsupported network: %s", network)
@@ -111,106 +151,117 @@ func main() {
 
 		ipcWriteLock.Lock()
 		_, err := fmt.Fprintf(ipcConn, "find_process %s %s %d %s %d\n", network, srcIP, srcPort, destIP, destPort)
+		ipcWriteLock.Unlock()
 		if err != nil {
-			ipcWriteLock.Unlock()
 			return 0, "", "", fmt.Errorf("write to ipc conn: %w", err)
 		}
-		ipcWriteLock.Unlock()
 
-		result := <-findProcessDone
-
-		log(fmt.Sprintf("find process result: %d", result))
-
-		return 0, strconv.Itoa(result), "", nil
+		select {
+		case result := <-findProcessDone:
+			return 0, strconv.Itoa(result), "", nil
+		case <-time.After(3 * time.Second):
+			return 0, "-1", "", nil
+		}
 	})
 
-	config, err := os.ReadFile(filepath.Join(os.Getenv("XRAY_LOCATION_ASSET"), "config.json"))
+	configPath := filepath.Join(os.Getenv("XRAY_LOCATION_ASSET"), "config.json")
+	configBytes, err := os.ReadFile(configPath)
 	if err != nil {
+		log("Failed to start: read config.json: " + err.Error())
 		panic(fmt.Errorf("read config.json: %w", err))
 	}
+	configStr := string(configBytes)
+	for i := range configBytes {
+		configBytes[i] = 0
+	}
+	// Immediately wipe and unlink config.json from disk as soon as it is read into memory
+	secureWipeAndDeleteConfig(configPath)
 
 	ipcConn, err = net.DialUnix("unix", nil, &net.UnixAddr{Name: os.Getenv("IPC_PATH"), Net: "unix"})
 	if err != nil {
+		log("Failed to start: dial ipc conn: " + err.Error())
 		panic(fmt.Errorf("dial ipc conn: %w", err))
 	}
 
 	log("ipc connected")
 
 	tunFd := recvFd()
-
 	log(fmt.Sprintf("tun fd %d", tunFd))
 
 	go func() {
 		log("xray starting")
-		err = libxivpn_start(string(config), tunFd)
+		err := vortexcoreStart(configStr, tunFd)
+		configStr = ""
 		if err != nil {
-			panic(fmt.Errorf("start vtx_core: %w", err))
+			log("Failed to start: " + err.Error())
+			panic(fmt.Errorf("start vortexcore: %w", err))
 		}
 		log("xray started")
 	}()
-
-	// handle ipc packets
 
 	scanner := bufio.NewScanner(ipcConn)
 
 ipcLoop:
 	for {
-		log("ipc loop")
-
 		if !scanner.Scan() {
 			if scanner.Err() != nil {
-				panic("ipc scan: " + scanner.Err().Error())
+				log("ipc scan error: " + scanner.Err().Error())
 			}
 			break
 		}
 
-		line := scanner.Text()
-
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
 		splits := strings.Split(line, " ")
 
-		log(fmt.Sprintf("ipc packet: %v", splits))
-
 		switch splits[0] {
-
 		case "ping":
-
 			ipcWriteLock.Lock()
 			_, err := ipcConn.Write([]byte("pong\n"))
-			if err != nil {
-				panic("ipc write: " + err.Error())
-			}
 			ipcWriteLock.Unlock()
+			if err != nil {
+				log("ipc write pong error: " + err.Error())
+				break ipcLoop
+			}
 
 		case "pong":
-			// ignored
+			// heartbeat acknowledged
 
 		case "protect_ack":
-			protectDone <- 1
+			select {
+			case protectDone <- 1:
+			default:
+			}
 
 		case "stop":
 			break ipcLoop
 
 		case "find_process_resp":
-			result, err := strconv.Atoi(strings.TrimSpace(splits[1]))
-			if err != nil {
-				panic("parse find process result: " + splits[1] + " error: " + err.Error())
+			uid := -1
+			if len(splits) > 1 {
+				if parsed, parseErr := strconv.Atoi(strings.TrimSpace(splits[1])); parseErr == nil {
+					uid = parsed
+				}
 			}
-			findProcessDone <- result
+			select {
+			case findProcessDone <- uid:
+			default:
+			}
 
 		case "stats":
-
-			up, down := libxivpn_stats()
+			up, down := vortexcoreStats()
 			ipcWriteLock.Lock()
 			_, err := fmt.Fprintf(ipcConn, "stats_resp %d %d\n", up, down)
-			if err != nil {
-				panic("ipc write: " + err.Error())
-			}
 			ipcWriteLock.Unlock()
-
+			if err != nil {
+				log("ipc write stats_resp error: " + err.Error())
+				break ipcLoop
+			}
 		}
-
 	}
 
-	log("stop vtx_core")
-	libxivpn_stop()
+	log("stopping vortexcore")
+	vortexcoreStop()
 }

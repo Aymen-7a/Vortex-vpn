@@ -2387,6 +2387,11 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         Map<String, String> env = builder.environment();
         env.put("IPC_PATH", ipcPath);
         env.put("XRAY_LOCATION_ASSET", getFilesDir().getAbsolutePath());
+        List<String> effectiveDns = com.github.vortexvpn.database.DnsSettingsManager.getEffectiveServers(this);
+        if (effectiveDns != null && !effectiveDns.isEmpty()) {
+            env.put("VORTEX_DNS_SERVERS", String.join(",", effectiveDns));
+        }
+        env.put("VORTEX_SOCKET_BUFFER_BYTES", String.valueOf(LocalTunnelEngine.HIGH_SPEED_SOCKET_BUFFER_BYTES));
 
         LocalSocket socket = new LocalSocket(LocalSocket.SOCKET_STREAM);
         try {

@@ -1,4 +1,4 @@
-module vtx_core
+module vortexcore
 
 go 1.26.4
 

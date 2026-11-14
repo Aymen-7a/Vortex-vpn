@@ -13,19 +13,31 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/core"
+	corestats "github.com/xtls/xray-core/features/stats"
 )
 
 func log(msg string) {
-	fmt.Fprintln(os.Stderr, "vtx_core", time.Now().Format(time.DateTime), msg)
+	fmt.Fprintln(os.Stderr, "VortexCore", time.Now().Format(time.DateTime), msg)
 }
 
 func protectFd(fd uintptr) {
 }
 
 func TestVortexCoreVersionAndLogPrefix(t *testing.T) {
-	ver := libxivpn_version()
-	if !strings.Contains(ver, "Xray") {
-		t.Fatalf("expected Xray version statement, got: %s", ver)
+	ver := vortexcoreVersion()
+	if !strings.HasPrefix(ver, "VortexCore (") || !strings.Contains(ver, "Xray") {
+		t.Fatalf("expected VortexCore Xray version statement, got: %s", ver)
+	}
+}
+
+func TestVortexCoreDnsResolverList(t *testing.T) {
+	t.Setenv("VORTEX_DNS_SERVERS", "1.1.1.1, tcp://9.9.9.9:5353, 8.8.8.8")
+	servers := resolveDnsServers()
+	if len(servers) < 4 {
+		t.Fatalf("expected at least 4 DNS servers, got %v", servers)
+	}
+	if servers[0] != "1.1.1.1:53" || servers[1] != "9.9.9.9:5353" || servers[2] != "8.8.8.8:53" {
+		t.Fatalf("unexpected DNS server order: %v", servers)
 	}
 }
 
@@ -42,6 +54,11 @@ func TestVortexCoreAcceptsVlessVmessTrojanShadowsocksAndAllowInsecureConfigs(t *
 				"inbounds": [{
 					"tag": "tun-in",
 					"port": 10808,
+					"protocol": "socks",
+					"settings": {"udp": true}
+				}, {
+					"tag": "verifier-in",
+					"port": 10809,
 					"protocol": "socks",
 					"settings": {"udp": true}
 				}],
@@ -148,20 +165,23 @@ func TestVortexCoreAcceptsVlessVmessTrojanShadowsocksAndAllowInsecureConfigs(t *
 				t.Fatalf("instance.Start failed for %s: %v", tc.name, err)
 			}
 			xrayServer = instance
-			up, down := libxivpn_stats()
+			if s, ok := instance.GetFeature(corestats.ManagerType()).(corestats.Manager); ok {
+				xrayStats = s
+			}
+			up, down := vortexcoreStats()
 			if up != 0 || down != 0 {
 				t.Fatalf("expected initial stats 0/0, got %d/%d", up, down)
 			}
-			libxivpn_stop()
+			vortexcoreStop()
 			if xrayServer != nil {
-				t.Fatalf("expected xrayServer to be nil after libxivpn_stop()")
+				t.Fatalf("expected xrayServer to be nil after vortexcoreStop()")
 			}
 		})
 	}
 }
 
 func TestVortexCoreExpectedErrorOnInvalidConfig(t *testing.T) {
-	err := libxivpn_start("{invalid-json", -1)
+	err := vortexcoreStart("{invalid-json", -1)
 	if err == nil {
 		t.Fatalf("expected error on invalid JSON config, got nil")
 	}
@@ -195,10 +215,10 @@ func TestVortexCoreIpcProtocolSmoke(t *testing.T) {
 			case "ping":
 				_, _ = conn.Write([]byte("pong\n"))
 			case "stats":
-				up, down := libxivpn_stats()
+				up, down := vortexcoreStats()
 				_, _ = fmt.Fprintf(conn, "stats_resp %d %d\n", up, down)
 			case "stop":
-				libxivpn_stop()
+				vortexcoreStop()
 				clientDone <- nil
 				return
 			}

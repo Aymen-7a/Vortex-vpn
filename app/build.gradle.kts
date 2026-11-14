@@ -392,7 +392,7 @@ val buildVortexCore by tasks.registering {
     File(srcDir, "go.mod"),
     File(srcDir, "go.sum"),
     File(srcDir, "main.go"),
-    File(srcDir, "libxivpn.go"),
+    File(srcDir, "vortexcore.go"),
     File(srcDir, "goruntime-boottime-over-monotonic.diff"),
     cppSourceFile,
     cppHeaderFile
@@ -407,7 +407,7 @@ val buildVortexCore by tasks.registering {
   )
 
   doLast {
-    if (!srcDir.isDirectory || !File(srcDir, "go.mod").isFile || !File(srcDir, "main.go").isFile || !File(srcDir, "libxivpn.go").isFile) {
+    if (!srcDir.isDirectory || !File(srcDir, "go.mod").isFile || !File(srcDir, "main.go").isFile || !File(srcDir, "vortexcore.go").isFile) {
       throw GradleException("VortexCore Go source directory missing or incomplete at: ${srcDir.absolutePath}")
     }
     val sdkRoot = System.getenv("ANDROID_SDK_ROOT")?.takeIf { it.isNotBlank() }

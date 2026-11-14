@@ -1,87 +1,67 @@
-# IPC Protocol
+# Vortex VPN Native Core IPC Protocol
 
-This article defines the IPC protocol between the xivpn app (java) and libxivpn.
+This document defines the Unix Domain Socket IPC protocol between the **Vortex VPN** Android service (`com.github.vortexvpn.service.VortexVpnService`) and the native engine (`libvortexcore.so`).
 
-## Definition
-Server: android app  
-Client: libxivpn
+## Roles
+- **Server**: Vortex VPN Android service (`VortexVpnService`)
+- **Client**: Native engine (`libvortexcore.so`)
 
-## IPC Socket
-
-Server must pass the path where the unix domain socket is listening on via `IPC_PATH` environment variable. The path is usually `/data/data/io.github.exclude0122.xivpn/cache/ipcsock`.
+## Environment Variables
+- `IPC_PATH`: Path to the Unix domain socket listener (typically `/data/data/com.github.vortexvpn/cache/ipcsock`).
+- `XRAY_LOCATION_ASSET`: Application files directory containing the ephemeral `config.json` (which `libvortexcore.so` securely wipes and deletes immediately upon reading) and geo assets.
+- `VORTEX_DNS_SERVERS`: Optional comma-separated list of DNS servers configured in Vortex VPN (`host:port` or IP) for resilient multi-server DNS fallback.
+- `VORTEX_SOCKET_BUFFER_BYTES`: Optional socket send/receive buffer size in bytes (defaults to `524288` / 512 KB).
 
 ## Packets
 
-
 ### Ping (Clientbound & Serverbound)
-
-```
+```text
 ping\n
 ```
-
-Receiver must reply with Pong. Server should send this packet along with the fd to the TUN device.
+Receiver replies with `pong\n`. `VortexVpnService` sends the initial `ping\n` together with the ancillary TUN file descriptor.
 
 ### Pong (Clientbound & Serverbound)
-
-```
+```text
 pong\n
 ```
 
 ### Stop (Clientbound)
-
-```
+```text
 stop\n
 ```
-
-Client must exit after receiving this message.
-
-
+Instructs `libvortexcore.so` to cleanly stop the Xray core instance and exit.
 
 ### Protect (Serverbound)
-
-```
+```text
 protect\n
 ```
-
-Client must send this packet followed by sending a fd. Client must not send any new protect requests until the previous protect request has been acknowledged.
+Sent by `libvortexcore.so` with an ancillary socket file descriptor to be protected via `VpnService.protect(fd)`.
 
 ### Protect Ack (Clientbound)
-
-```
+```text
 protect_ack\n
 ```
+Sent by `VortexVpnService` once the socket file descriptor has been protected.
 
-Server must send this packet once the fd sent from the client has been protected.
-
-
-### Find process (Serverbound)
-
-```
+### Find Process (Serverbound)
+```text
 find_process tcp/udp local_ip local_port remote_ip remote_port\n
 ```
+Requests Android 10+ connection owner UID resolution for per-app routing.
 
-Client must not send any new protect requests until the previous find process request has been acknowledged.
-
-
-### Find process response (Clientbound)
-
-```
+### Find Process Response (Clientbound)
+```text
 find_process_resp [uid]\n
 ```
-
-If uid could not be determined, return `-1`.
-
+Returns the resolved owner UID, or `-1` if unknown.
 
 ### Stats Request (Clientbound)
-
-```
+```text
 stats\n
 ```
 
-### Stats Response (Clientbound)
-
+### Stats Response (Serverbound)
+```text
+stats_resp [uplink_bytes] [downlink_bytes]\n
 ```
-stats_resp [bytes read] [bytes written]\n
-```
-
-Returns the total number of bytes read from and written to the tun interface. 
+Returns the cumulative uplink and downlink bytes across the `tun-in` and `verifier-in` inbounds.
