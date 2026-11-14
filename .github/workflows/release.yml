@@ -12,7 +12,7 @@ permissions:
 
 concurrency:
   group: vortex-signed-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   release:
@@ -174,12 +174,13 @@ jobs:
           GH_RUN_NUMBER: ${{ github.run_number }}
         run: |
           set -euo pipefail
-          # Monotonic across main pushes, tagged releases, and manual runs of this workflow.
+          # Preserve the published build-1056 baseline after the workflow filename change reset GitHub's run counter.
+          # The offset keeps every new run above the highest released versionCode.
           if [[ ! "$GH_RUN_NUMBER" =~ ^[0-9]+$ ]]; then
             echo "::error::Invalid GitHub workflow run number."
             exit 1
           fi
-          export VORTEX_VERSION_CODE="$((1000 + GH_RUN_NUMBER))"
+          export VORTEX_VERSION_CODE="$((1056 + GH_RUN_NUMBER))"
           if (( VORTEX_VERSION_CODE > 2100000000 )); then
             echo "::error::Android versionCode limit exceeded."
             exit 1
@@ -274,8 +275,8 @@ jobs:
           fi
 
           expected_version_code="${VORTEX_VERSION_CODE:?Signed release version code was not set}"
-          if [[ -z "$version_code" || ! "$version_code" =~ ^[0-9]+$ || "$version_code" -lt 1001 ]]; then
-            echo "::error::Invalid or regressed versionCode '$version_code' in APK (must be >= 1001)."
+          if [[ -z "$version_code" || ! "$version_code" =~ ^[0-9]+$ || "$version_code" -lt 1057 ]]; then
+            echo "::error::Invalid or regressed versionCode '$version_code' in APK (must be >= 1057)."
             exit 1
           fi
           if [[ "$version_code" != "$expected_version_code" ]]; then
