@@ -49,66 +49,32 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Verify preinstalled Android SDK
+      - name: Verify preinstalled Android SDK and set up NDK r27
         shell: bash
         run: |
           set -euo pipefail
           : "${ANDROID_HOME:?GitHub runner must provide ANDROID_HOME}"
           test -d "$ANDROID_HOME/build-tools"
-          echo "Using Android SDK from $ANDROID_HOME (provided by ubuntu-24.04)"
+          if [[ ! -d "$ANDROID_HOME/ndk/27.0.12077973" ]]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.0.12077973" >/dev/null
+          fi
+          NDK_TOOLCHAIN="$ANDROID_HOME/ndk/27.0.12077973/toolchains/llvm/prebuilt/linux-x86_64"
+          test -x "$NDK_TOOLCHAIN/bin/aarch64-linux-android21-clang"
+          echo "NDK=$NDK_TOOLCHAIN" >> "$GITHUB_ENV"
+          echo "Using Android SDK from $ANDROID_HOME and NDK from $NDK_TOOLCHAIN"
 
-      - name: Ensure and verify native binaries (pinned SHA-256)
+      - name: Build libvortexcore.so from vendored Go source (native/libxivpn)
         shell: bash
         run: |
           set -euo pipefail
-          ARM64_SO="app/src/main/jniLibs/arm64-v8a/libxivpn.so"
-          X86_SO="app/src/main/jniLibs/x86_64/libxivpn.so"
-          ARM64_CORE="app/src/main/jniLibs/arm64-v8a/libvortexcore.so"
-          X86_CORE="app/src/main/jniLibs/x86_64/libvortexcore.so"
-          EXPECTED_ARM64_SHA="21c1ff02f2252408c0435a3b09beeb95fb3229d96f1d36455fb603919cbc85a8"
-          EXPECTED_X86_SHA="53f96a1aed7db5421399ba45a16f9183c92589c5247cfb3ba450f7f14605e74d"
-          EXPECTED_CORE_ARM64_SHA="67b6d55326fa1441be9e88c75ac5532b7f928fbd96842bcdd2c85db6ee80f642"
-          EXPECTED_CORE_X86_SHA="b39c8f085103ed784e4e5bd89ff2f4814c6ea726309edadc4aada7647f997b8b"
-
-          if [[ ! -f "$ARM64_SO" || ! -f "$X86_SO" ]]; then
-            mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/x86_64
-            curl -sSfL -o /tmp/xivpn-universal.apk https://github.com/Exclude0122/xivpn/releases/download/v1.11.1/xivpn-universal.apk
-            unzip -p /tmp/xivpn-universal.apk lib/arm64-v8a/libxivpn.so > "$ARM64_SO"
-            unzip -p /tmp/xivpn-universal.apk lib/x86_64/libxivpn.so > "$X86_SO"
-            chmod 755 "$ARM64_SO" "$X86_SO"
-            rm -f /tmp/xivpn-universal.apk
-          fi
-
-          ACTUAL_ARM64_SHA="$(sha256sum "$ARM64_SO" | cut -d' ' -f1 | tr '[:upper:]' '[:lower:]')"
-          ACTUAL_X86_SHA="$(sha256sum "$X86_SO" | cut -d' ' -f1 | tr '[:upper:]' '[:lower:]')"
-          if [[ "$ACTUAL_ARM64_SHA" != "$EXPECTED_ARM64_SHA" ]]; then
-            echo "::error::SHA-256 verification failed for $ARM64_SO"
-            exit 1
-          fi
-          if [[ "$ACTUAL_X86_SHA" != "$EXPECTED_X86_SHA" ]]; then
-            echo "::error::SHA-256 verification failed for $X86_SO"
-            exit 1
-          fi
-
-          python3 -c '
-          for src, dst in [("app/src/main/jniLibs/arm64-v8a/libxivpn.so", "app/src/main/jniLibs/arm64-v8a/libvortexcore.so"),
-                           ("app/src/main/jniLibs/x86_64/libxivpn.so", "app/src/main/jniLibs/x86_64/libvortexcore.so")]:
-              data = open(src, "rb").read().replace(b"libxivpn", b"vtx_core")
-              open(dst, "wb").write(data)
-          '
-          chmod 755 "$ARM64_CORE" "$X86_CORE"
-
-          ACTUAL_CORE_ARM64_SHA="$(sha256sum "$ARM64_CORE" | cut -d' ' -f1 | tr '[:upper:]' '[:lower:]')"
-          ACTUAL_CORE_X86_SHA="$(sha256sum "$X86_CORE" | cut -d' ' -f1 | tr '[:upper:]' '[:lower:]')"
-          if [[ "$ACTUAL_CORE_ARM64_SHA" != "$EXPECTED_CORE_ARM64_SHA" ]]; then
-            echo "::error::SHA-256 verification failed for $ARM64_CORE"
-            exit 1
-          fi
-          if [[ "$ACTUAL_CORE_X86_SHA" != "$EXPECTED_CORE_X86_SHA" ]]; then
-            echo "::error::SHA-256 verification failed for $X86_CORE"
-            exit 1
-          fi
-          echo "Verified pinned SHA-256 checksums for sanitized libvortexcore.so native binaries."
+          chmod +x native/libxivpn/build.sh
+          bash native/libxivpn/build.sh all patch "$PWD/app/build/generated/jniLibs"
+          for abi in arm64-v8a x86_64 armeabi-v7a; do
+            so="app/build/generated/jniLibs/$abi/libvortexcore.so"
+            test -s "$so" || { echo "::error::Missing source-built $so"; exit 1; }
+            readelf -h "$so" | grep -q "ELF"
+          done
+          echo "Built and verified ELF headers for source-built libvortexcore.so across all ABIs."
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -304,6 +270,25 @@ jobs:
           fi
           if [[ "$version_code" != "$expected_version_code" ]]; then
             echo "::error::APK versionCode ($version_code) does not match the signed-build versionCode ($expected_version_code)."
+            exit 1
+          fi
+
+          # Verify source-built libvortexcore.so and libvortex_shield.so are packaged inside the APK
+          apk_entries="$(unzip -l "$apk")"
+          for required_entry in \
+            "lib/arm64-v8a/libvortexcore.so" \
+            "lib/x86_64/libvortexcore.so" \
+            "lib/armeabi-v7a/libvortexcore.so" \
+            "lib/arm64-v8a/libvortex_shield.so" \
+            "lib/x86_64/libvortex_shield.so" \
+            "lib/armeabi-v7a/libvortex_shield.so"; do
+            if ! printf '%s\n' "$apk_entries" | grep -qF "$required_entry"; then
+              echo "::error::Release APK is missing required native library: $required_entry"
+              exit 1
+            fi
+          done
+          if printf '%s\n' "$apk_entries" | grep -qF "libxivpn.so"; then
+            echo "::error::Release APK unexpectedly contains legacy libxivpn.so"
             exit 1
           fi
 

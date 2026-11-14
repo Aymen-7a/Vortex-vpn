@@ -1502,3 +1502,15 @@ WIREGUARD-ANDROID
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
    limitations under the License.
+
+
+VORTEXCORE (DERIVED FROM XIVPN / LIBXIVPN)
+------------------------------------------
+Upstream Application Repository: https://github.com/Exclude0122/xivpn (Tag: v1.11.1, Commit: eeac17bf12c4a1fbee2980a2cd64fb4f55900c69)
+Upstream Native Core Repository: https://github.com/Exclude0122/libxivpn (Commit: ebf47f43cea3922e8cfab2b85a404e89f7d761c1)
+License: GNU General Public License v3.0 or later (GPL-3.0-or-later)
+Embedded Core: Xray-core v1.260327.1-0.20260728075948-5ca6f4b7d4dc (Mozilla Public License 2.0)
+Modifications by Vortex VPN:
+- Compiled from vendored Go source in native/libxivpn/ to libvortexcore.so using Go 1.26.4 + Android NDK 27.0.12077973.
+- Renamed module and log prefix identifier to vtx_core while preserving the Unix domain socket IPC protocol and TUN file descriptor interface.
+- Applied compile-time Go source overlays (native/libxivpn/overlays/) for TLS allowInsecure and carrier bug-host SNI certificate verification compatibility.

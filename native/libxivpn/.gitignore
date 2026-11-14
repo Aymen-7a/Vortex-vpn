@@ -1,0 +1,6 @@
+libxivpn_*
+build.local.sh
+.vscode
+.idea
+.go
+go*.tar.gz

@@ -2323,31 +2323,49 @@ public class TunnelEngineOverhaulTest {
         assertFalse("sanitizeXrayV26RemovedFields must remove flow from Trojan server settings",
                 rawOb.getAsJsonObject("settings").getAsJsonArray("servers").get(0).getAsJsonObject().has("flow"));
 
-        // 5. Verify native libvortexcore.so (arm64-v8a & x86_64) have the TLSConfig.Build, GetTLSConfig, and verifyPeerCert patches applied
-        java.io.File arm64Core = new java.io.File("src/main/jniLibs/arm64-v8a/libvortexcore.so");
+        // 5. Verify native libvortexcore.so (arm64-v8a, x86_64, armeabi-v7a) are built from vendored Go source in native/libxivpn
+        java.io.File arm64Core = new java.io.File("build/generated/jniLibs/arm64-v8a/libvortexcore.so");
         if (!arm64Core.exists()) {
-            arm64Core = new java.io.File("app/src/main/jniLibs/arm64-v8a/libvortexcore.so");
+            arm64Core = new java.io.File("app/build/generated/jniLibs/arm64-v8a/libvortexcore.so");
         }
-        assertTrue(arm64Core.exists());
+        assertTrue("Source-built arm64-v8a/libvortexcore.so must exist", arm64Core.exists());
+
+        java.io.File x86Core = new java.io.File("build/generated/jniLibs/x86_64/libvortexcore.so");
+        if (!x86Core.exists()) {
+            x86Core = new java.io.File("app/build/generated/jniLibs/x86_64/libvortexcore.so");
+        }
+        assertTrue("Source-built x86_64/libvortexcore.so must exist", x86Core.exists());
+
         try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(arm64Core, "r")) {
-            byte[] b1 = new byte[4];
-            raf.seek(0x1bf4588 - 0x4000);
-            raf.readFully(b1);
-            assertArrayEquals("arm64-v8a TLSConfig.Build allowInsecure check must be NOP",
-                    new byte[]{0x1f, 0x20, 0x03, (byte) 0xd5}, b1);
-
-            byte[] b2 = new byte[8];
-            raf.seek(0x15f7c84 - 0x4000);
-            raf.readFully(b2);
-            assertArrayEquals("arm64-v8a GetTLSConfig must set InsecureSkipVerify=true",
-                    new byte[]{(byte) 0xe2, 0x03, 0x40, (byte) 0xb2, 0x22, (byte) 0x80, 0x02, 0x39}, b2);
-
-            byte[] b3 = new byte[4];
-            raf.seek(0x15f73b8 - 0x4000);
-            raf.readFully(b3);
-            assertArrayEquals("arm64-v8a verifyPeerCert vcn RootCA check must be NOP for bug-host SNI",
-                    new byte[]{0x1f, 0x20, 0x03, (byte) 0xd5}, b3);
+            byte[] elfHeader = new byte[20];
+            raf.readFully(elfHeader);
+            assertEquals("ELF magic 0x7F", (byte) 0x7F, elfHeader[0]);
+            assertEquals("ELF magic 'E'", (byte) 'E', elfHeader[1]);
+            assertEquals("ELF magic 'L'", (byte) 'L', elfHeader[2]);
+            assertEquals("ELF magic 'F'", (byte) 'F', elfHeader[3]);
+            assertEquals("ELFCLASS64", (byte) 2, elfHeader[4]);
+            int eMachine = (elfHeader[18] & 0xFF) | ((elfHeader[19] & 0xFF) << 8);
+            assertEquals("EM_AARCH64 (183)", 183, eMachine);
         }
+
+        try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(x86Core, "r")) {
+            byte[] elfHeader = new byte[20];
+            raf.readFully(elfHeader);
+            assertEquals("ELF magic 0x7F", (byte) 0x7F, elfHeader[0]);
+            assertEquals("ELFCLASS64", (byte) 2, elfHeader[4]);
+            int eMachine = (elfHeader[18] & 0xFF) | ((elfHeader[19] & 0xFF) << 8);
+            assertEquals("EM_X86_64 (62)", 62, eMachine);
+        }
+
+        java.io.File goSrcDir = new java.io.File("../native/libxivpn");
+        if (!goSrcDir.exists()) {
+            goSrcDir = new java.io.File("native/libxivpn");
+        }
+        assertTrue("Vendored native/libxivpn directory must exist", goSrcDir.isDirectory());
+        assertTrue("GPL-3.0 LICENSE must exist in native/libxivpn", new java.io.File(goSrcDir, "LICENSE").isFile());
+        String tlsOverlaySrc = java.nio.file.Files.readString(new java.io.File(goSrcDir, "overlays/tls_config.go").toPath());
+        assertTrue("tls_config.go overlay must configure InsecureSkipVerify for custom verifyPeerCert",
+                tlsOverlaySrc.contains("InsecureSkipVerify:     true"));
     }
 
     @Test

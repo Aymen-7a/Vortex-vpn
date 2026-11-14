@@ -20,7 +20,7 @@ import java.util.Set;
  *    when accessible) of sensitive `String` instances with `0x00` bytes.
  * 2. Deterministic Object Graph Field Scrubbing:
  *    Recursively walks the parsed `Outbound<?>` object graph inside a `finally` block as soon as
- *    the tunnel engine (`SshTunnelEngine`, `OpenVpnTunnelEngine`, `LocalTunnelEngine`, or `libxivpn`)
+ *    the tunnel engine (`SshTunnelEngine`, `OpenVpnTunnelEngine`, `LocalTunnelEngine`, or `libvortexcore.so`)
  *    has consumed the configuration, replacing all sensitive credential, payload, SNI, and server
  *    fields with `""` / `null` so no live references remain reachable from the heap!
  */

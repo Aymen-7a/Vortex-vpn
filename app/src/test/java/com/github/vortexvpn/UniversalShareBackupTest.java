@@ -1375,11 +1375,11 @@ public class UniversalShareBackupTest {
         assertTrue(resolvedPath.endsWith("/libvortexcore.so"));
         assertFalse(resolvedPath.contains("libxivpn"));
 
-        java.io.File arm64Core = new java.io.File("src/main/jniLibs/arm64-v8a/libvortexcore.so");
+        java.io.File arm64Core = new java.io.File("build/generated/jniLibs/arm64-v8a/libvortexcore.so");
         if (!arm64Core.exists()) {
-            arm64Core = new java.io.File("app/src/main/jniLibs/arm64-v8a/libvortexcore.so");
+            arm64Core = new java.io.File("app/build/generated/jniLibs/arm64-v8a/libvortexcore.so");
         }
-        assertTrue("Sanitized arm64-v8a/libvortexcore.so must exist", arm64Core.exists());
+        assertTrue("Source-built arm64-v8a/libvortexcore.so must exist", arm64Core.exists());
 
         // 2. Verify 4-Way Non-Linear Split-Key White-Box Masking & Immediate Caller Key Wiping
         byte[] rawKey32 = new byte[32];

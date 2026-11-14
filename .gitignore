@@ -34,6 +34,9 @@ app/src/main/cpp/vortex_generated_polymorphic.h
 app/src/main/java/com/github/vortexvpn/service/sharing/VortexPolymorphicGenerated.java
 app/src/test/jniLibs/
 
+# Local patched Go toolchain cache inside native/libxivpn
+native/libxivpn/.go/
+
 # Agent/session artifacts and local preview files are not part of the Android app.
 /.agents/
 /.gemini/
