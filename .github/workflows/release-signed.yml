@@ -56,7 +56,17 @@ jobs:
           : "${ANDROID_HOME:?GitHub runner must provide ANDROID_HOME}"
           test -d "$ANDROID_HOME/build-tools"
           if [[ ! -d "$ANDROID_HOME/ndk/27.0.12077973" ]]; then
+            # sdkmanager exits successfully after consuming the license input, which can
+            # close the pipe before yes finishes. Capture sdkmanager's status explicitly
+            # instead of allowing pipefail to treat yes's Broken pipe as a build failure.
+            set +o pipefail
             yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.0.12077973" >/dev/null
+            sdkmanager_status=${PIPESTATUS[1]}
+            set -o pipefail
+            if [[ "$sdkmanager_status" -ne 0 ]]; then
+              echo "::error::Failed to install Android NDK 27.0.12077973"
+              exit "$sdkmanager_status"
+            fi
           fi
           NDK_TOOLCHAIN="$ANDROID_HOME/ndk/27.0.12077973/toolchains/llvm/prebuilt/linux-x86_64"
           test -x "$NDK_TOOLCHAIN/bin/aarch64-linux-android21-clang"
