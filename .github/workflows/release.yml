@@ -73,12 +73,12 @@ jobs:
           echo "NDK=$NDK_TOOLCHAIN" >> "$GITHUB_ENV"
           echo "Using Android SDK from $ANDROID_HOME and NDK from $NDK_TOOLCHAIN"
 
-      - name: Build libvortexcore.so from vendored Go source (native/libxivpn)
+      - name: Build libvortexcore.so from vendored Go source (native/core)
         shell: bash
         run: |
           set -euo pipefail
-          chmod +x native/libxivpn/build.sh
-          bash native/libxivpn/build.sh all patch "$PWD/app/build/generated/jniLibs"
+          chmod +x native/core/build.sh
+          bash native/core/build.sh all patch "$PWD/app/build/generated/jniLibs"
           for abi in arm64-v8a x86_64 armeabi-v7a; do
             so="app/build/generated/jniLibs/$abi/libvortexcore.so"
             test -s "$so" || { echo "::error::Missing source-built $so"; exit 1; }

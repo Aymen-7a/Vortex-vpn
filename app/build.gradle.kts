@@ -175,7 +175,7 @@ dependencies {
   "ksp"(libs.androidx.room.compiler)
 }
 
-val nativeVortexCoreSrcDir = rootProject.file("native/libxivpn")
+val nativeVortexCoreSrcDir = rootProject.file("native/core")
 val generatedJniLibsDirFile = vortexCoreOutputDir.get().asFile
 val defaultReleaseKeystoreFile = file("${rootDir}/my-upload-key.jks")
 

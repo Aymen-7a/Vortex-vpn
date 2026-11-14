@@ -2323,7 +2323,7 @@ public class TunnelEngineOverhaulTest {
         assertFalse("sanitizeXrayV26RemovedFields must remove flow from Trojan server settings",
                 rawOb.getAsJsonObject("settings").getAsJsonArray("servers").get(0).getAsJsonObject().has("flow"));
 
-        // 5. Verify native libvortexcore.so (arm64-v8a, x86_64, armeabi-v7a) are built from vendored Go source in native/libxivpn
+        // 5. Verify native libvortexcore.so (arm64-v8a, x86_64, armeabi-v7a) are built from vendored Go source in native/core
         java.io.File arm64Core = new java.io.File("build/generated/jniLibs/arm64-v8a/libvortexcore.so");
         if (!arm64Core.exists()) {
             arm64Core = new java.io.File("app/build/generated/jniLibs/arm64-v8a/libvortexcore.so");
@@ -2357,12 +2357,12 @@ public class TunnelEngineOverhaulTest {
             assertEquals("EM_X86_64 (62)", 62, eMachine);
         }
 
-        java.io.File goSrcDir = new java.io.File("../native/libxivpn");
+        java.io.File goSrcDir = new java.io.File("../native/core");
         if (!goSrcDir.exists()) {
-            goSrcDir = new java.io.File("native/libxivpn");
+            goSrcDir = new java.io.File("native/core");
         }
-        assertTrue("Vendored native/libxivpn directory must exist", goSrcDir.isDirectory());
-        assertTrue("GPL-3.0 LICENSE must exist in native/libxivpn", new java.io.File(goSrcDir, "LICENSE").isFile());
+        assertTrue("Vendored native/core directory must exist", goSrcDir.isDirectory());
+        assertTrue("GPL-3.0 LICENSE must exist in native/core", new java.io.File(goSrcDir, "LICENSE").isFile());
         String tlsOverlaySrc = java.nio.file.Files.readString(new java.io.File(goSrcDir, "overlays/tls_config.go").toPath());
         assertTrue("tls_config.go overlay must configure InsecureSkipVerify for custom verifyPeerCert",
                 tlsOverlaySrc.contains("InsecureSkipVerify:     true"));

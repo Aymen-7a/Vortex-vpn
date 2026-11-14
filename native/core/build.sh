@@ -14,8 +14,8 @@ OUTPUT_DIR="${3:-$SCRIPT_DIR/../../app/build/generated/jniLibs}"
 # 1. Ensure patched Go 1.26.4 toolchain is available
 GO_VERSION="$(sed -n -E 's/^go (.*)/\1/p' ./go.mod | tr -d '\r')"
 GO_CACHE_DIR="/tmp/vortexcore-go-${GO_VERSION}"
-if [ -x "/opt/go-xivpn/go/bin/go" ]; then
-  export PATH="/opt/go-xivpn/go/bin:$PATH"
+if [ -x "/opt/go-vortexcore/go/bin/go" ]; then
+  export PATH="/opt/go-vortexcore/go/bin:$PATH"
 elif [ -x "$GO_CACHE_DIR/go/bin/go" ]; then
   export PATH="$GO_CACHE_DIR/go/bin:$PATH"
 elif [ -x "$SCRIPT_DIR/.go/bin/go" ]; then
