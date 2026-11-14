@@ -179,109 +179,11 @@ val nativeVortexCoreSrcDir = rootProject.file("native/libxivpn")
 val generatedJniLibsDirFile = vortexCoreOutputDir.get().asFile
 val defaultReleaseKeystoreFile = file("${rootDir}/my-upload-key.jks")
 
-val buildVortexCore by tasks.registering {
-  val srcDir = nativeVortexCoreSrcDir
-  val outputRoot = generatedJniLibsDirFile
-  inputs.dir(File(srcDir, "overlays"))
-  inputs.files(
-    File(srcDir, "build.sh"),
-    File(srcDir, "go.mod"),
-    File(srcDir, "go.sum"),
-    File(srcDir, "main.go"),
-    File(srcDir, "libxivpn.go"),
-    File(srcDir, "goruntime-boottime-over-monotonic.diff")
-  )
-  outputs.files(
-    File(outputRoot, "arm64-v8a/libvortexcore.so"),
-    File(outputRoot, "x86_64/libvortexcore.so"),
-    File(outputRoot, "armeabi-v7a/libvortexcore.so")
-  )
-
-  doLast {
-    if (!srcDir.isDirectory || !File(srcDir, "go.mod").isFile || !File(srcDir, "main.go").isFile || !File(srcDir, "libxivpn.go").isFile) {
-      throw GradleException("VortexCore Go source directory missing or incomplete at: ${srcDir.absolutePath}")
-    }
-    val candidates = mutableListOf<File>()
-    System.getenv("NDK")?.takeIf { it.isNotBlank() }?.let { candidates.add(File(it)) }
-    listOf("ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "NDK_HOME").forEach { envKey ->
-      System.getenv(envKey)?.takeIf { it.isNotBlank() }?.let { ndkRoot ->
-        candidates.add(File(ndkRoot, "toolchains/llvm/prebuilt/linux-x86_64"))
-      }
-    }
-    val sdkRoot = System.getenv("ANDROID_SDK_ROOT")?.takeIf { it.isNotBlank() }
-      ?: System.getenv("ANDROID_HOME")?.takeIf { it.isNotBlank() }
-      ?: "/opt/android/sdk"
-    candidates.add(File(sdkRoot, "ndk/27.0.12077973/toolchains/llvm/prebuilt/linux-x86_64"))
-    val ndkParent = File(sdkRoot, "ndk")
-    if (ndkParent.isDirectory) {
-      ndkParent.listFiles()
-        ?.filter { it.isDirectory }
-        ?.sortedByDescending { it.name }
-        ?.forEach { dir ->
-          candidates.add(File(dir, "toolchains/llvm/prebuilt/linux-x86_64"))
-        }
-    }
-    val ndkToolchain = candidates.firstOrNull { File(it, "bin/aarch64-linux-android21-clang").canExecute() }
-      ?: throw GradleException(
-        "Android NDK LLVM toolchain not found. Install NDK 27.0.12077973 or set NDK=/path/to/ndk/toolchains/llvm/prebuilt/linux-x86_64."
-      )
-
-    val requiredAbis = listOf(
-      Triple("arm64-v8a", "arm64", "aarch64-linux-android"),
-      Triple("x86_64", "amd64", "x86_64-linux-android"),
-      Triple("armeabi-v7a", "arm", "armv7a-linux-androideabi")
-    )
-
-    val buildScript = File(srcDir, "build.sh")
-    if (!buildScript.isFile) {
-      throw GradleException("VortexCore build script missing at: ${buildScript.absolutePath}")
-    }
-    buildScript.setExecutable(true, false)
-
-    for ((abiName, goArch, targetTriple) in requiredAbis) {
-      val ccBin = File(ndkToolchain, "bin/${targetTriple}21-clang")
-      val cxxBin = File(ndkToolchain, "bin/${targetTriple}21-clang++")
-      if (!ccBin.canExecute() || !cxxBin.canExecute()) {
-        throw GradleException("Missing NDK clang compiler for ABI $abiName at: ${ccBin.absolutePath}")
-      }
-      val proc = ProcessBuilder("bash", buildScript.absolutePath, abiName, "patch", outputRoot.absolutePath)
-        .directory(srcDir)
-        .redirectErrorStream(true)
-      val env = proc.environment()
-      env["NDK"] = ndkToolchain.absolutePath
-      env["GOOS"] = "android"
-      env["GOARCH"] = goArch
-      env["CGO_ENABLED"] = "1"
-      env["CC"] = ccBin.absolutePath
-      env["CXX"] = cxxBin.absolutePath
-
-      val started = proc.start()
-      val output = started.inputStream.bufferedReader().readText()
-      val exitCode = started.waitFor()
-      if (exitCode != 0) {
-        throw GradleException("buildVortexCore failed for ABI $abiName (exit code $exitCode):\n$output")
-      }
-
-      val builtSo = File(outputRoot, "$abiName/libvortexcore.so")
-      if (!builtSo.isFile || builtSo.length() <= 64L) {
-        throw GradleException("buildVortexCore did not produce a valid binary at: ${builtSo.absolutePath}")
-      }
-      // Verify ELF magic header (0x7F 'E' 'L' 'F')
-      val header = ByteArray(4)
-      builtSo.inputStream().use { it.read(header) }
-      if (header[0] != 0x7F.toByte() || header[1] != 'E'.code.toByte() || header[2] != 'L'.code.toByte() || header[3] != 'F'.code.toByte()) {
-        throw GradleException("Invalid ELF header in generated binary: ${builtSo.absolutePath}")
-      }
-    }
-  }
-}
-
 val generatePolymorphicShield by tasks.registering {
   val cppHeaderFile = layout.projectDirectory.file("src/main/cpp/vortex_generated_polymorphic.h").asFile
   val javaGenFile = layout.projectDirectory.file("src/main/java/com/github/vortexvpn/service/sharing/VortexPolymorphicGenerated.java").asFile
   val cppSourceFile = layout.projectDirectory.file("src/main/cpp/vortex_shield_jni.cpp").asFile
   val testJniDir = layout.projectDirectory.dir("src/test/jniLibs").asFile
-  val outputRoot = generatedJniLibsDirFile
 
   doLast {
     val rawSecret = System.getenv("VORTEX_BUILD_SECRET_HEX")?.trim()?.takeIf { it.isNotEmpty() }
@@ -402,7 +304,9 @@ val generatePolymorphicShield by tasks.registering {
       appendLine()
       appendLine("#endif // VORTEX_GENERATED_POLYMORPHIC_H")
     }
-    cppHeaderFile.writeText(headerContent, Charsets.UTF_8)
+    if (!cppHeaderFile.isFile || cppHeaderFile.readText(Charsets.UTF_8) != headerContent) {
+      cppHeaderFile.writeText(headerContent, Charsets.UTF_8)
+    }
 
     javaGenFile.parentFile.mkdirs()
     val javaContent = buildString {
@@ -439,7 +343,9 @@ val generatePolymorphicShield by tasks.registering {
       appendLine("    }")
       appendLine("}")
     }
-    javaGenFile.writeText(javaContent, Charsets.UTF_8)
+    if (!javaGenFile.isFile || javaGenFile.readText(Charsets.UTF_8) != javaContent) {
+      javaGenFile.writeText(javaContent, Charsets.UTF_8)
+    }
 
     // Compile libvortex_shield.so for JVM unit tests and Android ABIs
     if (cppSourceFile.exists()) {
@@ -451,58 +357,148 @@ val generatePolymorphicShield by tasks.registering {
         if (compiler != null && jniInclude.isDirectory) {
           testJniDir.mkdirs()
           val outSo = File(testJniDir, "libvortex_shield.so")
-          val proc = ProcessBuilder(
-            compiler,
-            "-shared",
-            "-fPIC",
-            "-O2",
-            "-std=c++17",
-            "-I${cppSourceFile.parentFile.absolutePath}",
-            "-I${jniInclude.absolutePath}",
-            "-I${jniLinuxInclude.absolutePath}",
-            cppSourceFile.absolutePath,
-            "-o",
-            outSo.absolutePath
-          ).redirectErrorStream(true).start()
-          proc.waitFor()
+          if (!outSo.isFile || outSo.length() <= 64L || outSo.lastModified() < cppSourceFile.lastModified() || outSo.lastModified() < cppHeaderFile.lastModified()) {
+            val proc = ProcessBuilder(
+              compiler,
+              "-shared",
+              "-fPIC",
+              "-O2",
+              "-std=c++17",
+              "-I${cppSourceFile.parentFile.absolutePath}",
+              "-I${jniInclude.absolutePath}",
+              "-I${jniLinuxInclude.absolutePath}",
+              cppSourceFile.absolutePath,
+              "-o",
+              outSo.absolutePath
+            ).redirectErrorStream(true).start()
+            proc.waitFor()
+          }
         }
       } catch (_: Throwable) {
       }
+    }
+  }
+}
 
-      val candidates = mutableListOf<File>()
-      System.getenv("NDK")?.takeIf { it.isNotBlank() }?.let { candidates.add(File(it)) }
+val buildVortexCore by tasks.registering {
+  dependsOn(generatePolymorphicShield)
+  val srcDir = nativeVortexCoreSrcDir
+  val outputRoot = generatedJniLibsDirFile
+  val cppSourceFile = layout.projectDirectory.file("src/main/cpp/vortex_shield_jni.cpp").asFile
+  val cppHeaderFile = layout.projectDirectory.file("src/main/cpp/vortex_generated_polymorphic.h").asFile
+  inputs.dir(File(srcDir, "overlays"))
+  inputs.files(
+    File(srcDir, "build.sh"),
+    File(srcDir, "go.mod"),
+    File(srcDir, "go.sum"),
+    File(srcDir, "main.go"),
+    File(srcDir, "libxivpn.go"),
+    File(srcDir, "goruntime-boottime-over-monotonic.diff"),
+    cppSourceFile,
+    cppHeaderFile
+  )
+  outputs.files(
+    File(outputRoot, "arm64-v8a/libvortexcore.so"),
+    File(outputRoot, "x86_64/libvortexcore.so"),
+    File(outputRoot, "armeabi-v7a/libvortexcore.so"),
+    File(outputRoot, "arm64-v8a/libvortex_shield.so"),
+    File(outputRoot, "x86_64/libvortex_shield.so"),
+    File(outputRoot, "armeabi-v7a/libvortex_shield.so")
+  )
+
+  doLast {
+    if (!srcDir.isDirectory || !File(srcDir, "go.mod").isFile || !File(srcDir, "main.go").isFile || !File(srcDir, "libxivpn.go").isFile) {
+      throw GradleException("VortexCore Go source directory missing or incomplete at: ${srcDir.absolutePath}")
+    }
+    val sdkRoot = System.getenv("ANDROID_SDK_ROOT")?.takeIf { it.isNotBlank() }
+      ?: System.getenv("ANDROID_HOME")?.takeIf { it.isNotBlank() }
+      ?: "/opt/android/sdk"
+
+    val collectNdkCandidates = {
+      val list = mutableListOf<File>()
+      System.getenv("NDK")?.takeIf { it.isNotBlank() }?.let { list.add(File(it)) }
       listOf("ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "NDK_HOME").forEach { envKey ->
         System.getenv(envKey)?.takeIf { it.isNotBlank() }?.let { ndkRoot ->
-          candidates.add(File(ndkRoot, "toolchains/llvm/prebuilt/linux-x86_64"))
+          list.add(File(ndkRoot, "toolchains/llvm/prebuilt/linux-x86_64"))
         }
       }
-      val sdkRoot = System.getenv("ANDROID_SDK_ROOT")?.takeIf { it.isNotBlank() }
-        ?: System.getenv("ANDROID_HOME")?.takeIf { it.isNotBlank() }
-        ?: "/opt/android/sdk"
-      candidates.add(File(sdkRoot, "ndk/27.0.12077973/toolchains/llvm/prebuilt/linux-x86_64"))
+      list.add(File(sdkRoot, "ndk/27.0.12077973/toolchains/llvm/prebuilt/linux-x86_64"))
       val ndkParent = File(sdkRoot, "ndk")
       if (ndkParent.isDirectory) {
         ndkParent.listFiles()
           ?.filter { it.isDirectory }
           ?.sortedByDescending { it.name }
           ?.forEach { dir ->
-            candidates.add(File(dir, "toolchains/llvm/prebuilt/linux-x86_64"))
+            list.add(File(dir, "toolchains/llvm/prebuilt/linux-x86_64"))
           }
       }
-      val ndkToolchain = candidates.firstOrNull { File(it, "bin/aarch64-linux-android21-clang").canExecute() }
-        ?: throw GradleException(
-          "Android NDK LLVM toolchain not found. Install NDK 27.0.12077973 or set NDK=/path/to/ndk/toolchains/llvm/prebuilt/linux-x86_64."
-        )
-      val androidAbis = listOf(
-        "arm64-v8a" to "aarch64-linux-android21-clang++",
-        "x86_64" to "x86_64-linux-android21-clang++",
-        "armeabi-v7a" to "armv7a-linux-androideabi21-clang++"
+      list
+    }
+
+    var ndkToolchain = collectNdkCandidates().firstOrNull { File(it, "bin/aarch64-linux-android21-clang").canExecute() }
+    if (ndkToolchain == null) {
+      val sdkManager = File(sdkRoot, "cmdline-tools/latest/bin/sdkmanager")
+      if (sdkManager.canExecute()) {
+        val installProc = ProcessBuilder("bash", "-c", "yes | \"${sdkManager.absolutePath}\" \"ndk;27.0.12077973\" >/dev/null")
+          .redirectErrorStream(true)
+          .start()
+        installProc.waitFor()
+        ndkToolchain = collectNdkCandidates().firstOrNull { File(it, "bin/aarch64-linux-android21-clang").canExecute() }
+      }
+    }
+    if (ndkToolchain == null) {
+      throw GradleException(
+        "Android NDK LLVM toolchain not found. Install NDK 27.0.12077973 or set NDK=/path/to/ndk/toolchains/llvm/prebuilt/linux-x86_64."
       )
-      for ((abiName, cxxCompilerName) in androidAbis) {
-        val cxxBin = File(ndkToolchain, "bin/$cxxCompilerName")
-        if (!cxxBin.canExecute()) {
-          throw GradleException("Missing NDK C++ compiler for vortex_shield ($abiName): ${cxxBin.absolutePath}")
-        }
+    }
+
+    val requiredAbis = listOf(
+      Triple("arm64-v8a", "arm64", "aarch64-linux-android"),
+      Triple("x86_64", "amd64", "x86_64-linux-android"),
+      Triple("armeabi-v7a", "arm", "armv7a-linux-androideabi")
+    )
+
+    val buildScript = File(srcDir, "build.sh")
+    if (!buildScript.isFile) {
+      throw GradleException("VortexCore build script missing at: ${buildScript.absolutePath}")
+    }
+    buildScript.setExecutable(true, false)
+
+    for ((abiName, goArch, targetTriple) in requiredAbis) {
+      val ccBin = File(ndkToolchain, "bin/${targetTriple}21-clang")
+      val cxxBin = File(ndkToolchain, "bin/${targetTriple}21-clang++")
+      if (!ccBin.canExecute() || !cxxBin.canExecute()) {
+        throw GradleException("Missing NDK clang compiler for ABI $abiName at: ${ccBin.absolutePath}")
+      }
+      val proc = ProcessBuilder("bash", buildScript.absolutePath, abiName, "patch", outputRoot.absolutePath)
+        .directory(srcDir)
+        .redirectErrorStream(true)
+      val env = proc.environment()
+      env["NDK"] = ndkToolchain.absolutePath
+      env["GOOS"] = "android"
+      env["GOARCH"] = goArch
+      env["CGO_ENABLED"] = "1"
+      env["CC"] = ccBin.absolutePath
+      env["CXX"] = cxxBin.absolutePath
+
+      val started = proc.start()
+      val output = started.inputStream.bufferedReader().readText()
+      val exitCode = started.waitFor()
+      if (exitCode != 0) {
+        throw GradleException("buildVortexCore failed for ABI $abiName (exit code $exitCode):\n$output")
+      }
+
+      val builtSo = File(outputRoot, "$abiName/libvortexcore.so")
+      if (!builtSo.isFile || builtSo.length() <= 64L) {
+        throw GradleException("buildVortexCore did not produce a valid binary at: ${builtSo.absolutePath}")
+      }
+      val header = ByteArray(4)
+      builtSo.inputStream().use { it.read(header) }
+      if (header[0] != 0x7F.toByte() || header[1] != 'E'.code.toByte() || header[2] != 'L'.code.toByte() || header[3] != 'F'.code.toByte()) {
+        throw GradleException("Invalid ELF header in generated binary: ${builtSo.absolutePath}")
+      }
+
+      if (cppSourceFile.exists()) {
         val abiOutDir = File(outputRoot, abiName)
         abiOutDir.mkdirs()
         val outShieldSo = File(abiOutDir, "libvortex_shield.so")

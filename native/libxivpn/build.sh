@@ -53,6 +53,13 @@ if [ -z "${NDK:-}" ]; then
       NDK="$LATEST_NDK/toolchains/llvm/prebuilt/linux-x86_64"
     fi
   fi
+  if [ -z "${NDK:-}" ] && [ -x "$SDK_CANDIDATE/cmdline-tools/latest/bin/sdkmanager" ]; then
+    echo "Installing Android NDK 27.0.12077973 via sdkmanager..."
+    yes | "$SDK_CANDIDATE/cmdline-tools/latest/bin/sdkmanager" "ndk;27.0.12077973" >/dev/null
+    if [ -d "$SDK_CANDIDATE/ndk/27.0.12077973/toolchains/llvm/prebuilt/linux-x86_64" ]; then
+      NDK="$SDK_CANDIDATE/ndk/27.0.12077973/toolchains/llvm/prebuilt/linux-x86_64"
+    fi
+  fi
 fi
 
 if [ -z "${NDK:-}" ] || [ ! -d "$NDK/bin" ]; then
@@ -63,17 +70,23 @@ fi
 echo "Using Android NDK toolchain: $NDK"
 
 # 3. Resolve xray-core module directory and apply Vortex Go source overlays
-go mod download
-XRAY_MOD_DIR="$(go list -m -f '{{.Dir}}' github.com/xtls/xray-core)"
+if ! XRAY_MOD_DIR="$(go list -m -f '{{.Dir}}' github.com/xtls/xray-core 2>/dev/null)" || [ -z "$XRAY_MOD_DIR" ] || [ ! -d "$XRAY_MOD_DIR" ]; then
+  go mod download
+  XRAY_MOD_DIR="$(go list -m -f '{{.Dir}}' github.com/xtls/xray-core)"
+fi
 if [ -z "$XRAY_MOD_DIR" ] || [ ! -d "$XRAY_MOD_DIR" ]; then
   echo "ERROR: Failed to resolve github.com/xtls/xray-core module directory." >&2
   exit 1
 fi
 
-chmod u+w "$XRAY_MOD_DIR/infra/conf" "$XRAY_MOD_DIR/infra/conf/transport_security.go" \
-          "$XRAY_MOD_DIR/transport/internet/tls" "$XRAY_MOD_DIR/transport/internet/tls/config.go" 2>/dev/null || true
-cp -f "$SCRIPT_DIR/overlays/transport_security.go" "$XRAY_MOD_DIR/infra/conf/transport_security.go"
-cp -f "$SCRIPT_DIR/overlays/tls_config.go" "$XRAY_MOD_DIR/transport/internet/tls/config.go"
+if ! cmp -s "$SCRIPT_DIR/overlays/transport_security.go" "$XRAY_MOD_DIR/infra/conf/transport_security.go"; then
+  chmod u+w "$XRAY_MOD_DIR/infra/conf" "$XRAY_MOD_DIR/infra/conf/transport_security.go" 2>/dev/null || true
+  cp -f "$SCRIPT_DIR/overlays/transport_security.go" "$XRAY_MOD_DIR/infra/conf/transport_security.go"
+fi
+if ! cmp -s "$SCRIPT_DIR/overlays/tls_config.go" "$XRAY_MOD_DIR/transport/internet/tls/config.go"; then
+  chmod u+w "$XRAY_MOD_DIR/transport/internet/tls" "$XRAY_MOD_DIR/transport/internet/tls/config.go" 2>/dev/null || true
+  cp -f "$SCRIPT_DIR/overlays/tls_config.go" "$XRAY_MOD_DIR/transport/internet/tls/config.go"
+fi
 
 export GOOS=android
 export CGO_ENABLED=1
@@ -82,6 +95,26 @@ export LD="$NDK/bin/ld"
 export RANLIB="$NDK/bin/llvm-ranlib"
 export STRIP="$NDK/bin/llvm-strip"
 export CGO_LDFLAGS="-v -Wl,-z,max-page-size=16384"
+
+is_so_up_to_date() {
+  local so_file="$1"
+  if [ "${FORCE_REBUILD:-0}" = "1" ] || [ ! -s "$so_file" ]; then
+    return 1
+  fi
+  local src_file
+  for src_file in \
+    "$SCRIPT_DIR/go.mod" \
+    "$SCRIPT_DIR/go.sum" \
+    "$SCRIPT_DIR/main.go" \
+    "$SCRIPT_DIR/libxivpn.go" \
+    "$SCRIPT_DIR/overlays/transport_security.go" \
+    "$SCRIPT_DIR/overlays/tls_config.go"; do
+    if [ "$src_file" -nt "$so_file" ]; then
+      return 1
+    fi
+  done
+  return 0
+}
 
 build_abi() {
   local goarch="$1"
@@ -99,6 +132,12 @@ build_abi() {
   local out_dir="${OUTPUT_DIR}/${abi_dir}"
   local out_so="${out_dir}/libvortexcore.so"
   mkdir -p "$out_dir"
+
+  if is_so_up_to_date "$out_so"; then
+    echo "Up-to-date libvortexcore.so for ABI ${abi_dir} (${out_so})"
+    return 0
+  fi
+
   rm -f "$out_so"
 
   echo "Building libvortexcore.so for ABI ${abi_dir} (${target_triple})..."
