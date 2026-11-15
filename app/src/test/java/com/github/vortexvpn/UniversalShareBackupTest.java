@@ -1696,7 +1696,13 @@ public class UniversalShareBackupTest {
         com.github.vortexvpn.service.sharing.ApkSignatureVerifier.clearSimulatedDualPathDigestsForTest();
         com.github.vortexvpn.service.sharing.VortexNativeBridge.clearSimulatedRuntimeIntegrityStateForTest();
 
-        String officialBuildSecretHex = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+        // The generated white-box tables are derived from the secret supplied to this build.
+        // Never pin a source-controlled test vector to the official repository secret: doing so
+        // makes CI fail whenever the repository secret is rotated, even though generation is correct.
+        String officialBuildSecretHex = System.getenv("VORTEX_BUILD_SECRET_HEX");
+        if (officialBuildSecretHex == null || officialBuildSecretHex.trim().isEmpty()) {
+            fail("VORTEX_BUILD_SECRET_HEX must be available to verify generated white-box tables");
+        }
         com.github.vortexvpn.service.sharing.VortexBuildSecretDeriver.DerivedBuildMaterial officialMaterial =
                 com.github.vortexvpn.service.sharing.VortexBuildSecretDeriver.deriveAllFromHexSecret(officialBuildSecretHex);
 
