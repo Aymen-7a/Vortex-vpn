@@ -142,6 +142,16 @@ public class MyApplication extends Application {
         // Migrate legacy database & SharedPreferences seamlessly if present
         migrateLegacyDataIfNeeded();
         PreferenceManager.setDefaultValues(this, R.xml.preferences, false);
+        try {
+            SharedPreferences defaultPrefs = PreferenceManager.getDefaultSharedPreferences(this);
+            if (defaultPrefs.contains("logs")) {
+                defaultPrefs.edit().remove("logs").apply();
+            }
+        } catch (Throwable ignored) {
+        }
+
+        // Purge any legacy on-disk logs (/files/logs/*.txt) or lingering config.json artifacts
+        purgeSensitiveDiskArtifacts(getFilesDir(), getCacheDir());
 
         // database
         AppDatabase db = Room.databaseBuilder(getApplicationContext(), AppDatabase.class, DB_NAME)
@@ -181,10 +191,12 @@ public class MyApplication extends Application {
         File rulesFile = new File(getFilesDir(), "rules.json");
         migrateRulesFileSafely(rulesFile);
         writeAsset("default_rules.json", rulesFile);
+        enforceOwnerOnlyPermissions(rulesFile);
 
         File dnsFile = new File(getFilesDir(), "dns.json");
         migrateDnsFileSafely(dnsFile);
         writeAsset("default_dns.json", dnsFile);
+        enforceOwnerOnlyPermissions(dnsFile);
     }
 
     /**
@@ -318,6 +330,10 @@ public class MyApplication extends Application {
     public static void copyEntriesToEditor(Map<String, ?> entries, SharedPreferences.Editor editor) {
         for (Map.Entry<String, ?> entry : entries.entrySet()) {
             String key = entry.getKey();
+            if ("logs".equals(key)) {
+                // Never carry over legacy on-disk logging flag
+                continue;
+            }
             Object val = entry.getValue();
             if (val instanceof String) {
                 editor.putString(key, (String) val);
@@ -332,6 +348,80 @@ public class MyApplication extends Application {
             } else if (val instanceof Set) {
                 editor.putStringSet(key, new HashSet<>((Set<String>) val));
             }
+        }
+    }
+
+    /**
+     * Permanently zero-wipes and deletes any legacy on-disk core logs (/files/logs/*)
+     * and any lingering ephemeral config.json or temporary files in filesDir and cacheDir.
+     */
+    public static void purgeSensitiveDiskArtifacts(File filesDir, File cacheDir) {
+        if (filesDir != null && filesDir.exists()) {
+            enforceOwnerOnlyPermissions(filesDir);
+            File logsDir = new File(filesDir, "logs");
+            if (logsDir.exists()) {
+                secureWipeDirectoryRecursively(logsDir);
+            }
+            File lingeringConfig = new File(filesDir, "config.json");
+            if (lingeringConfig.exists()) {
+                com.github.vortexvpn.service.sharing.VortexNativeBridge.secureWipeAndDeleteFile(lingeringConfig);
+            }
+            File[] rootFiles = filesDir.listFiles();
+            if (rootFiles != null) {
+                for (File f : rootFiles) {
+                    if (f == null || !f.isFile()) continue;
+                    String name = f.getName();
+                    if (name.endsWith(".log") || name.startsWith("vortexcore_") || name.startsWith("libxivpn")) {
+                        com.github.vortexvpn.service.sharing.VortexNativeBridge.secureWipeAndDeleteFile(f);
+                    } else if ("dns.json".equals(name) || "rules.json".equals(name)
+                            || "dns.json.bak".equals(name) || "rules.json.bak".equals(name)) {
+                        enforceOwnerOnlyPermissions(f);
+                    }
+                }
+            }
+        }
+        if (cacheDir != null && cacheDir.exists()) {
+            enforceOwnerOnlyPermissions(cacheDir);
+            File cacheLogsDir = new File(cacheDir, "logs");
+            if (cacheLogsDir.exists()) {
+                secureWipeDirectoryRecursively(cacheLogsDir);
+            }
+            File cacheConfig = new File(cacheDir, "config.json");
+            if (cacheConfig.exists()) {
+                com.github.vortexvpn.service.sharing.VortexNativeBridge.secureWipeAndDeleteFile(cacheConfig);
+            }
+        }
+    }
+
+    private static void secureWipeDirectoryRecursively(File dir) {
+        if (dir == null || !dir.exists()) return;
+        if (dir.isDirectory()) {
+            File[] children = dir.listFiles();
+            if (children != null) {
+                for (File child : children) {
+                    secureWipeDirectoryRecursively(child);
+                }
+            }
+            if (!dir.delete()) {
+                dir.deleteOnExit();
+            }
+        } else {
+            com.github.vortexvpn.service.sharing.VortexNativeBridge.secureWipeAndDeleteFile(dir);
+        }
+    }
+
+    public static void enforceOwnerOnlyPermissions(File file) {
+        if (file == null || !file.exists()) return;
+        try {
+            file.setReadable(false, false);
+            file.setReadable(true, true);
+            file.setWritable(false, false);
+            file.setWritable(true, true);
+            if (file.isDirectory()) {
+                file.setExecutable(false, false);
+                file.setExecutable(true, true);
+            }
+        } catch (Throwable ignored) {
         }
     }
 

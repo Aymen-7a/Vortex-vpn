@@ -36,16 +36,19 @@ public class CrashLogActivity extends AppCompatActivity {
         setTitle(R.string.error);
 
         String fileName = getIntent().getStringExtra("FILE");
-        if (fileName != null) {
-            File file = new File(getCacheDir(), fileName);
-
-            Log.i("CrashLogActivity", "read file " + file.getAbsolutePath());
-
-
+        if (fileName != null && !fileName.contains("/") && !fileName.contains("\\") && !fileName.contains("..")) {
+            File cacheDir = getCacheDir();
+            File file = new File(cacheDir, fileName);
             try {
-                String text = FileUtils.readFileToString(file, "utf-8");
-                TextView textView = findViewById(R.id.text);
-                textView.setText(text);
+                String canonicalCache = cacheDir.getCanonicalPath() + File.separator;
+                String canonicalFile = file.getCanonicalPath();
+                if (canonicalFile.startsWith(canonicalCache) && file.isFile()) {
+                    String text = FileUtils.readFileToString(file, "utf-8");
+                    String safeText = com.github.vortexvpn.tunnel.VortexLogManager.redactSensitive(text);
+                    TextView textView = findViewById(R.id.text);
+                    textView.setText(safeText);
+                    com.github.vortexvpn.service.sharing.VortexNativeBridge.secureWipeAndDeleteFile(file);
+                }
             } catch (IOException e) {
                 Log.e("CrashLogActivity", "read crash log", e);
             }

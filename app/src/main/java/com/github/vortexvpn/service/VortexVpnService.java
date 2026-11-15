@@ -2441,50 +2441,26 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 TimeUnit.MILLISECONDS
         );
 
-        String logFile = "";
-        if (PreferenceManager.getDefaultSharedPreferences(this).getBoolean("logs", false)) {
-            SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd_HH-mm-ss-SSS", Locale.getDefault());
-            String datetime = sdf.format(new Date());
-            logFile = getFilesDir().getAbsolutePath() + "/logs/" + datetime + ".txt";
-            new File(getFilesDir().getAbsolutePath(), "logs").mkdirs();
-        }
-        Log.i(TAG, "log file: " + logFile);
-
-        PrintStream log = null;
-        if (!logFile.isEmpty()) {
-            try {
-                log = new PrintStream(logFile);
-            } catch (Exception e) {
-                Log.e(TAG, "create VortexCore log", e);
-                sendMessage("error: create VortexCore log: " + e.getMessage());
-                return false;
-            }
-        }
+        // Purge any legacy /files/logs/*.txt files; never write core output to persistent disk files
+        MyApplication.purgeSensitiveDiskArtifacts(getFilesDir(), getCacheDir());
 
         stderrBuffer.clear();
 
-        PrintStream log_ = log;
         loggerThread = new Thread(() -> {
             Scanner scanner = new Scanner(vortexCoreProcess.getInputStream());
             while (scanner.hasNextLine()) {
-                String line = scanner.nextLine();
-                Log.d("VortexCore", line);
-
-                if (line.contains("xray starting")) {
+                String rawLine = scanner.nextLine();
+                if (rawLine.contains("xray starting") || rawLine.contains("vortexcore start")) {
                     com.github.vortexvpn.service.sharing.VortexNativeBridge.secureWipeAndDeleteFile(configFile);
                 }
 
-                if (log_ != null) {
-                    log_.println(line);
-                }
+                String safeLine = VortexLogManager.redactSensitive(rawLine);
+                Log.d("VortexCore", safeLine);
 
-                stderrBuffer.add(line);
-                if (line.contains("panic:") || line.contains("Failed to start:")) {
-                    VortexLogManager.log("Core", line);
+                stderrBuffer.add(safeLine);
+                if (rawLine.contains("panic:") || rawLine.contains("Failed to start:")) {
+                    VortexLogManager.log("Core", safeLine);
                 }
-            }
-            if (log_ != null) {
-                log_.close();
             }
             scanner.close();
         });

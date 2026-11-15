@@ -23,7 +23,7 @@ android {
     // Local baseline: 72. Official GitHub signed builds use a monotonically increasing
     // VORTEX_VERSION_CODE derived from the release workflow run number.
     versionCode = System.getenv("VORTEX_VERSION_CODE")?.toIntOrNull() ?: 72
-    versionName = "2.0.23"
+    versionName = "2.0.24"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -91,6 +91,26 @@ android {
       // Pin the resolver to Maven Central so local and CI runs use the same source.
       all {
         it.systemProperty("robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2")
+        val envSecret = System.getenv("VORTEX_BUILD_SECRET_HEX")?.trim()
+        if (!envSecret.isNullOrEmpty()) {
+          it.environment("VORTEX_BUILD_SECRET_HEX", envSecret)
+        } else if (System.getenv("CI")?.equals("true", ignoreCase = true) != true) {
+          val propSecret = providers.gradleProperty("VORTEX_BUILD_SECRET_HEX").orNull?.trim()
+          if (!propSecret.isNullOrEmpty()) {
+            it.environment("VORTEX_BUILD_SECRET_HEX", propSecret)
+          } else {
+            for (candidate in listOf(rootProject.file("local.properties"), rootProject.file(".env"))) {
+              if (candidate.isFile) {
+                candidate.readLines(Charsets.UTF_8).forEach { line ->
+                  val trimmedLine = line.trim()
+                  if (!trimmedLine.startsWith("#") && trimmedLine.startsWith("VORTEX_BUILD_SECRET_HEX=")) {
+                    it.environment("VORTEX_BUILD_SECRET_HEX", trimmedLine.substringAfter("VORTEX_BUILD_SECRET_HEX=").trim())
+                  }
+                }
+              }
+            }
+          }
+        }
       }
     }
   }

@@ -1956,4 +1956,90 @@ public class UniversalShareBackupTest {
             com.github.vortexvpn.service.sharing.VortexNativeBridge.clearSimulatedRuntimeIntegrityStateForTest();
         }
     }
+
+    @Test
+    public void testSuite14_InternalStorageIsolationFilesProviderLockdownAndLegacyLogPurge() throws Exception {
+        // 1. Verify FilesProvider is fail-closed and exposes zero roots or internal files
+        com.github.vortexvpn.service.FilesProvider provider = new com.github.vortexvpn.service.FilesProvider();
+        assertFalse("FilesProvider.onCreate must return false", provider.onCreate());
+        try (android.database.Cursor roots = provider.queryRoots(null)) {
+            assertNotNull(roots);
+            assertEquals("FilesProvider must never expose any storage roots to Android SAF", 0, roots.getCount());
+        }
+        try (android.database.Cursor search = provider.querySearchDocuments("/data/data/com.github.vortexvpn/files", "dns", null)) {
+            assertNotNull(search);
+            assertEquals("FilesProvider search must return 0 results", 0, search.getCount());
+        }
+        assertFalse("FilesProvider.isChildDocument must always return false",
+                provider.isChildDocument("/data/data/com.github.vortexvpn/files", "/data/data/com.github.vortexvpn/files/dns.json"));
+
+        try {
+            provider.queryChildDocuments("/data/data/com.github.vortexvpn/files", null, (String) null);
+            fail("FilesProvider.queryChildDocuments must fail closed");
+        } catch (java.io.FileNotFoundException expected) {
+            // Expected
+        }
+        try {
+            provider.openDocument("/data/data/com.github.vortexvpn/files/dns.json", "r", null);
+            fail("FilesProvider.openDocument must fail closed");
+        } catch (java.io.FileNotFoundException expected) {
+            // Expected
+        }
+        try {
+            provider.openDocument("/data/data/com.github.vortexvpn/databases/vortexvpn", "r", null);
+            fail("FilesProvider.openDocument must reject database path traversal");
+        } catch (java.io.FileNotFoundException expected) {
+            // Expected
+        }
+
+        // 2. Verify MyApplication.purgeSensitiveDiskArtifacts wipes /files/logs/*.txt and lingering config.json
+        java.io.File tempRoot = java.nio.file.Files.createTempDirectory("vortex_purge_test").toFile();
+        try {
+            java.io.File filesDir = new java.io.File(tempRoot, "files");
+            java.io.File cacheDir = new java.io.File(tempRoot, "cache");
+            java.io.File logsDir = new java.io.File(filesDir, "logs");
+            assertTrue(logsDir.mkdirs());
+            assertTrue(cacheDir.mkdirs());
+
+            java.io.File legacyLogFile = new java.io.File(logsDir, "2026-11-01_23-08-43-423.txt");
+            String leakedLogContent = "libxivpn 2026-11-01 20:08:43 start {\n"
+                    + "  \"outbounds\": [{\n"
+                    + "    \"vortexTunnel\": {\n"
+                    + "      \"customPayload\": \"POST / HTTP/1.1[crlf]Host: smarty.uk [crlf][crlf]\",\n"
+                    + "      \"remoteProxy\": \"api.braintreegateway.com:80\"\n"
+                    + "    }\n"
+                    + "  }]\n"
+                    + "} 7\n";
+            org.apache.commons.io.FileUtils.writeStringToFile(legacyLogFile, leakedLogContent, StandardCharsets.UTF_8);
+
+            java.io.File lingeringConfig = new java.io.File(filesDir, "config.json");
+            org.apache.commons.io.FileUtils.writeStringToFile(lingeringConfig, leakedLogContent, StandardCharsets.UTF_8);
+
+            java.io.File dnsFile = new java.io.File(filesDir, "dns.json");
+            org.apache.commons.io.FileUtils.writeStringToFile(dnsFile, "{\"queryStrategy\":\"UseIPv4\"}", StandardCharsets.UTF_8);
+
+            java.io.File rulesFile = new java.io.File(filesDir, "rules.json");
+            org.apache.commons.io.FileUtils.writeStringToFile(rulesFile, "[]", StandardCharsets.UTF_8);
+
+            MyApplication.purgeSensitiveDiskArtifacts(filesDir, cacheDir);
+
+            assertFalse("Legacy log file must be permanently wiped and deleted", legacyLogFile.exists());
+            assertFalse("Legacy logs directory must be removed", logsDir.exists());
+            assertFalse("Lingering config.json must be permanently wiped and deleted", lingeringConfig.exists());
+            assertTrue("Legitimate dns.json must remain intact inside private filesDir", dnsFile.exists());
+            assertTrue("Legitimate rules.json must remain intact inside private filesDir", rulesFile.exists());
+
+            // 3. Verify VortexLogManager.redactSensitive scrubs any core config dump or customPayload line
+            String redactedDump = com.github.vortexvpn.tunnel.VortexLogManager.redactSensitive(leakedLogContent);
+            assertFalse("Redacted log must never contain customPayload", redactedDump.contains("smarty.uk"));
+            assertFalse("Redacted log must never contain remoteProxy", redactedDump.contains("braintreegateway.com"));
+            assertEquals("[REDACTED_CORE_CONFIG]", redactedDump);
+
+            String singleLinePayload = "\"customPayload\": \"POST / HTTP/1.1[crlf]Host: smarty.uk\"";
+            String redactedSingle = com.github.vortexvpn.tunnel.VortexLogManager.redactSensitive(singleLinePayload);
+            assertFalse("Redacted single-line payload must never contain smarty.uk", redactedSingle.contains("smarty.uk"));
+        } finally {
+            org.apache.commons.io.FileUtils.deleteDirectory(tempRoot);
+        }
+    }
 }

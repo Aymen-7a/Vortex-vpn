@@ -19,7 +19,7 @@
 
     <application
         android:name=".MyApplication"
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
@@ -138,16 +138,8 @@
             android:configChanges="orientation|screenLayout|screenSize"
             android:exported="false" />
 
-        <provider
-            android:name=".service.FilesProvider"
-            android:authorities="com.github.vortexvpn.files"
-            android:exported="true"
-            android:grantUriPermissions="true"
-            android:permission="android.permission.MANAGE_DOCUMENTS">
-            <intent-filter>
-                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
-            </intent-filter>
-        </provider>
+        <!-- FilesProvider (DOCUMENTS_PROVIDER) intentionally omitted so private internal storage
+             (/data/data/com.github.vortexvpn/files) is never exposed to external file managers. -->
 
         <service
             android:name=".service.VortexVpnService"

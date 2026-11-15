@@ -31,6 +31,7 @@ public class DNS {
         Gson gson = new GsonBuilder().setPrettyPrinting().create();
         String json = gson.toJson(rules);
         FileUtils.writeStringToFile(file, json, StandardCharsets.UTF_8);
+        com.github.vortexvpn.MyApplication.enforceOwnerOnlyPermissions(file);
     }
 
 

@@ -150,12 +150,17 @@ public class SubscriptionWork extends Worker {
                     if (statusCode > 0) {
                         sb.append("Response status code: ").append(statusCode).append("\n\n");
                         if (body != null) {
-                            sb.append("Response Body:\n").append(body).append("\n\n");
+                            String truncatedBody = body.length() > 2048 ? body.substring(0, 2048) + "\n...[truncated]" : body;
+                            sb.append("Response Body:\n")
+                                    .append(com.github.vortexvpn.tunnel.VortexLogManager.redactSensitive(truncatedBody))
+                                    .append("\n\n");
                         }
                     }
+                    String safeReport = com.github.vortexvpn.tunnel.VortexLogManager.redactSensitive(sb.toString());
                     FileOutputStream outputStream = new FileOutputStream(file);
-                    outputStream.write(sb.toString().getBytes(StandardCharsets.UTF_8));
+                    outputStream.write(safeReport.getBytes(StandardCharsets.UTF_8));
                     outputStream.close();
+                    com.github.vortexvpn.MyApplication.enforceOwnerOnlyPermissions(file);
                 } catch (IOException e2) {
                     Log.e(TAG, "write crash log", e2);
                 }

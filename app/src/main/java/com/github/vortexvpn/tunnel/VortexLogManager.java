@@ -94,9 +94,13 @@ public class VortexLogManager {
     private static final Pattern AUTH_HEADER_PATTERN = Pattern.compile(
             "(?i)(Proxy-Authorization|Authorization)\\s*:\\s*(Basic|Bearer|Digest)\\s+[^\\r\\n\\s]+");
     private static final Pattern URL_CREDENTIAL_PATTERN = Pattern.compile(
-            "(?i)((?:socks5|http|https|ssh)://[^:\\s/@]+:)([^@\\s]+)(@)");
+            "(?i)((?:socks5|http|https|ssh|vless|vmess|trojan|ss|hysteria2?)://[^:\\s/@]+:)([^@\\s]+)(@)");
     private static final Pattern JSON_SECRET_PATTERN = Pattern.compile(
-            "(?i)(\"(?:password|id|uuid|privateKey|auth|secret|token)\"\\s*:\\s*\")([^\"]+)(\")");
+            "(?i)(\"(?:password|id|uuid|privateKey|secretKey|publicKey|shortId|auth|secret|token|customPayload|remoteProxy|sni|pinnedCertSha256|verifyPeerCertByName)\"\\s*:\\s*\")([^\"]*)(\")");
+    private static final Pattern CORE_START_CONFIG_PATTERN = Pattern.compile(
+            "(?is)\\bstart\\s*\\{.*");
+    private static final Pattern PAYLOAD_MARKER_PATTERN = Pattern.compile(
+            "(?i)(\\[crlf\\]|\\[split\\]|\\[host\\]|\\[ua\\]|\\[bug\\]|CF-RAY\\s+/|Upgrade:\\s*websocket)");
 
     private static final List<String> logs = new ArrayList<>();
     private static final CopyOnWriteArraySet<LogListener> listeners = new CopyOnWriteArraySet<>();
@@ -129,6 +133,15 @@ public class VortexLogManager {
 
     public static String redactSensitive(String input) {
         if (input == null || input.isEmpty()) return "";
+        if (CORE_START_CONFIG_PATTERN.matcher(input).find()
+                || input.contains("\"vortexTunnel\"")
+                || input.contains("\"customPayload\"")
+                || input.contains("\"vnext\"")) {
+            return "[REDACTED_CORE_CONFIG]";
+        }
+        if (PAYLOAD_MARKER_PATTERN.matcher(input).find()) {
+            return "[REDACTED_PAYLOAD]";
+        }
         String sanitized = UUID_PATTERN.matcher(input).replaceAll("****-****-****");
         sanitized = AUTH_HEADER_PATTERN.matcher(sanitized).replaceAll("$1: $2 [REDACTED]");
         sanitized = URL_CREDENTIAL_PATTERN.matcher(sanitized).replaceAll("$1[REDACTED]$3");
