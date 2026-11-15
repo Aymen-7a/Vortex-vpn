@@ -43,6 +43,11 @@ public class VortexCryptoEngine {
     public static final String ENCRYPTION_SHIELD_V2 = "vortex-shield-v2";
     public static final String ENCRYPTION_SHIELD_V3 = "vortex-shield-v3";
     public static final String ENCRYPTION_SHIELD_V4 = "vortex-shield-v4";
+    public static final String ENCRYPTION_SHIELD_V5 = "vortex-shield-v5";
+
+    public static final String CONTEXT_DEFAULT = "DEFAULT";
+    public static final String CONTEXT_FILE = "FILE-CONTEXT";
+    public static final String CONTEXT_CONFIG = "CONFIG-CONTEXT";
 
     public static final int PBKDF2_ITERATIONS_DEFAULT = 10000;
     public static final int SALT_BYTES = 32;
@@ -73,6 +78,8 @@ public class VortexCryptoEngine {
         public boolean lockConfigReadOnly = false;
         public long expiresAtMillis = 0L; // 0 = never expires
         public String targetHwid = "";    // empty = any device
+        public int envelopeVersion = 3;   // 3 (default V3/V4 compatible), 4, or 5 (explicit V5 domain-separated)
+        public String domainContext = CONTEXT_DEFAULT;
 
         public boolean isEncryptionRequired() {
             return encrypt
@@ -112,6 +119,12 @@ public class VortexCryptoEngine {
         public String boundHwidHash = ""; // SHA-256 of normalized target HWID, or empty
 
         @Expose
+        public String buildMarkerB64 = ""; // Public non-secret HKDF build marker (VORTEX/V4/BUILD-MARKER)
+
+        @Expose
+        public String domainContext = "";  // FILE-CONTEXT or CONFIG-CONTEXT
+
+        @Expose
         public String saltB64 = "";
 
         @Expose
@@ -122,6 +135,51 @@ public class VortexCryptoEngine {
 
         @Expose
         public String ciphertextB64 = "";
+    }
+
+    /**
+     * Encrypts raw plaintext bytes into a V5 domain-separated {@link EncryptedEnvelope}.
+     */
+    public static EncryptedEnvelope encryptV5(
+            Context context,
+            byte[] plaintext,
+            SecurityPolicy basePolicy,
+            String domainContext
+    ) throws ShareException {
+        SecurityPolicy v5Policy = new SecurityPolicy();
+        if (basePolicy != null) {
+            v5Policy.encrypt = basePolicy.encrypt;
+            v5Policy.password = basePolicy.password;
+            v5Policy.lockConfigReadOnly = basePolicy.lockConfigReadOnly;
+            v5Policy.expiresAtMillis = basePolicy.expiresAtMillis;
+            v5Policy.targetHwid = basePolicy.targetHwid;
+        } else {
+            v5Policy.encrypt = true;
+        }
+        v5Policy.envelopeVersion = 5;
+        v5Policy.domainContext = (domainContext != null && !domainContext.trim().isEmpty())
+                ? domainContext.trim() : CONTEXT_CONFIG;
+        return encrypt(context, plaintext, v5Policy);
+    }
+
+    /**
+     * Optional, non-destructive migration helper: decrypts and authenticates a legacy (V2/V3/V4)
+     * envelope first, and only after full verification re-encrypts the plaintext into a V5 envelope.
+     */
+    public static EncryptedEnvelope upgradeEnvelopeToV5IfNeeded(
+            Context context,
+            EncryptedEnvelope legacyEnv,
+            String password,
+            SecurityPolicy newPolicy,
+            String domainContext
+    ) throws ShareException {
+        byte[] verifiedPlaintext = null;
+        try {
+            verifiedPlaintext = decrypt(context, legacyEnv, password);
+            return encryptV5(context, verifiedPlaintext, newPolicy, domainContext);
+        } finally {
+            zeroize(verifiedPlaintext);
+        }
     }
 
     /**
@@ -145,10 +203,24 @@ public class VortexCryptoEngine {
         SECURE_RANDOM.nextBytes(salt);
         SECURE_RANDOM.nextBytes(ivInner);
         SECURE_RANDOM.nextBytes(ivOuter);
+        while (Arrays.equals(Arrays.copyOf(ivInner, IV_OUTER_BYTES), ivOuter)) {
+            SECURE_RANDOM.nextBytes(ivOuter);
+        }
 
         EncryptedEnvelope env = new EncryptedEnvelope();
-        env.cipherSuite = ENCRYPTION_SHIELD_V3;
-        env.version = 3;
+        if (policy.envelopeVersion == 5) {
+            env.cipherSuite = ENCRYPTION_SHIELD_V5;
+            env.version = 5;
+            env.buildMarkerB64 = b64Encode(VortexPolymorphicGenerated.BUILD_MARKER);
+            env.domainContext = (policy.domainContext != null && !policy.domainContext.trim().isEmpty())
+                    ? policy.domainContext.trim() : CONTEXT_CONFIG;
+        } else if (policy.envelopeVersion == 4) {
+            env.cipherSuite = ENCRYPTION_SHIELD_V4;
+            env.version = 4;
+        } else {
+            env.cipherSuite = ENCRYPTION_SHIELD_V3;
+            env.version = 3;
+        }
         env.kdfIterations = PBKDF2_ITERATIONS_DEFAULT;
         env.requiresPassword = policy.password != null && !policy.password.isEmpty();
         env.lockedReadOnly = policy.lockConfigReadOnly;
@@ -177,8 +249,26 @@ public class VortexCryptoEngine {
                     env.kdfIterations
             );
             apkBindingKey = ApkSignatureVerifier.computeDualPathApkBindingKey(context);
-            hkdfInfoInner = buildHkdfInfoWithApkBinding("vortex-shield-v4-inner-stream", apkBindingKey);
-            hkdfInfoOuter = buildHkdfInfoWithApkBinding("vortex-shield-v4-outer-aead", apkBindingKey);
+            if (env.version == 5) {
+                byte[] ctxDomainKey = CONTEXT_FILE.equalsIgnoreCase(env.domainContext)
+                        ? VortexPolymorphicGenerated.DOMAIN_FILE_CONTEXT_KEY
+                        : VortexPolymorphicGenerated.DOMAIN_CONFIG_CONTEXT_KEY;
+                hkdfInfoInner = buildV5DomainHkdfInfo(
+                        VortexBuildSecretDeriver.DOMAIN_INNER_STREAM,
+                        VortexPolymorphicGenerated.DOMAIN_INNER_STREAM_KEY,
+                        ctxDomainKey,
+                        apkBindingKey
+                );
+                hkdfInfoOuter = buildV5DomainHkdfInfo(
+                        VortexBuildSecretDeriver.DOMAIN_OUTER_AEAD,
+                        VortexPolymorphicGenerated.DOMAIN_OUTER_AEAD_KEY,
+                        ctxDomainKey,
+                        apkBindingKey
+                );
+            } else {
+                hkdfInfoInner = buildHkdfInfoWithApkBinding("vortex-shield-v4-inner-stream", apkBindingKey);
+                hkdfInfoOuter = buildHkdfInfoWithApkBinding("vortex-shield-v4-outer-aead", apkBindingKey);
+            }
 
             kInner = hkdfExpand(masterKey, hkdfInfoInner, 32);
             kOuter = hkdfExpand(masterKey, hkdfInfoOuter, 32);
@@ -235,10 +325,11 @@ public class VortexCryptoEngine {
         if (env == null) {
             throw new ShareException(ShareException.Code.UNSUPPORTED_VERSION, "Encrypted envelope is null");
         }
+        boolean isV5 = ENCRYPTION_SHIELD_V5.equals(env.cipherSuite) && env.version == 5;
         boolean isV4 = ENCRYPTION_SHIELD_V4.equals(env.cipherSuite) && (env.version == 4 || env.version == 3);
         boolean isV3 = ENCRYPTION_SHIELD_V3.equals(env.cipherSuite) && env.version == 3;
         boolean isV2 = ENCRYPTION_SHIELD_V2.equals(env.cipherSuite) && env.version == 2;
-        if (!isV4 && !isV3 && !isV2) {
+        if (!isV5 && !isV4 && !isV3 && !isV2) {
             throw new ShareException(ShareException.Code.UNSUPPORTED_VERSION, "Unsupported encryption suite or version");
         }
         if (env.kdfIterations < 1000 || env.kdfIterations > 500_000) {
@@ -299,7 +390,24 @@ public class VortexCryptoEngine {
                     env.kdfIterations
             );
 
-            if (isV3 || isV4) {
+            if (isV5) {
+                apkBindingKey = ApkSignatureVerifier.computeDualPathApkBindingKey(context);
+                byte[] ctxDomainKey = CONTEXT_FILE.equalsIgnoreCase(env.domainContext)
+                        ? VortexPolymorphicGenerated.DOMAIN_FILE_CONTEXT_KEY
+                        : VortexPolymorphicGenerated.DOMAIN_CONFIG_CONTEXT_KEY;
+                hkdfInfoInner = buildV5DomainHkdfInfo(
+                        VortexBuildSecretDeriver.DOMAIN_INNER_STREAM,
+                        VortexPolymorphicGenerated.DOMAIN_INNER_STREAM_KEY,
+                        ctxDomainKey,
+                        apkBindingKey
+                );
+                hkdfInfoOuter = buildV5DomainHkdfInfo(
+                        VortexBuildSecretDeriver.DOMAIN_OUTER_AEAD,
+                        VortexPolymorphicGenerated.DOMAIN_OUTER_AEAD_KEY,
+                        ctxDomainKey,
+                        apkBindingKey
+                );
+            } else if (isV3 || isV4) {
                 // Entangles Build Secret + Dual-Path APK Signature + Native TracerPid/Maps/.text into HKDF
                 apkBindingKey = ApkSignatureVerifier.computeDualPathApkBindingKey(context);
                 hkdfInfoInner = buildHkdfInfoWithApkBinding("vortex-shield-v4-inner-stream", apkBindingKey);
@@ -342,7 +450,7 @@ public class VortexCryptoEngine {
             }
 
             // Layer 1 (Inner): Reverse Polymorphic S-Box + HMAC-SHA256 Counter Stream
-            return applyInnerCipher(innerCiphertext, kInner, ivInner, false, isV3 || isV4);
+            return applyInnerCipher(innerCiphertext, kInner, ivInner, false, isV3 || isV4 || isV5);
         } catch (ShareException e) {
             throw e;
         } catch (Exception e) {
@@ -371,11 +479,49 @@ public class VortexCryptoEngine {
         return buf.array();
     }
 
+    private static byte[] buildV5DomainHkdfInfo(
+            String domainLabel,
+            byte[] buildDomainKey32,
+            byte[] contextDomainKey32,
+            byte[] apkBindingKey32
+    ) {
+        byte[] labelBytes = ("VORTEX-HKDF-V5|" + domainLabel).getBytes(StandardCharsets.UTF_8);
+        int bLen = buildDomainKey32 != null ? buildDomainKey32.length : 0;
+        int cLen = contextDomainKey32 != null ? contextDomainKey32.length : 0;
+        int aLen = apkBindingKey32 != null ? apkBindingKey32.length : 0;
+        ByteBuffer buf = ByteBuffer.allocate(labelBytes.length + 3 + bLen + cLen + aLen);
+        buf.put(labelBytes);
+        buf.put((byte) '|');
+        if (buildDomainKey32 != null) buf.put(buildDomainKey32);
+        buf.put((byte) '|');
+        if (contextDomainKey32 != null) buf.put(contextDomainKey32);
+        buf.put((byte) '|');
+        if (apkBindingKey32 != null) buf.put(apkBindingKey32);
+        return buf.array();
+    }
+
     /**
      * Builds canonical Additional Authenticated Data (AAD) binding all envelope policy metadata
      * (including `createdAtMillis`) into the 128-bit AES-256-GCM authentication tag.
      */
     public static byte[] buildCanonicalAad(EncryptedEnvelope env) {
+        if (env.version == 5) {
+            String canonicalV5 = String.format(
+                    Locale.ROOT,
+                    "VORTEX-SHIELD-V5|ver=%d|suite=%s|iter=%d|pwd=%b|lock=%b|exp=%d|cat=%d|hwid=%s|bm=%s|ctx=%s",
+                    env.version,
+                    env.cipherSuite != null ? env.cipherSuite : ENCRYPTION_SHIELD_V5,
+                    env.kdfIterations,
+                    env.requiresPassword,
+                    env.lockedReadOnly,
+                    env.expiresAtMillis,
+                    env.createdAtMillis,
+                    env.boundHwidHash != null ? env.boundHwidHash.trim().toLowerCase(Locale.ROOT) : "",
+                    env.buildMarkerB64 != null ? env.buildMarkerB64.trim() : "",
+                    env.domainContext != null ? env.domainContext.trim() : ""
+            );
+            return canonicalV5.getBytes(StandardCharsets.UTF_8);
+        }
         String suitePrefix = (env.version == 2) ? "VORTEX-SHIELD-V2" : "VORTEX-SHIELD-V4";
         String canonical = String.format(
                 Locale.ROOT,

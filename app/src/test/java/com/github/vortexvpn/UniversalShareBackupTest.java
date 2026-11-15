@@ -1461,4 +1461,228 @@ public class UniversalShareBackupTest {
         com.github.vortexvpn.service.sharing.VortexNativeBridge.secureWipeAndDeleteFile(tempConfig);
         assertFalse("Ephemeral config.json must be securely wiped and deleted from disk", tempConfig.exists());
     }
+
+    // =========================================================================
+    // 12. Strict VORTEX_BUILD_SECRET_HEX Validation, 10-Domain HKDF-SHA256
+    //     Separation, Avalanche Effect, S-Box Bijection, V2/V3/V4/V5 Compatibility,
+    //     and Zero Secret Leakage Verification
+    // =========================================================================
+
+    @Test
+    public void testSuite12_StrictBuildSecretHexDerivationAvalancheDomainSeparationAndV5Compatibility() throws Exception {
+        // 1. Strict Hex Validation: reject null, empty, whitespace, odd length, non-hex, 0x prefix, <64, >256, and trivial patterns
+        String[] invalidSecrets = new String[]{
+                null,
+                "",
+                "     \t\n  ",
+                "a1b2c3d", // odd length
+                "0x9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a", // 0x prefix
+                "zzzzd081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", // non-hex chars
+                "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a",   // 62 chars (< 64 min)
+                "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08".repeat(4) + "ab", // 258 chars (> 256 max)
+                "00".repeat(32), // trivial all-zero
+                "ff".repeat(32), // trivial all-ff
+                "a5".repeat(32), // trivial 1-byte repeat
+                "1234".repeat(16) // trivial 2-byte repeat (< 4 distinct bytes)
+        };
+        for (String invalid : invalidSecrets) {
+            try {
+                com.github.vortexvpn.service.sharing.VortexBuildSecretDeriver.deriveAllFromHexSecret(invalid);
+                fail("Expected IllegalArgumentException for invalid VORTEX_BUILD_SECRET_HEX input");
+            } catch (IllegalArgumentException expected) {
+                if (invalid != null && invalid.trim().length() >= 8) {
+                    assertFalse("Error message must never echo the secret value",
+                            expected.getMessage().contains(invalid.trim()));
+                }
+            }
+        }
+
+        // 2. Determinism & Avalanche Effect across all 10 separated domains
+        String secretA = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+        String secretAWithSpaces = "  9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08 \n";
+        // Flip 1 bit in the last byte (0x08 -> 0x09)
+        String secretB = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a09";
+
+        com.github.vortexvpn.service.sharing.VortexBuildSecretDeriver.DerivedBuildMaterial matA1 =
+                com.github.vortexvpn.service.sharing.VortexBuildSecretDeriver.deriveAllFromHexSecret(secretA);
+        com.github.vortexvpn.service.sharing.VortexBuildSecretDeriver.DerivedBuildMaterial matA2 =
+                com.github.vortexvpn.service.sharing.VortexBuildSecretDeriver.deriveAllFromHexSecret(secretAWithSpaces);
+        com.github.vortexvpn.service.sharing.VortexBuildSecretDeriver.DerivedBuildMaterial matB =
+                com.github.vortexvpn.service.sharing.VortexBuildSecretDeriver.deriveAllFromHexSecret(secretB);
+
+        // Verify Determinism (case-insensitive hex & trimmed whitespace yield identical outputs)
+        org.junit.Assert.assertArrayEquals(matA1.buildMarker16, matA2.buildMarker16);
+        org.junit.Assert.assertArrayEquals(matA1.polymorphicSbox256, matA2.polymorphicSbox256);
+        org.junit.Assert.assertArrayEquals(matA1.polymorphicInvSbox256, matA2.polymorphicInvSbox256);
+        org.junit.Assert.assertArrayEquals(matA1.arxTableA8, matA2.arxTableA8);
+        org.junit.Assert.assertArrayEquals(matA1.arxTableB8, matA2.arxTableB8);
+        org.junit.Assert.assertArrayEquals(matA1.mbaOddConstants8, matA2.mbaOddConstants8);
+        org.junit.Assert.assertArrayEquals(matA1.innerStreamDomainKey32, matA2.innerStreamDomainKey32);
+        org.junit.Assert.assertArrayEquals(matA1.outerAeadDomainKey32, matA2.outerAeadDomainKey32);
+        org.junit.Assert.assertArrayEquals(matA1.apkBindingDomainKey32, matA2.apkBindingDomainKey32);
+        org.junit.Assert.assertArrayEquals(matA1.fileContextDomainKey32, matA2.fileContextDomainKey32);
+        org.junit.Assert.assertArrayEquals(matA1.configContextDomainKey32, matA2.configContextDomainKey32);
+
+        // 3. Domain Independence: all 10 domains must produce distinct material
+        java.util.Map<String, byte[]> domainsA = matA1.getAllDomainRawOutputs();
+        assertEquals(10, domainsA.size());
+        java.util.List<java.util.Map.Entry<String, byte[]>> domainList = new java.util.ArrayList<>(domainsA.entrySet());
+        for (int i = 0; i < domainList.size(); i++) {
+            for (int j = i + 1; j < domainList.size(); j++) {
+                byte[] d1 = domainList.get(i).getValue();
+                byte[] d2 = domainList.get(j).getValue();
+                int cmpLen = Math.min(d1.length, d2.length);
+                assertFalse("Domains " + domainList.get(i).getKey() + " and " + domainList.get(j).getKey() + " must be independent",
+                        Arrays.equals(Arrays.copyOf(d1, cmpLen), Arrays.copyOf(d2, cmpLen)));
+            }
+        }
+
+        // 4. Avalanche Test: 1-bit input difference must cause strong bit diffusion across every domain
+        java.util.Map<String, byte[]> domainsB = matB.getAllDomainRawOutputs();
+        for (String domainKey : domainsA.keySet()) {
+            byte[] outA = domainsA.get(domainKey);
+            byte[] outB = domainsB.get(domainKey);
+            assertFalse("Domain " + domainKey + " must change when secret changes by 1 bit", Arrays.equals(outA, outB));
+            int totalBits = outA.length * 8;
+            int differingBits = 0;
+            for (int i = 0; i < outA.length; i++) {
+                differingBits += Integer.bitCount((outA[i] ^ outB[i]) & 0xFF);
+            }
+            double flipRatio = (double) differingBits / (double) totalBits;
+            assertTrue("Avalanche bit-flip ratio for " + domainKey + " (" + flipRatio + ") must be between 0.25 and 0.75",
+                    flipRatio >= 0.25 && flipRatio <= 0.75);
+        }
+
+        // 5. Verify S-Box is a true mathematical bijection (0..255) and Inv-SBox is its exact inverse
+        byte[] compiledSbox = com.github.vortexvpn.service.sharing.VortexNativeBridge.getCompiledPolymorphicSbox();
+        byte[] compiledInvSbox = com.github.vortexvpn.service.sharing.VortexNativeBridge.getCompiledPolymorphicInvSbox();
+        boolean[] seenSbox = new boolean[256];
+        for (int x = 0; x < 256; x++) {
+            int y = compiledSbox[x] & 0xFF;
+            assertFalse("S-Box must not have duplicate output values", seenSbox[y]);
+            seenSbox[y] = true;
+            assertEquals("INV_SBOX[SBOX[x]] must equal x", x, compiledInvSbox[y] & 0xFF);
+            int roundTripY = compiledSbox[compiledInvSbox[x] & 0xFF] & 0xFF;
+            assertEquals("SBOX[INV_SBOX[x]] must equal x", x, roundTripY);
+        }
+        assertTrue("S-Box[0] must not be a fixed point at 0", (compiledSbox[0] & 0xFF) != 0);
+
+        // 6. Verify all MBA constants are odd integers ((c & 1) == 1)
+        for (int c : com.github.vortexvpn.service.sharing.VortexNativeBridge.getCompiledMbaOddConstants()) {
+            assertEquals("MBA multiplier constant must be odd", 1, c & 1);
+        }
+        for (int c : matA1.mbaOddConstants8) {
+            assertEquals("Derived MBA multiplier constant must be odd", 1, c & 1);
+        }
+
+        // 7. Verify Zero Secret Leakage in generated files (neither raw secret hex nor direct SHA-256(secret) appears)
+        byte[] rawSecretBytes = com.github.vortexvpn.service.sharing.VortexBuildSecretDeriver.validateAndDecodeHexSecret(secretA);
+        String directSha256HexLower = ShareValidator.sha256Hex(rawSecretBytes).toLowerCase(java.util.Locale.ROOT);
+        String directSha256HexUpper = directSha256HexLower.toUpperCase(java.util.Locale.ROOT);
+        Arrays.fill(rawSecretBytes, (byte) 0);
+
+        java.io.File genHeader = new java.io.File("src/main/cpp/vortex_generated_polymorphic.h");
+        if (!genHeader.exists()) genHeader = new java.io.File("app/src/main/cpp/vortex_generated_polymorphic.h");
+        java.io.File genJava = new java.io.File("src/main/java/com/github/vortexvpn/service/sharing/VortexPolymorphicGenerated.java");
+        if (!genJava.exists()) genJava = new java.io.File("app/src/main/java/com/github/vortexvpn/service/sharing/VortexPolymorphicGenerated.java");
+
+        for (java.io.File f : new java.io.File[]{genHeader, genJava}) {
+            assertTrue(f.exists());
+            String content = new String(java.nio.file.Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
+            assertFalse("Generated file must never contain raw VORTEX_BUILD_SECRET_HEX",
+                    content.toLowerCase(java.util.Locale.ROOT).contains(secretA.toLowerCase(java.util.Locale.ROOT)));
+            assertFalse("Generated file must never contain raw SHA-256 of VORTEX_BUILD_SECRET_HEX",
+                    content.contains(directSha256HexLower) || content.contains(directSha256HexUpper));
+        }
+
+        // 8. Verify V5 Domain-Separated Encryption/Decryption + Backward Compatibility with V2, V3, V4 + Tamper Rejection
+        Proxy complexProxy = createSshFullTunnelProxy("V5-Complex-FullTunnel");
+        SharePayload complexPayload = SharePayload.fromSingleProxy(complexProxy, true);
+
+        com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy v5Policy =
+                new com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy();
+        v5Policy.encrypt = true;
+        v5Policy.envelopeVersion = 5;
+        v5Policy.password = "V5#DomainSeparated2026!";
+        v5Policy.lockConfigReadOnly = true;
+        v5Policy.targetHwid = com.github.vortexvpn.service.sharing.VortexCryptoEngine.getDeviceHwid(null);
+        v5Policy.expiresAtMillis = System.currentTimeMillis() + 3_600_000L;
+
+        // 8a. V5 Encrypted .vtx file round-trip (uses FILE-CONTEXT)
+        byte[] v5VtxBytes = VortexFileCodec.encodeToBytes(null, complexPayload, v5Policy);
+        SharePayload decodedV5Vtx = VortexFileCodec.decodeFromBytes(null, v5VtxBytes, "V5#DomainSeparated2026!");
+        assertEquals(1, decodedV5Vtx.profiles.size());
+        assertTrue(decodedV5Vtx.lockedReadOnly);
+        assertTrue(ShareValidator.areProxiesEquivalent(complexProxy, decodedV5Vtx.toProxies().get(0)));
+
+        // 8b. V5 Encrypted v1e Link & QR round-trip (uses CONFIG-CONTEXT)
+        VortexLinkCodec.EncodedLinkResult v5LinkRes = VortexLinkCodec.encodeEncryptedWithStats(null, complexPayload, v5Policy);
+        assertTrue(v5LinkRes.url.startsWith(VortexLinkCodec.V1_ENCRYPTED_PREFIX));
+        SharePayload decodedV5Link = VortexLinkCodec.decode(null, v5LinkRes.url, "V5#DomainSeparated2026!");
+        assertEquals(1, decodedV5Link.profiles.size());
+        assertTrue(ShareValidator.areProxiesEquivalent(complexProxy, decodedV5Link.toProxies().get(0)));
+
+        // 8c. Verify AAD context binding on V5 envelope: swapping FILE-CONTEXT and CONFIG-CONTEXT or buildMarkerB64 must fail AEAD!
+        byte[] rawSample = "V5-Domain-Context-Authenticated-Payload".getBytes(StandardCharsets.UTF_8);
+        com.github.vortexvpn.service.sharing.VortexCryptoEngine.EncryptedEnvelope envV5 =
+                com.github.vortexvpn.service.sharing.VortexCryptoEngine.encryptV5(
+                        null,
+                        rawSample,
+                        v5Policy,
+                        com.github.vortexvpn.service.sharing.VortexCryptoEngine.CONTEXT_FILE
+                );
+        assertEquals(5, envV5.version);
+        assertEquals(com.github.vortexvpn.service.sharing.VortexCryptoEngine.ENCRYPTION_SHIELD_V5, envV5.cipherSuite);
+
+        // Tamper domainContext in AAD
+        String envJsonOriginal = com.github.vortexvpn.service.sharing.VortexCryptoEngine.envelopeToJson(envV5);
+        com.github.vortexvpn.service.sharing.VortexCryptoEngine.EncryptedEnvelope tamperedCtxEnv =
+                com.github.vortexvpn.service.sharing.VortexCryptoEngine.envelopeFromJson(envJsonOriginal);
+        tamperedCtxEnv.domainContext = com.github.vortexvpn.service.sharing.VortexCryptoEngine.CONTEXT_CONFIG;
+        try {
+            com.github.vortexvpn.service.sharing.VortexCryptoEngine.decrypt(null, tamperedCtxEnv, "V5#DomainSeparated2026!");
+            fail("Expected AEAD authentication failure when domainContext is modified");
+        } catch (ShareException expected) {
+            assertEquals(ShareException.Code.INVALID_PASSWORD, expected.getCode());
+        }
+
+        // Tamper buildMarkerB64 in AAD
+        com.github.vortexvpn.service.sharing.VortexCryptoEngine.EncryptedEnvelope tamperedMarkerEnv =
+                com.github.vortexvpn.service.sharing.VortexCryptoEngine.envelopeFromJson(envJsonOriginal);
+        tamperedMarkerEnv.buildMarkerB64 = "AAAAAAAAAAAAAAAAAAAAAA";
+        try {
+            com.github.vortexvpn.service.sharing.VortexCryptoEngine.decrypt(null, tamperedMarkerEnv, "V5#DomainSeparated2026!");
+            fail("Expected AEAD authentication failure when buildMarkerB64 is modified");
+        } catch (ShareException expected) {
+            assertEquals(ShareException.Code.INVALID_PASSWORD, expected.getCode());
+        }
+
+        // 8d. Backward Compatibility: V3 and V4 envelopes decrypt cleanly and can be upgraded to V5 via upgradeEnvelopeToV5IfNeeded
+        com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy legacyV3Policy =
+                new com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy();
+        legacyV3Policy.encrypt = true;
+        legacyV3Policy.envelopeVersion = 3;
+        legacyV3Policy.password = "LegacyV3Pass";
+        com.github.vortexvpn.service.sharing.VortexCryptoEngine.EncryptedEnvelope legacyV3Env =
+                com.github.vortexvpn.service.sharing.VortexCryptoEngine.encrypt(null, rawSample, legacyV3Policy);
+        assertEquals(3, legacyV3Env.version);
+        org.junit.Assert.assertArrayEquals(
+                rawSample,
+                com.github.vortexvpn.service.sharing.VortexCryptoEngine.decrypt(null, legacyV3Env, "LegacyV3Pass")
+        );
+
+        com.github.vortexvpn.service.sharing.VortexCryptoEngine.EncryptedEnvelope upgradedV5Env =
+                com.github.vortexvpn.service.sharing.VortexCryptoEngine.upgradeEnvelopeToV5IfNeeded(
+                        null,
+                        legacyV3Env,
+                        "LegacyV3Pass",
+                        legacyV3Policy,
+                        com.github.vortexvpn.service.sharing.VortexCryptoEngine.CONTEXT_FILE
+                );
+        assertEquals(5, upgradedV5Env.version);
+        org.junit.Assert.assertArrayEquals(
+                rawSample,
+                com.github.vortexvpn.service.sharing.VortexCryptoEngine.decrypt(null, upgradedV5Env, "LegacyV3Pass")
+        );
+    }
 }

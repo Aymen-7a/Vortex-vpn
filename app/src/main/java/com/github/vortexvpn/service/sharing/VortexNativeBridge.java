@@ -140,6 +140,50 @@ public final class VortexNativeBridge {
         return Arrays.copyOf(VortexPolymorphicGenerated.BUILD_SECRET_DIGEST, 32);
     }
 
+    public static byte[] getCompiledBuildMarker() {
+        return Arrays.copyOf(VortexPolymorphicGenerated.BUILD_MARKER, VortexPolymorphicGenerated.BUILD_MARKER.length);
+    }
+
+    public static byte[] getCompiledInnerStreamDomainKey() {
+        return Arrays.copyOf(VortexPolymorphicGenerated.DOMAIN_INNER_STREAM_KEY, 32);
+    }
+
+    public static byte[] getCompiledOuterAeadDomainKey() {
+        return Arrays.copyOf(VortexPolymorphicGenerated.DOMAIN_OUTER_AEAD_KEY, 32);
+    }
+
+    public static byte[] getCompiledApkBindingDomainKey() {
+        return Arrays.copyOf(VortexPolymorphicGenerated.DOMAIN_APK_BINDING_KEY, 32);
+    }
+
+    public static byte[] getCompiledFileContextDomainKey() {
+        return Arrays.copyOf(VortexPolymorphicGenerated.DOMAIN_FILE_CONTEXT_KEY, 32);
+    }
+
+    public static byte[] getCompiledConfigContextDomainKey() {
+        return Arrays.copyOf(VortexPolymorphicGenerated.DOMAIN_CONFIG_CONTEXT_KEY, 32);
+    }
+
+    public static int[] getCompiledMbaOddConstants() {
+        return Arrays.copyOf(VortexPolymorphicGenerated.POLYMORPHIC_MBA_CONSTANTS, 8);
+    }
+
+    public static int[] getCompiledPolymorphicArxA() {
+        return Arrays.copyOf(VortexPolymorphicGenerated.POLYMORPHIC_ARX_A, 8);
+    }
+
+    public static int[] getCompiledPolymorphicArxB() {
+        return Arrays.copyOf(VortexPolymorphicGenerated.POLYMORPHIC_ARX_B, 8);
+    }
+
+    public static byte[] getCompiledPolymorphicSbox() {
+        return Arrays.copyOf(VortexPolymorphicGenerated.POLYMORPHIC_SBOX, 256);
+    }
+
+    public static byte[] getCompiledPolymorphicInvSbox() {
+        return Arrays.copyOf(VortexPolymorphicGenerated.POLYMORPHIC_INV_SBOX, 256);
+    }
+
     public static void setSimulatedRuntimeIntegrityStateForTest(
             int simulatedTracerPid,
             int simulatedIntrusionMask,

@@ -112,6 +112,9 @@ public class VortexLinkCodec {
             policy = new VortexCryptoEngine.SecurityPolicy();
             policy.encrypt = true;
         }
+        if (policy.domainContext == null || VortexCryptoEngine.CONTEXT_DEFAULT.equals(policy.domainContext)) {
+            policy.domainContext = VortexCryptoEngine.CONTEXT_CONFIG;
+        }
         payload.lockedReadOnly = policy.lockConfigReadOnly;
         payload.expiresAtMillis = Math.max(0L, policy.expiresAtMillis);
 

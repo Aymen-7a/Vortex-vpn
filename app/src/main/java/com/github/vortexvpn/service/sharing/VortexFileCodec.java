@@ -172,6 +172,9 @@ public class VortexFileCodec {
         manifest.includesCredentials = payload.includesCredentials;
 
         if (policy != null && policy.isEncryptionRequired()) {
+            if (policy.domainContext == null || VortexCryptoEngine.CONTEXT_DEFAULT.equals(policy.domainContext)) {
+                policy.domainContext = VortexCryptoEngine.CONTEXT_FILE;
+            }
             Gson compactGson = new GsonBuilder().excludeFieldsWithoutExposeAnnotation().disableHtmlEscaping().create();
             byte[] payloadUtf8 = compactGson.toJson(payload).getBytes(StandardCharsets.UTF_8);
             byte[] compressedPayload = VortexLinkCodec.deflateRaw(payloadUtf8);
@@ -181,7 +184,7 @@ public class VortexFileCodec {
             VortexCryptoEngine.zeroize(rawEnvBytes);
 
             entriesToWrite.put("envelope.json", envBytes);
-            manifest.encryption = VortexCryptoEngine.ENCRYPTION_SHIELD_V3;
+            manifest.encryption = env.cipherSuite != null ? env.cipherSuite : VortexCryptoEngine.ENCRYPTION_SHIELD_V3;
             manifest.requiresPassword = env.requiresPassword;
             manifest.lockedReadOnly = env.lockedReadOnly;
             manifest.expiresAtMillis = env.expiresAtMillis;
@@ -466,7 +469,9 @@ public class VortexFileCodec {
             }
         }
 
-        if (VortexCryptoEngine.ENCRYPTION_SHIELD_V3.equalsIgnoreCase(manifest.encryption)
+        if (VortexCryptoEngine.ENCRYPTION_SHIELD_V5.equalsIgnoreCase(manifest.encryption)
+                || VortexCryptoEngine.ENCRYPTION_SHIELD_V4.equalsIgnoreCase(manifest.encryption)
+                || VortexCryptoEngine.ENCRYPTION_SHIELD_V3.equalsIgnoreCase(manifest.encryption)
                 || VortexCryptoEngine.ENCRYPTION_SHIELD_V2.equalsIgnoreCase(manifest.encryption)) {
             byte[] rawEnvBytes = entries.get("envelope.json");
             if (rawEnvBytes == null) {

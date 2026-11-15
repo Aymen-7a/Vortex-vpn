@@ -184,21 +184,151 @@ val generatePolymorphicShield by tasks.registering {
   val javaGenFile = layout.projectDirectory.file("src/main/java/com/github/vortexvpn/service/sharing/VortexPolymorphicGenerated.java").asFile
   val cppSourceFile = layout.projectDirectory.file("src/main/cpp/vortex_shield_jni.cpp").asFile
   val testJniDir = layout.projectDirectory.dir("src/test/jniLibs").asFile
+  val rootLocalPropsFile = rootProject.file("local.properties")
+  val rootEnvFile = rootProject.file(".env")
+  val gradlePropSecret = providers.gradleProperty("VORTEX_BUILD_SECRET_HEX")
 
   doLast {
-    val rawSecret = System.getenv("VORTEX_BUILD_SECRET_HEX")?.trim()?.takeIf { it.isNotEmpty() }
-      ?: "Local-Dev-Fallback-Seed"
+    val forceMissingTest = System.getenv("VORTEX_FORCE_MISSING_SECRET_TEST") == "1"
+    val isCiEnv = System.getenv("CI")?.equals("true", ignoreCase = true) == true
+    val envMap = System.getenv()
+
+    val rawSecret: String? = when {
+      forceMissingTest -> null
+      envMap.containsKey("VORTEX_BUILD_SECRET_HEX") -> envMap["VORTEX_BUILD_SECRET_HEX"]
+      gradlePropSecret.isPresent -> gradlePropSecret.get()
+      !isCiEnv -> {
+        var found: String? = null
+        for (candidate in listOf(rootLocalPropsFile, rootEnvFile)) {
+          if (found == null && candidate.isFile) {
+            candidate.readLines(Charsets.UTF_8).forEach { line ->
+              val trimmedLine = line.trim()
+              if (!trimmedLine.startsWith("#") && trimmedLine.startsWith("VORTEX_BUILD_SECRET_HEX=")) {
+                found = trimmedLine.substringAfter("VORTEX_BUILD_SECRET_HEX=")
+              }
+            }
+          }
+        }
+        found
+      }
+      else -> null
+    }
+
+    if (rawSecret == null) {
+      throw GradleException(
+        "VORTEX_BUILD_SECRET_HEX is missing. Build aborted: provide a valid hexadecimal secret (64 to 256 hex characters)."
+      )
+    }
+    val trimmedSecret = rawSecret.trim()
+    if (trimmedSecret.isEmpty()) {
+      throw GradleException(
+        "VORTEX_BUILD_SECRET_HEX is empty after trimming whitespace."
+      )
+    }
+    if (trimmedSecret.startsWith("0x") || trimmedSecret.startsWith("0X")) {
+      throw GradleException(
+        "VORTEX_BUILD_SECRET_HEX must not start with a 0x prefix; provide raw hexadecimal digits only."
+      )
+    }
+    if ((trimmedSecret.length and 1) != 0) {
+      throw GradleException(
+        "VORTEX_BUILD_SECRET_HEX has an odd number of characters; hexadecimal secrets must have even length."
+      )
+    }
+    for (i in trimmedSecret.indices) {
+      val c = trimmedSecret[i]
+      val isHex = (c in '0'..'9') || (c in 'a'..'f') || (c in 'A'..'F')
+      if (!isHex) {
+        throw GradleException(
+          "VORTEX_BUILD_SECRET_HEX contains non-hexadecimal characters."
+        )
+      }
+    }
+    if (trimmedSecret.length < 64 || trimmedSecret.length > 256) {
+      throw GradleException(
+        "VORTEX_BUILD_SECRET_HEX length is outside the required range of 64 to 256 hex characters (32 to 128 bytes)."
+      )
+    }
+
+    val byteLen = trimmedSecret.length / 2
+    val ikm = ByteArray(byteLen)
+    val seenBytes = BooleanArray(256)
+    var distinctCount = 0
+    for (i in 0 until byteLen) {
+      val hi = Character.digit(trimmedSecret[i * 2], 16)
+      val lo = Character.digit(trimmedSecret[i * 2 + 1], 16)
+      val bVal = ((hi shl 4) or lo) and 0xFF
+      ikm[i] = bVal.toByte()
+      if (!seenBytes[bVal]) {
+        seenBytes[bVal] = true
+        distinctCount++
+      }
+    }
+    if (distinctCount < 4) {
+      ikm.fill(0)
+      throw GradleException(
+        "VORTEX_BUILD_SECRET_HEX rejected: trivial or low-entropy repeating byte pattern."
+      )
+    }
+
+    println("VORTEX_BUILD_SECRET_HEX detected; deterministic build material generation enabled.")
+
     val buildTimestampMs = System.getenv("VORTEX_BUILD_TIMESTAMP_MS")?.trim()?.toLongOrNull()
       ?: 1761955200000L // Baseline 2025-11-01T00:00:00Z floor
 
-    val deriveBlock = { domain: String, index: Int ->
-      val md = MessageDigest.getInstance("SHA-256")
-      md.update("VORTEX-SHIELD-V4-POLYMORPHIC|".toByteArray(Charsets.UTF_8))
-      md.update(rawSecret.toByteArray(Charsets.UTF_8))
-      md.update("|".toByteArray(Charsets.UTF_8))
-      md.update(domain.toByteArray(Charsets.UTF_8))
-      md.update(byteArrayOf((index shr 24).toByte(), (index shr 16).toByte(), (index shr 8).toByte(), index.toByte()))
-      md.digest()
+    val hmacSha256 = { key: ByteArray, dataChunks: Array<ByteArray> ->
+      var k = key
+      var tk: ByteArray? = null
+      if (k.size > 64) {
+        tk = MessageDigest.getInstance("SHA-256").digest(k)
+        k = tk
+      }
+      val ipad = ByteArray(64) { 0x36.toByte() }
+      val opad = ByteArray(64) { 0x5C.toByte() }
+      for (i in k.indices) {
+        ipad[i] = (ipad[i].toInt() xor k[i].toInt()).toByte()
+        opad[i] = (opad[i].toInt() xor k[i].toInt()).toByte()
+      }
+      val innerMd = MessageDigest.getInstance("SHA-256")
+      innerMd.update(ipad)
+      for (chunk in dataChunks) {
+        innerMd.update(chunk)
+      }
+      val innerHash = innerMd.digest()
+      val outerMd = MessageDigest.getInstance("SHA-256")
+      outerMd.update(opad)
+      outerMd.update(innerHash)
+      val out = outerMd.digest()
+      ipad.fill(0)
+      opad.fill(0)
+      innerHash.fill(0)
+      tk?.fill(0)
+      out
+    }
+
+    val hkdfExpandDomain = { prk: ByteArray, domainLabel: String, context: String, outLen: Int ->
+      val infoBytes = "VORTEX-HKDF-V4|$domainLabel|$context|len=$outLen".toByteArray(Charsets.UTF_8)
+      val result = ByteArray(outLen)
+      var prev = ByteArray(0)
+      var offset = 0
+      var counter = 1
+      val ctrByte = ByteArray(1)
+      try {
+        while (offset < outLen) {
+          ctrByte[0] = counter.toByte()
+          counter++
+          val next = hmacSha256(prk, arrayOf(prev, infoBytes, ctrByte))
+          prev.fill(0)
+          prev = next
+          val toCopy = minOf(prev.size, outLen - offset)
+          System.arraycopy(prev, 0, result, offset, toCopy)
+          offset += toCopy
+        }
+        result
+      } finally {
+        prev.fill(0)
+        infoBytes.fill(0)
+      }
     }
 
     val readUint32BE = { b: ByteArray, off: Int ->
@@ -208,35 +338,58 @@ val generatePolymorphicShield by tasks.registering {
         (b[off + 3].toInt() and 0xFF)
     }
 
-    val arxBlockA = deriveBlock("ARX-TABLE-A", 1)
-    val arxBlockB = deriveBlock("ARX-TABLE-B", 2)
-    val mbaBlock = deriveBlock("MBA-CONSTANTS", 3)
-    val buildSeedDigest = deriveBlock("BUILD-SEED-KEY", 4)
+    val hkdfSalt = "VORTEX-SHIELD-HKDF-SALT-V4".toByteArray(Charsets.UTF_8)
+    val prk = hmacSha256(hkdfSalt, arrayOf(ikm))
+    ikm.fill(0)
+    hkdfSalt.fill(0)
+
+    val buildMarker16: ByteArray
+    val sboxStream512: ByteArray
+    val arxBlockA: ByteArray
+    val arxBlockB: ByteArray
+    val mbaBlock: ByteArray
+    val innerStreamKey32: ByteArray
+    val outerAeadKey32: ByteArray
+    val apkBindingKey32: ByteArray
+    val fileContextKey32: ByteArray
+    val configContextKey32: ByteArray
+    try {
+      buildMarker16 = hkdfExpandDomain(prk, "VORTEX/V4/BUILD-MARKER", "public-build-marker", 16)
+      sboxStream512 = hkdfExpandDomain(prk, "VORTEX/V4/POLYMORPHIC-SBOX", "sbox-bijection-stream", 512)
+      arxBlockA = hkdfExpandDomain(prk, "VORTEX/V4/ARX-TABLE-A", "arx-words-a", 32)
+      arxBlockB = hkdfExpandDomain(prk, "VORTEX/V4/ARX-TABLE-B", "arx-words-b", 32)
+      mbaBlock = hkdfExpandDomain(prk, "VORTEX/V4/MBA-CONSTANTS", "mba-odd-multipliers", 32)
+      innerStreamKey32 = hkdfExpandDomain(prk, "VORTEX/V4/INNER-STREAM", "inner-stream-key", 32)
+      outerAeadKey32 = hkdfExpandDomain(prk, "VORTEX/V4/OUTER-AEAD", "outer-aead-key", 32)
+      apkBindingKey32 = hkdfExpandDomain(prk, "VORTEX/V4/APK-BINDING", "apk-signature-binding", 32)
+      fileContextKey32 = hkdfExpandDomain(prk, "VORTEX/V4/FILE-CONTEXT", "vtx-file-envelope", 32)
+      configContextKey32 = hkdfExpandDomain(prk, "VORTEX/V4/CONFIG-CONTEXT", "config-link-vault", 32)
+    } finally {
+      prk.fill(0)
+    }
 
     val arxA = IntArray(8) { i -> readUint32BE(arxBlockA, i * 4) }
     val arxB = IntArray(8) { i -> readUint32BE(arxBlockB, i * 4) }
-    val mbaKey1 = readUint32BE(mbaBlock, 0)
-    val mbaKey2 = readUint32BE(mbaBlock, 4)
-    val mbaXorMask = readUint32BE(mbaBlock, 8) or 1
+    val mbaOdd = IntArray(8) { i -> readUint32BE(mbaBlock, i * 4) or 1 }
+    val mbaKey1 = mbaOdd[0]
+    val mbaKey2 = mbaOdd[1]
+    val mbaXorMask = mbaOdd[2] or 1
+    val buildSeedDigest = apkBindingKey32
 
-    // Generate deterministic nonlinear 256-byte S-Box bijection from VORTEX_BUILD_SECRET_HEX
+    // Generate deterministic nonlinear 256-byte S-Box bijection from DOMAIN_POLYMORPHIC_SBOX
     val sbox = IntArray(256) { it }
-    var streamIdx = 0
-    var entropyPool = deriveBlock("SBOX-STREAM", streamIdx++)
-    var poolPos = 0
+    var step = 0
     for (i in 255 downTo 1) {
-      if (poolPos >= entropyPool.size) {
-        entropyPool = deriveBlock("SBOX-STREAM", streamIdx++)
-        poolPos = 0
-      }
-      val randVal = (entropyPool[poolPos++].toInt() and 0xFF) +
-        ((entropyPool[poolPos % entropyPool.size].toInt() and 0xFF) shl 8)
+      val b0 = sboxStream512[step * 2].toInt() and 0xFF
+      val b1 = sboxStream512[step * 2 + 1].toInt() and 0xFF
+      val randVal = (b0 shl 8) or b1
       val j = randVal % (i + 1)
       val tmp = sbox[i]
       sbox[i] = sbox[j]
       sbox[j] = tmp
+      step++
     }
-    // Ensure no fixed points where sbox[0] == 0 if possible
+    sboxStream512.fill(0)
     if (sbox[0] == 0) {
       val tmp = sbox[0]
       sbox[0] = sbox[1]
@@ -264,6 +417,10 @@ val generatePolymorphicShield by tasks.registering {
       appendLine("#define VORTEX_MBA_KEY_2 (${formatHexU32(mbaKey2)})")
       appendLine("#define VORTEX_MBA_XOR_MASK (${formatHexU32(mbaXorMask)})")
       appendLine()
+      appendLine("static const uint32_t VORTEX_POLYMORPHIC_MBA_CONSTANTS[8] = {")
+      appendLine("    " + mbaOdd.joinToString(", ") { formatHexU32(it) })
+      appendLine("};")
+      appendLine()
       appendLine("static const uint32_t VORTEX_POLYMORPHIC_ARX_A[8] = {")
       appendLine("    " + arxA.joinToString(", ") { formatHexU32(it) })
       appendLine("};")
@@ -272,8 +429,32 @@ val generatePolymorphicShield by tasks.registering {
       appendLine("    " + arxB.joinToString(", ") { formatHexU32(it) })
       appendLine("};")
       appendLine()
+      appendLine("static const uint8_t VORTEX_BUILD_MARKER[16] = {")
+      appendLine("    " + buildMarker16.joinToString(", ") { formatHexU8(it.toInt() and 0xFF) })
+      appendLine("};")
+      appendLine()
       appendLine("static const uint8_t VORTEX_BUILD_SECRET_DIGEST[32] = {")
       appendLine("    " + buildSeedDigest.joinToString(", ") { formatHexU8(it.toInt() and 0xFF) })
+      appendLine("};")
+      appendLine()
+      appendLine("static const uint8_t VORTEX_DOMAIN_INNER_STREAM_KEY[32] = {")
+      appendLine("    " + innerStreamKey32.joinToString(", ") { formatHexU8(it.toInt() and 0xFF) })
+      appendLine("};")
+      appendLine()
+      appendLine("static const uint8_t VORTEX_DOMAIN_OUTER_AEAD_KEY[32] = {")
+      appendLine("    " + outerAeadKey32.joinToString(", ") { formatHexU8(it.toInt() and 0xFF) })
+      appendLine("};")
+      appendLine()
+      appendLine("static const uint8_t VORTEX_DOMAIN_APK_BINDING_KEY[32] = {")
+      appendLine("    " + apkBindingKey32.joinToString(", ") { formatHexU8(it.toInt() and 0xFF) })
+      appendLine("};")
+      appendLine()
+      appendLine("static const uint8_t VORTEX_DOMAIN_FILE_CONTEXT_KEY[32] = {")
+      appendLine("    " + fileContextKey32.joinToString(", ") { formatHexU8(it.toInt() and 0xFF) })
+      appendLine("};")
+      appendLine()
+      appendLine("static const uint8_t VORTEX_DOMAIN_CONFIG_CONTEXT_KEY[32] = {")
+      appendLine("    " + configContextKey32.joinToString(", ") { formatHexU8(it.toInt() and 0xFF) })
       appendLine("};")
       appendLine()
       appendLine("static const uint8_t VORTEX_POLYMORPHIC_SBOX[256] = {")
@@ -318,9 +499,16 @@ val generatePolymorphicShield by tasks.registering {
       appendLine("    static final int MBA_KEY_1 = ${formatJavaHex32(mbaKey1)};")
       appendLine("    static final int MBA_KEY_2 = ${formatJavaHex32(mbaKey2)};")
       appendLine("    static final int MBA_XOR_MASK = ${formatJavaHex32(mbaXorMask)};")
+      appendLine("    static final int[] POLYMORPHIC_MBA_CONSTANTS = new int[] { ${mbaOdd.joinToString(", ") { formatJavaHex32(it) }} };")
       appendLine("    static final int[] POLYMORPHIC_ARX_A = new int[] { ${arxA.joinToString(", ") { formatJavaHex32(it) }} };")
       appendLine("    static final int[] POLYMORPHIC_ARX_B = new int[] { ${arxB.joinToString(", ") { formatJavaHex32(it) }} };")
+      appendLine("    static final byte[] BUILD_MARKER = new byte[] { ${buildMarker16.joinToString(", ") { formatJavaByte(it.toInt() and 0xFF) }} };")
       appendLine("    static final byte[] BUILD_SECRET_DIGEST = new byte[] { ${buildSeedDigest.joinToString(", ") { formatJavaByte(it.toInt() and 0xFF) }} };")
+      appendLine("    static final byte[] DOMAIN_INNER_STREAM_KEY = new byte[] { ${innerStreamKey32.joinToString(", ") { formatJavaByte(it.toInt() and 0xFF) }} };")
+      appendLine("    static final byte[] DOMAIN_OUTER_AEAD_KEY = new byte[] { ${outerAeadKey32.joinToString(", ") { formatJavaByte(it.toInt() and 0xFF) }} };")
+      appendLine("    static final byte[] DOMAIN_APK_BINDING_KEY = new byte[] { ${apkBindingKey32.joinToString(", ") { formatJavaByte(it.toInt() and 0xFF) }} };")
+      appendLine("    static final byte[] DOMAIN_FILE_CONTEXT_KEY = new byte[] { ${fileContextKey32.joinToString(", ") { formatJavaByte(it.toInt() and 0xFF) }} };")
+      appendLine("    static final byte[] DOMAIN_CONFIG_CONTEXT_KEY = new byte[] { ${configContextKey32.joinToString(", ") { formatJavaByte(it.toInt() and 0xFF) }} };")
       appendLine("    static final byte[] POLYMORPHIC_SBOX = new byte[] {")
       for (row in 0 until 16) {
         val slice = (0 until 16).map { col -> formatJavaByte(sbox[row * 16 + col]) }.joinToString(", ")
@@ -339,13 +527,27 @@ val generatePolymorphicShield by tasks.registering {
       appendLine("        int k2 = MBA_KEY_2 + (roundIdx * 0x85EBCA6B);")
       appendLine("        int xorXy = (x | y) - (x & y);")
       appendLine("        int sumXk1 = (xorXy ^ k1) + ((xorXy & k1) << 1);")
-      appendLine("        return ((sumXk1 | k2) - (sumXk1 & ~k2)) ^ MBA_XOR_MASK;")
+      appendLine("        return ((sumXk1 | k2) - (sum_xk1_mask(sumXk1, k2))) ^ MBA_XOR_MASK;")
+      appendLine("    }")
+      appendLine()
+      appendLine("    private static int sum_xk1_mask(int sumXk1, int k2) {")
+      appendLine("        return sumXk1 & ~k2;")
       appendLine("    }")
       appendLine("}")
     }
     if (!javaGenFile.isFile || javaGenFile.readText(Charsets.UTF_8) != javaContent) {
       javaGenFile.writeText(javaContent, Charsets.UTF_8)
     }
+
+    buildMarker16.fill(0)
+    arxBlockA.fill(0)
+    arxBlockB.fill(0)
+    mbaBlock.fill(0)
+    innerStreamKey32.fill(0)
+    outerAeadKey32.fill(0)
+    apkBindingKey32.fill(0)
+    fileContextKey32.fill(0)
+    configContextKey32.fill(0)
 
     // Compile libvortex_shield.so for JVM unit tests and Android ABIs
     if (cppSourceFile.exists()) {
