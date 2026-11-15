@@ -4,6 +4,8 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <dirent.h>
+#include <sys/stat.h>
 
 #if __has_include("vortex_generated_polymorphic.h")
 #include "vortex_generated_polymorphic.h"
@@ -522,9 +524,16 @@ static uint32_t read_native_tracer_pid() {
     return tracer_pid;
 }
 
-static uint32_t scan_native_proc_maps_and_find_apk(char* apk_path_out, size_t apk_path_cap) {
+static uint32_t scan_native_proc_maps_and_find_apk(
+        char* apk_path_out,
+        size_t apk_path_cap,
+        unsigned long* apk_inode_out = nullptr
+) {
     if (apk_path_out && apk_path_cap > 0) {
         apk_path_out[0] = '\0';
+    }
+    if (apk_inode_out) {
+        *apk_inode_out = 0UL;
     }
     FILE* f = fopen("/proc/self/maps", "r");
     if (!f) return 0u;
@@ -536,14 +545,15 @@ static uint32_t scan_native_proc_maps_and_find_apk(char* apk_path_out, size_t ap
         if (strstr(line, "frida-agent") || strstr(line, "frida-gadget") || strstr(line, "gum-js-loop")) {
             intrusion_mask |= 0x01u;
         }
-        if (strstr(line, "libxposed") || strstr(line, "lsposed") || strstr(line, "sandhook") || strstr(line, "pine")) {
+        if (strstr(line, "libxposed") || strstr(line, "lsposed") || strstr(line, "sandhook")
+                || strstr(line, "pine") || strstr(line, "substrate") || strstr(line, "dobby")) {
             intrusion_mask |= 0x02u;
         }
         if (strstr(line, "linjector")) {
             intrusion_mask |= 0x04u;
         }
 
-        // Extract mapped base.apk path if present
+        // Extract mapped base.apk path and its kernel inode if present
         if (apk_path_out && apk_path_cap > 0 && apk_path_out[0] == '\0') {
             const char* slash = strchr(line, '/');
             if (slash && strstr(slash, ".apk")) {
@@ -555,6 +565,22 @@ static uint32_t scan_native_proc_maps_and_find_apk(char* apk_path_out, size_t ap
                     (strstr(slash, "/data/app/") || strstr(slash, "com.github.vortexvpn"))) {
                     memcpy(apk_path_out, slash, len);
                     apk_path_out[len] = '\0';
+
+                    if (apk_inode_out) {
+                        // /proc/self/maps format: address perms offset dev inode pathname
+                        unsigned long ino = 0UL;
+                        const char* p = line;
+                        int field = 0;
+                        while (*p && p < slash && field < 4) {
+                            while (*p && *p != ' ' && *p != '\t') ++p;
+                            while (*p == ' ' || *p == '\t') ++p;
+                            ++field;
+                        }
+                        if (field == 4 && p < slash) {
+                            ino = strtoul(p, nullptr, 10);
+                        }
+                        *apk_inode_out = ino;
+                    }
                 }
             }
         }
@@ -563,15 +589,47 @@ static uint32_t scan_native_proc_maps_and_find_apk(char* apk_path_out, size_t ap
     return intrusion_mask;
 }
 
+// Scans /proc/self/task/<tid>/comm for stealth Frida/Gum/LInjector worker threads even when
+// /proc/self/maps entries are unmapped or cloaked.
+static uint32_t scan_native_proc_task_threads() {
+    DIR* dir = opendir("/proc/self/task");
+    if (!dir) return 0u;
+
+    uint32_t mask = 0u;
+    struct dirent* entry;
+    char comm_path[128];
+    char comm_buf[64];
+
+    while ((entry = readdir(dir)) != nullptr) {
+        if (entry->d_name[0] < '0' || entry->d_name[0] > '9') continue;
+        snprintf(comm_path, sizeof(comm_path), "/proc/self/task/%s/comm", entry->d_name);
+        FILE* cf = fopen(comm_path, "r");
+        if (!cf) continue;
+        if (fgets(comm_buf, sizeof(comm_buf), cf)) {
+            if (strstr(comm_buf, "gum-js-loop") || strstr(comm_buf, "pool-frida") || strstr(comm_buf, "frida")) {
+                mask |= 0x08u;
+            }
+            if (strstr(comm_buf, "linjector")) {
+                mask |= 0x10u;
+            }
+        }
+        fclose(cf);
+    }
+    closedir(dir);
+    return mask;
+}
+
 // Checks the first instructions of our critical native functions in `.text` for inline hook trampolines
 // (e.g., Frida Gum Interceptor ARM64 `LDR X16, #8; BR X16` = 0x58000050 / 0xD61F0200 or x86_64 `JMP` = 0xE9 / 0xFF 0x25).
 static uint32_t verify_native_text_prologue_unhooked() {
-    const uint8_t* fn_ptrs[2] = {
+    const uint8_t* fn_ptrs[4] = {
         reinterpret_cast<const uint8_t*>(&vortex_secure_zero),
-        reinterpret_cast<const uint8_t*>(&vortex_aes256_gcm_crypt_and_tag)
+        reinterpret_cast<const uint8_t*>(&vortex_aes256_gcm_crypt_and_tag),
+        reinterpret_cast<const uint8_t*>(&vortex_hmac_sha256),
+        reinterpret_cast<const uint8_t*>(&vortex_chacha20_block)
     };
     uint32_t hook_flags = 0u;
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < 4; ++i) {
         uintptr_t raw_addr = reinterpret_cast<uintptr_t>(fn_ptrs[i]);
         // Clear Thumb bit on ARM32 if set
         const uint8_t* code = reinterpret_cast<const uint8_t*>(raw_addr & ~static_cast<uintptr_t>(1u));
@@ -594,11 +652,124 @@ static uint32_t verify_native_text_prologue_unhooked() {
     return hook_flags;
 }
 
+// Verifies that opening `apk_path` resolves to the exact same kernel inode mapped in `/proc/self/maps`
+// (defeating VFS open/fopen redirection hooks like KillerApplication / MT Manager) and extracts the
+// Central Directory CRC32 of `classes.dex`.
+static uint32_t extract_apk_dex_crc32_and_vfs_check_native(
+        const char* apk_path,
+        unsigned long expected_maps_inode,
+        uint32_t* classes_dex_crc_out
+) {
+    if (classes_dex_crc_out) *classes_dex_crc_out = 0u;
+    if (!apk_path || apk_path[0] == '\0') return 0u;
+
+    FILE* f = fopen(apk_path, "rb");
+    if (!f) return 0u;
+
+    uint32_t vfs_tamper_mask = 0u;
+    if (expected_maps_inode > 0UL) {
+        struct stat st;
+        if (fstat(fileno(f), &st) == 0 && st.st_ino > 0UL) {
+            if (static_cast<unsigned long>(st.st_ino) != expected_maps_inode) {
+                // Userspace open/fopen hook redirected base.apk to a different file inode!
+                vfs_tamper_mask |= 0x20u;
+            }
+        }
+    }
+
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return vfs_tamper_mask;
+    }
+    long file_len = ftell(f);
+    if (file_len < 54) {
+        fclose(f);
+        return vfs_tamper_mask;
+    }
+
+    long search_len = file_len < 65557L ? file_len : 65557L;
+    uint8_t* tail = static_cast<uint8_t*>(malloc(static_cast<size_t>(search_len)));
+    if (!tail) {
+        fclose(f);
+        return vfs_tamper_mask;
+    }
+    if (fseek(f, file_len - search_len, SEEK_SET) != 0 ||
+        fread(tail, 1, static_cast<size_t>(search_len), f) != static_cast<size_t>(search_len)) {
+        free(tail);
+        fclose(f);
+        return vfs_tamper_mask;
+    }
+
+    long cd_offset = -1L;
+    uint32_t cd_size = 0u;
+    for (long i = search_len - 22; i >= 0; --i) {
+        if (read_le32(tail + i) == 0x06054b50u) {
+            uint16_t comment_len = static_cast<uint16_t>(tail[i + 20] | (tail[i + 21] << 8));
+            if (i + 22 + comment_len == search_len) {
+                cd_size = read_le32(tail + i + 12);
+                cd_offset = static_cast<long>(read_le32(tail + i + 16));
+                break;
+            }
+        }
+    }
+    free(tail);
+
+    if (cd_offset >= 0 && cd_size > 46u && cd_size <= 16u * 1024u * 1024u &&
+        cd_offset + static_cast<long>(cd_size) <= file_len) {
+        uint8_t* cd_buf = static_cast<uint8_t*>(malloc(cd_size));
+        if (cd_buf) {
+            if (fseek(f, cd_offset, SEEK_SET) == 0 &&
+                fread(cd_buf, 1, cd_size, f) == cd_size) {
+                size_t pos = 0;
+                bool found_dex = false;
+                while (pos + 46 <= cd_size) {
+                    if (read_le32(cd_buf + pos) != 0x02014b50u) break;
+                    uint32_t crc32 = read_le32(cd_buf + pos + 16);
+                    uint32_t uncomp_size = read_le32(cd_buf + pos + 24);
+                    uint16_t name_len = static_cast<uint16_t>(cd_buf[pos + 28] | (cd_buf[pos + 29] << 8));
+                    uint16_t extra_len = static_cast<uint16_t>(cd_buf[pos + 30] | (cd_buf[pos + 31] << 8));
+                    uint16_t comment_len = static_cast<uint16_t>(cd_buf[pos + 32] | (cd_buf[pos + 33] << 8));
+                    if (pos + 46 + name_len > cd_size) break;
+                    if (name_len == 11 && memcmp(cd_buf + pos + 46, "classes.dex", 11) == 0) {
+                        found_dex = true;
+                        if (classes_dex_crc_out) *classes_dex_crc_out = crc32;
+                        if (crc32 == 0u || uncomp_size == 0u) {
+                            vfs_tamper_mask |= 0x40u;
+                        }
+                        break;
+                    }
+                    pos += 46 + name_len + extra_len + comment_len;
+                }
+                if (!found_dex) {
+                    vfs_tamper_mask |= 0x40u;
+                }
+            }
+            free(cd_buf);
+        }
+    }
+    fclose(f);
+    return vfs_tamper_mask;
+}
+
 // Native C++ parser for Android APK Signing Block (v2 0x7109871a / v3 0xf05368c0) directly from disk
-static bool extract_apk_signing_block_cert_sha256_native(const char* apk_path, uint8_t cert_sha256_out[32]) {
+static bool extract_apk_signing_block_cert_sha256_native(
+        const char* apk_path,
+        unsigned long expected_maps_inode,
+        uint8_t cert_sha256_out[32]
+) {
     if (!apk_path || apk_path[0] == '\0') return false;
     FILE* f = fopen(apk_path, "rb");
     if (!f) return false;
+
+    if (expected_maps_inode > 0UL) {
+        struct stat st;
+        if (fstat(fileno(f), &st) == 0 && st.st_ino > 0UL &&
+            static_cast<unsigned long>(st.st_ino) != expected_maps_inode) {
+            // VFS open redirection detected: refuse fake signing block
+            fclose(f);
+            return false;
+        }
+    }
 
     if (fseek(f, 0, SEEK_END) != 0) {
         fclose(f);
@@ -707,7 +878,6 @@ static bool extract_apk_signing_block_cert_sha256_native(const char* apk_path, u
     bool ok = false;
     if (chosen_scheme && chosen_len >= 20) {
         // Navigate: signers -> first_signer -> signed_data -> skip digests -> certificates -> first_cert
-        size_t p = 0;
         auto read_slice = [&](size_t& cursor, size_t limit, const uint8_t*& slice_ptr, size_t& slice_len) -> bool {
             if (cursor + 4 > limit) return false;
             uint32_t l = read_le32(chosen_scheme + cursor);
@@ -751,6 +921,26 @@ static bool extract_apk_signing_block_cert_sha256_native(const char* apk_path, u
     return ok;
 }
 
+static uint32_t compute_native_live_tamper_syndrome(int sim_tracer_pid, int sim_intrusion_mask) {
+    uint32_t live_tracer = (sim_tracer_pid >= 0)
+            ? static_cast<uint32_t>(sim_tracer_pid)
+            : read_native_tracer_pid();
+    char mapped_apk[512];
+    unsigned long mapped_ino = 0UL;
+    uint32_t live_maps = scan_native_proc_maps_and_find_apk(mapped_apk, sizeof(mapped_apk), &mapped_ino);
+    uint32_t live_tasks = scan_native_proc_task_threads();
+    uint32_t vfs_mask = 0u;
+    if (mapped_apk[0] != '\0' && mapped_ino > 0UL) {
+        uint32_t dummy_crc = 0u;
+        vfs_mask = extract_apk_dex_crc32_and_vfs_check_native(mapped_apk, mapped_ino, &dummy_crc);
+    }
+    uint32_t live_intrusion = (sim_intrusion_mask >= 0)
+            ? static_cast<uint32_t>(sim_intrusion_mask)
+            : (live_maps | live_tasks | vfs_mask);
+    uint32_t live_text_hook = verify_native_text_prologue_unhooked();
+    return live_tracer ^ (live_intrusion << 16) ^ (live_text_hook << 24);
+}
+
 // ============================================================================
 // 6. JNI Exports for VortexNativeBridge
 // ============================================================================
@@ -783,7 +973,15 @@ static inline uint8_t rotr8(uint8_t x, int r) {
     return (r == 0) ? x : static_cast<uint8_t>((x >> r) | (x << (8 - r)));
 }
 
-static void vortex_compute_whitebox_arx_32(uint8_t out[32]) {
+static void vortex_compute_whitebox_arx_32(uint8_t out[32], uint32_t extra_syndrome = 0u) {
+    uint32_t live_syndrome = compute_native_live_tamper_syndrome(-1, -1) ^ extra_syndrome;
+    uint8_t unmasked_build_secret[32];
+    vortex_unmask_domain_key_32(
+            VORTEX_MASKED_BUILD_SECRET_DIGEST,
+            VORTEX_TAG_BUILD_SECRET_DIGEST,
+            live_syndrome,
+            unmasked_build_secret
+    );
     for (int i = 0; i < 8; i++) {
         uint32_t a = VORTEX_POLYMORPHIC_ARX_A[i];
         uint32_t b = VORTEX_POLYMORPHIC_ARX_B[7 - i];
@@ -794,11 +992,12 @@ static void vortex_compute_whitebox_arx_32(uint8_t out[32]) {
         uint8_t b1 = VORTEX_POLYMORPHIC_SBOX[(mixed >> 16) & 0xFFu];
         uint8_t b2 = VORTEX_POLYMORPHIC_SBOX[(mixed >> 8) & 0xFFu];
         uint8_t b3 = VORTEX_POLYMORPHIC_SBOX[mixed & 0xFFu];
-        out[i * 4 + 0] = b0 ^ VORTEX_BUILD_SECRET_DIGEST[i * 4 + 0];
-        out[i * 4 + 1] = b1 ^ VORTEX_BUILD_SECRET_DIGEST[i * 4 + 1];
-        out[i * 4 + 2] = b2 ^ VORTEX_BUILD_SECRET_DIGEST[i * 4 + 2];
-        out[i * 4 + 3] = b3 ^ VORTEX_BUILD_SECRET_DIGEST[i * 4 + 3];
+        out[i * 4 + 0] = b0 ^ unmasked_build_secret[i * 4 + 0];
+        out[i * 4 + 1] = b1 ^ unmasked_build_secret[i * 4 + 1];
+        out[i * 4 + 2] = b2 ^ unmasked_build_secret[i * 4 + 2];
+        out[i * 4 + 3] = b3 ^ unmasked_build_secret[i * 4 + 3];
     }
+    vortex_secure_zero(unmasked_build_secret, sizeof(unmasked_build_secret));
 }
 
 // 4-Way Non-Linear Split-Key White-Box Memory Masking:
@@ -1070,6 +1269,7 @@ Java_com_github_vortexvpn_service_sharing_VortexNativeBridge_nativeExtractApkSig
 ) {
     char apk_path[512];
     apk_path[0] = '\0';
+    unsigned long expected_inode = 0UL;
     if (explicitApkPath != nullptr) {
         const char* utf = env->GetStringUTFChars(explicitApkPath, nullptr);
         if (utf) {
@@ -1079,14 +1279,14 @@ Java_com_github_vortexvpn_service_sharing_VortexNativeBridge_nativeExtractApkSig
         }
     }
     if (apk_path[0] == '\0') {
-        scan_native_proc_maps_and_find_apk(apk_path, sizeof(apk_path));
+        scan_native_proc_maps_and_find_apk(apk_path, sizeof(apk_path), &expected_inode);
     }
     if (apk_path[0] == '\0') {
         return nullptr;
     }
 
     uint8_t digest[32];
-    if (!extract_apk_signing_block_cert_sha256_native(apk_path, digest)) {
+    if (!extract_apk_signing_block_cert_sha256_native(apk_path, expected_inode, digest)) {
         return nullptr;
     }
     jbyteArray res = env->NewByteArray(32);
@@ -1095,6 +1295,92 @@ Java_com_github_vortexvpn_service_sharing_VortexNativeBridge_nativeExtractApkSig
     }
     vortex_secure_zero(digest, sizeof(digest));
     return res;
+}
+
+extern "C"
+JNIEXPORT jlong JNICALL
+Java_com_github_vortexvpn_service_sharing_VortexNativeBridge_nativeExtractApkDexCrcAndVfsCheck(
+        JNIEnv* env,
+        jclass /* clazz */,
+        jstring explicitApkPath
+) {
+    char apk_path[512];
+    apk_path[0] = '\0';
+    unsigned long expected_inode = 0UL;
+    char maps_apk[512];
+    maps_apk[0] = '\0';
+    scan_native_proc_maps_and_find_apk(maps_apk, sizeof(maps_apk), &expected_inode);
+
+    if (explicitApkPath != nullptr) {
+        const char* utf = env->GetStringUTFChars(explicitApkPath, nullptr);
+        if (utf) {
+            strncpy(apk_path, utf, sizeof(apk_path) - 1);
+            apk_path[sizeof(apk_path) - 1] = '\0';
+            env->ReleaseStringUTFChars(explicitApkPath, utf);
+        }
+        // Only enforce maps inode match if explicitApkPath matches the mapped base.apk path
+        if (maps_apk[0] == '\0' || strcmp(apk_path, maps_apk) != 0) {
+            expected_inode = 0UL;
+        }
+    } else if (maps_apk[0] != '\0') {
+        strncpy(apk_path, maps_apk, sizeof(apk_path) - 1);
+        apk_path[sizeof(apk_path) - 1] = '\0';
+    }
+
+    if (apk_path[0] == '\0') {
+        return 0LL;
+    }
+
+    uint32_t dex_crc = 0u;
+    uint32_t vfs_mask = extract_apk_dex_crc32_and_vfs_check_native(apk_path, expected_inode, &dex_crc);
+    uint64_t packed = (static_cast<uint64_t>(vfs_mask) << 32) | static_cast<uint64_t>(dex_crc);
+    return static_cast<jlong>(packed);
+}
+
+extern "C"
+JNIEXPORT jbyteArray JNICALL
+Java_com_github_vortexvpn_service_sharing_VortexNativeBridge_nativeUnmaskDomainKey(
+        JNIEnv* env,
+        jclass /* clazz */,
+        jint domainTag,
+        jint simTracerPid,
+        jint simIntrusionMask
+) {
+    const uint8_t* masked_table = nullptr;
+    uint32_t tag = static_cast<uint32_t>(domainTag);
+    switch (tag) {
+        case VORTEX_TAG_BUILD_SECRET_DIGEST:
+            masked_table = VORTEX_MASKED_BUILD_SECRET_DIGEST;
+            break;
+        case VORTEX_TAG_INNER_STREAM_KEY:
+            masked_table = VORTEX_MASKED_DOMAIN_INNER_STREAM_KEY;
+            break;
+        case VORTEX_TAG_OUTER_AEAD_KEY:
+            masked_table = VORTEX_MASKED_DOMAIN_OUTER_AEAD_KEY;
+            break;
+        case VORTEX_TAG_APK_BINDING_KEY:
+            masked_table = VORTEX_MASKED_DOMAIN_APK_BINDING_KEY;
+            break;
+        case VORTEX_TAG_FILE_CONTEXT_KEY:
+            masked_table = VORTEX_MASKED_DOMAIN_FILE_CONTEXT_KEY;
+            break;
+        case VORTEX_TAG_CONFIG_CONTEXT_KEY:
+            masked_table = VORTEX_MASKED_DOMAIN_CONFIG_CONTEXT_KEY;
+            break;
+        default:
+            return nullptr;
+    }
+
+    uint32_t syndrome = compute_native_live_tamper_syndrome(simTracerPid, simIntrusionMask);
+    uint8_t unmasked[32];
+    vortex_unmask_domain_key_32(masked_table, tag, syndrome, unmasked);
+
+    jbyteArray ret = env->NewByteArray(32);
+    if (ret) {
+        env->SetByteArrayRegion(ret, 0, 32, reinterpret_cast<const jbyte*>(unmasked));
+    }
+    vortex_secure_zero(unmasked, sizeof(unmasked));
+    return ret;
 }
 
 /**
@@ -1115,22 +1401,37 @@ Java_com_github_vortexvpn_service_sharing_VortexNativeBridge_nativeComputeEntang
         env->GetByteArrayRegion(apkDualPathDigest, 0, 32, reinterpret_cast<jbyte*>(apk_digest));
     }
 
+    uint32_t live_tracer = (simTracerPid >= 0)
+            ? static_cast<uint32_t>(simTracerPid)
+            : read_native_tracer_pid();
+    char mapped_apk[512];
+    unsigned long mapped_ino = 0UL;
+    uint32_t live_maps = scan_native_proc_maps_and_find_apk(mapped_apk, sizeof(mapped_apk), &mapped_ino);
+    uint32_t live_tasks = scan_native_proc_task_threads();
+    uint32_t vfs_mask = 0u;
+    if (mapped_apk[0] != '\0' && mapped_ino > 0UL) {
+        uint32_t dummy_crc = 0u;
+        vfs_mask = extract_apk_dex_crc32_and_vfs_check_native(mapped_apk, mapped_ino, &dummy_crc);
+    }
+    uint32_t live_intrusion = (simIntrusionMask >= 0)
+            ? static_cast<uint32_t>(simIntrusionMask)
+            : (live_maps | live_tasks | vfs_mask);
+    uint32_t live_text_hook = verify_native_text_prologue_unhooked();
+    uint32_t syndrome = live_tracer ^ (live_intrusion << 16) ^ (live_text_hook << 24);
+
     uint8_t build_seed[32];
-    memcpy(build_seed, VORTEX_BUILD_SECRET_DIGEST, 32);
+    vortex_unmask_domain_key_32(
+            VORTEX_MASKED_BUILD_SECRET_DIGEST,
+            VORTEX_TAG_BUILD_SECRET_DIGEST,
+            syndrome,
+            build_seed
+    );
     if (simBuildSeedOverride != nullptr && env->GetArrayLength(simBuildSeedOverride) >= 32) {
         env->GetByteArrayRegion(simBuildSeedOverride, 0, 32, reinterpret_cast<jbyte*>(build_seed));
     }
 
-    uint32_t live_tracer = (simTracerPid >= 0)
-            ? static_cast<uint32_t>(simTracerPid)
-            : read_native_tracer_pid();
-    uint32_t live_intrusion = (simIntrusionMask >= 0)
-            ? static_cast<uint32_t>(simIntrusionMask)
-            : scan_native_proc_maps_and_find_apk(nullptr, 0);
-    uint32_t live_text_hook = verify_native_text_prologue_unhooked();
-
     uint32_t telemetry_word = vortex_mba_combine(
-            live_tracer ^ (live_intrusion << 16) ^ (live_text_hook << 24),
+            syndrome,
             0x56545834u, // "VTX4"
             0u
     );

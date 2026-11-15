@@ -33,6 +33,14 @@ public final class VortexBuildSecretDeriver {
     public static final String DOMAIN_FILE_CONTEXT = "VORTEX/V4/FILE-CONTEXT";
     public static final String DOMAIN_CONFIG_CONTEXT = "VORTEX/V4/CONFIG-CONTEXT";
 
+    // Domain Tags for White-Box Key Masking (prevents cross-domain table substitution)
+    public static final int TAG_BUILD_SECRET_DIGEST = 1;
+    public static final int TAG_INNER_STREAM_KEY = 2;
+    public static final int TAG_OUTER_AEAD_KEY = 3;
+    public static final int TAG_APK_BINDING_KEY = 4;
+    public static final int TAG_FILE_CONTEXT_KEY = 5;
+    public static final int TAG_CONFIG_CONTEXT_KEY = 6;
+
     public static final String SAFE_DETECTION_LOG_MESSAGE =
             "VORTEX_BUILD_SECRET_HEX detected; deterministic build material generation enabled.";
 
@@ -40,7 +48,8 @@ public final class VortexBuildSecretDeriver {
     }
 
     /**
-     * Immutable container holding the separated build-derived cryptographic constants.
+     * Immutable container holding the separated build-derived cryptographic constants
+     * and their White-Box masked representations emitted into generated code.
      */
     public static final class DerivedBuildMaterial {
         public final byte[] buildMarker16;
@@ -62,6 +71,14 @@ public final class VortexBuildSecretDeriver {
         public final byte[] fileContextDomainKey32;
         public final byte[] configContextDomainKey32;
 
+        // White-Box Masked Domain Keys (stored in .rodata / bytecode instead of raw keys)
+        public final byte[] maskedBuildSecretDigest32;
+        public final byte[] maskedInnerStreamDomainKey32;
+        public final byte[] maskedOuterAeadDomainKey32;
+        public final byte[] maskedApkBindingDomainKey32;
+        public final byte[] maskedFileContextDomainKey32;
+        public final byte[] maskedConfigContextDomainKey32;
+
         private DerivedBuildMaterial(
                 byte[] buildMarker16,
                 byte[] sboxStream512,
@@ -77,7 +94,13 @@ public final class VortexBuildSecretDeriver {
                 byte[] outerAeadDomainKey32,
                 byte[] apkBindingDomainKey32,
                 byte[] fileContextDomainKey32,
-                byte[] configContextDomainKey32
+                byte[] configContextDomainKey32,
+                byte[] maskedBuildSecretDigest32,
+                byte[] maskedInnerStreamDomainKey32,
+                byte[] maskedOuterAeadDomainKey32,
+                byte[] maskedApkBindingDomainKey32,
+                byte[] maskedFileContextDomainKey32,
+                byte[] maskedConfigContextDomainKey32
         ) {
             this.buildMarker16 = buildMarker16;
             this.sboxStream512 = sboxStream512;
@@ -97,6 +120,12 @@ public final class VortexBuildSecretDeriver {
             this.apkBindingDomainKey32 = apkBindingDomainKey32;
             this.fileContextDomainKey32 = fileContextDomainKey32;
             this.configContextDomainKey32 = configContextDomainKey32;
+            this.maskedBuildSecretDigest32 = maskedBuildSecretDigest32;
+            this.maskedInnerStreamDomainKey32 = maskedInnerStreamDomainKey32;
+            this.maskedOuterAeadDomainKey32 = maskedOuterAeadDomainKey32;
+            this.maskedApkBindingDomainKey32 = maskedApkBindingDomainKey32;
+            this.maskedFileContextDomainKey32 = maskedFileContextDomainKey32;
+            this.maskedConfigContextDomainKey32 = maskedConfigContextDomainKey32;
         }
 
         public Map<String, byte[]> getAllDomainRawOutputs() {
@@ -113,6 +142,126 @@ public final class VortexBuildSecretDeriver {
             map.put(DOMAIN_CONFIG_CONTEXT, Arrays.copyOf(configContextDomainKey32, configContextDomainKey32.length));
             return Collections.unmodifiableMap(map);
         }
+
+        public byte[] unmaskDomainKey(byte[] maskedKey32, int domainTag, int integritySyndrome) {
+            return VortexBuildSecretDeriver.unmaskDomainKey32(
+                    maskedKey32,
+                    domainTag,
+                    integritySyndrome,
+                    polymorphicInvSbox256,
+                    arxTableA8,
+                    arxTableB8,
+                    mbaKey1,
+                    mbaKey2,
+                    mbaXorMask
+            );
+        }
+    }
+
+    /**
+     * Branchless 32-bit bijection fixing 0:
+     * - If {@code syndrome == 0}, returns {@code 0} with zero conditional branches.
+     * - If {@code syndrome != 0}, returns a guaranteed non-zero high-avalanche 32-bit word
+     *   unique to {@code (syndrome, wordIdx, domainTag)}.
+     */
+    public static int branchlessPoisonMix32(int syndrome, int wordIdx, int domainTag) {
+        int oddFactor = (((wordIdx & 7) << 1) + 1) ^ ((domainTag & 0xFF) << 4) | 1;
+        int h = syndrome * oddFactor;
+        h ^= (h >>> 16);
+        h *= 0x85EBCA6B;
+        h ^= (h >>> 13);
+        h *= 0xC2B2AE35;
+        h ^= (h >>> 16);
+        return h;
+    }
+
+    public static int mbaCombineWithConstants(int x, int y, int roundIdx, int mbaKey1, int mbaKey2, int mbaXorMask) {
+        int k1 = mbaKey1 ^ (roundIdx * 0x9E3779B9);
+        int k2 = mbaKey2 + (roundIdx * 0x85EBCA6B);
+        int xorXy = (x | y) - (x & y);
+        int sumXk1 = (xorXy ^ k1) + ((xorXy & k1) << 1);
+        return ((sumXk1 | k2) - (sumXk1 & ~k2)) ^ mbaXorMask;
+    }
+
+    /**
+     * Encodes a raw 32-byte domain key into its White-Box masked form using the build's
+     * nonlinear S-Box, ARX word tables, and MBA combiner.
+     */
+    public static byte[] maskDomainKey32(
+            byte[] rawKey32,
+            int domainTag,
+            byte[] sbox256,
+            int[] arxA8,
+            int[] arxB8,
+            int mbaKey1,
+            int mbaKey2,
+            int mbaXorMask
+    ) {
+        if (rawKey32 == null || rawKey32.length != 32) {
+            throw new IllegalArgumentException("Domain key must be 32 bytes");
+        }
+        byte[] masked = new byte[32];
+        for (int i = 0; i < 32; i++) {
+            int w = i >>> 2;
+            int laneShift = (3 - (i & 3)) << 3;
+            int a = arxA8[w] ^ (domainTag * 0x045D9F3B);
+            int b = arxB8[7 - w] + (domainTag * 0x119DE1F3);
+            int mba = mbaCombineWithConstants(a, b, w ^ (domainTag << 4), mbaKey1, mbaKey2, mbaXorMask);
+            int mixedWord = Integer.rotateLeft(a ^ mba, (w * 5) + 3)
+                    + Integer.rotateRight(b ^ mba, (w * 3) + 1);
+            int preMask = (mixedWord >>> laneShift) & 0xFF;
+            int postMask = (mba >>> laneShift) & 0xFF;
+            int rot = ((i + domainTag) % 7) + 1;
+
+            int x0 = (rawKey32[i] & 0xFF) ^ preMask;
+            int s = sbox256[x0] & 0xFF;
+            int r = ((s << rot) | (s >>> (8 - rot))) & 0xFF;
+            masked[i] = (byte) (r ^ postMask);
+        }
+        return masked;
+    }
+
+    /**
+     * Reconstructs a 32-byte domain key from its White-Box masked representation while
+     * branchlessly entangling {@code integritySyndrome}:
+     * - When {@code integritySyndrome == 0}, recovers the exact original 32-byte domain key.
+     * - When {@code integritySyndrome != 0}, every word is perturbed prior to MBA and Inverse S-Box
+     *   evaluation, producing a completely different 32-byte key with zero conditional branches.
+     */
+    public static byte[] unmaskDomainKey32(
+            byte[] maskedKey32,
+            int domainTag,
+            int integritySyndrome,
+            byte[] invSbox256,
+            int[] arxA8,
+            int[] arxB8,
+            int mbaKey1,
+            int mbaKey2,
+            int mbaXorMask
+    ) {
+        if (maskedKey32 == null || maskedKey32.length != 32) {
+            throw new IllegalArgumentException("Masked domain key must be 32 bytes");
+        }
+        byte[] unmasked = new byte[32];
+        for (int i = 0; i < 32; i++) {
+            int w = i >>> 2;
+            int laneShift = (3 - (i & 3)) << 3;
+            int poisonWord = branchlessPoisonMix32(integritySyndrome, w, domainTag);
+            int a = (arxA8[w] ^ (domainTag * 0x045D9F3B)) ^ poisonWord;
+            int b = (arxB8[7 - w] + (domainTag * 0x119DE1F3)) ^ Integer.rotateLeft(poisonWord, 13);
+            int mba = mbaCombineWithConstants(a, b, w ^ (domainTag << 4), mbaKey1, mbaKey2, mbaXorMask);
+            int mixedWord = Integer.rotateLeft(a ^ mba, (w * 5) + 3)
+                    + Integer.rotateRight(b ^ mba, (w * 3) + 1);
+            int preMask = (mixedWord >>> laneShift) & 0xFF;
+            int postMask = (mba >>> laneShift) & 0xFF;
+            int rot = ((i + domainTag) % 7) + 1;
+
+            int r = (maskedKey32[i] & 0xFF) ^ postMask;
+            int s = ((r >>> rot) | (r << (8 - rot))) & 0xFF;
+            int x0 = invSbox256[s] & 0xFF;
+            unmasked[i] = (byte) (x0 ^ preMask);
+        }
+        return unmasked;
     }
 
     /**
@@ -219,7 +368,7 @@ public final class VortexBuildSecretDeriver {
 
     /**
      * Derives all 10 domain-separated cryptographic materials from {@code VORTEX_BUILD_SECRET_HEX},
-     * wiping the decoded IKM and intermediate PRK in {@code finally}.
+     * computes their White-Box masked representations, and wipes the decoded IKM and intermediate PRK.
      */
     public static DerivedBuildMaterial deriveAllFromHexSecret(String rawSecretHex) {
         byte[] ikm = validateAndDecodeHexSecret(rawSecretHex);
@@ -248,6 +397,9 @@ public final class VortexBuildSecretDeriver {
                 arxB[i] = readBe32(arxBBytes32, i * 4);
                 mbaOdd[i] = readBe32(mbaBytes32, i * 4) | 1; // Ensure odd multiplier in Z_{2^32}
             }
+            int mbaKey1 = mbaOdd[0];
+            int mbaKey2 = mbaOdd[1];
+            int mbaXorMask = mbaOdd[2] | 1;
 
             // Deterministic Fisher-Yates bijection over 0..255 from DOMAIN_POLYMORPHIC_SBOX
             int[] sboxInt = new int[256];
@@ -280,6 +432,19 @@ public final class VortexBuildSecretDeriver {
             }
             Arrays.fill(sboxInt, 0);
 
+            byte[] maskedBuildSecretDigest32 = maskDomainKey32(
+                    apkBinding32, TAG_BUILD_SECRET_DIGEST, sbox256, arxA, arxB, mbaKey1, mbaKey2, mbaXorMask);
+            byte[] maskedInnerStream32 = maskDomainKey32(
+                    innerStream32, TAG_INNER_STREAM_KEY, sbox256, arxA, arxB, mbaKey1, mbaKey2, mbaXorMask);
+            byte[] maskedOuterAead32 = maskDomainKey32(
+                    outerAead32, TAG_OUTER_AEAD_KEY, sbox256, arxA, arxB, mbaKey1, mbaKey2, mbaXorMask);
+            byte[] maskedApkBinding32 = maskDomainKey32(
+                    apkBinding32, TAG_APK_BINDING_KEY, sbox256, arxA, arxB, mbaKey1, mbaKey2, mbaXorMask);
+            byte[] maskedFileContext32 = maskDomainKey32(
+                    fileContext32, TAG_FILE_CONTEXT_KEY, sbox256, arxA, arxB, mbaKey1, mbaKey2, mbaXorMask);
+            byte[] maskedConfigContext32 = maskDomainKey32(
+                    configContext32, TAG_CONFIG_CONTEXT_KEY, sbox256, arxA, arxB, mbaKey1, mbaKey2, mbaXorMask);
+
             return new DerivedBuildMaterial(
                     buildMarker16,
                     sboxStream512,
@@ -295,7 +460,13 @@ public final class VortexBuildSecretDeriver {
                     outerAead32,
                     apkBinding32,
                     fileContext32,
-                    configContext32
+                    configContext32,
+                    maskedBuildSecretDigest32,
+                    maskedInnerStream32,
+                    maskedOuterAead32,
+                    maskedApkBinding32,
+                    maskedFileContext32,
+                    maskedConfigContext32
             );
         } finally {
             Arrays.fill(ikm, (byte) 0);

@@ -51,6 +51,7 @@ public final class ApkSignatureVerifier {
 
     private static volatile byte[] testOverrideRawApkDigest = null;
     private static volatile byte[] testOverridePmDigest = null;
+    private static volatile int testSimulatedDexOrVfsTamperSyndrome = 0;
 
     public static void setSimulatedDualPathDigestsForTest(byte[] rawApkDigest, byte[] pmDigest) {
         testOverrideRawApkDigest = rawApkDigest != null ? Arrays.copyOf(rawApkDigest, rawApkDigest.length) : null;
@@ -60,21 +61,32 @@ public final class ApkSignatureVerifier {
     public static void clearSimulatedDualPathDigestsForTest() {
         testOverrideRawApkDigest = null;
         testOverridePmDigest = null;
+        testSimulatedDexOrVfsTamperSyndrome = 0;
+    }
+
+    public static void setSimulatedDexOrVfsTamperForTest(int syndrome) {
+        testSimulatedDexOrVfsTamperSyndrome = syndrome;
+    }
+
+    public static void clearSimulatedDexOrVfsTamperForTest() {
+        testSimulatedDexOrVfsTamperSyndrome = 0;
     }
 
     /**
      * Computes a 32-byte cryptographic binding key that fuses:
      * - Path A: Native C++ / Raw byte-level APK Signing Block (v2/v3) certificate digest from `/proc/self/maps`
      * - Path B: PackageManager runtime signing certificate digest
-     * - Path C: Native C++ Runtime Integrity & Build-Secret Entanglement (`TracerPid`, `/proc/self/maps` Frida scan,
-     *           `.text` prologue verification, and `VORTEX_BUILD_SECRET_HEX`)
+     * - Path C: Native C++ vs Java `classes.dex` Central Directory CRC32 & `/proc/self/maps` VFS inode verification
+     * - Path D: Native C++ Runtime Integrity & Build-Secret Entanglement (`TracerPid`, `/proc/self/maps` & `/proc/self/task`
+     *           Frida scan, `.text` prologue verification, and White-Box unmasked `VORTEX_BUILD_SECRET_HEX`)
      *
-     * Any discrepancy between Path A and Path B, or any active debugger / Frida injection / wrong build secret,
-     * non-linearly alters the resulting 32-byte key with zero conditional branches.
+     * Any discrepancy between Path A and Path B, any VFS redirection / DEX tampering, or any active debugger /
+     * Frida injection / wrong build secret non-linearly alters the resulting 32-byte key with zero conditional branches.
      */
     public static byte[] computeDualPathApkBindingKey(Context context) {
+        int dexVfsSyndrome = computeApkDexAndVfsTamperSyndrome(context);
         if (testOverrideRawApkDigest != null && testOverridePmDigest != null) {
-            byte[] dual = mixDualPathDigests(testOverrideRawApkDigest, testOverridePmDigest);
+            byte[] dual = mixDualPathDigests(testOverrideRawApkDigest, testOverridePmDigest, dexVfsSyndrome);
             try {
                 return VortexNativeBridge.computeEntangledIntegrityKey(dual);
             } finally {
@@ -99,7 +111,7 @@ public final class ApkSignatureVerifier {
 
         byte[] dualMixed = null;
         try {
-            dualMixed = mixDualPathDigests(rawApkDigest, pmDigest);
+            dualMixed = mixDualPathDigests(rawApkDigest, pmDigest, dexVfsSyndrome);
             return VortexNativeBridge.computeEntangledIntegrityKey(dualMixed);
         } finally {
             VortexCryptoEngine.zeroize(pmDigest);
@@ -113,20 +125,105 @@ public final class ApkSignatureVerifier {
      * `if (Arrays.equals(...))` branch and without using `javax.crypto.Mac` or `SecretKeySpec`.
      */
     public static byte[] mixDualPathDigests(byte[] rawApkDigest, byte[] pmDigest) {
+        return mixDualPathDigests(rawApkDigest, pmDigest, testSimulatedDexOrVfsTamperSyndrome);
+    }
+
+    public static byte[] mixDualPathDigests(byte[] rawApkDigest, byte[] pmDigest, int dexVfsSyndrome) {
         byte[] xorDiff = new byte[32];
         byte[] hmacKey = new byte[32];
         try {
             for (int i = 0; i < 32; i++) {
+                int w = i >>> 2;
+                int laneShift = (3 - (i & 3)) << 3;
+                int dexPoisonWord = VortexBuildSecretDeriver.branchlessPoisonMix32(
+                        dexVfsSyndrome, w, VortexBuildSecretDeriver.TAG_APK_BINDING_KEY);
+                byte dexPoisonByte = (byte) ((dexPoisonWord >>> laneShift) & 0xFF);
                 byte r = i < rawApkDigest.length ? rawApkDigest[i] : 0;
                 byte p = i < pmDigest.length ? pmDigest[i] : 0;
-                xorDiff[i] = (byte) (r ^ p);
-                hmacKey[i] = (byte) (r ^ ((xorDiff[i] & 0xFF) * 31) ^ 0x5C);
+                xorDiff[i] = (byte) ((r ^ p) ^ dexPoisonByte);
+                hmacKey[i] = (byte) (r ^ ((xorDiff[i] & 0xFF) * 31) ^ 0x5C ^ dexPoisonByte);
             }
             return VortexNativeBridge.rawHmacSha256(hmacKey, rawApkDigest, xorDiff, pmDigest);
         } finally {
             VortexCryptoEngine.zeroize(xorDiff);
             VortexCryptoEngine.zeroize(hmacKey);
         }
+    }
+
+    /**
+     * Cross-verifies the APK's `classes.dex` Central Directory CRC32 and `/proc/self/maps` inode
+     * between native C++ and Java. Returns `0` when untampered, or a non-zero syndrome if VFS
+     * redirection (`KillerApplication` / `openat` hook) or DEX tampering is detected.
+     */
+    public static int computeApkDexAndVfsTamperSyndrome(Context context) {
+        int syndrome = testSimulatedDexOrVfsTamperSyndrome;
+        File apkFile = resolveApkFileOnDisk(context);
+        if (apkFile != null && apkFile.isFile() && apkFile.canRead()) {
+            long nativePacked = VortexNativeBridge.extractApkDexCrcAndVfsCheckNative(apkFile.getAbsolutePath());
+            int vfsMask = (int) (nativePacked >>> 32);
+            int nativeDexCrc = (int) nativePacked;
+            int javaDexCrc = extractClassesDexCrc32FromApkFile(apkFile);
+            syndrome ^= vfsMask;
+            if (nativeDexCrc != 0 && javaDexCrc != 0) {
+                syndrome ^= (nativeDexCrc ^ javaDexCrc);
+            }
+        }
+        return syndrome;
+    }
+
+    /**
+     * Extracts the 32-bit CRC32 of `classes.dex` directly from an APK's ZIP Central Directory in Java.
+     */
+    public static int extractClassesDexCrc32FromApkFile(File apkFile) {
+        if (apkFile == null || !apkFile.isFile() || !apkFile.canRead()) {
+            return 0;
+        }
+        try (RandomAccessFile raf = new RandomAccessFile(apkFile, "r")) {
+            long fileLen = raf.length();
+            if (fileLen < ZIP_EOCD_MIN_SIZE) return 0;
+            int searchLen = (int) Math.min(fileLen, (long) ZIP_EOCD_MIN_SIZE + ZIP_EOCD_MAX_COMMENT_SIZE);
+            byte[] tail = new byte[searchLen];
+            raf.seek(fileLen - searchLen);
+            raf.readFully(tail);
+            ByteBuffer tailBuf = ByteBuffer.wrap(tail).order(ByteOrder.LITTLE_ENDIAN);
+            long cdOffset = -1L;
+            int cdSize = 0;
+            for (int i = searchLen - ZIP_EOCD_MIN_SIZE; i >= 0; i--) {
+                if (tailBuf.getInt(i) == ZIP_EOCD_MAGIC) {
+                    int commentLen = tailBuf.getShort(i + 20) & 0xFFFF;
+                    if (i + ZIP_EOCD_MIN_SIZE + commentLen == searchLen) {
+                        cdSize = tailBuf.getInt(i + 12);
+                        cdOffset = tailBuf.getInt(i + 16) & 0xFFFFFFFFL;
+                        break;
+                    }
+                }
+            }
+            if (cdOffset < 0 || cdSize <= 46 || cdSize > 16 * 1024 * 1024 || cdOffset + cdSize > fileLen) {
+                return 0;
+            }
+            byte[] cdBytes = new byte[cdSize];
+            raf.seek(cdOffset);
+            raf.readFully(cdBytes);
+            ByteBuffer cdBuf = ByteBuffer.wrap(cdBytes).order(ByteOrder.LITTLE_ENDIAN);
+            int pos = 0;
+            while (pos + 46 <= cdSize) {
+                if (cdBuf.getInt(pos) != 0x02014b50) break;
+                int crc32 = cdBuf.getInt(pos + 16);
+                int nameLen = cdBuf.getShort(pos + 28) & 0xFFFF;
+                int extraLen = cdBuf.getShort(pos + 30) & 0xFFFF;
+                int commentLen = cdBuf.getShort(pos + 32) & 0xFFFF;
+                if (pos + 46 + nameLen > cdSize) break;
+                if (nameLen == 11) {
+                    String name = new String(cdBytes, pos + 46, 11, StandardCharsets.US_ASCII);
+                    if ("classes.dex".equals(name)) {
+                        return crc32;
+                    }
+                }
+                pos += 46 + nameLen + extraLen + commentLen;
+            }
+        } catch (Exception ignored) {
+        }
+        return 0;
     }
 
     /**

@@ -251,20 +251,28 @@ public class VortexCryptoEngine {
             apkBindingKey = ApkSignatureVerifier.computeDualPathApkBindingKey(context);
             if (env.version == 5) {
                 byte[] ctxDomainKey = CONTEXT_FILE.equalsIgnoreCase(env.domainContext)
-                        ? VortexPolymorphicGenerated.DOMAIN_FILE_CONTEXT_KEY
-                        : VortexPolymorphicGenerated.DOMAIN_CONFIG_CONTEXT_KEY;
-                hkdfInfoInner = buildV5DomainHkdfInfo(
-                        VortexBuildSecretDeriver.DOMAIN_INNER_STREAM,
-                        VortexPolymorphicGenerated.DOMAIN_INNER_STREAM_KEY,
-                        ctxDomainKey,
-                        apkBindingKey
-                );
-                hkdfInfoOuter = buildV5DomainHkdfInfo(
-                        VortexBuildSecretDeriver.DOMAIN_OUTER_AEAD,
-                        VortexPolymorphicGenerated.DOMAIN_OUTER_AEAD_KEY,
-                        ctxDomainKey,
-                        apkBindingKey
-                );
+                        ? VortexNativeBridge.getCompiledFileContextDomainKey()
+                        : VortexNativeBridge.getCompiledConfigContextDomainKey();
+                byte[] innerDomainKey = VortexNativeBridge.getCompiledInnerStreamDomainKey();
+                byte[] outerDomainKey = VortexNativeBridge.getCompiledOuterAeadDomainKey();
+                try {
+                    hkdfInfoInner = buildV5DomainHkdfInfo(
+                            VortexBuildSecretDeriver.DOMAIN_INNER_STREAM,
+                            innerDomainKey,
+                            ctxDomainKey,
+                            apkBindingKey
+                    );
+                    hkdfInfoOuter = buildV5DomainHkdfInfo(
+                            VortexBuildSecretDeriver.DOMAIN_OUTER_AEAD,
+                            outerDomainKey,
+                            ctxDomainKey,
+                            apkBindingKey
+                    );
+                } finally {
+                    zeroize(ctxDomainKey);
+                    zeroize(innerDomainKey);
+                    zeroize(outerDomainKey);
+                }
             } else {
                 hkdfInfoInner = buildHkdfInfoWithApkBinding("vortex-shield-v4-inner-stream", apkBindingKey);
                 hkdfInfoOuter = buildHkdfInfoWithApkBinding("vortex-shield-v4-outer-aead", apkBindingKey);
@@ -393,20 +401,28 @@ public class VortexCryptoEngine {
             if (isV5) {
                 apkBindingKey = ApkSignatureVerifier.computeDualPathApkBindingKey(context);
                 byte[] ctxDomainKey = CONTEXT_FILE.equalsIgnoreCase(env.domainContext)
-                        ? VortexPolymorphicGenerated.DOMAIN_FILE_CONTEXT_KEY
-                        : VortexPolymorphicGenerated.DOMAIN_CONFIG_CONTEXT_KEY;
-                hkdfInfoInner = buildV5DomainHkdfInfo(
-                        VortexBuildSecretDeriver.DOMAIN_INNER_STREAM,
-                        VortexPolymorphicGenerated.DOMAIN_INNER_STREAM_KEY,
-                        ctxDomainKey,
-                        apkBindingKey
-                );
-                hkdfInfoOuter = buildV5DomainHkdfInfo(
-                        VortexBuildSecretDeriver.DOMAIN_OUTER_AEAD,
-                        VortexPolymorphicGenerated.DOMAIN_OUTER_AEAD_KEY,
-                        ctxDomainKey,
-                        apkBindingKey
-                );
+                        ? VortexNativeBridge.getCompiledFileContextDomainKey()
+                        : VortexNativeBridge.getCompiledConfigContextDomainKey();
+                byte[] innerDomainKey = VortexNativeBridge.getCompiledInnerStreamDomainKey();
+                byte[] outerDomainKey = VortexNativeBridge.getCompiledOuterAeadDomainKey();
+                try {
+                    hkdfInfoInner = buildV5DomainHkdfInfo(
+                            VortexBuildSecretDeriver.DOMAIN_INNER_STREAM,
+                            innerDomainKey,
+                            ctxDomainKey,
+                            apkBindingKey
+                    );
+                    hkdfInfoOuter = buildV5DomainHkdfInfo(
+                            VortexBuildSecretDeriver.DOMAIN_OUTER_AEAD,
+                            outerDomainKey,
+                            ctxDomainKey,
+                            apkBindingKey
+                    );
+                } finally {
+                    zeroize(ctxDomainKey);
+                    zeroize(innerDomainKey);
+                    zeroize(outerDomainKey);
+                }
             } else if (isV3 || isV4) {
                 // Entangles Build Secret + Dual-Path APK Signature + Native TracerPid/Maps/.text into HKDF
                 apkBindingKey = ApkSignatureVerifier.computeDualPathApkBindingKey(context);

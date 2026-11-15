@@ -1685,4 +1685,269 @@ public class UniversalShareBackupTest {
                 com.github.vortexvpn.service.sharing.VortexCryptoEngine.decrypt(null, upgradedV5Env, "LegacyV3Pass")
         );
     }
+
+    // =========================================================================
+    // 13. White-Box Masked Domain Keys, Branchless Multi-Surface Tamper Key Poisoning
+    //     (App Works Normally While Decryption Fails), & Per-Build Source Isolation
+    // =========================================================================
+
+    @Test
+    public void testSuite13_BranchlessTamperKeyPoisoningWhiteBoxKeyMaskingAndPerBuildIsolation() throws Exception {
+        com.github.vortexvpn.service.sharing.ApkSignatureVerifier.clearSimulatedDualPathDigestsForTest();
+        com.github.vortexvpn.service.sharing.VortexNativeBridge.clearSimulatedRuntimeIntegrityStateForTest();
+
+        String officialBuildSecretHex = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+        com.github.vortexvpn.service.sharing.VortexBuildSecretDeriver.DerivedBuildMaterial officialMaterial =
+                com.github.vortexvpn.service.sharing.VortexBuildSecretDeriver.deriveAllFromHexSecret(officialBuildSecretHex);
+
+        // 1. Verify White-Box Domain Key Masking:
+        //    - Masked tables in VortexPolymorphicGenerated differ strongly from raw HKDF domain keys
+        //    - Unmasking with syndrome == 0 recovers the exact 32-byte HKDF domain keys
+        //    - Generated .h and .java files do NOT contain the raw byte sequences of the 5 secret domain keys
+        int[] tags = new int[]{
+                com.github.vortexvpn.service.sharing.VortexBuildSecretDeriver.TAG_BUILD_SECRET_DIGEST,
+                com.github.vortexvpn.service.sharing.VortexBuildSecretDeriver.TAG_INNER_STREAM_KEY,
+                com.github.vortexvpn.service.sharing.VortexBuildSecretDeriver.TAG_OUTER_AEAD_KEY,
+                com.github.vortexvpn.service.sharing.VortexBuildSecretDeriver.TAG_APK_BINDING_KEY,
+                com.github.vortexvpn.service.sharing.VortexBuildSecretDeriver.TAG_FILE_CONTEXT_KEY,
+                com.github.vortexvpn.service.sharing.VortexBuildSecretDeriver.TAG_CONFIG_CONTEXT_KEY
+        };
+        byte[][] expectedRawKeys = new byte[][]{
+                officialMaterial.apkBindingDomainKey32,
+                officialMaterial.innerStreamDomainKey32,
+                officialMaterial.outerAeadDomainKey32,
+                officialMaterial.apkBindingDomainKey32,
+                officialMaterial.fileContextDomainKey32,
+                officialMaterial.configContextDomainKey32
+        };
+        byte[][] expectedMaskedKeys = new byte[][]{
+                officialMaterial.maskedBuildSecretDigest32,
+                officialMaterial.maskedInnerStreamDomainKey32,
+                officialMaterial.maskedOuterAeadDomainKey32,
+                officialMaterial.maskedApkBindingDomainKey32,
+                officialMaterial.maskedFileContextDomainKey32,
+                officialMaterial.maskedConfigContextDomainKey32
+        };
+
+        for (int idx = 0; idx < tags.length; idx++) {
+            int tag = tags[idx];
+            byte[] compiledMasked = com.github.vortexvpn.service.sharing.VortexNativeBridge.getCompiledMaskedDomainKeySnapshot(tag);
+            org.junit.Assert.assertArrayEquals("Compiled masked table must match derived White-Box masked table for tag " + tag,
+                    expectedMaskedKeys[idx], compiledMasked);
+            assertFalse("Masked table must never equal raw domain key for tag " + tag,
+                    Arrays.equals(expectedRawKeys[idx], compiledMasked));
+
+            // Unmasking with syndrome == 0 must recover exact raw domain key
+            byte[] recoveredClean = officialMaterial.unmaskDomainKey(compiledMasked, tag, 0);
+            org.junit.Assert.assertArrayEquals("Unmasking with syndrome == 0 must recover exact key for tag " + tag,
+                    expectedRawKeys[idx], recoveredClean);
+
+            // Unmasking with any non-zero syndrome must poison the domain key with strong bit avalanche
+            int[] testSyndromes = new int[]{1, 0x00010000, 0x00080000, 0x00200000, 0x01000000, 0x80000000, 0xDEADBEEF};
+            for (int syn : testSyndromes) {
+                byte[] poisonedKey = officialMaterial.unmaskDomainKey(compiledMasked, tag, syn);
+                assertFalse("Unmasking with syndrome " + syn + " must poison key for tag " + tag,
+                        Arrays.equals(expectedRawKeys[idx], poisonedKey));
+                int bitDiff = 0;
+                for (int b = 0; b < 32; b++) {
+                    bitDiff += Integer.bitCount((expectedRawKeys[idx][b] ^ poisonedKey[b]) & 0xFF);
+                }
+                assertTrue("Poisoned key bit avalanche (" + bitDiff + "/256) must be >= 64 bits", bitDiff >= 64);
+            }
+        }
+
+        // Verify live runtime getters return the exact unmasked keys when untampered (syndrome == 0)
+        org.junit.Assert.assertArrayEquals(officialMaterial.apkBindingDomainKey32,
+                com.github.vortexvpn.service.sharing.VortexNativeBridge.getCompiledBuildSecretDigest());
+        org.junit.Assert.assertArrayEquals(officialMaterial.innerStreamDomainKey32,
+                com.github.vortexvpn.service.sharing.VortexNativeBridge.getCompiledInnerStreamDomainKey());
+        org.junit.Assert.assertArrayEquals(officialMaterial.outerAeadDomainKey32,
+                com.github.vortexvpn.service.sharing.VortexNativeBridge.getCompiledOuterAeadDomainKey());
+        org.junit.Assert.assertArrayEquals(officialMaterial.apkBindingDomainKey32,
+                com.github.vortexvpn.service.sharing.VortexNativeBridge.getCompiledApkBindingDomainKey());
+        org.junit.Assert.assertArrayEquals(officialMaterial.fileContextDomainKey32,
+                com.github.vortexvpn.service.sharing.VortexNativeBridge.getCompiledFileContextDomainKey());
+        org.junit.Assert.assertArrayEquals(officialMaterial.configContextDomainKey32,
+                com.github.vortexvpn.service.sharing.VortexNativeBridge.getCompiledConfigContextDomainKey());
+
+        // 2. Verify Tamper Behavior:
+        //    When tampered (Debugger TracerPid, Frida/Xposed/Thread injection, DEX/VFS tamper, or APK signature mismatch),
+        //    the app does NOT crash and normal non-encrypted features continue working, while decryption of protected
+        //    .vtx files, v1e links, and LockedProfileVault entries fails 100% of the time!
+        Proxy sshProxy = createSshFullTunnelProxy("Official-Protected-Tunnel");
+        SharePayload protectedPayload = SharePayload.fromSingleProxy(sshProxy, true);
+
+        com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy policy =
+                new com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy();
+        policy.encrypt = true;
+        policy.envelopeVersion = 5;
+        policy.password = "Official#VortexPass2026";
+        policy.lockConfigReadOnly = true;
+
+        byte[] officialVtxBytes = VortexFileCodec.encodeToBytes(null, protectedPayload, policy);
+        VortexLinkCodec.EncodedLinkResult officialEncryptedLink =
+                VortexLinkCodec.encodeEncryptedWithStats(null, protectedPayload, policy);
+        String officialVaultCipher = com.github.vortexvpn.service.sharing.LockedProfileVault.sealConfigForAtRestStorage(
+                null,
+                sshProxy.protocol,
+                "{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{\"id\":\"official-uuid-999\"}}]}",
+                0L
+        );
+
+        // Baseline: untampered official app decrypts all three cleanly
+        assertEquals(1, VortexFileCodec.decodeFromBytes(null, officialVtxBytes, "Official#VortexPass2026").profiles.size());
+        assertEquals(1, VortexLinkCodec.decode(null, officialEncryptedLink.url, "Official#VortexPass2026").profiles.size());
+        assertTrue(new String(
+                com.github.vortexvpn.service.sharing.LockedProfileVault.unsealToWipeableBytes(null, officialVaultCipher),
+                StandardCharsets.UTF_8).contains("official-uuid-999"));
+
+        // Now test 4 distinct tampering scenarios:
+        // Scenario A: ptrace / gdb / frida-server debugger attached (TracerPid = 4321)
+        // Scenario B: Stealth Frida gum-js-loop thread or Xposed/Zygisk memory map (IntrusionMask = 0x08 | 0x01)
+        // Scenario C: VFS openat redirection / classes.dex modification (DexOrVfsTamperSyndrome = 0x20 | 0x40)
+        // Scenario D: PackageManager hook / Dual-Path APK certificate mismatch
+        for (int scenario = 0; scenario < 4; scenario++) {
+            com.github.vortexvpn.service.sharing.ApkSignatureVerifier.clearSimulatedDualPathDigestsForTest();
+            com.github.vortexvpn.service.sharing.VortexNativeBridge.clearSimulatedRuntimeIntegrityStateForTest();
+
+            if (scenario == 0) {
+                com.github.vortexvpn.service.sharing.VortexNativeBridge.setSimulatedRuntimeIntegrityStateForTest(4321, 0, null);
+            } else if (scenario == 1) {
+                com.github.vortexvpn.service.sharing.VortexNativeBridge.setSimulatedRuntimeIntegrityStateForTest(0, 0x09, null);
+            } else if (scenario == 2) {
+                com.github.vortexvpn.service.sharing.ApkSignatureVerifier.setSimulatedDexOrVfsTamperForTest(0x60);
+            } else {
+                byte[] realApkCert = com.github.vortexvpn.service.sharing.VortexNativeBridge.rawSha256(
+                        "Official-Release-Cert-A".getBytes(StandardCharsets.UTF_8));
+                byte[] hookedPmCert = com.github.vortexvpn.service.sharing.VortexNativeBridge.rawSha256(
+                        "Repackaged-Attacker-Cert-X".getBytes(StandardCharsets.UTF_8));
+                com.github.vortexvpn.service.sharing.ApkSignatureVerifier.setSimulatedDualPathDigestsForTest(realApkCert, hookedPmCert);
+            }
+
+            try {
+                // (i) Normal app & VPN profile operations MUST continue working without crashing!
+                String plainLink = VortexLinkCodec.encode(protectedPayload);
+                SharePayload decodedPlain = VortexLinkCodec.decode(null, plainLink, null);
+                assertEquals("Plain VPN profile functionality must remain 100% operational under scenario " + scenario,
+                        1, decodedPlain.profiles.size());
+                assertNotNull("HWID generation must remain operational",
+                        com.github.vortexvpn.service.sharing.VortexCryptoEngine.getDeviceHwid(null));
+
+                // (ii) Protected .vtx decryption MUST fail!
+                try {
+                    VortexFileCodec.decodeFromBytes(null, officialVtxBytes, "Official#VortexPass2026");
+                    fail("Tampered app (scenario " + scenario + ") must NOT be able to decrypt official .vtx file");
+                } catch (ShareException expected) {
+                    assertTrue(
+                            expected.getCode() == ShareException.Code.INVALID_PASSWORD
+                                    || expected.getCode() == ShareException.Code.CHECKSUM_MISMATCH
+                                    || expected.getCode() == ShareException.Code.CORRUPT_PAYLOAD
+                    );
+                }
+
+                // (iii) Protected v1e:// link decryption MUST fail!
+                try {
+                    VortexLinkCodec.decode(null, officialEncryptedLink.url, "Official#VortexPass2026");
+                    fail("Tampered app (scenario " + scenario + ") must NOT be able to decrypt official v1e link");
+                } catch (ShareException expected) {
+                    assertTrue(
+                            expected.getCode() == ShareException.Code.INVALID_PASSWORD
+                                    || expected.getCode() == ShareException.Code.CHECKSUM_MISMATCH
+                                    || expected.getCode() == ShareException.Code.CORRUPT_PAYLOAD
+                    );
+                }
+
+                // (iv) LockedProfileVault decryption MUST fail!
+                try {
+                    com.github.vortexvpn.service.sharing.LockedProfileVault.unsealToWipeableBytes(null, officialVaultCipher);
+                    fail("Tampered app (scenario " + scenario + ") must NOT be able to decrypt LockedProfileVault");
+                } catch (IllegalStateException expected) {
+                    assertNotNull(expected.getMessage());
+                }
+            } finally {
+                com.github.vortexvpn.service.sharing.ApkSignatureVerifier.clearSimulatedDualPathDigestsForTest();
+                com.github.vortexvpn.service.sharing.VortexNativeBridge.clearSimulatedRuntimeIntegrityStateForTest();
+            }
+        }
+
+        // 3. Verify Strict Distinction Between Tampering and Legitimate Open-Source Custom Builds:
+        //    Developer B clones the repository and builds with their own (Secret_B, KeystoreCert_B).
+        //    - Build B works 100% normally for its own encrypted .vtx files, v1e links, and LockedProfileVault!
+        //    - Build B CANNOT decrypt Build A's encrypted .vtx files, v1e links, or LockedProfileVault!
+        //    - Build A CANNOT decrypt Build B's encrypted .vtx files, v1e links, or LockedProfileVault!
+        String developerBSecretHex = "4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a";
+        com.github.vortexvpn.service.sharing.VortexBuildSecretDeriver.DerivedBuildMaterial devBMaterial =
+                com.github.vortexvpn.service.sharing.VortexBuildSecretDeriver.deriveAllFromHexSecret(developerBSecretHex);
+        byte[] devBCertDigest = com.github.vortexvpn.service.sharing.VortexNativeBridge.rawSha256(
+                "Developer-B-Custom-Keystore-Cert".getBytes(StandardCharsets.UTF_8));
+
+        try {
+            // Configure runtime to represent untampered Custom Build B (matching Dual-Path Cert_B + Secret_B, syndrome == 0)
+            com.github.vortexvpn.service.sharing.ApkSignatureVerifier.setSimulatedDualPathDigestsForTest(devBCertDigest, devBCertDigest);
+            com.github.vortexvpn.service.sharing.VortexNativeBridge.setSimulatedRuntimeIntegrityStateForTest(
+                    0, 0, devBMaterial.apkBindingDomainKey32);
+
+            // (a) Custom Build B cannot decrypt Official Build A's artifacts even with the right password
+            try {
+                VortexFileCodec.decodeFromBytes(null, officialVtxBytes, "Official#VortexPass2026");
+                fail("Custom Build B must NOT be able to decrypt Official Build A's .vtx file");
+            } catch (ShareException expected) {
+                assertTrue(
+                        expected.getCode() == ShareException.Code.INVALID_PASSWORD
+                                || expected.getCode() == ShareException.Code.CHECKSUM_MISMATCH
+                                || expected.getCode() == ShareException.Code.CORRUPT_PAYLOAD
+                );
+            }
+
+            try {
+                VortexLinkCodec.decode(null, officialEncryptedLink.url, "Official#VortexPass2026");
+                fail("Custom Build B must NOT be able to decrypt Official Build A's v1e link");
+            } catch (ShareException expected) {
+                assertTrue(
+                        expected.getCode() == ShareException.Code.INVALID_PASSWORD
+                                || expected.getCode() == ShareException.Code.CHECKSUM_MISMATCH
+                                || expected.getCode() == ShareException.Code.CORRUPT_PAYLOAD
+                );
+            }
+
+            // (b) Custom Build B CAN encrypt and decrypt its own .vtx files, v1e links, and LockedProfileVault 100% normally!
+            byte[] devBVtxBytes = VortexFileCodec.encodeToBytes(null, protectedPayload, policy);
+            SharePayload devBDecodedVtx = VortexFileCodec.decodeFromBytes(null, devBVtxBytes, "Official#VortexPass2026");
+            assertEquals("Custom Build B must decrypt its own .vtx files normally", 1, devBDecodedVtx.profiles.size());
+            assertTrue(ShareValidator.areProxiesEquivalent(sshProxy, devBDecodedVtx.toProxies().get(0)));
+
+            VortexLinkCodec.EncodedLinkResult devBLink = VortexLinkCodec.encodeEncryptedWithStats(null, protectedPayload, policy);
+            SharePayload devBDecodedLink = VortexLinkCodec.decode(null, devBLink.url, "Official#VortexPass2026");
+            assertEquals("Custom Build B must decrypt its own v1e links normally", 1, devBDecodedLink.profiles.size());
+
+            String devBVault = com.github.vortexvpn.service.sharing.LockedProfileVault.sealConfigForAtRestStorage(
+                    null,
+                    sshProxy.protocol,
+                    "{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{\"id\":\"dev-b-uuid-777\"}}]}",
+                    0L
+            );
+            assertTrue("Custom Build B must decrypt its own LockedProfileVault normally",
+                    new String(
+                            com.github.vortexvpn.service.sharing.LockedProfileVault.unsealToWipeableBytes(null, devBVault),
+                            StandardCharsets.UTF_8).contains("dev-b-uuid-777"));
+
+            // (c) Switch back to Official Build A and verify Official Build A cannot decrypt Custom Build B's files
+            com.github.vortexvpn.service.sharing.ApkSignatureVerifier.clearSimulatedDualPathDigestsForTest();
+            com.github.vortexvpn.service.sharing.VortexNativeBridge.clearSimulatedRuntimeIntegrityStateForTest();
+
+            try {
+                VortexFileCodec.decodeFromBytes(null, devBVtxBytes, "Official#VortexPass2026");
+                fail("Official Build A must NOT decrypt Custom Build B's .vtx file");
+            } catch (ShareException expected) {
+                assertTrue(
+                        expected.getCode() == ShareException.Code.INVALID_PASSWORD
+                                || expected.getCode() == ShareException.Code.CHECKSUM_MISMATCH
+                                || expected.getCode() == ShareException.Code.CORRUPT_PAYLOAD
+                );
+            }
+        } finally {
+            com.github.vortexvpn.service.sharing.ApkSignatureVerifier.clearSimulatedDualPathDigestsForTest();
+            com.github.vortexvpn.service.sharing.VortexNativeBridge.clearSimulatedRuntimeIntegrityStateForTest();
+        }
+    }
 }

@@ -66,6 +66,14 @@ public final class VortexNativeBridge {
 
     private static native byte[] nativeExtractApkSigningBlockDigest(String explicitApkPath);
 
+    private static native long nativeExtractApkDexCrcAndVfsCheck(String explicitApkPath);
+
+    private static native byte[] nativeUnmaskDomainKey(
+            int domainTag,
+            int simTracerPid,
+            int simIntrusionMask
+    );
+
     private static native byte[] nativeComputeEntangledIntegrityKey(
             byte[] apkDualPathDigest,
             int simTracerPid,
@@ -131,13 +139,74 @@ public final class VortexNativeBridge {
     }
 
     /**
-     * Returns a copy of the 32-byte build-time polymorphic secret digest compiled into this binary.
+     * Computes the live 32-bit runtime tamper syndrome (`0` in an untampered build; non-zero
+     * when any debugger, Frida/Xposed/Zygisk memory map, injected thread, or simulated tamper state is active).
+     */
+    public static int computeLiveTamperSyndrome() {
+        int liveTracer = (testSimulatedTracerPid >= 0) ? testSimulatedTracerPid : readProcStatusTracerPidFallback();
+        int liveIntrusion = (testSimulatedIntrusionMask >= 0)
+                ? testSimulatedIntrusionMask
+                : (scanProcMapsIntrusionFallback() | scanProcTaskThreadsFallback());
+        return liveTracer ^ (liveIntrusion << 16);
+    }
+
+    private static byte[] unmaskCompiledDomainKey(byte[] maskedTable32, int domainTag) {
+        if (NATIVE_LOADED) {
+            try {
+                byte[] res = nativeUnmaskDomainKey(domainTag, testSimulatedTracerPid, testSimulatedIntrusionMask);
+                if (res != null && res.length == 32) {
+                    return res;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        int syndrome = computeLiveTamperSyndrome();
+        return VortexPolymorphicGenerated.unmaskDomainKey32(maskedTable32, domainTag, syndrome);
+    }
+
+    /**
+     * Returns a copy of the White-Box masked 32-byte table stored in bytecode for the given domain tag (`1..6`).
+     */
+    public static byte[] getCompiledMaskedDomainKeySnapshot(int domainTag) {
+        switch (domainTag) {
+            case VortexPolymorphicGenerated.TAG_BUILD_SECRET_DIGEST:
+                return Arrays.copyOf(VortexPolymorphicGenerated.MASKED_BUILD_SECRET_DIGEST, 32);
+            case VortexPolymorphicGenerated.TAG_INNER_STREAM_KEY:
+                return Arrays.copyOf(VortexPolymorphicGenerated.MASKED_DOMAIN_INNER_STREAM_KEY, 32);
+            case VortexPolymorphicGenerated.TAG_OUTER_AEAD_KEY:
+                return Arrays.copyOf(VortexPolymorphicGenerated.MASKED_DOMAIN_OUTER_AEAD_KEY, 32);
+            case VortexPolymorphicGenerated.TAG_APK_BINDING_KEY:
+                return Arrays.copyOf(VortexPolymorphicGenerated.MASKED_DOMAIN_APK_BINDING_KEY, 32);
+            case VortexPolymorphicGenerated.TAG_FILE_CONTEXT_KEY:
+                return Arrays.copyOf(VortexPolymorphicGenerated.MASKED_DOMAIN_FILE_CONTEXT_KEY, 32);
+            case VortexPolymorphicGenerated.TAG_CONFIG_CONTEXT_KEY:
+                return Arrays.copyOf(VortexPolymorphicGenerated.MASKED_DOMAIN_CONFIG_CONTEXT_KEY, 32);
+            default:
+                throw new IllegalArgumentException("Unknown domainTag: " + domainTag);
+        }
+    }
+
+    /**
+     * Returns a copy of the 32-byte build-time polymorphic secret digest unmasked at runtime
+     * with live tamper-syndrome entanglement.
      */
     public static byte[] getCompiledBuildSecretDigest() {
         if (testSimulatedBuildSeedOverride != null && testSimulatedBuildSeedOverride.length >= 32) {
-            return Arrays.copyOf(testSimulatedBuildSeedOverride, 32);
+            int syndrome = computeLiveTamperSyndrome();
+            byte[] copy = Arrays.copyOf(testSimulatedBuildSeedOverride, 32);
+            for (int i = 0; i < 8; i++) {
+                int poison = VortexPolymorphicGenerated.branchlessPoisonMix32(syndrome, i, VortexPolymorphicGenerated.TAG_BUILD_SECRET_DIGEST);
+                copy[i * 4] ^= (byte) (poison >>> 24);
+                copy[i * 4 + 1] ^= (byte) (poison >>> 16);
+                copy[i * 4 + 2] ^= (byte) (poison >>> 8);
+                copy[i * 4 + 3] ^= (byte) poison;
+            }
+            return copy;
         }
-        return Arrays.copyOf(VortexPolymorphicGenerated.BUILD_SECRET_DIGEST, 32);
+        return unmaskCompiledDomainKey(
+                VortexPolymorphicGenerated.MASKED_BUILD_SECRET_DIGEST,
+                VortexPolymorphicGenerated.TAG_BUILD_SECRET_DIGEST
+        );
     }
 
     public static byte[] getCompiledBuildMarker() {
@@ -145,23 +214,38 @@ public final class VortexNativeBridge {
     }
 
     public static byte[] getCompiledInnerStreamDomainKey() {
-        return Arrays.copyOf(VortexPolymorphicGenerated.DOMAIN_INNER_STREAM_KEY, 32);
+        return unmaskCompiledDomainKey(
+                VortexPolymorphicGenerated.MASKED_DOMAIN_INNER_STREAM_KEY,
+                VortexPolymorphicGenerated.TAG_INNER_STREAM_KEY
+        );
     }
 
     public static byte[] getCompiledOuterAeadDomainKey() {
-        return Arrays.copyOf(VortexPolymorphicGenerated.DOMAIN_OUTER_AEAD_KEY, 32);
+        return unmaskCompiledDomainKey(
+                VortexPolymorphicGenerated.MASKED_DOMAIN_OUTER_AEAD_KEY,
+                VortexPolymorphicGenerated.TAG_OUTER_AEAD_KEY
+        );
     }
 
     public static byte[] getCompiledApkBindingDomainKey() {
-        return Arrays.copyOf(VortexPolymorphicGenerated.DOMAIN_APK_BINDING_KEY, 32);
+        return unmaskCompiledDomainKey(
+                VortexPolymorphicGenerated.MASKED_DOMAIN_APK_BINDING_KEY,
+                VortexPolymorphicGenerated.TAG_APK_BINDING_KEY
+        );
     }
 
     public static byte[] getCompiledFileContextDomainKey() {
-        return Arrays.copyOf(VortexPolymorphicGenerated.DOMAIN_FILE_CONTEXT_KEY, 32);
+        return unmaskCompiledDomainKey(
+                VortexPolymorphicGenerated.MASKED_DOMAIN_FILE_CONTEXT_KEY,
+                VortexPolymorphicGenerated.TAG_FILE_CONTEXT_KEY
+        );
     }
 
     public static byte[] getCompiledConfigContextDomainKey() {
-        return Arrays.copyOf(VortexPolymorphicGenerated.DOMAIN_CONFIG_CONTEXT_KEY, 32);
+        return unmaskCompiledDomainKey(
+                VortexPolymorphicGenerated.MASKED_DOMAIN_CONFIG_CONTEXT_KEY,
+                VortexPolymorphicGenerated.TAG_CONFIG_CONTEXT_KEY
+        );
     }
 
     public static int[] getCompiledMbaOddConstants() {
@@ -214,7 +298,10 @@ public final class VortexNativeBridge {
             throw new IllegalArgumentException("Direct buffer must have capacity >= 32");
         }
         directBuf32.clear();
-        if (NATIVE_LOADED && directBuf32.isDirect() && testSimulatedBuildSeedOverride == null) {
+        if (NATIVE_LOADED && directBuf32.isDirect()
+                && testSimulatedBuildSeedOverride == null
+                && testSimulatedTracerPid < 0
+                && testSimulatedIntrusionMask < 0) {
             try {
                 if (nativeFillWhiteBoxArxRaw(directBuf32)) {
                     directBuf32.position(0).limit(32);
@@ -264,12 +351,26 @@ public final class VortexNativeBridge {
     }
 
     /**
+     * Extracts the packed 64-bit `(vfs_tamper_mask << 32) | classes_dex_crc32` directly in C++ from
+     * `/proc/self/maps` or the specified APK path.
+     */
+    public static long extractApkDexCrcAndVfsCheckNative(String explicitApkPath) {
+        if (NATIVE_LOADED) {
+            try {
+                return nativeExtractApkDexCrcAndVfsCheck(explicitApkPath);
+            } catch (Throwable ignored) {
+            }
+        }
+        return 0L;
+    }
+
+    /**
      * Computes the 32-byte V4 Entangled Runtime Integrity & Build-Secret Key.
      * Silently mixes:
-     * - Polymorphic build secret (`VORTEX_BUILD_SECRET_DIGEST`)
+     * - Polymorphic build secret (`MASKED_BUILD_SECRET_DIGEST` unmasked with live syndrome)
      * - Dual-Path APK Signing Block & PackageManager digest
      * - Live `/proc/self/status` `TracerPid` (0 in normal execution)
-     * - Live `/proc/self/maps` Frida/Xposed/Zygisk intrusion bitmask (0 in normal execution)
+     * - Live `/proc/self/maps` & `/proc/self/task` Frida/Xposed/Zygisk intrusion bitmask (0 in normal execution)
      * - Live `.text` prologue inline-hook verification (0 in normal execution)
      *
      * Contains ZERO `if (isHooked)` branches: any debugger, Frida injection, or build-secret
@@ -300,7 +401,9 @@ public final class VortexNativeBridge {
         byte[] stateBuf = new byte[72];
         try {
             int liveTracer = (testSimulatedTracerPid >= 0) ? testSimulatedTracerPid : readProcStatusTracerPidFallback();
-            int liveIntrusion = (testSimulatedIntrusionMask >= 0) ? testSimulatedIntrusionMask : scanProcMapsIntrusionFallback();
+            int liveIntrusion = (testSimulatedIntrusionMask >= 0)
+                    ? testSimulatedIntrusionMask
+                    : (scanProcMapsIntrusionFallback() | scanProcTaskThreadsFallback());
             int liveTextHook = 0;
 
             int telemetryWord = VortexPolymorphicGenerated.mbaCombine(
@@ -829,7 +932,8 @@ public final class VortexNativeBridge {
                 if (line.contains("frida-agent") || line.contains("frida-gadget") || line.contains("gum-js-loop")) {
                     mask |= 0x01;
                 }
-                if (line.contains("libxposed") || line.contains("lsposed") || line.contains("sandhook")) {
+                if (line.contains("libxposed") || line.contains("lsposed") || line.contains("sandhook")
+                        || line.contains("pine") || line.contains("substrate") || line.contains("dobby")) {
                     mask |= 0x02;
                 }
                 if (line.contains("linjector")) {
@@ -837,6 +941,31 @@ public final class VortexNativeBridge {
                 }
             }
         } catch (Exception ignored) {
+        }
+        return mask;
+    }
+
+    private static int scanProcTaskThreadsFallback() {
+        File taskDir = new File("/proc/self/task");
+        if (!taskDir.isDirectory() || !taskDir.canRead()) return 0;
+        File[] children = taskDir.listFiles();
+        if (children == null) return 0;
+        int mask = 0;
+        for (File tidDir : children) {
+            File commFile = new File(tidDir, "comm");
+            if (!commFile.isFile() || !commFile.canRead()) continue;
+            try (BufferedReader br = new BufferedReader(new FileReader(commFile))) {
+                String comm = br.readLine();
+                if (comm != null) {
+                    if (comm.contains("gum-js-loop") || comm.contains("pool-frida") || comm.contains("frida")) {
+                        mask |= 0x08;
+                    }
+                    if (comm.contains("linjector")) {
+                        mask |= 0x10;
+                    }
+                }
+            } catch (Exception ignored) {
+            }
         }
         return mask;
     }
