@@ -238,7 +238,7 @@ public class VortexLogManager {
             lastErrorCode = null;
             lastErrorMessage = "";
         }
-        if (mainHandler != null) {
+        if (!listeners.isEmpty() && mainHandler != null) {
             mainHandler.post(() -> {
                 for (LogListener listener : listeners) {
                     listener.onLogsCleared();

@@ -58,11 +58,18 @@ public class VortexCryptoEngine {
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
     private static volatile Context appContext;
 
+    private static volatile VortexNativeBridge.PolymorphicShieldVerificationReport lastStartupReport;
+
     public static void init(Context context) {
         if (context != null) {
             appContext = context.getApplicationContext() != null ? context.getApplicationContext() : context;
             SecureTimeKeeper.getTrustedCurrentTimeMillis(appContext);
         }
+        lastStartupReport = VortexNativeBridge.verifyPolymorphicShieldStartupIntegrity();
+    }
+
+    public static VortexNativeBridge.PolymorphicShieldVerificationReport getLastStartupReport() {
+        return lastStartupReport;
     }
 
     public static Context resolveContext(Context context) {

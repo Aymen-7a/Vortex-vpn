@@ -39,6 +39,8 @@ public final class VortexNativeBridge {
     private static volatile int testSimulatedTracerPid = -1;
     private static volatile int testSimulatedIntrusionMask = -1;
     private static volatile byte[] testSimulatedBuildSeedOverride = null;
+    private static volatile int testSimulatedConstantTamperMask = 0;
+    private static volatile int latchedConstantTamperMask = 0;
 
     static {
         boolean loaded = false;
@@ -140,20 +142,33 @@ public final class VortexNativeBridge {
 
     /**
      * Computes the live 32-bit runtime tamper syndrome (`0` in an untampered build; non-zero
-     * when any debugger, Frida/Xposed/Zygisk memory map, injected thread, or simulated tamper state is active).
+     * when any debugger, Frida/Xposed/Zygisk memory map, injected thread, constant-tamper latch,
+     * or simulated tamper state is active).
      */
     public static int computeLiveTamperSyndrome() {
         int liveTracer = (testSimulatedTracerPid >= 0) ? testSimulatedTracerPid : readProcStatusTracerPidFallback();
         int liveIntrusion = (testSimulatedIntrusionMask >= 0)
                 ? testSimulatedIntrusionMask
                 : (scanProcMapsIntrusionFallback() | scanProcTaskThreadsFallback());
-        return liveTracer ^ (liveIntrusion << 16);
+        int constantTamper = (latchedConstantTamperMask | testSimulatedConstantTamperMask) & 0xFF;
+        return liveTracer ^ (liveIntrusion << 16) ^ (constantTamper << 8);
+    }
+
+    private static int getEffectiveNativeIntrusionArg() {
+        int constantTamper = (latchedConstantTamperMask | testSimulatedConstantTamperMask) & 0xFF;
+        if (constantTamper == 0) {
+            return testSimulatedIntrusionMask;
+        }
+        int base = (testSimulatedIntrusionMask >= 0)
+                ? testSimulatedIntrusionMask
+                : (scanProcMapsIntrusionFallback() | scanProcTaskThreadsFallback());
+        return base | (constantTamper << 4);
     }
 
     private static byte[] unmaskCompiledDomainKey(byte[] maskedTable32, int domainTag) {
         if (NATIVE_LOADED) {
             try {
-                byte[] res = nativeUnmaskDomainKey(domainTag, testSimulatedTracerPid, testSimulatedIntrusionMask);
+                byte[] res = nativeUnmaskDomainKey(domainTag, testSimulatedTracerPid, getEffectiveNativeIntrusionArg());
                 if (res != null && res.length == 32) {
                     return res;
                 }
@@ -280,13 +295,337 @@ public final class VortexNativeBridge {
                 : null;
     }
 
+    public static void setSimulatedConstantTamperMaskForTest(int simulatedConstantAnomalyMask) {
+        testSimulatedConstantTamperMask = simulatedConstantAnomalyMask & 0xFF;
+    }
+
     public static void clearSimulatedRuntimeIntegrityStateForTest() {
         testSimulatedTracerPid = -1;
         testSimulatedIntrusionMask = -1;
+        testSimulatedConstantTamperMask = 0;
+        latchedConstantTamperMask = 0;
         if (testSimulatedBuildSeedOverride != null) {
             Arrays.fill(testSimulatedBuildSeedOverride, (byte) 0);
             testSimulatedBuildSeedOverride = null;
         }
+    }
+
+    /**
+     * Immutable, non-sensitive diagnostic report produced during application startup to verify
+     * that the polymorphic shield and all `VORTEX_BUILD_SECRET_HEX` derived constants initialized
+     * properly without exposing any secret or key material.
+     */
+    public static final class PolymorphicShieldVerificationReport {
+        public final boolean verified;
+        public final boolean constantsPresentAndValid;
+        public final boolean sboxBijectionValid;
+        public final boolean mbaAndArxValid;
+        public final int verifiedDomainCount;
+        public final boolean whiteBoxSelfTestPassed;
+        public final boolean nativeLibraryLoaded;
+        public final int constantAnomalyMask;
+        public final int liveTamperSyndrome;
+        public final String publicMarkerId;
+        public final long buildTimestampMs;
+
+        public PolymorphicShieldVerificationReport(
+                boolean verified,
+                boolean constantsPresentAndValid,
+                boolean sboxBijectionValid,
+                boolean mbaAndArxValid,
+                int verifiedDomainCount,
+                boolean whiteBoxSelfTestPassed,
+                boolean nativeLibraryLoaded,
+                int constantAnomalyMask,
+                int liveTamperSyndrome,
+                String publicMarkerId,
+                long buildTimestampMs
+        ) {
+            this.verified = verified;
+            this.constantsPresentAndValid = constantsPresentAndValid;
+            this.sboxBijectionValid = sboxBijectionValid;
+            this.mbaAndArxValid = mbaAndArxValid;
+            this.verifiedDomainCount = verifiedDomainCount;
+            this.whiteBoxSelfTestPassed = whiteBoxSelfTestPassed;
+            this.nativeLibraryLoaded = nativeLibraryLoaded;
+            this.constantAnomalyMask = constantAnomalyMask;
+            this.liveTamperSyndrome = liveTamperSyndrome;
+            this.publicMarkerId = publicMarkerId != null ? publicMarkerId : "UNKNOWN";
+            this.buildTimestampMs = buildTimestampMs;
+        }
+
+        public boolean isVerified() {
+            return verified;
+        }
+
+        public String toSafeDiagnosticLogLine() {
+            return String.format(
+                    java.util.Locale.US,
+                    "PolymorphicShield init: status=%s markerId=%s constants=%s domains=%d/6 sboxBijection=%s mbaArx=%s wbSelfTest=%s engine=%s syndrome=0x%08X",
+                    verified ? "VERIFIED" : "TAMPER_DETECTED",
+                    publicMarkerId,
+                    constantsPresentAndValid ? "VALID" : String.format(java.util.Locale.US, "TAMPERED(0x%02X)", constantAnomalyMask),
+                    verifiedDomainCount,
+                    sboxBijectionValid ? "OK" : "FAIL",
+                    mbaAndArxValid ? "OK" : "FAIL",
+                    whiteBoxSelfTestPassed ? "OK" : "FAIL",
+                    nativeLibraryLoaded ? "NATIVE_JNI" : "JVM_REGISTER",
+                    liveTamperSyndrome
+            );
+        }
+    }
+
+    private static int countDistinctBytes(byte[] arr) {
+        if (arr == null || arr.length == 0) return 0;
+        boolean[] seen = new boolean[256];
+        int count = 0;
+        for (byte b : arr) {
+            int idx = b & 0xFF;
+            if (!seen[idx]) {
+                seen[idx] = true;
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static int countDistinctInts(int[] arr) {
+        if (arr == null || arr.length == 0) return 0;
+        int count = 0;
+        for (int i = 0; i < arr.length; i++) {
+            boolean duplicate = false;
+            for (int j = 0; j < i; j++) {
+                if (arr[i] == arr[j]) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    /**
+     * Validates at runtime that all `VORTEX_BUILD_SECRET_HEX` derived constants (public build marker,
+     * MBA odd multipliers, ARX tables, 256-byte S-Box/Inverse-S-Box mathematical bijection, and all 6
+     * White-Box masked domain tables) are present, non-degenerate, and pass a round-trip White-Box
+     * unmask + off-heap DirectByteBuffer self-test.
+     *
+     * If any constant anomaly or runtime tamper syndrome is detected:
+     * 1. Latches `latchedConstantTamperMask` so unauthorized attempts to zero or patch constants
+     *    poison all derived keys rather than bypassing the polymorphic shield.
+     * 2. Emits a controlled, non-sensitive diagnostic log via `VortexLogManager` so initialization
+     *    or tampering never fails silently.
+     */
+    public static PolymorphicShieldVerificationReport verifyPolymorphicShieldStartupIntegrity() {
+        int anomalyMask = 0;
+        String markerId = "INVALID";
+
+        // 1. Validate public BUILD_MARKER and compiled build timestamp floor (bit 0x01)
+        byte[] marker = VortexPolymorphicGenerated.BUILD_MARKER;
+        long buildTs = getCompiledBuildTimestampMillis();
+        if (marker == null || marker.length != 16 || countDistinctBytes(marker) < 4 || buildTs < 1761955200000L) {
+            anomalyMask |= 0x01;
+        } else {
+            markerId = String.format(
+                    java.util.Locale.US,
+                    "%02X%02X%02X%02X",
+                    marker[0] & 0xFF,
+                    marker[1] & 0xFF,
+                    marker[2] & 0xFF,
+                    marker[3] & 0xFF
+            );
+        }
+
+        // 2. Validate MBA odd constants & non-degenerate MBA combiner (bit 0x02)
+        int[] mba = VortexPolymorphicGenerated.POLYMORPHIC_MBA_CONSTANTS;
+        boolean mbaValid = (mba != null && mba.length == 8 && countDistinctInts(mba) >= 4);
+        if (mbaValid) {
+            for (int v : mba) {
+                if ((v & 1) == 0) {
+                    mbaValid = false;
+                    break;
+                }
+            }
+            if (mba[0] != VortexPolymorphicGenerated.MBA_KEY_1
+                    || mba[1] != VortexPolymorphicGenerated.MBA_KEY_2
+                    || (mba[2] | 1) != VortexPolymorphicGenerated.MBA_XOR_MASK) {
+                mbaValid = false;
+            }
+            int probe1 = VortexPolymorphicGenerated.mbaCombine(0x13579BDF, 0x2468ACE0, 1);
+            int probe2 = VortexPolymorphicGenerated.mbaCombine(0x13579BDF, 0x2468ACE0, 2);
+            if (probe1 == probe2 || probe1 == 0) {
+                mbaValid = false;
+            }
+        }
+        if (!mbaValid) {
+            anomalyMask |= 0x02;
+        }
+
+        // 3. Validate ARX_A & ARX_B tables (bit 0x04)
+        int[] arxA = VortexPolymorphicGenerated.POLYMORPHIC_ARX_A;
+        int[] arxB = VortexPolymorphicGenerated.POLYMORPHIC_ARX_B;
+        boolean arxValid = (arxA != null && arxA.length == 8
+                && arxB != null && arxB.length == 8
+                && countDistinctInts(arxA) >= 4
+                && countDistinctInts(arxB) >= 4
+                && !Arrays.equals(arxA, arxB));
+        if (!arxValid) {
+            anomalyMask |= 0x04;
+        }
+
+        // 4. Validate 256-byte S-Box & Inverse S-Box bijection (bit 0x08)
+        byte[] sbox = VortexPolymorphicGenerated.POLYMORPHIC_SBOX;
+        byte[] invSbox = VortexPolymorphicGenerated.POLYMORPHIC_INV_SBOX;
+        boolean sboxValid = (sbox != null && sbox.length == 256 && invSbox != null && invSbox.length == 256);
+        if (sboxValid) {
+            if ((sbox[0] & 0xFF) == 0) {
+                sboxValid = false;
+            } else {
+                boolean[] seenSbox = new boolean[256];
+                for (int i = 0; i < 256; i++) {
+                    int s = sbox[i] & 0xFF;
+                    int inv = invSbox[s] & 0xFF;
+                    int rev = sbox[invSbox[i] & 0xFF] & 0xFF;
+                    if (seenSbox[s] || inv != i || rev != i) {
+                        sboxValid = false;
+                        break;
+                    }
+                    seenSbox[s] = true;
+                }
+            }
+        }
+        if (!sboxValid) {
+            anomalyMask |= 0x08;
+        }
+
+        // 5. Validate all 6 White-Box Masked Domain Key tables (bit 0x10)
+        byte[][] maskedTables = new byte[][]{
+                VortexPolymorphicGenerated.MASKED_BUILD_SECRET_DIGEST,
+                VortexPolymorphicGenerated.MASKED_DOMAIN_INNER_STREAM_KEY,
+                VortexPolymorphicGenerated.MASKED_DOMAIN_OUTER_AEAD_KEY,
+                VortexPolymorphicGenerated.MASKED_DOMAIN_APK_BINDING_KEY,
+                VortexPolymorphicGenerated.MASKED_DOMAIN_FILE_CONTEXT_KEY,
+                VortexPolymorphicGenerated.MASKED_DOMAIN_CONFIG_CONTEXT_KEY
+        };
+        int validDomainTables = 0;
+        for (int i = 0; i < maskedTables.length; i++) {
+            byte[] t = maskedTables[i];
+            if (t != null && t.length == 32 && countDistinctBytes(t) >= 8) {
+                boolean unique = true;
+                for (int j = 0; j < i; j++) {
+                    if (Arrays.equals(t, maskedTables[j])) {
+                        unique = false;
+                        break;
+                    }
+                }
+                if (unique) {
+                    validDomainTables++;
+                }
+            }
+        }
+        if (validDomainTables != 6) {
+            anomalyMask |= 0x10;
+        }
+
+        // 6. Round-trip White-Box unmask & off-heap ARX self-test (bit 0x20)
+        boolean wbSelfTestOk = false;
+        ByteBuffer directBuf = ByteBuffer.allocateDirect(32);
+        byte[] arxProbe = new byte[32];
+        byte[][] unmaskedProbes = new byte[6][];
+        try {
+            if (sboxValid && mbaValid && arxValid && validDomainTables == 6) {
+                boolean allUnmaskedValid = true;
+                for (int tag = 1; tag <= 6; tag++) {
+                    byte[] unmasked = unmaskCompiledDomainKey(maskedTables[tag - 1], tag);
+                    unmaskedProbes[tag - 1] = unmasked;
+                    if (unmasked == null || unmasked.length != 32
+                            || countDistinctBytes(unmasked) < 8
+                            || Arrays.equals(unmasked, maskedTables[tag - 1])) {
+                        allUnmaskedValid = false;
+                        break;
+                    }
+                }
+                if (allUnmaskedValid) {
+                    // Tag 1 (BUILD_SECRET_DIGEST) and Tag 4 (APK_BINDING_KEY) are masked with distinct
+                    // White-Box masks (!Arrays.equals(maskedTables[0], maskedTables[3])) and must unmask
+                    // to the same 32-byte APK-binding seed, while all 5 domain keys (tags 2..6) must be pairwise distinct.
+                    if (!Arrays.equals(unmaskedProbes[0], unmaskedProbes[3])) {
+                        allUnmaskedValid = false;
+                    }
+                    for (int tagA = 2; tagA <= 6 && allUnmaskedValid; tagA++) {
+                        for (int tagB = tagA + 1; tagB <= 6; tagB++) {
+                            if (Arrays.equals(unmaskedProbes[tagA - 1], unmaskedProbes[tagB - 1])) {
+                                allUnmaskedValid = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                fillWhiteBoxArxDirect(directBuf);
+                directBuf.get(arxProbe);
+                if (allUnmaskedValid && countDistinctBytes(arxProbe) >= 8) {
+                    wbSelfTestOk = true;
+                }
+            }
+        } catch (Throwable t) {
+            wbSelfTestOk = false;
+        } finally {
+            for (int i = 0; i < unmaskedProbes.length; i++) {
+                if (unmaskedProbes[i] != null) {
+                    zeroizeByteArray(unmaskedProbes[i]);
+                }
+            }
+            zeroizeByteArray(arxProbe);
+            zeroizeBuffer(directBuf);
+        }
+        if (!wbSelfTestOk) {
+            anomalyMask |= 0x20;
+        }
+
+        // 7. Honor test-simulated constant tamper state (bit 0x40)
+        if (testSimulatedConstantTamperMask != 0) {
+            anomalyMask |= (testSimulatedConstantTamperMask & 0xFF);
+        }
+
+        if (anomalyMask != 0) {
+            latchedConstantTamperMask |= (anomalyMask & 0xFF);
+        }
+
+        int liveSyndrome = computeLiveTamperSyndrome();
+        boolean nativeLoaded = isNativeLibraryLoaded();
+        boolean constantsOk = (anomalyMask == 0);
+        boolean fullyVerified = constantsOk && (liveSyndrome == 0);
+
+        PolymorphicShieldVerificationReport report = new PolymorphicShieldVerificationReport(
+                fullyVerified,
+                constantsOk,
+                sboxValid && (anomalyMask & 0x08) == 0,
+                mbaValid && arxValid && (anomalyMask & 0x06) == 0,
+                 (anomalyMask & 0x10) == 0 ? validDomainTables : 0,
+                wbSelfTestOk && (anomalyMask & 0x20) == 0,
+                nativeLoaded,
+                anomalyMask,
+                liveSyndrome,
+                markerId,
+                buildTs
+        );
+
+        com.github.vortexvpn.tunnel.VortexLogManager.log("Shield", report.toSafeDiagnosticLogLine());
+        if (!fullyVerified) {
+            com.github.vortexvpn.tunnel.VortexLogManager.log(
+                    "Shield",
+                    String.format(
+                            java.util.Locale.US,
+                            "ALERT: Polymorphic shield tamper/anomaly detected (anomaly=0x%02X syndrome=0x%08X) — domain key schedule poisoned",
+                            anomalyMask,
+                            liveSyndrome
+                    )
+            );
+        }
+        return report;
     }
 
     /**
@@ -301,7 +640,9 @@ public final class VortexNativeBridge {
         if (NATIVE_LOADED && directBuf32.isDirect()
                 && testSimulatedBuildSeedOverride == null
                 && testSimulatedTracerPid < 0
-                && testSimulatedIntrusionMask < 0) {
+                && testSimulatedIntrusionMask < 0
+                && latchedConstantTamperMask == 0
+                && testSimulatedConstantTamperMask == 0) {
             try {
                 if (nativeFillWhiteBoxArxRaw(directBuf32)) {
                     directBuf32.position(0).limit(32);
@@ -386,7 +727,7 @@ public final class VortexNativeBridge {
                 byte[] nativeKey = nativeComputeEntangledIntegrityKey(
                         apkDigest,
                         testSimulatedTracerPid,
-                        testSimulatedIntrusionMask,
+                        getEffectiveNativeIntrusionArg(),
                         testSimulatedBuildSeedOverride
                 );
                 if (nativeKey != null && nativeKey.length == 32) {

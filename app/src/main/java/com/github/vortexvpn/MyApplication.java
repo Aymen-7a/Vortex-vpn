@@ -101,10 +101,38 @@ public class MyApplication extends Application {
         }
     }
 
+    private static volatile com.github.vortexvpn.service.sharing.VortexNativeBridge.PolymorphicShieldVerificationReport lastShieldStartupReport;
+
+    /**
+     * Validates at the main application entry point that all `VORTEX_BUILD_SECRET_HEX` derived
+     * polymorphic shield constants are present, non-degenerate, and untampered, emitting
+     * controlled non-sensitive diagnostic logging so tampering never fails silently.
+     */
+    public static com.github.vortexvpn.service.sharing.VortexNativeBridge.PolymorphicShieldVerificationReport verifyPolymorphicShieldStartup(Context context) {
+        com.github.vortexvpn.service.sharing.VortexCryptoEngine.init(context);
+        com.github.vortexvpn.service.sharing.VortexNativeBridge.PolymorphicShieldVerificationReport report =
+                com.github.vortexvpn.service.sharing.VortexCryptoEngine.getLastStartupReport();
+        if (report == null) {
+            report = com.github.vortexvpn.service.sharing.VortexNativeBridge.verifyPolymorphicShieldStartupIntegrity();
+        }
+        lastShieldStartupReport = report;
+        String safeDiagnosticLine = report.toSafeDiagnosticLogLine();
+        if (report.isVerified()) {
+            Log.i(TAG, safeDiagnosticLine);
+        } else {
+            Log.w(TAG, safeDiagnosticLine);
+        }
+        return report;
+    }
+
+    public static com.github.vortexvpn.service.sharing.VortexNativeBridge.PolymorphicShieldVerificationReport getLastShieldStartupReport() {
+        return lastShieldStartupReport;
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
-        com.github.vortexvpn.service.sharing.VortexCryptoEngine.init(getApplicationContext());
+        verifyPolymorphicShieldStartup(getApplicationContext());
 
         // Apply saved in-app language override (if chosen by the user)
         String savedLang = getAppLanguage(this);

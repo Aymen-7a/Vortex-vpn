@@ -2042,4 +2042,84 @@ public class UniversalShareBackupTest {
             org.apache.commons.io.FileUtils.deleteDirectory(tempRoot);
         }
     }
+
+    @Test
+    public void testSuite15_PolymorphicShieldStartupVerificationAndDiagnosticLogging() throws Exception {
+        com.github.vortexvpn.service.sharing.VortexNativeBridge.clearSimulatedRuntimeIntegrityStateForTest();
+        com.github.vortexvpn.tunnel.VortexLogManager.clear();
+
+        try {
+            // 1. Validate normal startup sequence at main application entry point
+            com.github.vortexvpn.service.sharing.VortexNativeBridge.PolymorphicShieldVerificationReport cleanReport =
+                    MyApplication.verifyPolymorphicShieldStartup(null);
+            assertNotNull("Startup verification report must be recorded", cleanReport);
+            assertTrue("MyApplication.getLastShieldStartupReport must match returned report",
+                    cleanReport == MyApplication.getLastShieldStartupReport());
+            assertTrue("Untampered polymorphic shield must report verified=true", cleanReport.isVerified());
+            assertTrue("All VORTEX_BUILD_SECRET_HEX derived constants must be valid", cleanReport.constantsPresentAndValid);
+            assertTrue("256-byte S-Box bijection must pass", cleanReport.sboxBijectionValid);
+            assertTrue("MBA odd multipliers & ARX tables must pass", cleanReport.mbaAndArxValid);
+            assertEquals("All 6 White-Box masked domain tables must be verified", 6, cleanReport.verifiedDomainCount);
+            assertTrue("White-Box unmask & off-heap ARX self-test must pass", cleanReport.whiteBoxSelfTestPassed);
+            assertEquals("Clean constant anomaly mask must be 0", 0, cleanReport.constantAnomalyMask);
+            assertEquals("Clean live tamper syndrome must be 0", 0, cleanReport.liveTamperSyndrome);
+            assertEquals("Public marker ID must be an 8-char hex fingerprint prefix", 8, cleanReport.publicMarkerId.length());
+
+            // 2. Verify controlled, non-sensitive diagnostic logging was emitted
+            String logsText = com.github.vortexvpn.tunnel.VortexLogManager.getAllLogsAsText();
+            assertTrue("Startup diagnostic log must record status=VERIFIED",
+                    logsText.contains("PolymorphicShield init: status=VERIFIED"));
+            assertTrue("Startup diagnostic log must confirm constants=VALID and domains=6/6",
+                    logsText.contains("constants=VALID domains=6/6 sboxBijection=OK mbaArx=OK wbSelfTest=OK"));
+
+            String envBuildSecret = System.getenv("VORTEX_BUILD_SECRET_HEX");
+            if (envBuildSecret != null && !envBuildSecret.trim().isEmpty()) {
+                assertFalse("Diagnostic log must NEVER leak VORTEX_BUILD_SECRET_HEX",
+                        logsText.toLowerCase(java.util.Locale.US).contains(envBuildSecret.trim().toLowerCase(java.util.Locale.US)));
+            }
+
+            // 3. Seal a V5 payload in clean untampered state
+            byte[] samplePlaintext = "{\"vortex\":\"startup-shield-check\"}".getBytes(StandardCharsets.UTF_8);
+            com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy v5Policy =
+                    new com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy();
+            v5Policy.encrypt = true;
+            com.github.vortexvpn.service.sharing.VortexCryptoEngine.EncryptedEnvelope cleanEnvelope =
+                    com.github.vortexvpn.service.sharing.VortexCryptoEngine.encryptV5(
+                            null,
+                            samplePlaintext,
+                            v5Policy,
+                            com.github.vortexvpn.service.sharing.VortexCryptoEngine.CONTEXT_CONFIG
+                    );
+            assertTrue(Arrays.equals(samplePlaintext,
+                    com.github.vortexvpn.service.sharing.VortexCryptoEngine.decrypt(null, cleanEnvelope, "")));
+
+            // 4. Simulate unauthorized tampering / bypass attempt of derived constants
+            com.github.vortexvpn.tunnel.VortexLogManager.clear();
+            com.github.vortexvpn.service.sharing.VortexNativeBridge.setSimulatedConstantTamperMaskForTest(0x18);
+
+            com.github.vortexvpn.service.sharing.VortexNativeBridge.PolymorphicShieldVerificationReport tamperedReport =
+                    MyApplication.verifyPolymorphicShieldStartup(null);
+            assertNotNull(tamperedReport);
+            assertFalse("Tampered shield constants must NOT pass verification", tamperedReport.isVerified());
+            assertFalse("Tampered shield constants must set constantsPresentAndValid=false", tamperedReport.constantsPresentAndValid);
+            assertTrue("Constant anomaly mask must be non-zero", tamperedReport.constantAnomalyMask != 0);
+            assertTrue("Live tamper syndrome must latch non-zero value", tamperedReport.liveTamperSyndrome != 0);
+
+            String tamperedLogs = com.github.vortexvpn.tunnel.VortexLogManager.getAllLogsAsText();
+            assertTrue("Tampered startup must NOT fail silently — must log status=TAMPER_DETECTED",
+                    tamperedLogs.contains("PolymorphicShield init: status=TAMPER_DETECTED"));
+            assertTrue("Tampered startup must emit explicit Shield ALERT log",
+                    tamperedLogs.contains("ALERT: Polymorphic shield tamper/anomaly detected"));
+
+            // 5. Verify that latched constant tampering poisons the domain key schedule and blocks decryption
+            try {
+                com.github.vortexvpn.service.sharing.VortexCryptoEngine.decrypt(null, cleanEnvelope, "");
+                fail("Decryption must fail when derived constants tamper latch is active");
+            } catch (com.github.vortexvpn.service.sharing.ShareException expected) {
+                assertEquals(com.github.vortexvpn.service.sharing.ShareException.Code.CHECKSUM_MISMATCH, expected.getCode());
+            }
+        } finally {
+            com.github.vortexvpn.service.sharing.VortexNativeBridge.clearSimulatedRuntimeIntegrityStateForTest();
+        }
+    }
 }
