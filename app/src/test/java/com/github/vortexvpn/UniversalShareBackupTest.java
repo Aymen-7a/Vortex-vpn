@@ -2122,4 +2122,137 @@ public class UniversalShareBackupTest {
             com.github.vortexvpn.service.sharing.VortexNativeBridge.clearSimulatedRuntimeIntegrityStateForTest();
         }
     }
+
+    @Test
+    public void testSuite16_AntiHttpCustomReverseEngineeringHardeningFeistelSpongeAndZeroRodataStrings() throws Exception {
+        com.github.vortexvpn.service.sharing.VortexNativeBridge.clearSimulatedRuntimeIntegrityStateForTest();
+        try {
+            // 1. Verify C++ JNI and Pure Java 12-Round White-Box Feistel-ARX-MBA Key Schedule Sponge bit-for-bit equivalence
+            byte[] sampleInputKey = com.github.vortexvpn.service.sharing.VortexNativeBridge.rawSha256(
+                    "VORTEX-FEISTEL-TEST-INPUT".getBytes(StandardCharsets.UTF_8)
+            );
+            byte[] sampleContext = "VORTEX-FEISTEL-SALT-CONTEXT-2026".getBytes(StandardCharsets.UTF_8);
+
+            for (int domainTag = 1; domainTag <= 6; domainTag++) {
+                byte[] nativeOrAuto = com.github.vortexvpn.service.sharing.VortexNativeBridge.transformThroughWhiteBoxFeistel32(
+                        sampleInputKey,
+                        sampleContext,
+                        domainTag
+                );
+                byte[] pureJava = com.github.vortexvpn.service.sharing.VortexNativeBridge.transformThroughWhiteBoxFeistel32PureJava(
+                        sampleInputKey,
+                        sampleContext,
+                        domainTag
+                );
+                assertNotNull(nativeOrAuto);
+                assertEquals(32, nativeOrAuto.length);
+                assertTrue("Native C++ and JVM register Feistel sponge must be bit-for-bit identical for domainTag=" + domainTag,
+                        Arrays.equals(pureJava, nativeOrAuto));
+                assertFalse("Feistel sponge output must never equal input key", Arrays.equals(sampleInputKey, nativeOrAuto));
+            }
+
+            // 2. Verify strict avalanche (~50% bit flip) on 1-bit input change and domain separation (tag 2 = INNER_STREAM, tag 3 = OUTER_AEAD)
+            byte[] flippedInputKey = Arrays.copyOf(sampleInputKey, 32);
+            flippedInputKey[15] ^= 0x01;
+            byte[] outOrig = com.github.vortexvpn.service.sharing.VortexNativeBridge.transformThroughWhiteBoxFeistel32(
+                    sampleInputKey,
+                    sampleContext,
+                    2
+            );
+            byte[] outFlip = com.github.vortexvpn.service.sharing.VortexNativeBridge.transformThroughWhiteBoxFeistel32(
+                    flippedInputKey,
+                    sampleContext,
+                    2
+            );
+            byte[] outOtherDomain = com.github.vortexvpn.service.sharing.VortexNativeBridge.transformThroughWhiteBoxFeistel32(
+                    sampleInputKey,
+                    sampleContext,
+                    3
+            );
+            assertFalse(Arrays.equals(outOrig, outFlip));
+            assertFalse(Arrays.equals(outOrig, outOtherDomain));
+
+            int hammingBits = 0;
+            for (int i = 0; i < 32; i++) {
+                hammingBits += Integer.bitCount((outOrig[i] ^ outFlip[i]) & 0xFF);
+            }
+            assertTrue("1-bit input flip must trigger strong Feistel avalanche (expected 64..192 of 256 bits, got " + hammingBits + ")",
+                    hammingBits >= 64 && hammingBits <= 192);
+
+            // 3. Verify silent branchless key poisoning under simulated Frida / debugger syndrome
+            com.github.vortexvpn.service.sharing.VortexNativeBridge.setSimulatedRuntimeIntegrityStateForTest(4321, 0x01, null);
+            byte[] outPoisoned = com.github.vortexvpn.service.sharing.VortexNativeBridge.transformThroughWhiteBoxFeistel32(
+                    sampleInputKey,
+                    sampleContext,
+                    2
+            );
+            byte[] outPoisonedJava = com.github.vortexvpn.service.sharing.VortexNativeBridge.transformThroughWhiteBoxFeistel32PureJava(
+                    sampleInputKey,
+                    sampleContext,
+                    2
+            );
+            assertTrue("Poisoned C++ and Java Feistel sponge outputs must still match bit-for-bit",
+                    Arrays.equals(outPoisonedJava, outPoisoned));
+            assertFalse("Active TracerPid/Frida syndrome must silently poison Feistel sponge output", Arrays.equals(outOrig, outPoisoned));
+            com.github.vortexvpn.service.sharing.VortexNativeBridge.clearSimulatedRuntimeIntegrityStateForTest();
+
+            // 4. Verify V5 Coupled Non-Linear S-Box + CFB/ARX Inner Cipher defeats Known-Plaintext XOR keystream recovery
+            byte[] iv16 = new byte[16];
+            for (int i = 0; i < 16; i++) iv16[i] = (byte) (i * 19 + 7);
+            byte[] ptA = new byte[64];
+            byte[] ptB = new byte[64];
+            Arrays.fill(ptA, (byte) 0x41);
+            Arrays.fill(ptB, (byte) 0x41);
+            ptB[0] ^= 0x01; // Only byte 0 differs by 1 bit; bytes 1..63 are identical!
+
+            byte[] ctA = com.github.vortexvpn.service.sharing.VortexCryptoEngine.applyV5CoupledInnerCipher(ptA, outOrig, iv16, true);
+            byte[] ctB = com.github.vortexvpn.service.sharing.VortexCryptoEngine.applyV5CoupledInnerCipher(ptB, outOrig, iv16, true);
+
+            assertTrue(Arrays.equals(ptA, com.github.vortexvpn.service.sharing.VortexCryptoEngine.applyV5CoupledInnerCipher(ctA, outOrig, iv16, false)));
+            assertTrue(Arrays.equals(ptB, com.github.vortexvpn.service.sharing.VortexCryptoEngine.applyV5CoupledInnerCipher(ctB, outOrig, iv16, false)));
+
+            int differingTailBytes = 0;
+            for (int i = 1; i < 64; i++) {
+                // In a linear XOR stream cipher, ctA[i] == ctB[i] for all i >= 1 since ptA[i] == ptB[i].
+                // In V5 Coupled CFB/ARX S-Box mode, byte 0's difference cascades non-linearly across subsequent bytes!
+                if (ctA[i] != ctB[i]) {
+                    differingTailBytes++;
+                }
+            }
+            assertTrue("V5 Coupled Inner Cipher must cascade 1-bit change in byte 0 across subsequent bytes (got " + differingTailBytes + "/63)",
+                    differingTailBytes >= 45);
+
+            // 5. Verify compiled libvortex_shield.so contains ZERO plaintext .rodata road-sign strings
+            java.io.File hostSo = new java.io.File("src/test/jniLibs/libvortex_shield.so");
+            if (!hostSo.exists()) {
+                hostSo = new java.io.File("app/src/test/jniLibs/libvortex_shield.so");
+            }
+            if (hostSo.exists()) {
+                byte[] soBytes = org.apache.commons.io.FileUtils.readFileToByteArray(hostSo);
+                String soAscii = new String(soBytes, StandardCharsets.ISO_8859_1);
+                String[] forbiddenRoadSigns = new String[]{
+                        "TracerPid:",
+                        "/proc/self/maps",
+                        "/proc/self/status",
+                        "frida-agent",
+                        "frida-gadget",
+                        "gum-js-loop",
+                        "libxposed",
+                        "lsposed",
+                        "VTX5-CASCADE-CHACHA20-INNER",
+                        "VTX5-CASCADE-AES256-GCM",
+                        "VTX5-CASCADE-STEALTH-CLOAK",
+                        "VTX5-ENVELOPE-CLOAK-STREAM",
+                        "VTX5-ENVELOPE-CLOAK-MAC"
+                };
+                for (String forbidden : forbiddenRoadSigns) {
+                    assertFalse("Compiled libvortex_shield.so must NOT expose plaintext road-sign string '" + forbidden + "' in .rodata",
+                            soAscii.contains(forbidden));
+                }
+            }
+        } finally {
+            com.github.vortexvpn.service.sharing.VortexNativeBridge.clearSimulatedRuntimeIntegrityStateForTest();
+        }
+    }
 }
+

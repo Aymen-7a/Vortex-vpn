@@ -116,6 +116,14 @@ public final class VortexNativeBridge {
             byte[] cloakedBytes
     );
 
+    private static native byte[] nativeTransformWhiteBoxFeistel32(
+            byte[] input32,
+            byte[] contextBytes,
+            int domainTag,
+            int simTracerPid,
+            int simIntrusionMask
+    );
+
     public static boolean isNativeLibraryLoaded() {
         if (!NATIVE_LOADED) return false;
         try {
@@ -566,8 +574,22 @@ public final class VortexNativeBridge {
                 }
                 fillWhiteBoxArxDirect(directBuf);
                 directBuf.get(arxProbe);
-                if (allUnmaskedValid && countDistinctBytes(arxProbe) >= 8) {
-                    wbSelfTestOk = true;
+                byte[] feistelProbe = transformThroughWhiteBoxFeistel32(
+                        arxProbe,
+                        marker,
+                        VortexPolymorphicGenerated.TAG_INNER_STREAM_KEY
+                );
+                try {
+                    if (allUnmaskedValid
+                            && countDistinctBytes(arxProbe) >= 8
+                            && feistelProbe != null
+                            && feistelProbe.length == 32
+                            && countDistinctBytes(feistelProbe) >= 8
+                            && !Arrays.equals(arxProbe, feistelProbe)) {
+                        wbSelfTestOk = true;
+                    }
+                } finally {
+                    zeroizeByteArray(feistelProbe);
                 }
             }
         } catch (Throwable t) {
@@ -1542,6 +1564,137 @@ public final class VortexNativeBridge {
                 zeroizeByteArray(shares128);
                 zeroizeByteArray(maskNonce12);
             }
+        }
+    }
+
+    /**
+     * 12-Round Data-Dependent White-Box Feistel-ARX-MBA Key Schedule Sponge (V5 Anti-Reverse-Engineering):
+     * Defeats static SHA-256 HMAC mid-state extraction (such as `V4_IPAD_STATE`/`V4_OPAD_STATE` in
+     * `HttpCustomAllversion.py`) by transforming 32-byte key material through 12 rounds of non-linear
+     * Mixed Boolean-Arithmetic (MBA), build-specific 256-byte S-Box substitutions, data-dependent
+     * rotations, and Davies-Meyer feed-forward entangled with live runtime tamper syndrome.
+     */
+    public static byte[] transformThroughWhiteBoxFeistel32(
+            byte[] input32,
+            byte[] contextBytes,
+            int domainTag
+    ) {
+        if (input32 == null || input32.length != 32) {
+            throw new IllegalArgumentException("input32 must be 32 bytes");
+        }
+        byte[] ctx = (contextBytes != null) ? contextBytes : new byte[0];
+        if (NATIVE_LOADED) {
+            try {
+                byte[] nativeOut = nativeTransformWhiteBoxFeistel32(
+                        input32,
+                        ctx,
+                        domainTag,
+                        testSimulatedTracerPid,
+                        getEffectiveNativeIntrusionArg()
+                );
+                if (nativeOut != null && nativeOut.length == 32) {
+                    return nativeOut;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return transformThroughWhiteBoxFeistel32PureJava(input32, ctx, domainTag);
+    }
+
+    /**
+     * Bit-for-bit identical pure-register implementation of {@link #transformThroughWhiteBoxFeistel32(byte[], byte[], int)}
+     * for host JVM verification and fallback when JNI is unavailable.
+     */
+    public static byte[] transformThroughWhiteBoxFeistel32PureJava(
+            byte[] input32,
+            byte[] contextBytes,
+            int domainTag
+    ) {
+        if (input32 == null || input32.length != 32) {
+            throw new IllegalArgumentException("input32 must be 32 bytes");
+        }
+        byte[] ctx = (contextBytes != null) ? contextBytes : new byte[0];
+        int effectiveTag = domainTag;
+        byte[] maskedTable;
+        switch (domainTag) {
+            case VortexPolymorphicGenerated.TAG_INNER_STREAM_KEY:
+                maskedTable = VortexPolymorphicGenerated.MASKED_DOMAIN_INNER_STREAM_KEY;
+                break;
+            case VortexPolymorphicGenerated.TAG_OUTER_AEAD_KEY:
+                maskedTable = VortexPolymorphicGenerated.MASKED_DOMAIN_OUTER_AEAD_KEY;
+                break;
+            case VortexPolymorphicGenerated.TAG_APK_BINDING_KEY:
+                maskedTable = VortexPolymorphicGenerated.MASKED_DOMAIN_APK_BINDING_KEY;
+                break;
+            case VortexPolymorphicGenerated.TAG_FILE_CONTEXT_KEY:
+                maskedTable = VortexPolymorphicGenerated.MASKED_DOMAIN_FILE_CONTEXT_KEY;
+                break;
+            case VortexPolymorphicGenerated.TAG_CONFIG_CONTEXT_KEY:
+                maskedTable = VortexPolymorphicGenerated.MASKED_DOMAIN_CONFIG_CONTEXT_KEY;
+                break;
+            default:
+                effectiveTag = VortexPolymorphicGenerated.TAG_BUILD_SECRET_DIGEST;
+                maskedTable = VortexPolymorphicGenerated.MASKED_BUILD_SECRET_DIGEST;
+                break;
+        }
+
+        int syndrome = computeLiveTamperSyndrome();
+        byte[] domainKey = VortexPolymorphicGenerated.unmaskDomainKey32(maskedTable, effectiveTag, syndrome);
+        byte[] ctxDigest = rawHmacSha256(input32, ctx);
+        int[] st = new int[8];
+        try {
+            for (int w = 0; w < 8; w++) {
+                st[w] = readBe32(input32, w * 4)
+                        ^ readBe32(domainKey, w * 4)
+                        ^ readBe32(ctxDigest, (7 - w) * 4);
+            }
+
+            for (int round = 0; round < 12; round++) {
+                for (int i = 0; i < 4; i++) {
+                    int rWord = st[i + 4];
+                    int arxW = (round + i) & 7;
+                    int poison = VortexPolymorphicGenerated.branchlessPoisonMix32(syndrome, arxW, effectiveTag ^ round);
+                    int ka = (VortexPolymorphicGenerated.POLYMORPHIC_ARX_A[arxW] ^ (effectiveTag * 0x045D9F3B)) ^ poison;
+                    int kb = (VortexPolymorphicGenerated.POLYMORPHIC_ARX_B[7 - arxW] + (round * 0x119DE1F3)) ^ Integer.rotateLeft(poison, 13);
+                    int mba = VortexPolymorphicGenerated.mbaCombine(rWord ^ ka, kb, (round << 3) ^ i ^ (effectiveTag << 5));
+
+                    int sb0 = VortexPolymorphicGenerated.POLYMORPHIC_SBOX[(mba >>> 24) & 0xFF] & 0xFF;
+                    int sb1 = VortexPolymorphicGenerated.POLYMORPHIC_SBOX[(mba >>> 16) & 0xFF] & 0xFF;
+                    int sb2 = VortexPolymorphicGenerated.POLYMORPHIC_SBOX[(mba >>> 8) & 0xFF] & 0xFF;
+                    int sb3 = VortexPolymorphicGenerated.POLYMORPHIC_SBOX[mba & 0xFF] & 0xFF;
+                    int sboxWord = (sb0 << 24) | (sb1 << 16) | (sb2 << 8) | sb3;
+
+                    int dataRot = ((rWord >>> 27) ^ (mba >>> 19) ^ round ^ i) & 31;
+                    if (dataRot == 0) dataRot = 17;
+
+                    int fOut = Integer.rotateLeft(sboxWord + mba, dataRot) ^ VortexPolymorphicGenerated.POLYMORPHIC_MBA_CONSTANTS[arxW];
+                    int newR = st[i] ^ fOut;
+                    int newL = Integer.rotateLeft(rWord, ((i * 7) + round + 3) & 31) + (fOut ^ ka);
+                    st[i] = newL;
+                    st[i + 4] = newR;
+                }
+                int tmp = st[0];
+                st[0] = st[1];
+                st[1] = st[2];
+                st[2] = st[3];
+                st[3] = tmp;
+            }
+
+            byte[] out32 = new byte[32];
+            for (int w = 0; w < 8; w++) {
+                int feed = st[w]
+                        ^ readBe32(input32, w * 4)
+                        ^ readBe32(domainKey, ((w + 3) & 7) * 4);
+                out32[w * 4] = (byte) ((VortexPolymorphicGenerated.POLYMORPHIC_SBOX[(feed >>> 24) & 0xFF] & 0xFF) ^ (ctxDigest[w * 4] & 0xFF));
+                out32[w * 4 + 1] = (byte) ((VortexPolymorphicGenerated.POLYMORPHIC_SBOX[(feed >>> 16) & 0xFF] & 0xFF) ^ (ctxDigest[w * 4 + 1] & 0xFF));
+                out32[w * 4 + 2] = (byte) ((VortexPolymorphicGenerated.POLYMORPHIC_SBOX[(feed >>> 8) & 0xFF] & 0xFF) ^ (ctxDigest[w * 4 + 2] & 0xFF));
+                out32[w * 4 + 3] = (byte) ((VortexPolymorphicGenerated.POLYMORPHIC_SBOX[feed & 0xFF] & 0xFF) ^ (ctxDigest[w * 4 + 3] & 0xFF));
+            }
+            return out32;
+        } finally {
+            Arrays.fill(st, 0);
+            zeroizeByteArray(domainKey);
+            zeroizeByteArray(ctxDigest);
         }
     }
 

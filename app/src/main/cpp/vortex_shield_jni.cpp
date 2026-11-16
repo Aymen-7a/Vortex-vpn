@@ -502,15 +502,93 @@ static void vortex_chacha20_block(const uint8_t key[32], uint32_t counter, const
 }
 
 // ============================================================================
-// 5. Native Syscall / Procfs & RAM Integrity Entanglement
+// 5. Native Syscall / Procfs & RAM Integrity Entanglement (Zero-.rodata Strings)
 // ============================================================================
+#define VBO(c) static_cast<uint8_t>(static_cast<uint8_t>(c) ^ 0x5Au)
+
+static inline void vortex_decode_obf(char* out, const uint8_t* enc, size_t len) {
+    for (size_t i = 0; i < len; ++i) {
+        out[i] = static_cast<char>(enc[i] ^ 0x5Au);
+    }
+    out[len] = '\0';
+}
+
+static inline bool vortex_line_contains_obf(const char* line, const uint8_t* enc, size_t len) {
+    char decoded[64];
+    if (len >= sizeof(decoded)) len = sizeof(decoded) - 1;
+    vortex_decode_obf(decoded, enc, len);
+    bool found = (strstr(line, decoded) != nullptr);
+    vortex_secure_zero(decoded, sizeof(decoded));
+    return found;
+}
+
+static const uint8_t OBF_PROC_SELF_STATUS[] = {
+    VBO('/'),VBO('p'),VBO('r'),VBO('o'),VBO('c'),VBO('/'),VBO('s'),VBO('e'),VBO('l'),VBO('f'),VBO('/'),VBO('s'),VBO('t'),VBO('a'),VBO('t'),VBO('u'),VBO('s')
+};
+static const uint8_t OBF_TRACER_PID[] = {
+    VBO('T'),VBO('r'),VBO('a'),VBO('c'),VBO('e'),VBO('r'),VBO('P'),VBO('i'),VBO('d'),VBO(':')
+};
+static const uint8_t OBF_PROC_SELF_MAPS[] = {
+    VBO('/'),VBO('p'),VBO('r'),VBO('o'),VBO('c'),VBO('/'),VBO('s'),VBO('e'),VBO('l'),VBO('f'),VBO('/'),VBO('m'),VBO('a'),VBO('p'),VBO('s')
+};
+static const uint8_t OBF_PROC_SELF_TASK[] = {
+    VBO('/'),VBO('p'),VBO('r'),VBO('o'),VBO('c'),VBO('/'),VBO('s'),VBO('e'),VBO('l'),VBO('f'),VBO('/'),VBO('t'),VBO('a'),VBO('s'),VBO('k')
+};
+static const uint8_t OBF_SLASH_COMM[] = {
+    VBO('/'),VBO('c'),VBO('o'),VBO('m'),VBO('m')
+};
+static const uint8_t OBF_FRIDA_AGENT[] = {
+    VBO('f'),VBO('r'),VBO('i'),VBO('d'),VBO('a'),VBO('-'),VBO('a'),VBO('g'),VBO('e'),VBO('n'),VBO('t')
+};
+static const uint8_t OBF_FRIDA_GADGET[] = {
+    VBO('f'),VBO('r'),VBO('i'),VBO('d'),VBO('a'),VBO('-'),VBO('g'),VBO('a'),VBO('d'),VBO('g'),VBO('e'),VBO('t')
+};
+static const uint8_t OBF_GUM_JS_LOOP[] = {
+    VBO('g'),VBO('u'),VBO('m'),VBO('-'),VBO('j'),VBO('s'),VBO('-'),VBO('l'),VBO('o'),VBO('o'),VBO('p')
+};
+static const uint8_t OBF_POOL_FRIDA[] = {
+    VBO('p'),VBO('o'),VBO('o'),VBO('l'),VBO('-'),VBO('f'),VBO('r'),VBO('i'),VBO('d'),VBO('a')
+};
+static const uint8_t OBF_FRIDA_SHORT[] = {
+    VBO('f'),VBO('r'),VBO('i'),VBO('d'),VBO('a')
+};
+static const uint8_t OBF_LIBXPOSED[] = {
+    VBO('l'),VBO('i'),VBO('b'),VBO('x'),VBO('p'),VBO('o'),VBO('s'),VBO('e'),VBO('d')
+};
+static const uint8_t OBF_LSPOSED[] = {
+    VBO('l'),VBO('s'),VBO('p'),VBO('o'),VBO('s'),VBO('e'),VBO('d')
+};
+static const uint8_t OBF_SANDHOOK[] = {
+    VBO('s'),VBO('a'),VBO('n'),VBO('d'),VBO('h'),VBO('o'),VBO('o'),VBO('k')
+};
+static const uint8_t OBF_PINE[] = {
+    VBO('p'),VBO('i'),VBO('n'),VBO('e')
+};
+static const uint8_t OBF_SUBSTRATE[] = {
+    VBO('s'),VBO('u'),VBO('b'),VBO('s'),VBO('t'),VBO('r'),VBO('a'),VBO('t'),VBO('e')
+};
+static const uint8_t OBF_DOBBY[] = {
+    VBO('d'),VBO('o'),VBO('b'),VBO('b'),VBO('y')
+};
+static const uint8_t OBF_LINJECTOR[] = {
+    VBO('l'),VBO('i'),VBO('n'),VBO('j'),VBO('e'),VBO('c'),VBO('t'),VBO('o'),VBO('r')
+};
+static const uint8_t OBF_CLASSES_DEX[] = {
+    VBO('c'),VBO('l'),VBO('a'),VBO('s'),VBO('s'),VBO('e'),VBO('s'),VBO('.'),VBO('d'),VBO('e'),VBO('x')
+};
+
 static uint32_t read_native_tracer_pid() {
-    FILE* f = fopen("/proc/self/status", "r");
+    char path_buf[32];
+    char hdr_buf[16];
+    vortex_decode_obf(path_buf, OBF_PROC_SELF_STATUS, sizeof(OBF_PROC_SELF_STATUS));
+    FILE* f = fopen(path_buf, "r");
+    vortex_secure_zero(path_buf, sizeof(path_buf));
     if (!f) return 0u;
+    vortex_decode_obf(hdr_buf, OBF_TRACER_PID, sizeof(OBF_TRACER_PID));
     char line[256];
     uint32_t tracer_pid = 0u;
     while (fgets(line, sizeof(line), f)) {
-        if (strncmp(line, "TracerPid:", 10) == 0) {
+        if (strncmp(line, hdr_buf, 10) == 0) {
             const char* p = line + 10;
             while (*p == ' ' || *p == '\t') ++p;
             long val = strtol(p, nullptr, 10);
@@ -520,6 +598,7 @@ static uint32_t read_native_tracer_pid() {
             break;
         }
     }
+    vortex_secure_zero(hdr_buf, sizeof(hdr_buf));
     fclose(f);
     return tracer_pid;
 }
@@ -535,21 +614,30 @@ static uint32_t scan_native_proc_maps_and_find_apk(
     if (apk_inode_out) {
         *apk_inode_out = 0UL;
     }
-    FILE* f = fopen("/proc/self/maps", "r");
+    char maps_path[32];
+    vortex_decode_obf(maps_path, OBF_PROC_SELF_MAPS, sizeof(OBF_PROC_SELF_MAPS));
+    FILE* f = fopen(maps_path, "r");
+    vortex_secure_zero(maps_path, sizeof(maps_path));
     if (!f) return 0u;
 
     char line[1024];
     uint32_t intrusion_mask = 0u;
     while (fgets(line, sizeof(line), f)) {
-        // Check for known dynamic instrumentation frameworks mapped into process memory
-        if (strstr(line, "frida-agent") || strstr(line, "frida-gadget") || strstr(line, "gum-js-loop")) {
+        // Check for known dynamic instrumentation frameworks mapped into process memory (zero .rodata literals)
+        if (vortex_line_contains_obf(line, OBF_FRIDA_AGENT, sizeof(OBF_FRIDA_AGENT)) ||
+            vortex_line_contains_obf(line, OBF_FRIDA_GADGET, sizeof(OBF_FRIDA_GADGET)) ||
+            vortex_line_contains_obf(line, OBF_GUM_JS_LOOP, sizeof(OBF_GUM_JS_LOOP))) {
             intrusion_mask |= 0x01u;
         }
-        if (strstr(line, "libxposed") || strstr(line, "lsposed") || strstr(line, "sandhook")
-                || strstr(line, "pine") || strstr(line, "substrate") || strstr(line, "dobby")) {
+        if (vortex_line_contains_obf(line, OBF_LIBXPOSED, sizeof(OBF_LIBXPOSED)) ||
+            vortex_line_contains_obf(line, OBF_LSPOSED, sizeof(OBF_LSPOSED)) ||
+            vortex_line_contains_obf(line, OBF_SANDHOOK, sizeof(OBF_SANDHOOK)) ||
+            vortex_line_contains_obf(line, OBF_PINE, sizeof(OBF_PINE)) ||
+            vortex_line_contains_obf(line, OBF_SUBSTRATE, sizeof(OBF_SUBSTRATE)) ||
+            vortex_line_contains_obf(line, OBF_DOBBY, sizeof(OBF_DOBBY))) {
             intrusion_mask |= 0x02u;
         }
-        if (strstr(line, "linjector")) {
+        if (vortex_line_contains_obf(line, OBF_LINJECTOR, sizeof(OBF_LINJECTOR))) {
             intrusion_mask |= 0x04u;
         }
 
@@ -567,7 +655,6 @@ static uint32_t scan_native_proc_maps_and_find_apk(
                     apk_path_out[len] = '\0';
 
                     if (apk_inode_out) {
-                        // /proc/self/maps format: address perms offset dev inode pathname
                         unsigned long ino = 0UL;
                         const char* p = line;
                         int field = 0;
@@ -592,8 +679,16 @@ static uint32_t scan_native_proc_maps_and_find_apk(
 // Scans /proc/self/task/<tid>/comm for stealth Frida/Gum/LInjector worker threads even when
 // /proc/self/maps entries are unmapped or cloaked.
 static uint32_t scan_native_proc_task_threads() {
-    DIR* dir = opendir("/proc/self/task");
-    if (!dir) return 0u;
+    char task_dir_path[32];
+    char slash_comm[16];
+    vortex_decode_obf(task_dir_path, OBF_PROC_SELF_TASK, sizeof(OBF_PROC_SELF_TASK));
+    vortex_decode_obf(slash_comm, OBF_SLASH_COMM, sizeof(OBF_SLASH_COMM));
+    DIR* dir = opendir(task_dir_path);
+    if (!dir) {
+        vortex_secure_zero(task_dir_path, sizeof(task_dir_path));
+        vortex_secure_zero(slash_comm, sizeof(slash_comm));
+        return 0u;
+    }
 
     uint32_t mask = 0u;
     struct dirent* entry;
@@ -602,19 +697,25 @@ static uint32_t scan_native_proc_task_threads() {
 
     while ((entry = readdir(dir)) != nullptr) {
         if (entry->d_name[0] < '0' || entry->d_name[0] > '9') continue;
-        snprintf(comm_path, sizeof(comm_path), "/proc/self/task/%s/comm", entry->d_name);
+        snprintf(comm_path, sizeof(comm_path), "%s/%s%s", task_dir_path, entry->d_name, slash_comm);
         FILE* cf = fopen(comm_path, "r");
+        vortex_secure_zero(comm_path, sizeof(comm_path));
         if (!cf) continue;
         if (fgets(comm_buf, sizeof(comm_buf), cf)) {
-            if (strstr(comm_buf, "gum-js-loop") || strstr(comm_buf, "pool-frida") || strstr(comm_buf, "frida")) {
+            if (vortex_line_contains_obf(comm_buf, OBF_GUM_JS_LOOP, sizeof(OBF_GUM_JS_LOOP)) ||
+                vortex_line_contains_obf(comm_buf, OBF_POOL_FRIDA, sizeof(OBF_POOL_FRIDA)) ||
+                vortex_line_contains_obf(comm_buf, OBF_FRIDA_SHORT, sizeof(OBF_FRIDA_SHORT))) {
                 mask |= 0x08u;
             }
-            if (strstr(comm_buf, "linjector")) {
+            if (vortex_line_contains_obf(comm_buf, OBF_LINJECTOR, sizeof(OBF_LINJECTOR))) {
                 mask |= 0x10u;
             }
         }
+        vortex_secure_zero(comm_buf, sizeof(comm_buf));
         fclose(cf);
     }
+    vortex_secure_zero(task_dir_path, sizeof(task_dir_path));
+    vortex_secure_zero(slash_comm, sizeof(slash_comm));
     closedir(dir);
     return mask;
 }
@@ -730,7 +831,11 @@ static uint32_t extract_apk_dex_crc32_and_vfs_check_native(
                     uint16_t extra_len = static_cast<uint16_t>(cd_buf[pos + 30] | (cd_buf[pos + 31] << 8));
                     uint16_t comment_len = static_cast<uint16_t>(cd_buf[pos + 32] | (cd_buf[pos + 33] << 8));
                     if (pos + 46 + name_len > cd_size) break;
-                    if (name_len == 11 && memcmp(cd_buf + pos + 46, "classes.dex", 11) == 0) {
+                    char dex_name[16];
+                    vortex_decode_obf(dex_name, OBF_CLASSES_DEX, sizeof(OBF_CLASSES_DEX));
+                    bool is_classes_dex = (name_len == 11 && memcmp(cd_buf + pos + 46, dex_name, 11) == 0);
+                    vortex_secure_zero(dex_name, sizeof(dex_name));
+                    if (is_classes_dex) {
                         found_dex = true;
                         if (classes_dex_crc_out) *classes_dex_crc_out = crc32;
                         if (crc32 == 0u || uncomp_size == 0u) {
@@ -1060,20 +1165,138 @@ static void vortex_reconstruct_key_4way(const uint8_t shares128[128], const uint
 // Pass 2: NIST SP 800-38D AES-256-GCM authenticated encryption (14-round AES-256 + GF(2^128) GHASH).
 // Pass 3: Stealth Ciphertext & 128-bit GMAC Tag Cloaking (ChaCha20 block + Polymorphic S-Box whitening)
 //         so the output has zero structural or statistical fingerprint of AES-GCM.
-static void derive_cascade_subkey(const uint8_t master32[32], const char* domainLabel, const uint8_t iv12[12], uint8_t outSubkey32[32]) {
+static const uint8_t OBF_LBL_CASCADE_CHACHA[] = {
+    VBO('V'),VBO('T'),VBO('X'),VBO('5'),VBO('-'),VBO('C'),VBO('A'),VBO('S'),VBO('C'),VBO('A'),VBO('D'),VBO('E'),VBO('-'),VBO('C'),VBO('H'),VBO('A'),VBO('C'),VBO('H'),VBO('A'),VBO('2'),VBO('0'),VBO('-'),VBO('I'),VBO('N'),VBO('N'),VBO('E'),VBO('R'),VBO('|')
+};
+static const uint8_t OBF_LBL_CASCADE_AESGCM[] = {
+    VBO('V'),VBO('T'),VBO('X'),VBO('5'),VBO('-'),VBO('C'),VBO('A'),VBO('S'),VBO('C'),VBO('A'),VBO('D'),VBO('E'),VBO('-'),VBO('A'),VBO('E'),VBO('S'),VBO('2'),VBO('5'),VBO('6'),VBO('-'),VBO('G'),VBO('C'),VBO('M'),VBO('|')
+};
+static const uint8_t OBF_LBL_CASCADE_CLOAK[] = {
+    VBO('V'),VBO('T'),VBO('X'),VBO('5'),VBO('-'),VBO('C'),VBO('A'),VBO('S'),VBO('C'),VBO('A'),VBO('D'),VBO('E'),VBO('-'),VBO('S'),VBO('T'),VBO('E'),VBO('A'),VBO('L'),VBO('T'),VBO('H'),VBO('-'),VBO('C'),VBO('L'),VBO('O'),VBO('A'),VBO('K'),VBO('|')
+};
+static const uint8_t OBF_LBL_ENV_STREAM[] = {
+    VBO('V'),VBO('T'),VBO('X'),VBO('5'),VBO('-'),VBO('E'),VBO('N'),VBO('V'),VBO('E'),VBO('L'),VBO('O'),VBO('P'),VBO('E'),VBO('-'),VBO('C'),VBO('L'),VBO('O'),VBO('A'),VBO('K'),VBO('-'),VBO('S'),VBO('T'),VBO('R'),VBO('E'),VBO('A'),VBO('M'),VBO('|')
+};
+static const uint8_t OBF_LBL_ENV_MAC[] = {
+    VBO('V'),VBO('T'),VBO('X'),VBO('5'),VBO('-'),VBO('E'),VBO('N'),VBO('V'),VBO('E'),VBO('L'),VBO('O'),VBO('P'),VBO('E'),VBO('-'),VBO('C'),VBO('L'),VBO('O'),VBO('A'),VBO('K'),VBO('-'),VBO('M'),VBO('A'),VBO('C'),VBO('|')
+};
+
+// 12-Round Data-Dependent White-Box Feistel-ARX-MBA Key Schedule Sponge:
+// Defeats static mid-state extraction (like V4_IPAD_STATE/V4_OPAD_STATE in HttpCustomAllversion.py)
+// by mixing the 256-bit state across 12 rounds of non-linear MBA, build-specific 256-byte S-Box
+// lookups, data-dependent rotations, and Davies-Meyer feed-forward.
+static void vortex_whitebox_feistel_sponge_32(
+        const uint8_t input32[32],
+        const uint8_t* context_bytes,
+        size_t context_len,
+        uint32_t domain_tag,
+        uint32_t syndrome,
+        uint8_t out32[32]
+) {
+    const uint8_t* masked_table = VORTEX_MASKED_BUILD_SECRET_DIGEST;
+    switch (domain_tag) {
+        case VORTEX_TAG_INNER_STREAM_KEY:
+            masked_table = VORTEX_MASKED_DOMAIN_INNER_STREAM_KEY;
+            break;
+        case VORTEX_TAG_OUTER_AEAD_KEY:
+            masked_table = VORTEX_MASKED_DOMAIN_OUTER_AEAD_KEY;
+            break;
+        case VORTEX_TAG_APK_BINDING_KEY:
+            masked_table = VORTEX_MASKED_DOMAIN_APK_BINDING_KEY;
+            break;
+        case VORTEX_TAG_FILE_CONTEXT_KEY:
+            masked_table = VORTEX_MASKED_DOMAIN_FILE_CONTEXT_KEY;
+            break;
+        case VORTEX_TAG_CONFIG_CONTEXT_KEY:
+            masked_table = VORTEX_MASKED_DOMAIN_CONFIG_CONTEXT_KEY;
+            break;
+        default:
+            domain_tag = VORTEX_TAG_BUILD_SECRET_DIGEST;
+            masked_table = VORTEX_MASKED_BUILD_SECRET_DIGEST;
+            break;
+    }
+
+    uint8_t domain_key[32];
+    uint8_t ctx_digest[32];
+    vortex_unmask_domain_key_32(masked_table, domain_tag, syndrome, domain_key);
+    vortex_hmac_sha256(input32, 32, context_bytes, context_len, ctx_digest);
+
+    uint32_t st[8];
+    for (int w = 0; w < 8; ++w) {
+        st[w] = read_be32(input32 + w * 4)
+              ^ read_be32(domain_key + w * 4)
+              ^ read_be32(ctx_digest + (7 - w) * 4);
+    }
+
+    for (uint32_t round = 0u; round < 12u; ++round) {
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            uint32_t r_word = st[i + 4u];
+            uint32_t arx_w = (round + i) & 7u;
+            uint32_t poison = vortex_branchless_poison_mix32(syndrome, arx_w, domain_tag ^ round);
+            uint32_t ka = (VORTEX_POLYMORPHIC_ARX_A[arx_w] ^ (domain_tag * 0x045D9F3Bu)) ^ poison;
+            uint32_t kb = (VORTEX_POLYMORPHIC_ARX_B[7u - arx_w] + (round * 0x119DE1F3u)) ^ rotl32(poison, 13);
+            uint32_t mba = vortex_mba_combine(r_word ^ ka, kb, (round << 3u) ^ i ^ (domain_tag << 5u));
+
+            uint32_t sb0 = static_cast<uint32_t>(VORTEX_POLYMORPHIC_SBOX[(mba >> 24) & 0xFFu]);
+            uint32_t sb1 = static_cast<uint32_t>(VORTEX_POLYMORPHIC_SBOX[(mba >> 16) & 0xFFu]);
+            uint32_t sb2 = static_cast<uint32_t>(VORTEX_POLYMORPHIC_SBOX[(mba >> 8) & 0xFFu]);
+            uint32_t sb3 = static_cast<uint32_t>(VORTEX_POLYMORPHIC_SBOX[mba & 0xFFu]);
+            uint32_t sbox_word = (sb0 << 24) | (sb1 << 16) | (sb2 << 8) | sb3;
+
+            int data_rot = static_cast<int>(((r_word >> 27) ^ (mba >> 19) ^ round ^ i) & 31u);
+            if (data_rot == 0) data_rot = 17;
+
+            uint32_t f_out = rotl32(sbox_word + mba, data_rot) ^ VORTEX_POLYMORPHIC_MBA_CONSTANTS[arx_w];
+            uint32_t new_r = st[i] ^ f_out;
+            uint32_t new_l = rotl32(r_word, static_cast<int>(((i * 7u) + round + 3u) & 31u)) + (f_out ^ ka);
+            st[i] = new_l;
+            st[i + 4u] = new_r;
+        }
+        uint32_t tmp = st[0];
+        st[0] = st[1];
+        st[1] = st[2];
+        st[2] = st[3];
+        st[3] = tmp;
+    }
+
+    // Davies-Meyer feed-forward + non-linear S-Box output whitening
+    for (int w = 0; w < 8; ++w) {
+        uint32_t feed = st[w]
+                      ^ read_be32(input32 + w * 4)
+                      ^ read_be32(domain_key + ((w + 3) & 7) * 4);
+        out32[w * 4 + 0] = static_cast<uint8_t>(VORTEX_POLYMORPHIC_SBOX[(feed >> 24) & 0xFFu] ^ ctx_digest[w * 4 + 0]);
+        out32[w * 4 + 1] = static_cast<uint8_t>(VORTEX_POLYMORPHIC_SBOX[(feed >> 16) & 0xFFu] ^ ctx_digest[w * 4 + 1]);
+        out32[w * 4 + 2] = static_cast<uint8_t>(VORTEX_POLYMORPHIC_SBOX[(feed >> 8) & 0xFFu] ^ ctx_digest[w * 4 + 2]);
+        out32[w * 4 + 3] = static_cast<uint8_t>(VORTEX_POLYMORPHIC_SBOX[feed & 0xFFu] ^ ctx_digest[w * 4 + 3]);
+    }
+
+    vortex_secure_zero(st, sizeof(st));
+    vortex_secure_zero(domain_key, sizeof(domain_key));
+    vortex_secure_zero(ctx_digest, sizeof(ctx_digest));
+}
+
+static void derive_cascade_subkey_obf(
+        const uint8_t master32[32],
+        const uint8_t* obfLabel,
+        size_t labelLen,
+        const uint8_t iv12[12],
+        uint8_t outSubkey32[32]
+) {
     uint8_t wb_arx[32];
     vortex_compute_whitebox_arx_32(wb_arx);
-    size_t label_len = strlen(domainLabel);
+    char label_buf[64];
+    if (labelLen > 48) labelLen = 48;
+    vortex_decode_obf(label_buf, obfLabel, labelLen);
     uint8_t msg[96];
     size_t pos = 0;
-    if (label_len > 48) label_len = 48;
-    memcpy(msg + pos, domainLabel, label_len);
-    pos += label_len;
+    memcpy(msg + pos, label_buf, labelLen);
+    pos += labelLen;
     memcpy(msg + pos, iv12, 12);
     pos += 12;
     memcpy(msg + pos, wb_arx, 32);
     pos += 32;
     vortex_hmac_sha256(master32, 32, msg, pos, outSubkey32);
+    vortex_secure_zero(label_buf, sizeof(label_buf));
     vortex_secure_zero(wb_arx, sizeof(wb_arx));
     vortex_secure_zero(msg, sizeof(msg));
 }
@@ -1123,9 +1346,9 @@ static void vortex_dual_cascade_aead_seal(
     uint8_t k_chacha_inner[32];
     uint8_t k_aes_gcm[32];
     uint8_t k_stealth_cloak[32];
-    derive_cascade_subkey(key32, "VTX5-CASCADE-CHACHA20-INNER|", iv12, k_chacha_inner);
-    derive_cascade_subkey(key32, "VTX5-CASCADE-AES256-GCM|", iv12, k_aes_gcm);
-    derive_cascade_subkey(key32, "VTX5-CASCADE-STEALTH-CLOAK|", iv12, k_stealth_cloak);
+    derive_cascade_subkey_obf(key32, OBF_LBL_CASCADE_CHACHA, sizeof(OBF_LBL_CASCADE_CHACHA), iv12, k_chacha_inner);
+    derive_cascade_subkey_obf(key32, OBF_LBL_CASCADE_AESGCM, sizeof(OBF_LBL_CASCADE_AESGCM), iv12, k_aes_gcm);
+    derive_cascade_subkey_obf(key32, OBF_LBL_CASCADE_CLOAK, sizeof(OBF_LBL_CASCADE_CLOAK), iv12, k_stealth_cloak);
 
     uint8_t* stage1 = static_cast<uint8_t*>(malloc(pt_len > 0 ? pt_len : 1));
     uint8_t* stage2 = static_cast<uint8_t*>(malloc(pt_len + 16));
@@ -1170,9 +1393,9 @@ static bool vortex_dual_cascade_aead_open(
     uint8_t k_chacha_inner[32];
     uint8_t k_aes_gcm[32];
     uint8_t k_stealth_cloak[32];
-    derive_cascade_subkey(key32, "VTX5-CASCADE-CHACHA20-INNER|", iv12, k_chacha_inner);
-    derive_cascade_subkey(key32, "VTX5-CASCADE-AES256-GCM|", iv12, k_aes_gcm);
-    derive_cascade_subkey(key32, "VTX5-CASCADE-STEALTH-CLOAK|", iv12, k_stealth_cloak);
+    derive_cascade_subkey_obf(key32, OBF_LBL_CASCADE_CHACHA, sizeof(OBF_LBL_CASCADE_CHACHA), iv12, k_chacha_inner);
+    derive_cascade_subkey_obf(key32, OBF_LBL_CASCADE_AESGCM, sizeof(OBF_LBL_CASCADE_AESGCM), iv12, k_aes_gcm);
+    derive_cascade_subkey_obf(key32, OBF_LBL_CASCADE_CLOAK, sizeof(OBF_LBL_CASCADE_CLOAK), iv12, k_stealth_cloak);
 
     uint8_t* uncloaked_ct_tag = static_cast<uint8_t*>(malloc(total_len));
     uint8_t* stage1 = static_cast<uint8_t*>(malloc(ct_len > 0 ? ct_len : 1));
@@ -1694,8 +1917,8 @@ Java_com_github_vortexvpn_service_sharing_VortexNativeBridge_nativeCloakStealthE
     uint8_t cloak_key[32];
     uint8_t mac_key[32];
     vortex_compute_whitebox_arx_32(wb_arx);
-    derive_cascade_subkey(wb_arx, "VTX5-ENVELOPE-CLOAK-STREAM|", nonce, cloak_key);
-    derive_cascade_subkey(wb_arx, "VTX5-ENVELOPE-CLOAK-MAC|", nonce, mac_key);
+    derive_cascade_subkey_obf(wb_arx, OBF_LBL_ENV_STREAM, sizeof(OBF_LBL_ENV_STREAM), nonce, cloak_key);
+    derive_cascade_subkey_obf(wb_arx, OBF_LBL_ENV_MAC, sizeof(OBF_LBL_ENV_MAC), nonce, mac_key);
 
     // Format: [4B magic "VX5E"][12B nonce][in_len cloaked bytes][16B truncated HMAC-SHA256 tag]
     size_t out_len = 4 + 12 + static_cast<size_t>(in_len) + 16;
@@ -1781,8 +2004,8 @@ Java_com_github_vortexvpn_service_sharing_VortexNativeBridge_nativeUncloakStealt
     uint8_t cloak_key[32];
     uint8_t mac_key[32];
     vortex_compute_whitebox_arx_32(wb_arx);
-    derive_cascade_subkey(wb_arx, "VTX5-ENVELOPE-CLOAK-STREAM|", nonce, cloak_key);
-    derive_cascade_subkey(wb_arx, "VTX5-ENVELOPE-CLOAK-MAC|", nonce, mac_key);
+    derive_cascade_subkey_obf(wb_arx, OBF_LBL_ENV_STREAM, sizeof(OBF_LBL_ENV_STREAM), nonce, cloak_key);
+    derive_cascade_subkey_obf(wb_arx, OBF_LBL_ENV_MAC, sizeof(OBF_LBL_ENV_MAC), nonce, mac_key);
 
     uint8_t full_mac[32];
     vortex_hmac_sha256(mac_key, 32, in_buf, 16 + body_len, full_mac);
@@ -1807,4 +2030,55 @@ Java_com_github_vortexvpn_service_sharing_VortexNativeBridge_nativeUncloakStealt
     vortex_secure_zero(full_mac, sizeof(full_mac));
     return result;
 }
+
+extern "C"
+JNIEXPORT jbyteArray JNICALL
+Java_com_github_vortexvpn_service_sharing_VortexNativeBridge_nativeTransformWhiteBoxFeistel32(
+        JNIEnv* env,
+        jclass /* clazz */,
+        jbyteArray input32Arr,
+        jbyteArray contextBytesArr,
+        jint domainTag,
+        jint simTracerPid,
+        jint simIntrusionMask
+) {
+    if (!input32Arr || env->GetArrayLength(input32Arr) != 32) return nullptr;
+    uint8_t in_key[32];
+    env->GetByteArrayRegion(input32Arr, 0, 32, reinterpret_cast<jbyte*>(in_key));
+
+    jsize ctx_len = contextBytesArr ? env->GetArrayLength(contextBytesArr) : 0;
+    uint8_t* ctx_buf = nullptr;
+    if (ctx_len > 0) {
+        ctx_buf = static_cast<uint8_t*>(malloc(static_cast<size_t>(ctx_len)));
+        if (!ctx_buf) {
+            vortex_secure_zero(in_key, sizeof(in_key));
+            return nullptr;
+        }
+        env->GetByteArrayRegion(contextBytesArr, 0, ctx_len, reinterpret_cast<jbyte*>(ctx_buf));
+    }
+
+    uint32_t syndrome = compute_native_live_tamper_syndrome(simTracerPid, simIntrusionMask);
+    uint8_t out_key[32];
+    vortex_whitebox_feistel_sponge_32(
+            in_key,
+            ctx_buf ? ctx_buf : reinterpret_cast<const uint8_t*>(""),
+            static_cast<size_t>(ctx_len > 0 ? ctx_len : 0),
+            static_cast<uint32_t>(domainTag),
+            syndrome,
+            out_key
+    );
+
+    jbyteArray ret = env->NewByteArray(32);
+    if (ret) {
+        env->SetByteArrayRegion(ret, 0, 32, reinterpret_cast<const jbyte*>(out_key));
+    }
+    if (ctx_buf) {
+        vortex_secure_zero(ctx_buf, static_cast<size_t>(ctx_len));
+        free(ctx_buf);
+    }
+    vortex_secure_zero(in_key, sizeof(in_key));
+    vortex_secure_zero(out_key, sizeof(out_key));
+    return ret;
+}
+
 

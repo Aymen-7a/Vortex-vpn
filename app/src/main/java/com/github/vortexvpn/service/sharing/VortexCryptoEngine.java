@@ -288,8 +288,28 @@ public class VortexCryptoEngine {
             kInner = hkdfExpand(masterKey, hkdfInfoInner, 32);
             kOuter = hkdfExpand(masterKey, hkdfInfoOuter, 32);
 
-            // Layer 1 (Inner): Polymorphic Build-Secret S-Box + HMAC-SHA256 Counter Stream
-            innerCiphertext = applyInnerCipher(plaintext, kInner, ivInner, true, true);
+            if (env.version == 5) {
+                byte[] feistelInner = VortexNativeBridge.transformThroughWhiteBoxFeistel32(
+                        kInner,
+                        salt,
+                        VortexPolymorphicGenerated.TAG_INNER_STREAM_KEY
+                );
+                byte[] feistelOuter = VortexNativeBridge.transformThroughWhiteBoxFeistel32(
+                        kOuter,
+                        salt,
+                        VortexPolymorphicGenerated.TAG_OUTER_AEAD_KEY
+                );
+                zeroize(kInner);
+                zeroize(kOuter);
+                kInner = feistelInner;
+                kOuter = feistelOuter;
+
+                // Layer 1 (V5 Coupled Inner): Double Polymorphic S-Box + Ciphertext Feedback (CFB/ARX) Stream
+                innerCiphertext = applyV5CoupledInnerCipher(plaintext, kInner, ivInner, true);
+            } else {
+                // Layer 1 (Legacy V3/V4 Inner): Polymorphic Build-Secret S-Box + HMAC-SHA256 Counter Stream
+                innerCiphertext = applyInnerCipher(plaintext, kInner, ivInner, true, true);
+            }
 
             // Layer 2 (Outer): 4-Way Split-Key White-Box Masking + Native Triple-Cascade AEAD
             byte[] aad = buildCanonicalAad(env);
@@ -443,6 +463,23 @@ public class VortexCryptoEngine {
             kInner = hkdfExpand(masterKey, hkdfInfoInner, 32);
             kOuter = hkdfExpand(masterKey, hkdfInfoOuter, 32);
 
+            if (isV5) {
+                byte[] feistelInner = VortexNativeBridge.transformThroughWhiteBoxFeistel32(
+                        kInner,
+                        salt,
+                        VortexPolymorphicGenerated.TAG_INNER_STREAM_KEY
+                );
+                byte[] feistelOuter = VortexNativeBridge.transformThroughWhiteBoxFeistel32(
+                        kOuter,
+                        salt,
+                        VortexPolymorphicGenerated.TAG_OUTER_AEAD_KEY
+                );
+                zeroize(kInner);
+                zeroize(kOuter);
+                kInner = feistelInner;
+                kOuter = feistelOuter;
+            }
+
             // Layer 2 (Outer): 4-Way Split-Key White-Box Masking + Native Triple-Cascade AEAD Open
             byte[] aad = buildCanonicalAad(env);
             try (VortexNativeBridge.SplitKeySession splitOuter = new VortexNativeBridge.SplitKeySession(kOuter)) {
@@ -472,8 +509,11 @@ public class VortexCryptoEngine {
                 }
             }
 
-            // Layer 1 (Inner): Reverse Polymorphic S-Box + HMAC-SHA256 Counter Stream
-            return applyInnerCipher(innerCiphertext, kInner, ivInner, false, isV3 || isV4 || isV5);
+            // Layer 1 (Inner): Reverse V5 Coupled Non-Linear S-Box CFB/ARX or V2/V3/V4 Stream
+            if (isV5) {
+                return applyV5CoupledInnerCipher(innerCiphertext, kInner, ivInner, false);
+            }
+            return applyInnerCipher(innerCiphertext, kInner, ivInner, false, isV3 || isV4);
         } catch (ShareException e) {
             throw e;
         } catch (Exception e) {
@@ -703,6 +743,54 @@ public class VortexCryptoEngine {
                 out[i] = usePolymorphicSbox
                         ? VortexPolymorphicGenerated.POLYMORPHIC_INV_SBOX[sub & 0xFF]
                         : (byte) sub;
+            }
+        }
+        zeroize(keystream);
+        return out;
+    }
+
+    /**
+     * V5 Coupled Non-Linear S-Box + Ciphertext Feedback (CFB/ARX) Inner Cipher:
+     * Defeats Known-Plaintext XOR keystream recovery (`HttpCustomAllversion.py` style stream attacks)
+     * by chaining two rounds of build-specific `POLYMORPHIC_SBOX` lookups with modular addition,
+     * data-dependent bit rotations, and 2-stage non-linear ciphertext feedback (`prevC1`, `prevC2`).
+     */
+    public static byte[] applyV5CoupledInnerCipher(
+            byte[] input,
+            byte[] key32,
+            byte[] iv16,
+            boolean encrypt
+    ) {
+        byte[] keystream = generateHmacSha256Keystream(key32, iv16, input.length);
+        int mask = key32[31] & 0xFF;
+        int prevC1 = (iv16[0] ^ key32[15]) & 0xFF;
+        int prevC2 = (iv16[15] ^ key32[16]) & 0xFF;
+
+        byte[] out = new byte[input.length];
+        for (int i = 0; i < input.length; i++) {
+            int fbMix = (VortexPolymorphicGenerated.POLYMORPHIC_SBOX[(prevC1 + (i & 0xFF)) & 0xFF] & 0xFF)
+                    ^ (VortexPolymorphicGenerated.POLYMORPHIC_SBOX[(prevC2 ^ ((i * 37) & 0xFF)) & 0xFF] & 0xFF);
+            int dynRot = (((key32[i & 31] & 0xFF) ^ prevC1 ^ i) % 7) + 1;
+            int ksByte = (keystream[i] & 0xFF) ^ fbMix;
+
+            if (encrypt) {
+                int s1 = VortexPolymorphicGenerated.POLYMORPHIC_SBOX[input[i] & 0xFF] & 0xFF;
+                int mixed = (s1 + prevC1) & 0xFF;
+                int s2 = VortexPolymorphicGenerated.POLYMORPHIC_SBOX[mixed ^ (mask ^ (i & 0xFF))] & 0xFF;
+                int rotated = ((s2 << dynRot) | (s2 >>> (8 - dynRot))) & 0xFF;
+                int ctByte = (rotated ^ ksByte) & 0xFF;
+                out[i] = (byte) ctByte;
+                prevC2 = prevC1;
+                prevC1 = ctByte;
+            } else {
+                int ctByte = input[i] & 0xFF;
+                int rotated = (ctByte ^ ksByte) & 0xFF;
+                int s2 = ((rotated >>> dynRot) | (rotated << (8 - dynRot))) & 0xFF;
+                int mixed = (VortexPolymorphicGenerated.POLYMORPHIC_INV_SBOX[s2] & 0xFF) ^ (mask ^ (i & 0xFF));
+                int s1 = (mixed - prevC1) & 0xFF;
+                out[i] = VortexPolymorphicGenerated.POLYMORPHIC_INV_SBOX[s1];
+                prevC2 = prevC1;
+                prevC1 = ctByte;
             }
         }
         zeroize(keystream);
