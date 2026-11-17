@@ -6,6 +6,9 @@
 #include <stdlib.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/syscall.h>
 
 #if __has_include("vortex_generated_polymorphic.h")
 #include "vortex_generated_polymorphic.h"
@@ -576,31 +579,154 @@ static const uint8_t OBF_LINJECTOR[] = {
 static const uint8_t OBF_CLASSES_DEX[] = {
     VBO('c'),VBO('l'),VBO('a'),VBO('s'),VBO('s'),VBO('e'),VBO('s'),VBO('.'),VBO('d'),VBO('e'),VBO('x')
 };
+static const uint8_t OBF_DOT_APK[] = {
+    VBO('.'),VBO('a'),VBO('p'),VBO('k')
+};
+static const uint8_t OBF_DATA_APP[] = {
+    VBO('/'),VBO('d'),VBO('a'),VBO('t'),VBO('a'),VBO('/'),VBO('a'),VBO('p'),VBO('p'),VBO('/')
+};
+static const uint8_t OBF_PKG_NAME[] = {
+    VBO('c'),VBO('o'),VBO('m'),VBO('.'),VBO('g'),VBO('i'),VBO('t'),VBO('h'),VBO('u'),VBO('b'),VBO('.'),VBO('v'),VBO('o'),VBO('r'),VBO('t'),VBO('e'),VBO('x'),VBO('v'),VBO('p'),VBO('n')
+};
+static const uint8_t OBF_KILLER_APP[] = {
+    VBO('K'),VBO('i'),VBO('l'),VBO('l'),VBO('e'),VBO('r'),VBO('A'),VBO('p'),VBO('p'),VBO('l'),VBO('i'),VBO('c'),VBO('a'),VBO('t'),VBO('i'),VBO('o'),VBO('n')
+};
+static const uint8_t OBF_SIGN_KILLER[] = {
+    VBO('S'),VBO('i'),VBO('g'),VBO('n'),VBO('a'),VBO('t'),VBO('u'),VBO('r'),VBO('e'),VBO('K'),VBO('i'),VBO('l'),VBO('l'),VBO('e'),VBO('r')
+};
+
+// Direct Linux Kernel Syscall Wrappers (Bypassing libc.so PLT/GOT & Inline Hooks on open/fopen/read/close)
+static inline int vortex_sys_openat_ro(const char* path) {
+    if (!path) return -1;
+#if defined(__aarch64__)
+    register long x0 __asm__("x0") = AT_FDCWD;
+    register const char* x1 __asm__("x1") = path;
+    register long x2 __asm__("x2") = O_RDONLY | O_CLOEXEC;
+    register long x3 __asm__("x3") = 0;
+    register long x8 __asm__("x8") = 56; // __NR_openat on aarch64
+    __asm__ __volatile__("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x8) : "memory", "cc");
+    return (x0 < 0) ? -1 : static_cast<int>(x0);
+#elif defined(__x86_64__)
+    long ret;
+    register long r10 __asm__("r10") = 0;
+    __asm__ __volatile__(
+        "syscall"
+        : "=a"(ret)
+        : "a"(257L), "D"(static_cast<long>(AT_FDCWD)), "S"(path), "d"(static_cast<long>(O_RDONLY | O_CLOEXEC)), "r"(r10)
+        : "rcx", "r11", "memory", "cc"
+    );
+    return (ret < 0) ? -1 : static_cast<int>(ret);
+#elif defined(SYS_openat)
+    long r = syscall(SYS_openat, AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0);
+    return (r < 0) ? -1 : static_cast<int>(r);
+#else
+    return open(path, O_RDONLY | O_CLOEXEC);
+#endif
+}
+
+static inline ssize_t vortex_sys_read(int fd, void* buf, size_t count) {
+#if defined(__aarch64__)
+    register long x0 __asm__("x0") = fd;
+    register void* x1 __asm__("x1") = buf;
+    register size_t x2 __asm__("x2") = count;
+    register long x8 __asm__("x8") = 63; // __NR_read on aarch64
+    __asm__ __volatile__("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory", "cc");
+    return (x0 < 0) ? -1 : static_cast<ssize_t>(x0);
+#elif defined(__x86_64__)
+    long ret;
+    __asm__ __volatile__(
+        "syscall"
+        : "=a"(ret)
+        : "a"(0L), "D"(static_cast<long>(fd)), "S"(buf), "d"(count)
+        : "rcx", "r11", "memory", "cc"
+    );
+    return (ret < 0) ? -1 : static_cast<ssize_t>(ret);
+#elif defined(SYS_read)
+    return static_cast<ssize_t>(syscall(SYS_read, fd, buf, count));
+#else
+    return read(fd, buf, count);
+#endif
+}
+
+static inline void vortex_sys_close(int fd) {
+    if (fd < 0) return;
+#if defined(__aarch64__)
+    register long x0 __asm__("x0") = fd;
+    register long x8 __asm__("x8") = 57; // __NR_close on aarch64
+    __asm__ __volatile__("svc #0" : "+r"(x0) : "r"(x8) : "memory", "cc");
+#elif defined(__x86_64__)
+    long ret;
+    __asm__ __volatile__(
+        "syscall"
+        : "=a"(ret)
+        : "a"(3L), "D"(static_cast<long>(fd))
+        : "rcx", "r11", "memory", "cc"
+    );
+    (void)ret;
+#elif defined(SYS_close)
+    syscall(SYS_close, fd);
+#else
+    close(fd);
+#endif
+}
+
+static uint32_t parse_tracer_pid_from_status_buf(const char* buf, size_t len, const char* hdr_buf) {
+    if (!buf || len == 0) return 0u;
+    size_t i = 0;
+    while (i + 10 < len) {
+        if (memcmp(buf + i, hdr_buf, 10) == 0) {
+            const char* p = buf + i + 10;
+            while (p < buf + len && (*p == ' ' || *p == '\t')) ++p;
+            long val = strtol(p, nullptr, 10);
+            return (val > 0) ? static_cast<uint32_t>(val) : 0u;
+        }
+        while (i < len && buf[i] != '\n') ++i;
+        if (i < len && buf[i] == '\n') ++i;
+    }
+    return 0u;
+}
 
 static uint32_t read_native_tracer_pid() {
     char path_buf[32];
     char hdr_buf[16];
     vortex_decode_obf(path_buf, OBF_PROC_SELF_STATUS, sizeof(OBF_PROC_SELF_STATUS));
-    FILE* f = fopen(path_buf, "r");
-    vortex_secure_zero(path_buf, sizeof(path_buf));
-    if (!f) return 0u;
     vortex_decode_obf(hdr_buf, OBF_TRACER_PID, sizeof(OBF_TRACER_PID));
-    char line[256];
-    uint32_t tracer_pid = 0u;
-    while (fgets(line, sizeof(line), f)) {
-        if (strncmp(line, hdr_buf, 10) == 0) {
-            const char* p = line + 10;
-            while (*p == ' ' || *p == '\t') ++p;
-            long val = strtol(p, nullptr, 10);
-            if (val > 0) {
-                tracer_pid = static_cast<uint32_t>(val);
-            }
-            break;
+
+    // Path 1: Direct Linux kernel syscall (__NR_openat + __NR_read), immune to libc fopen/fgets hooks
+    uint32_t sys_tracer_pid = 0u;
+    int sys_fd = vortex_sys_openat_ro(path_buf);
+    if (sys_fd >= 0) {
+        char raw_status[2048];
+        ssize_t n = vortex_sys_read(sys_fd, raw_status, sizeof(raw_status) - 1);
+        vortex_sys_close(sys_fd);
+        if (n > 0) {
+            raw_status[n] = '\0';
+            sys_tracer_pid = parse_tracer_pid_from_status_buf(raw_status, static_cast<size_t>(n), hdr_buf);
+            vortex_secure_zero(raw_status, sizeof(raw_status));
         }
     }
+
+    // Path 2: Standard libc stdio cross-check
+    uint32_t libc_tracer_pid = 0u;
+    FILE* f = fopen(path_buf, "r");
+    vortex_secure_zero(path_buf, sizeof(path_buf));
+    if (f) {
+        char line[256];
+        while (fgets(line, sizeof(line), f)) {
+            if (strncmp(line, hdr_buf, 10) == 0) {
+                const char* p = line + 10;
+                while (*p == ' ' || *p == '\t') ++p;
+                long val = strtol(p, nullptr, 10);
+                if (val > 0) {
+                    libc_tracer_pid = static_cast<uint32_t>(val);
+                }
+                break;
+            }
+        }
+        fclose(f);
+    }
     vortex_secure_zero(hdr_buf, sizeof(hdr_buf));
-    fclose(f);
-    return tracer_pid;
+    return (sys_tracer_pid != 0u) ? sys_tracer_pid : libc_tracer_pid;
 }
 
 static uint32_t scan_native_proc_maps_and_find_apk(
@@ -637,20 +763,23 @@ static uint32_t scan_native_proc_maps_and_find_apk(
             vortex_line_contains_obf(line, OBF_DOBBY, sizeof(OBF_DOBBY))) {
             intrusion_mask |= 0x02u;
         }
-        if (vortex_line_contains_obf(line, OBF_LINJECTOR, sizeof(OBF_LINJECTOR))) {
+        if (vortex_line_contains_obf(line, OBF_LINJECTOR, sizeof(OBF_LINJECTOR)) ||
+            vortex_line_contains_obf(line, OBF_KILLER_APP, sizeof(OBF_KILLER_APP)) ||
+            vortex_line_contains_obf(line, OBF_SIGN_KILLER, sizeof(OBF_SIGN_KILLER))) {
             intrusion_mask |= 0x04u;
         }
 
-        // Extract mapped base.apk path and its kernel inode if present
+        // Extract mapped base.apk path and its kernel inode if present (zero plaintext .rodata strings)
         if (apk_path_out && apk_path_cap > 0 && apk_path_out[0] == '\0') {
             const char* slash = strchr(line, '/');
-            if (slash && strstr(slash, ".apk")) {
+            if (slash && vortex_line_contains_obf(slash, OBF_DOT_APK, sizeof(OBF_DOT_APK))) {
                 size_t len = strlen(slash);
                 while (len > 0 && (slash[len - 1] == '\n' || slash[len - 1] == '\r' || slash[len - 1] == ' ')) {
                     --len;
                 }
                 if (len > 4 && len < apk_path_cap &&
-                    (strstr(slash, "/data/app/") || strstr(slash, "com.github.vortexvpn"))) {
+                    (vortex_line_contains_obf(slash, OBF_DATA_APP, sizeof(OBF_DATA_APP)) ||
+                     vortex_line_contains_obf(slash, OBF_PKG_NAME, sizeof(OBF_PKG_NAME)))) {
                     memcpy(apk_path_out, slash, len);
                     apk_path_out[len] = '\0';
 
@@ -721,31 +850,34 @@ static uint32_t scan_native_proc_task_threads() {
 }
 
 // Checks the first instructions of our critical native functions in `.text` for inline hook trampolines
-// (e.g., Frida Gum Interceptor ARM64 `LDR X16, #8; BR X16` = 0x58000050 / 0xD61F0200 or x86_64 `JMP` = 0xE9 / 0xFF 0x25).
+// (e.g., Frida Gum Interceptor ARM64 `LDR X16, #8; BR X16` = 0x58000050 / 0xD61F0200, unconditional B, BRK,
+// or x86_64 `JMP` = 0xE9 / 0xFF 0x25 / `INT3` = 0xCC).
 static uint32_t verify_native_text_prologue_unhooked() {
-    const uint8_t* fn_ptrs[4] = {
+    const uint8_t* fn_ptrs[6] = {
         reinterpret_cast<const uint8_t*>(&vortex_secure_zero),
         reinterpret_cast<const uint8_t*>(&vortex_aes256_gcm_crypt_and_tag),
         reinterpret_cast<const uint8_t*>(&vortex_hmac_sha256),
-        reinterpret_cast<const uint8_t*>(&vortex_chacha20_block)
+        reinterpret_cast<const uint8_t*>(&vortex_chacha20_block),
+        reinterpret_cast<const uint8_t*>(&read_native_tracer_pid),
+        reinterpret_cast<const uint8_t*>(&scan_native_proc_maps_and_find_apk)
     };
     uint32_t hook_flags = 0u;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 6; ++i) {
         uintptr_t raw_addr = reinterpret_cast<uintptr_t>(fn_ptrs[i]);
-        // Clear Thumb bit on ARM32 if set
         const uint8_t* code = reinterpret_cast<const uint8_t*>(raw_addr & ~static_cast<uintptr_t>(1u));
         if (!code) continue;
 #if defined(__aarch64__)
         uint32_t insn0 = read_le32(code);
         uint32_t insn1 = read_le32(code + 4);
-        // Frida / Dobby ARM64 absolute trampoline: LDR X16/X17, #8 (0x58000050 / 0x58000051) + BR X16/X17 (0xD61F0200 / 0xD61F0220)
+        // Frida / Dobby / ShadowHook ARM64 trampolines: LDR X16/X17 + BR X16/X17, or BRK (#0xD4200000 mask)
         if ((insn0 == 0x58000050u && insn1 == 0xD61F0200u) ||
-            (insn0 == 0x58000051u && insn1 == 0xD61F0220u)) {
+            (insn0 == 0x58000051u && insn1 == 0xD61F0220u) ||
+            ((insn0 & 0xFFE0001Fu) == 0xD4200000u)) {
             hook_flags |= (1u << i);
         }
 #elif defined(__x86_64__) || defined(__i386__)
-        // x86/x86_64 relative JMP (0xE9) or indirect absolute JMP (0xFF 0x25) at function entry
-        if (code[0] == 0xE9u || (code[0] == 0xFFu && code[1] == 0x25u)) {
+        // x86/x86_64 relative JMP (0xE9), indirect JMP (0xFF 0x25), or INT3 software breakpoint (0xCC)
+        if (code[0] == 0xE9u || code[0] == 0xCCu || (code[0] == 0xFFu && code[1] == 0x25u)) {
             hook_flags |= (1u << i);
         }
 #endif
@@ -753,9 +885,10 @@ static uint32_t verify_native_text_prologue_unhooked() {
     return hook_flags;
 }
 
-// Verifies that opening `apk_path` resolves to the exact same kernel inode mapped in `/proc/self/maps`
-// (defeating VFS open/fopen redirection hooks like KillerApplication / MT Manager) and extracts the
-// Central Directory CRC32 of `classes.dex`.
+// Verifies that opening `apk_path` via BOTH libc `fopen` AND direct Linux kernel syscall (`__NR_openat`)
+// resolves to the exact same kernel inode and byte size mapped in `/proc/self/maps`
+// (defeating VFS open/fopen/fstat redirection hooks like KillerApplication / NP Manager Signature Killer)
+// and extracts the Central Directory CRC32 of `classes.dex`.
 static uint32_t extract_apk_dex_crc32_and_vfs_check_native(
         const char* apk_path,
         unsigned long expected_maps_inode,
@@ -768,13 +901,36 @@ static uint32_t extract_apk_dex_crc32_and_vfs_check_native(
     if (!f) return 0u;
 
     uint32_t vfs_tamper_mask = 0u;
-    if (expected_maps_inode > 0UL) {
-        struct stat st;
-        if (fstat(fileno(f), &st) == 0 && st.st_ino > 0UL) {
-            if (static_cast<unsigned long>(st.st_ino) != expected_maps_inode) {
-                // Userspace open/fopen hook redirected base.apk to a different file inode!
+    struct stat libc_st;
+    bool has_libc_stat = (fstat(fileno(f), &libc_st) == 0);
+
+    // Direct kernel syscall openat + SYS_fstat cross-verification against libc PLT/GOT hooks
+    int sys_fd = vortex_sys_openat_ro(apk_path);
+    if (sys_fd >= 0) {
+        struct stat sys_st;
+#if defined(SYS_fstat)
+        bool has_sys_stat = (syscall(SYS_fstat, sys_fd, &sys_st) == 0);
+#else
+        bool has_sys_stat = (fstat(sys_fd, &sys_st) == 0);
+#endif
+        vortex_sys_close(sys_fd);
+        if (has_sys_stat && has_libc_stat) {
+            if (sys_st.st_ino != libc_st.st_ino || sys_st.st_size != libc_st.st_size || sys_st.st_dev != libc_st.st_dev) {
+                // libc fopen/fstat was hooked to redirect base.apk to a spoofed file!
+                vfs_tamper_mask |= 0x80u;
+            }
+        }
+        if (has_sys_stat && expected_maps_inode > 0UL && sys_st.st_ino > 0UL) {
+            if (static_cast<unsigned long>(sys_st.st_ino) != expected_maps_inode) {
                 vfs_tamper_mask |= 0x20u;
             }
+        }
+    }
+
+    if (expected_maps_inode > 0UL && has_libc_stat && libc_st.st_ino > 0UL) {
+        if (static_cast<unsigned long>(libc_st.st_ino) != expected_maps_inode) {
+            // Userspace open/fopen hook redirected base.apk to a different file inode!
+            vfs_tamper_mask |= 0x20u;
         }
     }
 
@@ -866,14 +1022,34 @@ static bool extract_apk_signing_block_cert_sha256_native(
     FILE* f = fopen(apk_path, "rb");
     if (!f) return false;
 
-    if (expected_maps_inode > 0UL) {
-        struct stat st;
-        if (fstat(fileno(f), &st) == 0 && st.st_ino > 0UL &&
-            static_cast<unsigned long>(st.st_ino) != expected_maps_inode) {
-            // VFS open redirection detected: refuse fake signing block
+    struct stat libc_st;
+    bool has_libc_st = (fstat(fileno(f), &libc_st) == 0);
+    int sys_fd = vortex_sys_openat_ro(apk_path);
+    if (sys_fd >= 0) {
+        struct stat sys_st;
+#if defined(SYS_fstat)
+        bool has_sys_st = (syscall(SYS_fstat, sys_fd, &sys_st) == 0);
+#else
+        bool has_sys_st = (fstat(sys_fd, &sys_st) == 0);
+#endif
+        vortex_sys_close(sys_fd);
+        if (has_sys_st && has_libc_st &&
+            (sys_st.st_ino != libc_st.st_ino || sys_st.st_size != libc_st.st_size || sys_st.st_dev != libc_st.st_dev)) {
             fclose(f);
             return false;
         }
+        if (has_sys_st && expected_maps_inode > 0UL && sys_st.st_ino > 0UL &&
+            static_cast<unsigned long>(sys_st.st_ino) != expected_maps_inode) {
+            fclose(f);
+            return false;
+        }
+    }
+
+    if (expected_maps_inode > 0UL && has_libc_st && libc_st.st_ino > 0UL &&
+        static_cast<unsigned long>(libc_st.st_ino) != expected_maps_inode) {
+        // VFS open redirection detected: refuse fake signing block
+        fclose(f);
+        return false;
     }
 
     if (fseek(f, 0, SEEK_END) != 0) {
@@ -1283,6 +1459,7 @@ static void derive_cascade_subkey_obf(
         uint8_t outSubkey32[32]
 ) {
     uint8_t wb_arx[32];
+    uint8_t pre_feistel[32];
     vortex_compute_whitebox_arx_32(wb_arx);
     char label_buf[64];
     if (labelLen > 48) labelLen = 48;
@@ -1295,7 +1472,16 @@ static void derive_cascade_subkey_obf(
     pos += 12;
     memcpy(msg + pos, wb_arx, 32);
     pos += 32;
-    vortex_hmac_sha256(master32, 32, msg, pos, outSubkey32);
+    vortex_hmac_sha256(master32, 32, msg, pos, pre_feistel);
+    vortex_whitebox_feistel_sponge_32(
+            pre_feistel,
+            msg,
+            pos,
+            VORTEX_TAG_OUTER_AEAD_KEY,
+            0u,
+            outSubkey32
+    );
+    vortex_secure_zero(pre_feistel, sizeof(pre_feistel));
     vortex_secure_zero(label_buf, sizeof(label_buf));
     vortex_secure_zero(wb_arx, sizeof(wb_arx));
     vortex_secure_zero(msg, sizeof(msg));

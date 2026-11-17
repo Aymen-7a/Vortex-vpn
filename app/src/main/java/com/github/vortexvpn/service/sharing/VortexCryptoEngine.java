@@ -285,6 +285,10 @@ public class VortexCryptoEngine {
                 hkdfInfoOuter = buildHkdfInfoWithApkBinding("vortex-shield-v4-outer-aead", apkBindingKey);
             }
 
+            if (env.version == 5) {
+                stretchV5MasterKeyInPlace(masterKey, salt, apkBindingKey);
+            }
+
             kInner = hkdfExpand(masterKey, hkdfInfoInner, 32);
             kOuter = hkdfExpand(masterKey, hkdfInfoOuter, 32);
 
@@ -312,10 +316,14 @@ public class VortexCryptoEngine {
             }
 
             // Layer 2 (Outer): 4-Way Split-Key White-Box Masking + Native Triple-Cascade AEAD
-            byte[] aad = buildCanonicalAad(env);
+            byte[] aad = (env.version == 5)
+                    ? buildCanonicalAadWithKeyCommitment(env, kInner, kOuter, salt, ivInner, ivOuter)
+                    : buildCanonicalAad(env);
             byte[] outerCiphertext;
             try (VortexNativeBridge.SplitKeySession splitOuter = new VortexNativeBridge.SplitKeySession(kOuter)) {
                 outerCiphertext = splitOuter.seal(ivOuter, aad, innerCiphertext);
+            } finally {
+                zeroize(aad);
             }
 
             env.ciphertextB64 = b64Encode(outerCiphertext);
@@ -460,6 +468,10 @@ public class VortexCryptoEngine {
                 hkdfInfoOuter = "vortex-shield-v2-outer-aead".getBytes(StandardCharsets.UTF_8);
             }
 
+            if (isV5) {
+                stretchV5MasterKeyInPlace(masterKey, salt, apkBindingKey);
+            }
+
             kInner = hkdfExpand(masterKey, hkdfInfoInner, 32);
             kOuter = hkdfExpand(masterKey, hkdfInfoOuter, 32);
 
@@ -481,9 +493,13 @@ public class VortexCryptoEngine {
             }
 
             // Layer 2 (Outer): 4-Way Split-Key White-Box Masking + Native Triple-Cascade AEAD Open
-            byte[] aad = buildCanonicalAad(env);
+            byte[] aad = isV5
+                    ? buildCanonicalAadWithKeyCommitment(env, kInner, kOuter, salt, ivInner, ivOuter)
+                    : buildCanonicalAad(env);
             try (VortexNativeBridge.SplitKeySession splitOuter = new VortexNativeBridge.SplitKeySession(kOuter)) {
                 innerCiphertext = splitOuter.open(ivOuter, aad, outerCiphertext);
+            } finally {
+                zeroize(aad);
             }
             if (innerCiphertext == null) {
                 if (env.requiresPassword) {
@@ -527,6 +543,44 @@ public class VortexCryptoEngine {
             zeroize(kOuter);
             zeroize(innerCiphertext);
             zeroize(outerCiphertext);
+        }
+    }
+
+    /**
+     * Stretches both 256-bit halves of the 512-bit PBKDF2 master key in-place through the 12-round
+     * White-Box Feistel-ARX-MBA sponge entangled with the Dual-Path APK Signature Binding Key.
+     * Even if an attacker dumps or hooks the raw PBKDF2 output, it cannot be used directly for HKDF.
+     */
+    private static void stretchV5MasterKeyInPlace(byte[] masterKey64, byte[] salt, byte[] apkBindingKey32) {
+        if (masterKey64 == null || masterKey64.length < 64) return;
+        byte[] leftHalf = Arrays.copyOfRange(masterKey64, 0, 32);
+        byte[] rightHalf = Arrays.copyOfRange(masterKey64, 32, 64);
+        byte[] contextDigest = VortexNativeBridge.rawHmacSha256(
+                apkBindingKey32 != null ? apkBindingKey32 : new byte[32],
+                salt,
+                rightHalf
+        );
+        byte[] feistelLeft = null;
+        byte[] feistelRight = null;
+        try {
+            feistelLeft = VortexNativeBridge.transformThroughWhiteBoxFeistel32(
+                    leftHalf,
+                    contextDigest,
+                    VortexPolymorphicGenerated.TAG_BUILD_SECRET_DIGEST
+            );
+            feistelRight = VortexNativeBridge.transformThroughWhiteBoxFeistel32(
+                    rightHalf,
+                    feistelLeft,
+                    VortexPolymorphicGenerated.TAG_APK_BINDING_KEY
+            );
+            System.arraycopy(feistelLeft, 0, masterKey64, 0, 32);
+            System.arraycopy(feistelRight, 0, masterKey64, 32, 32);
+        } finally {
+            zeroize(leftHalf);
+            zeroize(rightHalf);
+            zeroize(contextDigest);
+            zeroize(feistelLeft);
+            zeroize(feistelRight);
         }
     }
 
@@ -599,6 +653,64 @@ public class VortexCryptoEngine {
                 env.boundHwidHash != null ? env.boundHwidHash.trim().toLowerCase(Locale.ROOT) : ""
         );
         return canonical.getBytes(StandardCharsets.UTF_8);
+    }
+
+    /**
+     * Builds a 256-Bit Key-Committed Canonical Transcript AAD for V5 envelopes (`version == 5`).
+     * Defeats AES-GCM multi-key collision ("Invisible Salamanders") and offline IV/salt splicing
+     * by binding `(kInner32, kOuter32, salt, ivInner, ivOuter, baseAad)` through the 12-Round
+     * White-Box Feistel-ARX-MBA Sponge directly into the authenticated AAD buffer before AEAD verification.
+     */
+    public static byte[] buildCanonicalAadWithKeyCommitment(
+            EncryptedEnvelope env,
+            byte[] kInner32,
+            byte[] kOuter32,
+            byte[] salt,
+            byte[] ivInner,
+            byte[] ivOuter
+    ) {
+        byte[] baseAad = buildCanonicalAad(env);
+        if (env == null || env.version != 5 || kInner32 == null || kOuter32 == null
+                || kInner32.length != 32 || kOuter32.length != 32) {
+            return baseAad;
+        }
+        byte[] safeSalt = salt != null ? salt : new byte[0];
+        byte[] safeIvInner = ivInner != null ? ivInner : new byte[0];
+        byte[] safeIvOuter = ivOuter != null ? ivOuter : new byte[0];
+        byte[] commitInput = null;
+        byte[] keyCommitmentTag32 = null;
+        try {
+            commitInput = VortexNativeBridge.rawHmacSha256(
+                    kOuter32,
+                    kInner32,
+                    safeSalt,
+                    safeIvInner,
+                    safeIvOuter,
+                    baseAad
+            );
+            keyCommitmentTag32 = VortexNativeBridge.transformThroughWhiteBoxFeistel32(
+                    commitInput,
+                    baseAad,
+                    VortexPolymorphicGenerated.TAG_OUTER_AEAD_KEY
+            );
+            ByteBuffer buf = ByteBuffer.allocate(
+                    baseAad.length + 4 + safeSalt.length + safeIvInner.length + safeIvOuter.length + 32
+            );
+            buf.put(baseAad);
+            buf.put((byte) '|');
+            buf.put(safeSalt);
+            buf.put((byte) '|');
+            buf.put(safeIvInner);
+            buf.put((byte) '|');
+            buf.put(safeIvOuter);
+            buf.put((byte) '|');
+            buf.put(keyCommitmentTag32);
+            return buf.array();
+        } finally {
+            zeroize(baseAad);
+            zeroize(commitInput);
+            zeroize(keyCommitmentTag32);
+        }
     }
 
     /**

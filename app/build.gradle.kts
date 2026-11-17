@@ -23,7 +23,7 @@ android {
     // Local baseline: 72. Official GitHub signed builds use a monotonically increasing
     // VORTEX_VERSION_CODE derived from the release workflow run number.
     versionCode = System.getenv("VORTEX_VERSION_CODE")?.toIntOrNull() ?: 72
-    versionName = "2.0.26"
+    versionName = "2.0.27"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

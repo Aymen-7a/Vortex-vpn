@@ -1698,6 +1698,36 @@ public final class VortexNativeBridge {
         }
     }
 
+    private static final byte[] OBF_LBL_ENV_STREAM = new byte[]{
+            0x0C, 0x0E, 0x02, 0x6F, 0x77, 0x1F, 0x14, 0x0C, 0x1F, 0x16, 0x15, 0x0A, 0x1F, 0x77,
+            0x19, 0x16, 0x15, 0x1B, 0x11, 0x77, 0x09, 0x0E, 0x08, 0x1F, 0x1B, 0x17
+    };
+    private static final byte[] OBF_LBL_ENV_MAC = new byte[]{
+            0x0C, 0x0E, 0x02, 0x6F, 0x77, 0x1F, 0x14, 0x0C, 0x1F, 0x16, 0x15, 0x0A, 0x1F, 0x77,
+            0x19, 0x16, 0x15, 0x1B, 0x11, 0x77, 0x17, 0x1B, 0x19
+    };
+
+    private static byte[] deriveObfuscatedEnvelopeSubkeyFallback(byte[] wbArx32, byte[] obfLabel, byte[] nonce12) {
+        byte[] msg = new byte[obfLabel.length + 1 + 12];
+        byte[] hmacStage = null;
+        try {
+            for (int i = 0; i < obfLabel.length; i++) {
+                msg[i] = (byte) ((obfLabel[i] & 0xFF) ^ 0x5A);
+            }
+            msg[obfLabel.length] = (byte) '|';
+            System.arraycopy(nonce12, 0, msg, obfLabel.length + 1, 12);
+            hmacStage = rawHmacSha256(wbArx32, msg);
+            return transformThroughWhiteBoxFeistel32PureJava(
+                    hmacStage,
+                    msg,
+                    VortexPolymorphicGenerated.TAG_OUTER_AEAD_KEY
+            );
+        } finally {
+            zeroizeByteArray(msg);
+            zeroizeByteArray(hmacStage);
+        }
+    }
+
     /**
      * Cloaks an `EncryptedEnvelope` JSON payload into a stealth binary blob ("VX5E") so that
      * `v1e` links and `.vtx` archives hide all JSON metadata (`cipherSuite`, `saltB64`, `ivOuterB64`).
@@ -1727,8 +1757,8 @@ public final class VortexNativeBridge {
             try {
                 fillWhiteBoxArxDirect(wbBuf);
                 wbBuf.get(wbArx);
-                cloakKey = rawHmacSha256(wbArx, ("VTX5-ENVELOPE-CLOAK-STREAM|" + Arrays.toString(nonce12)).getBytes(StandardCharsets.UTF_8));
-                macKey = rawHmacSha256(wbArx, ("VTX5-ENVELOPE-CLOAK-MAC|" + Arrays.toString(nonce12)).getBytes(StandardCharsets.UTF_8));
+                cloakKey = deriveObfuscatedEnvelopeSubkeyFallback(wbArx, OBF_LBL_ENV_STREAM, nonce12);
+                macKey = deriveObfuscatedEnvelopeSubkeyFallback(wbArx, OBF_LBL_ENV_MAC, nonce12);
                 keystream = rawHkdfExpandSha256(cloakKey, nonce12, rawEnvelopeBytes.length);
 
                 byte[] out = new byte[4 + 12 + rawEnvelopeBytes.length + 16];
@@ -1797,8 +1827,8 @@ public final class VortexNativeBridge {
             try {
                 fillWhiteBoxArxDirect(wbBuf);
                 wbBuf.get(wbArx);
-                cloakKey = rawHmacSha256(wbArx, ("VTX5-ENVELOPE-CLOAK-STREAM|" + Arrays.toString(nonce12)).getBytes(StandardCharsets.UTF_8));
-                macKey = rawHmacSha256(wbArx, ("VTX5-ENVELOPE-CLOAK-MAC|" + Arrays.toString(nonce12)).getBytes(StandardCharsets.UTF_8));
+                cloakKey = deriveObfuscatedEnvelopeSubkeyFallback(wbArx, OBF_LBL_ENV_STREAM, nonce12);
+                macKey = deriveObfuscatedEnvelopeSubkeyFallback(wbArx, OBF_LBL_ENV_MAC, nonce12);
 
                 byte[] macInput = Arrays.copyOf(cloakedBytes, 16 + bodyLen);
                 fullMac = rawHmacSha256(macKey, macInput);

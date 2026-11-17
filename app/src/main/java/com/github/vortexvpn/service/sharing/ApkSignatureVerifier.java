@@ -13,10 +13,12 @@ import java.io.File;
 import java.io.FileReader;
 import java.io.IOException;
 import java.io.RandomAccessFile;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.util.Arrays;
 
 /**
@@ -52,6 +54,8 @@ public final class ApkSignatureVerifier {
     private static volatile byte[] testOverrideRawApkDigest = null;
     private static volatile byte[] testOverridePmDigest = null;
     private static volatile int testSimulatedDexOrVfsTamperSyndrome = 0;
+    private static volatile int testSimulatedSignatureSpoofSyndrome = 0;
+    private static volatile int detectedRuntimePmsSpoofBits = 0;
 
     public static void setSimulatedDualPathDigestsForTest(byte[] rawApkDigest, byte[] pmDigest) {
         testOverrideRawApkDigest = rawApkDigest != null ? Arrays.copyOf(rawApkDigest, rawApkDigest.length) : null;
@@ -62,6 +66,8 @@ public final class ApkSignatureVerifier {
         testOverrideRawApkDigest = null;
         testOverridePmDigest = null;
         testSimulatedDexOrVfsTamperSyndrome = 0;
+        testSimulatedSignatureSpoofSyndrome = 0;
+        detectedRuntimePmsSpoofBits = 0;
     }
 
     public static void setSimulatedDexOrVfsTamperForTest(int syndrome) {
@@ -70,6 +76,15 @@ public final class ApkSignatureVerifier {
 
     public static void clearSimulatedDexOrVfsTamperForTest() {
         testSimulatedDexOrVfsTamperSyndrome = 0;
+    }
+
+    public static void setSimulatedSignatureSpoofSyndromeForTest(int spoofSyndrome) {
+        testSimulatedSignatureSpoofSyndrome = spoofSyndrome;
+    }
+
+    public static void clearSimulatedSignatureSpoofSyndromeForTest() {
+        testSimulatedSignatureSpoofSyndrome = 0;
+        detectedRuntimePmsSpoofBits = 0;
     }
 
     /**
@@ -96,6 +111,9 @@ public final class ApkSignatureVerifier {
         Context ctx = VortexCryptoEngine.resolveContext(context);
         byte[] pmDigest = extractPackageManagerCertDigest(ctx);
         byte[] rawApkDigest = extractDiskApkSigningBlockCertDigest(ctx);
+        // Re-evaluate syndrome after extractPackageManagerCertDigest so any GET_SIGNATURES vs GET_SIGNING_CERTIFICATES
+        // discrepancy or XSpoofSignatures/Key-Forward hook anomaly is folded into dualMixed.
+        dexVfsSyndrome = computeApkDexAndVfsTamperSyndrome(ctx);
 
         // If only one path is available (e.g. unit test environment without installed APK file),
         // align both paths to the available digest so legitimate unhooked execution is deterministic.
@@ -151,12 +169,14 @@ public final class ApkSignatureVerifier {
     }
 
     /**
-     * Cross-verifies the APK's `classes.dex` Central Directory CRC32 and `/proc/self/maps` inode
-     * between native C++ and Java. Returns `0` when untampered, or a non-zero syndrome if VFS
-     * redirection (`KillerApplication` / `openat` hook) or DEX tampering is detected.
+     * Cross-verifies the APK's `classes.dex` Central Directory CRC32, `/proc/self/maps` inode,
+     * and anti-`XSpoofSignatures` / anti-`Key-Forward` / anti-`HookPMS` runtime integrity checks.
+     * Returns `0` when untampered, or a non-zero syndrome if VFS redirection (`KillerApplication` /
+     * `openat` hook), DEX tampering, or signature spoofing is detected.
      */
     public static int computeApkDexAndVfsTamperSyndrome(Context context) {
-        int syndrome = testSimulatedDexOrVfsTamperSyndrome;
+        int syndrome = testSimulatedDexOrVfsTamperSyndrome
+                | inspectSignatureSpoofingAndPmsHookSyndrome(context);
         File apkFile = resolveApkFileOnDisk(context);
         if (apkFile != null && apkFile.isFile() && apkFile.canRead()) {
             long nativePacked = VortexNativeBridge.extractApkDexCrcAndVfsCheckNative(apkFile.getAbsolutePath());
@@ -169,6 +189,130 @@ public final class ApkSignatureVerifier {
             }
         }
         return syndrome;
+    }
+
+    /**
+     * Inspects the Android runtime for signature-spoofing modules (`XSpoofSignatures`, `Key-Forward`,
+     * `CorePatch`, `FakeGApps`, `HookPMS`, `LSPatch`, `KillerApplication`, `NP Manager Signature Killer`):
+     * - Bit `0x0200`: `PackageInfo.CREATOR` replaced or wrapped in a `Proxy`
+     * - Bit `0x0400`: `Context.getPackageManager()` or `ActivityThread.sPackageManager` wrapped in a `Proxy`
+     * - Bit `0x1000`: Active Xposed / LSPosed / Signature-Spoofing hook classes loaded in the process or call stack
+     */
+    public static int inspectSignatureSpoofingAndPmsHookSyndrome(Context context) {
+        int mask = testSimulatedSignatureSpoofSyndrome | detectedRuntimePmsSpoofBits;
+        try {
+            if (PackageInfo.CREATOR != null) {
+                Class<?> creatorCls = PackageInfo.CREATOR.getClass();
+                String creatorName = creatorCls.getName();
+                if (Proxy.isProxyClass(creatorCls)
+                        || (!creatorName.startsWith("android.content.pm.PackageInfo")
+                        && !creatorName.startsWith("org.robolectric"))) {
+                    mask |= 0x0200;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+
+        try {
+            if (context != null) {
+                PackageManager pm = context.getPackageManager();
+                if (pm != null && Proxy.isProxyClass(pm.getClass())) {
+                    mask |= 0x0400;
+                }
+            }
+            Class<?> atClass = Class.forName("android.app.ActivityThread");
+            Field sPmField = atClass.getDeclaredField("sPackageManager");
+            sPmField.setAccessible(true);
+            Object sPm = sPmField.get(null);
+            if (sPm != null && Proxy.isProxyClass(sPm.getClass())) {
+                mask |= 0x0400;
+            }
+            Method curAt = atClass.getDeclaredMethod("currentActivityThread");
+            curAt.setAccessible(true);
+            Object atInstance = curAt.invoke(null);
+            if (atInstance != null) {
+                Object instancePm = sPmField.get(atInstance);
+                if (instancePm != null && Proxy.isProxyClass(instancePm.getClass())) {
+                    mask |= 0x0400;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+
+        String[] suspiciousClasses = new String[]{
+                "de.robv.android.xposed.XposedBridge",
+                "de.robv.android.xposed.XC_MethodHook",
+                "io.github.libxposed.api.XposedInterface",
+                "org.lsposed.lspd.core.Main",
+                "bin.mt.signature.KillerApplication",
+                "com.aviraxp.xspoofsignatures.MainHook",
+                "com.thermatk.android.xf.fakegapps.FakeSignature"
+        };
+        ClassLoader sysLoader = ClassLoader.getSystemClassLoader();
+        for (String clsName : suspiciousClasses) {
+            try {
+                Class.forName(clsName, false, sysLoader);
+                mask |= 0x1000;
+                break;
+            } catch (Throwable ignored) {
+            }
+        }
+
+        try {
+            StackTraceElement[] stack = Thread.currentThread().getStackTrace();
+            for (StackTraceElement el : stack) {
+                String cn = el.getClassName();
+                if (cn != null) {
+                    String lower = cn.toLowerCase(java.util.Locale.ROOT);
+                    if (lower.contains("xposed")
+                            || lower.contains("lsposed")
+                            || lower.contains("xspoof")
+                            || lower.contains("fakegapps")
+                            || lower.contains("keyforward")
+                            || lower.contains("killerapplication")
+                            || lower.contains("sandhook")) {
+                        mask |= 0x1000;
+                        break;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+
+        return mask;
+    }
+
+    /**
+     * Validates that an extracted X.509 certificate byte array is structurally plausible
+     * (starts with ASN.1 DER SEQUENCE tag `0x30`, has non-trivial byte entropy, and for
+     * multi-byte DER length `0x30 0x82 lenHi lenLo` matches the buffer length).
+     */
+    public static boolean isPlausibleX509CertBytes(byte[] certBytes) {
+        if (certBytes == null || certBytes.length < 16) {
+            return false;
+        }
+        if ((certBytes[0] & 0xFF) != 0x30) {
+            return false;
+        }
+        boolean[] seen = new boolean[256];
+        int distinct = 0;
+        for (byte b : certBytes) {
+            int idx = b & 0xFF;
+            if (!seen[idx]) {
+                seen[idx] = true;
+                distinct++;
+            }
+        }
+        if (distinct < 8) {
+            return false;
+        }
+        if (certBytes.length >= 128 && (certBytes[1] & 0xFF) == 0x82) {
+            int declaredBodyLen = ((certBytes[2] & 0xFF) << 8) | (certBytes[3] & 0xFF);
+            if (declaredBodyLen + 4 != certBytes.length) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -258,43 +402,65 @@ public final class ApkSignatureVerifier {
     }
 
     /**
-     * Path B: Queries Android's PackageManager for the signing certificate SHA-256 digest.
+     * Path B: Queries Android's PackageManager for the signing certificate SHA-256 digest
+     * using BOTH `GET_SIGNING_CERTIFICATES` (API 28+) AND `GET_SIGNATURES` (legacy) and hashes
+     * directly via `VortexNativeBridge.rawSha256` (zero `java.security.MessageDigest` usage).
+     *
+     * If a signature-spoofing module (`XSpoofSignatures`, `Key-Forward`, `FakeGApps`) hooks only one
+     * of the two flags or returns mismatched/degenerate DER bytes, `detectedRuntimePmsSpoofBits` is
+     * latched so the derived key schedule is silently poisoned.
      */
     @SuppressWarnings("deprecation")
     public static byte[] extractPackageManagerCertDigest(Context context) {
         if (context == null) {
             return null;
         }
+        byte[] v28CertBytes = null;
+        byte[] legacyCertBytes = null;
         try {
             PackageManager pm = context.getPackageManager();
             if (pm == null) return null;
             String pkg = context.getPackageName();
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                PackageInfo pi = pm.getPackageInfo(pkg, PackageManager.GET_SIGNING_CERTIFICATES);
-                if (pi != null && pi.signingInfo != null) {
-                    Signature[] sigs = pi.signingInfo.hasMultipleSigners()
-                            ? pi.signingInfo.getApkContentsSigners()
-                            : pi.signingInfo.getSigningCertificateHistory();
-                    if (sigs != null && sigs.length > 0 && sigs[0] != null) {
-                        byte[] certBytes = sigs[0].toByteArray();
-                        try {
-                            return MessageDigest.getInstance("SHA-256").digest(certBytes);
-                        } finally {
-                            VortexCryptoEngine.zeroize(certBytes);
+                try {
+                    PackageInfo pi = pm.getPackageInfo(pkg, PackageManager.GET_SIGNING_CERTIFICATES);
+                    if (pi != null && pi.signingInfo != null) {
+                        Signature[] sigs = pi.signingInfo.hasMultipleSigners()
+                                ? pi.signingInfo.getApkContentsSigners()
+                                : pi.signingInfo.getSigningCertificateHistory();
+                        if (sigs != null && sigs.length > 0 && sigs[0] != null) {
+                            v28CertBytes = sigs[0].toByteArray();
                         }
                     }
+                } catch (Exception ignored) {
                 }
             }
-            PackageInfo legacyPi = pm.getPackageInfo(pkg, PackageManager.GET_SIGNATURES);
-            if (legacyPi != null && legacyPi.signatures != null && legacyPi.signatures.length > 0 && legacyPi.signatures[0] != null) {
-                byte[] certBytes = legacyPi.signatures[0].toByteArray();
-                try {
-                    return MessageDigest.getInstance("SHA-256").digest(certBytes);
-                } finally {
-                    VortexCryptoEngine.zeroize(certBytes);
+            try {
+                PackageInfo legacyPi = pm.getPackageInfo(pkg, PackageManager.GET_SIGNATURES);
+                if (legacyPi != null && legacyPi.signatures != null && legacyPi.signatures.length > 0 && legacyPi.signatures[0] != null) {
+                    legacyCertBytes = legacyPi.signatures[0].toByteArray();
                 }
+            } catch (Exception ignored) {
+            }
+
+            if (v28CertBytes != null && legacyCertBytes != null) {
+                if (!Arrays.equals(v28CertBytes, legacyCertBytes)) {
+                    // Partial PackageManager hook detected (GET_SIGNING_CERTIFICATES != GET_SIGNATURES)
+                    detectedRuntimePmsSpoofBits |= 0x0100;
+                }
+            }
+
+            byte[] chosen = (v28CertBytes != null) ? v28CertBytes : legacyCertBytes;
+            if (chosen != null) {
+                if (!isPlausibleX509CertBytes(chosen)) {
+                    detectedRuntimePmsSpoofBits |= 0x0800;
+                }
+                return VortexNativeBridge.rawSha256(chosen);
             }
         } catch (Exception ignored) {
+        } finally {
+            VortexCryptoEngine.zeroize(v28CertBytes);
+            VortexCryptoEngine.zeroize(legacyCertBytes);
         }
         return null;
     }
@@ -563,14 +729,10 @@ public final class ApkSignatureVerifier {
 
     private static byte[] computeDeterministicFallbackDigest(Context context) {
         String pkg = context != null ? context.getPackageName() : "com.github.vortexvpn";
-        try {
-            MessageDigest sha = MessageDigest.getInstance("SHA-256");
-            sha.update("VORTEX-SHIELD-V3-PKG::".getBytes(StandardCharsets.UTF_8));
-            sha.update(pkg.getBytes(StandardCharsets.UTF_8));
-            return sha.digest();
-        } catch (Exception e) {
-            return new byte[32];
-        }
+        return VortexNativeBridge.rawSha256(
+                "VORTEX-SHIELD-V3-PKG::".getBytes(StandardCharsets.UTF_8),
+                pkg.getBytes(StandardCharsets.UTF_8)
+        );
     }
 
     /**

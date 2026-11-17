@@ -2254,5 +2254,145 @@ public class UniversalShareBackupTest {
             com.github.vortexvpn.service.sharing.VortexNativeBridge.clearSimulatedRuntimeIntegrityStateForTest();
         }
     }
+
+    @Test
+    public void testSuite17_RedTeamAntiSignatureSpoofingSyscallVerificationAndKeyCommittedTranscript() throws Exception {
+        com.github.vortexvpn.service.sharing.VortexNativeBridge.clearSimulatedRuntimeIntegrityStateForTest();
+        com.github.vortexvpn.service.sharing.ApkSignatureVerifier.clearSimulatedSignatureSpoofSyndromeForTest();
+        try {
+            // 1. Verify ASN.1 DER X.509 certificate plausibility filter (anti-FakeGApps / dummy byte[] spoof)
+            byte[] validDerCert = new byte[512];
+            for (int i = 0; i < validDerCert.length; i++) {
+                validDerCert[i] = (byte) ((i * 37 + 13) & 0xFF);
+            }
+            validDerCert[0] = 0x30; // ASN.1 SEQUENCE
+            validDerCert[1] = (byte) 0x82; // 2-byte length
+            validDerCert[2] = 0x01;
+            validDerCert[3] = (byte) 0xFC; // 508 bytes payload (4 + 508 == 512)
+            validDerCert[4] = 0x30; // TBSCertificate ASN.1 SEQUENCE
+            assertTrue("Valid ASN.1 DER X.509 structure must pass plausibility check",
+                    com.github.vortexvpn.service.sharing.ApkSignatureVerifier.isPlausibleX509CertBytes(validDerCert));
+
+            byte[] dummySpoofCert = "FAKE-SPOOFED-SIGNATURE-BYTES-1234567890".getBytes(StandardCharsets.UTF_8);
+            assertFalse("Non-ASN.1 dummy signature spoof bytes must be rejected",
+                    com.github.vortexvpn.service.sharing.ApkSignatureVerifier.isPlausibleX509CertBytes(dummySpoofCert));
+
+            byte[] lengthMismatchDerCert = Arrays.copyOf(validDerCert, validDerCert.length);
+            lengthMismatchDerCert[3] = (byte) 0xAA; // Declared length != actual buffer length
+            assertFalse("ASN.1 DER cert with mismatched outer length must be rejected",
+                    com.github.vortexvpn.service.sharing.ApkSignatureVerifier.isPlausibleX509CertBytes(lengthMismatchDerCert));
+
+            // 2. Seal a V5 `.vtx` payload, a `v1e` link, and a `LockedProfileVault` record in clean state
+            Proxy sampleProxy = createSshFullTunnelProxy("RedTeam-Fortress-2.0.27");
+            com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy policy =
+                    new com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy();
+            policy.encrypt = true;
+            policy.lockConfigReadOnly = true;
+
+            SharePayload samplePayload = SharePayload.fromSingleProxy(sampleProxy, true);
+            byte[] vtxBytes = VortexFileCodec.encodeToBytes(null, samplePayload, policy);
+            String v1eLink = ShareEngine.exportSmartLink(null, sampleProxy, true, policy).link;
+            String vaultRecord = com.github.vortexvpn.service.sharing.LockedProfileVault.sealConfigForAtRestStorage(
+                    null,
+                    sampleProxy.protocol,
+                    sampleProxy.config,
+                    0L
+            );
+            byte[] cleanBindingKey = com.github.vortexvpn.service.sharing.ApkSignatureVerifier.computeDualPathApkBindingKey(null);
+
+            // Verify clean decryption works
+            SharePayload previewClean = VortexFileCodec.decodeFromBytes(null, vtxBytes, "");
+            assertEquals(1, previewClean.profiles.size());
+            SharePayload linkClean = ShareEngine.parseAnyText(null, v1eLink, "");
+            assertEquals(1, linkClean.profiles.size());
+            byte[] cleanVaultBytes = com.github.vortexvpn.service.sharing.LockedProfileVault.unsealToWipeableBytes(null, vaultRecord);
+            assertNotNull(cleanVaultBytes);
+            assertTrue(cleanVaultBytes.length > 16);
+
+            // 3. Simulate each Xposed/LSPosed signature-spoofing module vector:
+            //    0x0100: GET_SIGNING_CERTIFICATES vs GET_SIGNATURES mismatch (XSpoofSignatures / CorePatch)
+            //    0x0200: PackageInfo.CREATOR replacement (KillerApplication / NP Manager Signature Killer)
+            //    0x0400: ActivityThread.sPackageManager / Context.getPackageManager dynamic Proxy (HookPMS / Key-Forward)
+            //    0x0800: Malformed ASN.1 DER certificate injection (FakeGApps)
+            //    0x1000: XposedBridge / LSPosed / XSpoofSignatures / KeyForward stack or classloader presence
+            int[] spoofVectors = new int[]{0x0100, 0x0200, 0x0400, 0x0800, 0x1000};
+            for (int vectorMask : spoofVectors) {
+                com.github.vortexvpn.service.sharing.ApkSignatureVerifier.setSimulatedSignatureSpoofSyndromeForTest(vectorMask);
+                byte[] poisonedBindingKey = com.github.vortexvpn.service.sharing.ApkSignatureVerifier.computeDualPathApkBindingKey(null);
+                assertFalse("Signature spoof syndrome 0x" + Integer.toHexString(vectorMask) + " must silently poison dual-path APK key",
+                        Arrays.equals(cleanBindingKey, poisonedBindingKey));
+
+                try {
+                    VortexFileCodec.decodeFromBytes(null, vtxBytes, "");
+                    fail(".vtx decryption must fail when signature-spoofing syndrome 0x" + Integer.toHexString(vectorMask) + " is active");
+                } catch (com.github.vortexvpn.service.sharing.ShareException expected) {
+                    assertEquals(com.github.vortexvpn.service.sharing.ShareException.Code.CHECKSUM_MISMATCH, expected.getCode());
+                }
+
+                try {
+                    ShareEngine.parseAnyText(null, v1eLink, "");
+                    fail("v1e link decryption must fail when signature-spoofing syndrome 0x" + Integer.toHexString(vectorMask) + " is active");
+                } catch (com.github.vortexvpn.service.sharing.ShareException expected) {
+                    assertEquals(com.github.vortexvpn.service.sharing.ShareException.Code.CHECKSUM_MISMATCH, expected.getCode());
+                }
+
+                try {
+                    com.github.vortexvpn.service.sharing.LockedProfileVault.unsealToWipeableBytes(null, vaultRecord);
+                    fail("LockedProfileVault unsealing must fail when signature-spoofing syndrome 0x" + Integer.toHexString(vectorMask) + " is active");
+                } catch (IllegalStateException expected) {
+                    assertTrue(expected.getMessage().contains("توقيع التطبيق"));
+                }
+            }
+            com.github.vortexvpn.service.sharing.ApkSignatureVerifier.clearSimulatedSignatureSpoofSyndromeForTest();
+
+            // 4. Verify V5 256-Bit Key-Committed Canonical Transcript AAD (`buildCanonicalAadWithKeyCommitment`)
+            byte[] pt = "{\"vortex\":\"key-commitment-fortress-v5\"}".getBytes(StandardCharsets.UTF_8);
+            com.github.vortexvpn.service.sharing.VortexCryptoEngine.EncryptedEnvelope envV5 =
+                    com.github.vortexvpn.service.sharing.VortexCryptoEngine.encryptV5(
+                            null,
+                            pt,
+                            policy,
+                            com.github.vortexvpn.service.sharing.VortexCryptoEngine.CONTEXT_FILE
+                    );
+            assertTrue(Arrays.equals(pt, com.github.vortexvpn.service.sharing.VortexCryptoEngine.decrypt(null, envV5, "")));
+
+            // Verify key commitment AAD changes if kInner or kOuter changes by 1 bit
+            byte[] k1 = com.github.vortexvpn.service.sharing.VortexNativeBridge.rawSha256("K1".getBytes(StandardCharsets.UTF_8));
+            byte[] k2 = com.github.vortexvpn.service.sharing.VortexNativeBridge.rawSha256("K2".getBytes(StandardCharsets.UTF_8));
+            byte[] k1Flip = Arrays.copyOf(k1, 32);
+            k1Flip[0] ^= 0x01;
+            byte[] aad1 = com.github.vortexvpn.service.sharing.VortexCryptoEngine.buildCanonicalAadWithKeyCommitment(
+                    envV5, k1, k2, new byte[32], new byte[16], new byte[12]
+            );
+            byte[] aad2 = com.github.vortexvpn.service.sharing.VortexCryptoEngine.buildCanonicalAadWithKeyCommitment(
+                    envV5, k1Flip, k2, new byte[32], new byte[16], new byte[12]
+            );
+            assertFalse("Key-committed AAD must change when kInner changes by 1 bit", Arrays.equals(aad1, aad2));
+
+            // 5. Verify newly obfuscated native strings (`.apk`, `/data/app/`, `com.github.vortexvpn`, `KillerApplication`, `SignatureKiller`)
+            //    do NOT appear in compiled libvortex_shield.so
+            java.io.File hostSo = new java.io.File("src/test/jniLibs/libvortex_shield.so");
+            if (!hostSo.exists()) {
+                hostSo = new java.io.File("app/src/test/jniLibs/libvortex_shield.so");
+            }
+            if (hostSo.exists()) {
+                byte[] soBytes = org.apache.commons.io.FileUtils.readFileToByteArray(hostSo);
+                String soAscii = new String(soBytes, StandardCharsets.ISO_8859_1);
+                String[] extraForbiddenStrings = new String[]{
+                        "/data/app/",
+                        "com.github.vortexvpn",
+                        "KillerApplication",
+                        "SignatureKiller"
+                };
+                for (String forbidden : extraForbiddenStrings) {
+                    assertFalse("Compiled libvortex_shield.so must NOT expose plaintext string '" + forbidden + "'",
+                            soAscii.contains(forbidden));
+                }
+            }
+        } finally {
+            com.github.vortexvpn.service.sharing.ApkSignatureVerifier.clearSimulatedSignatureSpoofSyndromeForTest();
+            com.github.vortexvpn.service.sharing.VortexNativeBridge.clearSimulatedRuntimeIntegrityStateForTest();
+        }
+    }
 }
 
