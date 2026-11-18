@@ -124,8 +124,8 @@ public class SubscriptionsActivity extends AppCompatActivity {
                         refresh();
 
                         // show xray-json warning
-                        SharedPreferences sp = getSharedPreferences(MyApplication.PREFS_NAME, MODE_PRIVATE);
-                        if (subscription.type.equals("xray-json") && sp.getBoolean("XRAY_JSON_SUBSCRIPTION_WARNING", true)) {
+                        SharedPreferences sp = MyApplication.getSecureSharedPreferences(this);
+                        if (subscription.type.equals("xray-json") && sp != null && sp.getBoolean("XRAY_JSON_SUBSCRIPTION_WARNING", true)) {
                             new AlertDialog.Builder(this)
                                     .setTitle(R.string.warning)
                                     .setMessage(R.string.xray_json_subscription_warning)
@@ -170,7 +170,10 @@ public class SubscriptionsActivity extends AppCompatActivity {
                         AppDatabase.getInstance().subscriptionDao().delete(subscription.label);
 
                         try {
-                            Rules.resetDeletedProxies(getSharedPreferences(MyApplication.PREFS_NAME, MODE_PRIVATE), getApplicationContext().getFilesDir());
+                            SharedPreferences sp = MyApplication.getSecureSharedPreferences(this);
+                            if (sp != null) {
+                                Rules.resetDeletedProxies(sp, getApplicationContext().getFilesDir());
+                            }
                         } catch (IOException e) {
                             Log.e("SubscriptionsActivity", "reset deleted proxies", e);
                         }

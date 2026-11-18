@@ -23,7 +23,7 @@ android {
     // Local baseline: 72. Official GitHub signed builds use a monotonically increasing
     // VORTEX_VERSION_CODE derived from the release workflow run number.
     versionCode = System.getenv("VORTEX_VERSION_CODE")?.toIntOrNull() ?: 72
-    versionName = "3.0.0"
+    versionName = "2.0.28"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -841,31 +841,39 @@ val buildVortexCore by tasks.registering {
     }
     buildScript.setExecutable(true, false)
 
+    val goSrcStamp = maxOf(
+      File(srcDir, "vortexcore.go").lastModified(),
+      File(srcDir, "main.go").lastModified(),
+      File(srcDir, "go.mod").lastModified()
+    )
+
     for ((abiName, goArch, targetTriple) in requiredAbis) {
       val ccBin = File(ndkToolchain, "bin/${targetTriple}21-clang")
       val cxxBin = File(ndkToolchain, "bin/${targetTriple}21-clang++")
       if (!ccBin.canExecute() || !cxxBin.canExecute()) {
         throw GradleException("Missing NDK clang compiler for ABI $abiName at: ${ccBin.absolutePath}")
       }
-      val proc = ProcessBuilder("bash", buildScript.absolutePath, abiName, "patch", outputRoot.absolutePath)
-        .directory(srcDir)
-        .redirectErrorStream(true)
-      val env = proc.environment()
-      env["NDK"] = ndkToolchain.absolutePath
-      env["GOOS"] = "android"
-      env["GOARCH"] = goArch
-      env["CGO_ENABLED"] = "1"
-      env["CC"] = ccBin.absolutePath
-      env["CXX"] = cxxBin.absolutePath
+      val builtSo = File(outputRoot, "$abiName/libvortexcore.so")
+      if (!builtSo.isFile || builtSo.length() <= 64L || builtSo.lastModified() < goSrcStamp) {
+        val proc = ProcessBuilder("bash", buildScript.absolutePath, abiName, "patch", outputRoot.absolutePath)
+          .directory(srcDir)
+          .redirectErrorStream(true)
+        val env = proc.environment()
+        env["NDK"] = ndkToolchain.absolutePath
+        env["GOOS"] = "android"
+        env["GOARCH"] = goArch
+        env["CGO_ENABLED"] = "1"
+        env["CC"] = ccBin.absolutePath
+        env["CXX"] = cxxBin.absolutePath
 
-      val started = proc.start()
-      val output = started.inputStream.bufferedReader().readText()
-      val exitCode = started.waitFor()
-      if (exitCode != 0) {
-        throw GradleException("buildVortexCore failed for ABI $abiName (exit code $exitCode):\n$output")
+        val started = proc.start()
+        val output = started.inputStream.bufferedReader().readText()
+        val exitCode = started.waitFor()
+        if (exitCode != 0) {
+          throw GradleException("buildVortexCore failed for ABI $abiName (exit code $exitCode):\n$output")
+        }
       }
 
-      val builtSo = File(outputRoot, "$abiName/libvortexcore.so")
       if (!builtSo.isFile || builtSo.length() <= 64L) {
         throw GradleException("buildVortexCore did not produce a valid binary at: ${builtSo.absolutePath}")
       }

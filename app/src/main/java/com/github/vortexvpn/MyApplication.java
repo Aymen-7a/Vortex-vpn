@@ -52,27 +52,6 @@ public class MyApplication extends Application {
         return com.github.vortexvpn.database.VortexSecurityStorage.getSecureSharedPreferences(context);
     }
 
-    @Override
-    public SharedPreferences getSharedPreferences(String name, int mode) {
-        if (PREFS_NAME.equals(name) || SECURE_PREFS_NAME.equals(name)) {
-            try {
-                androidx.security.crypto.MasterKey masterKey = new androidx.security.crypto.MasterKey.Builder(this)
-                        .setKeyScheme(androidx.security.crypto.MasterKey.KeyScheme.AES256_GCM)
-                        .build();
-                return androidx.security.crypto.EncryptedSharedPreferences.create(
-                        this,
-                        SECURE_PREFS_NAME,
-                        masterKey,
-                        androidx.security.crypto.EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-                        androidx.security.crypto.EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-                );
-            } catch (Throwable keystoreFallback) {
-                return super.getSharedPreferences(SECURE_PREFS_NAME, mode);
-            }
-        }
-        return super.getSharedPreferences(name, mode);
-    }
-
     public static String getAppLanguage(Context context) {
         if (context == null) return "";
         try {
@@ -337,7 +316,7 @@ public class MyApplication extends Application {
 
             SharedPreferences newPrefs = getSecureSharedPreferences(this);
             if (newPrefs != null && !newPrefs.getBoolean("_migrated_from_legacy", false)) {
-                SharedPreferences legacyPrefs = super.getSharedPreferences(LEGACY_PREFS_NAME, Context.MODE_PRIVATE);
+                SharedPreferences legacyPrefs = getSharedPreferences(LEGACY_PREFS_NAME, Context.MODE_PRIVATE);
                 Map<String, ?> allLegacy = legacyPrefs.getAll();
                 SharedPreferences.Editor editor = newPrefs.edit();
                 if (allLegacy != null && !allLegacy.isEmpty()) {

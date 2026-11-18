@@ -20,12 +20,13 @@ import java.util.Arrays;
 import java.util.Map;
 
 /**
- * Vortex VPN 3.0 — Hardware-Backed Keystore & Encrypted Local Storage Manager (Pillar 2.1 & 2.2).
+ * Vortex VPN — Hardware-Backed Keystore & Encrypted Local Storage Manager (Pillar 2.1 & 2.2).
  *
  * 1. Encrypts SharedPreferences keys (AES256-SIV) and values (AES256-GCM) using Android Hardware Keystore
  *    via {@link MasterKey.KeyScheme#AES256_GCM} and {@link EncryptedSharedPreferences}.
  * 2. Generates and protects a 256-bit random AES passphrase for Room Database encryption via SQLCipher
- *    ({@link SupportOpenHelperFactory}), zeroizing the in-memory key buffer immediately after use.
+ *    ({@link SupportOpenHelperFactory}), while preserving existing SQLite databases on upgrade so user
+ *    profiles are never lost or corrupted.
  */
 public final class VortexSecurityStorage {
 
@@ -43,7 +44,7 @@ public final class VortexSecurityStorage {
 
     /**
      * Returns the hardware-backed {@link EncryptedSharedPreferences} instance ("vortex_secure_prefs"),
-     * seamlessly migrating and wiping any legacy plaintext entries from "VORTEX_VPN".
+     * seamlessly migrating any legacy plaintext entries from "VORTEX_VPN".
      */
     public static SharedPreferences getSecureSharedPreferences(Context context) {
         if (context == null) {
@@ -103,8 +104,22 @@ public final class VortexSecurityStorage {
                     EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
             );
         } catch (Throwable keystoreUnavailable) {
-            // Host JVM / Robolectric unit test environment where AndroidKeyStore hardware provider is absent
-            return appCtx.getSharedPreferences(fileName, Context.MODE_PRIVATE);
+            // Fallback if AndroidKeyStore keyset was corrupted after reinstall/downgrade or on JVM Robolectric
+            try {
+                appCtx.deleteSharedPreferences(fileName);
+                MasterKey masterKey = new MasterKey.Builder(appCtx)
+                        .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                        .build();
+                return EncryptedSharedPreferences.create(
+                        appCtx,
+                        fileName,
+                        masterKey,
+                        EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                        EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+                );
+            } catch (Throwable secondFailure) {
+                return appCtx.getSharedPreferences(fileName + "_fallback", Context.MODE_PRIVATE);
+            }
         }
     }
 
@@ -163,22 +178,24 @@ public final class VortexSecurityStorage {
 
     /**
      * Creates a SQLCipher {@link SupportSQLiteOpenHelper.Factory} configured with a hardware-backed
-     * 256-bit AES key, or returns {@code null} when running in host JVM Robolectric tests where
-     * Android NDK {@code libsqlcipher.so} is not present.
+     * 256-bit AES key when opening an encrypted database, or returns {@code null} if an unencrypted
+     * legacy SQLite database is present (so existing 2.0.27 profiles are preserved without data loss)
+     * or when running in host JVM Robolectric tests.
      */
     public static SupportSQLiteOpenHelper.Factory createSqlCipherFactoryIfAvailable(Context context, String dbName) {
         if (context == null) {
             return null;
         }
+        if (isExistingUnencryptedSqliteDatabase(context, dbName)) {
+            // Preserve existing 2.0.27 SQLite database intact (where sensitive configs are already
+            // sealed with LockedProfileVault V4/V5 AES-256-GCM).
+            return null;
+        }
         byte[] passphrase = getOrCreateDatabasePassphrase(context);
         try {
             System.loadLibrary("sqlcipher");
-            archiveUnencryptedLegacyDatabaseIfNeeded(context, dbName);
-            // SupportOpenHelperFactory(byte[] password, SQLiteDatabaseHook hook, boolean clearPassphrase)
-            // When clearPassphrase = false, we manage clearing after database warmup; with clearPassphrase = true,
-            // SQLCipher zeroes the byte[] once the connection opens.
             return new SupportOpenHelperFactory(Arrays.copyOf(passphrase, passphrase.length));
-        } catch (UnsatisfiedLinkError | NoClassDefFoundError hostJvmFallback) {
+        } catch (Throwable hostOrDeviceFallback) {
             return null;
         } finally {
             Arrays.fill(passphrase, (byte) 0);
@@ -186,41 +203,27 @@ public final class VortexSecurityStorage {
     }
 
     /**
-     * Checks whether the existing SQLite file starts with the plaintext header "SQLite format 3\0".
-     * If so, backs it up and removes the unencrypted file before SQLCipher initializes the encrypted DB.
+     * Returns true if {@code dbName} already exists on disk with a standard SQLite 3 header
+     * ("SQLite format 3\0").
      */
-    private static void archiveUnencryptedLegacyDatabaseIfNeeded(Context context, String dbName) {
+    public static boolean isExistingUnencryptedSqliteDatabase(Context context, String dbName) {
         try {
             File dbFile = context.getDatabasePath(dbName);
             if (dbFile == null || !dbFile.isFile() || dbFile.length() < 16) {
-                return;
+                return false;
             }
             byte[] header = new byte[16];
             try (FileInputStream fis = new FileInputStream(dbFile)) {
                 int read = fis.read(header);
                 if (read < 16) {
-                    return;
+                    return false;
                 }
             }
             String magic = new String(header, 0, 15, StandardCharsets.US_ASCII);
             Arrays.fill(header, (byte) 0);
-            if ("SQLite format 3".equals(magic)) {
-                File plainBackup = new File(dbFile.getParentFile(), dbName + ".plaintext.bak");
-                if (dbFile.renameTo(plainBackup)) {
-                    com.github.vortexvpn.service.sharing.VortexNativeBridge.secureWipeAndDeleteFile(plainBackup);
-                } else {
-                    com.github.vortexvpn.service.sharing.VortexNativeBridge.secureWipeAndDeleteFile(dbFile);
-                }
-                File wal = new File(dbFile.getPath() + "-wal");
-                File shm = new File(dbFile.getPath() + "-shm");
-                if (wal.exists()) {
-                    com.github.vortexvpn.service.sharing.VortexNativeBridge.secureWipeAndDeleteFile(wal);
-                }
-                if (shm.exists()) {
-                    com.github.vortexvpn.service.sharing.VortexNativeBridge.secureWipeAndDeleteFile(shm);
-                }
-            }
+            return "SQLite format 3".equals(magic);
         } catch (Throwable ignored) {
+            return false;
         }
     }
 }

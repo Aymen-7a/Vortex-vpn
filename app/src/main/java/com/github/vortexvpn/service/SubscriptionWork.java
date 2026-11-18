@@ -189,7 +189,10 @@ public class SubscriptionWork extends Worker {
         }
 
         try {
-            Rules.resetDeletedProxies(getApplicationContext().getSharedPreferences(MyApplication.PREFS_NAME, MODE_PRIVATE), getApplicationContext().getFilesDir());
+            android.content.SharedPreferences sp = MyApplication.getSecureSharedPreferences(getApplicationContext());
+            if (sp != null) {
+                Rules.resetDeletedProxies(sp, getApplicationContext().getFilesDir());
+            }
         } catch (IOException e) {
             Log.e(TAG, "reset deleted proxies", e);
         }

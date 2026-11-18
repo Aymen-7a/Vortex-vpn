@@ -21,7 +21,7 @@
 #-renamesourcefileattribute SourceFile
 
 # ==============================================================================
-# Vortex VPN 3.0 — R8 Full Mode & Anti-Tamper ProGuard Rules (Pillar 1.2)
+# Vortex VPN — R8 Full Mode & Anti-Tamper ProGuard Rules (Pillar 1.2)
 # ==============================================================================
 
 # 1. Strip Android Log calls (d, v, i, w) in release builds to prevent port/IP leakage
@@ -39,13 +39,26 @@
 -keep class com.github.vortexvpn.service.sharing.VortexNativeBridge { *; }
 -keep class com.github.vortexvpn.service.sharing.VortexPolymorphicGenerated { *; }
 
-# 3. Protect Core Data Models, Room Entities/DAOs, and JSON Serialization Models
+# 3. Protect Core Data Models, Room Entities/DAOs, ViewModels, Fragments, Activities, Services & Workers under R8 Full Mode
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
 -keepclassmembers class * implements java.io.Serializable { *; }
--keep class com.github.vortexvpn.database.** { *; }
--keep class com.github.vortexvpn.xrayconfig.** { *; }
--keep class com.github.vortexvpn.tunnel.** { *; }
--keep class com.github.vortexvpn.service.sharing.** { *; }
+-keep class com.github.vortexvpn.** { *; }
+-keepclassmembers class com.github.vortexvpn.** {
+    <init>(...);
+    *;
+}
+-keep class * extends androidx.lifecycle.ViewModel {
+    <init>(...);
+    *;
+}
+-keep class * extends androidx.lifecycle.AndroidViewModel {
+    <init>(...);
+    *;
+}
+-keep class * extends androidx.work.ListenableWorker {
+    <init>(...);
+    *;
+}
 
 # 4. Gson, Guava TypeToken, JSch, BouncyCastle, SQLCipher, and AndroidX Security Crypto Rules
 -keep class com.google.gson.reflect.TypeToken
@@ -64,3 +77,4 @@
 -dontwarn org.bouncycastle.**
 -dontwarn org.conscrypt.**
 -dontwarn org.openjsse.**
+

@@ -32,8 +32,7 @@ public abstract class AppDatabase extends RoomDatabase {
 
     private static volatile AppDatabase instance;
 
-    private static final ExecutorService DB_IO_EXECUTOR = Executors.newFixedThreadPool(
-            Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors())),
+    private static final ExecutorService DB_IO_EXECUTOR = Executors.newCachedThreadPool(
             r -> {
                 Thread t = new Thread(r, "VortexRoomIO");
                 t.setDaemon(true);
@@ -68,38 +67,54 @@ public abstract class AppDatabase extends RoomDatabase {
     }
 
     /**
-     * Builds the encrypted SQLCipher Room database without {@code allowMainThreadQueries()}
-     * and seeds default outbounds asynchronously on {@link #DB_IO_EXECUTOR}.
+     * Builds the encrypted SQLCipher Room database without {@code allowMainThreadQueries()},
+     * automatically falling back to standard Room SQLite if an unencrypted 2.0.27 database
+     * exists or if SQLCipher fails on the device, and seeds default outbounds asynchronously.
      */
     public static AppDatabase buildEncryptedDatabase(Context context, String dbName) {
         Context appCtx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
-        RoomDatabase.Builder<AppDatabase> builder = Room.databaseBuilder(appCtx, AppDatabase.class, dbName)
-                .setQueryExecutor(DB_IO_EXECUTOR)
-                .setTransactionExecutor(DB_IO_EXECUTOR)
-                .setQueryCallback((s, list) -> {
-                }, Executors.newSingleThreadExecutor())
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3);
 
+        AppDatabase db = null;
         SupportSQLiteOpenHelper.Factory sqlCipherFactory =
                 VortexSecurityStorage.createSqlCipherFactoryIfAvailable(appCtx, dbName);
         if (sqlCipherFactory != null) {
-            builder.openHelperFactory(sqlCipherFactory);
+            try {
+                AppDatabase candidate = Room.databaseBuilder(appCtx, AppDatabase.class, dbName)
+                        .openHelperFactory(sqlCipherFactory)
+                        .setQueryCallback((s, list) -> {
+                        }, Executors.newSingleThreadExecutor())
+                        .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                        .build();
+                // Verify SQLCipher can open the database cleanly; if not, fall back to standard SQLite
+                candidate.getOpenHelper().getWritableDatabase();
+                db = candidate;
+            } catch (Throwable sqlCipherOpenFailure) {
+                db = null;
+            }
         }
 
-        AppDatabase db = builder.build();
-        setInstance(db);
+        if (db == null) {
+            db = Room.databaseBuilder(appCtx, AppDatabase.class, dbName)
+                    .setQueryCallback((s, list) -> {
+                    }, Executors.newSingleThreadExecutor())
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                    .build();
+        }
+
+        final AppDatabase resolvedDb = db;
+        setInstance(resolvedDb);
 
         // Seed built-in outbounds off the main thread
         DB_IO_EXECUTOR.execute(() -> {
             try {
-                ProxyDao rawDao = db.internalProxyDao();
+                ProxyDao rawDao = resolvedDb.internalProxyDao();
                 rawDao.addFreedom();
                 rawDao.addBlackhole();
                 rawDao.addDNSOutbound();
             } catch (Throwable ignored) {
             }
         });
-        return db;
+        return resolvedDb;
     }
 
     public static ExecutorService getIoExecutor() {

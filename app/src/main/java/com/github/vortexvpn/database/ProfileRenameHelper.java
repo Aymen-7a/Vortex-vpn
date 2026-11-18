@@ -60,11 +60,13 @@ public final class ProfileRenameHelper {
         }
 
         if (context != null) {
-            SharedPreferences sp = context.getSharedPreferences(MyApplication.PREFS_NAME, Context.MODE_PRIVATE);
-            String selectedLabel = sp.getString("SELECTED_LABEL", "");
-            String selectedSub = sp.getString("SELECTED_SUBSCRIPTION", "none");
-            if (oldLabel != null && oldLabel.equals(selectedLabel) && sub.equals(selectedSub)) {
-                sp.edit().putString("SELECTED_LABEL", trimmedNew).apply();
+            SharedPreferences sp = MyApplication.getSecureSharedPreferences(context);
+            if (sp != null) {
+                String selectedLabel = sp.getString("SELECTED_LABEL", "");
+                String selectedSub = sp.getString("SELECTED_SUBSCRIPTION", "none");
+                if (oldLabel != null && oldLabel.equals(selectedLabel) && sub.equals(selectedSub)) {
+                    sp.edit().putString("SELECTED_LABEL", trimmedNew).apply();
+                }
             }
 
             try {

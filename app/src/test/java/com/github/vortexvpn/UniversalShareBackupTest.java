@@ -2421,14 +2421,15 @@ public class UniversalShareBackupTest {
                 proguardText.contains("-keep class com.github.vortexvpn.service.sharing.VortexNativeBridge { *; }"));
         assertTrue("ProGuard rules must protect VortexPolymorphicGenerated",
                 proguardText.contains("-keep class com.github.vortexvpn.service.sharing.VortexPolymorphicGenerated { *; }"));
-        assertTrue("ProGuard rules must protect database classes",
-                proguardText.contains("-keep class com.github.vortexvpn.database.** { *; }"));
+        assertTrue("ProGuard rules must protect all app classes & ViewModel/Worker constructors under R8 Full Mode",
+                proguardText.contains("-keep class com.github.vortexvpn.** { *; }")
+                        && proguardText.contains("androidx.lifecycle.AndroidViewModel"));
 
         // 2. Pillar 2.1 & 2.2: EncryptedSharedPreferences & 256-bit AES SQLCipher Key Management
         android.content.SharedPreferences securePrefs = com.github.vortexvpn.MyApplication.getSecureSharedPreferences(ctx);
         assertNotNull("EncryptedSharedPreferences instance must be available", securePrefs);
-        securePrefs.edit().putString("SELECTED_LABEL", "Vortex-3.0-Secure").apply();
-        assertEquals("Vortex-3.0-Secure", securePrefs.getString("SELECTED_LABEL", ""));
+        securePrefs.edit().putString("SELECTED_LABEL", "Vortex-2.0.28-Secure").apply();
+        assertEquals("Vortex-2.0.28-Secure", securePrefs.getString("SELECTED_LABEL", ""));
 
         byte[] dbKey1 = com.github.vortexvpn.database.VortexSecurityStorage.getOrCreateDatabasePassphrase(ctx);
         byte[] dbKey2 = com.github.vortexvpn.database.VortexSecurityStorage.getOrCreateDatabasePassphrase(ctx);
@@ -2459,7 +2460,7 @@ public class UniversalShareBackupTest {
             assertEquals("wipeCharBuffer must zeroize every char to '\\0'", '\0', c);
         }
 
-        // 4. Pillar 3.1: Off-Main-Thread Room Database Execution & Removal of allowMainThreadQueries()
+        // 4. Pillar 3.1: Off-Main-Thread Room Database Execution & Startup Anti-Deadlock / Anti-Recursion Guards
         java.io.File myAppSrc = new java.io.File("src/main/java/com/github/vortexvpn/MyApplication.java");
         if (!myAppSrc.exists()) {
             myAppSrc = new java.io.File("app/src/main/java/com/github/vortexvpn/MyApplication.java");
@@ -2468,18 +2469,31 @@ public class UniversalShareBackupTest {
         String myAppCode = org.apache.commons.io.FileUtils.readFileToString(myAppSrc, StandardCharsets.UTF_8);
         assertFalse("MyApplication.java must NOT enable .allowMainThreadQueries()",
                 myAppCode.contains(".allowMainThreadQueries()"));
+        assertFalse("MyApplication.java must NOT override getSharedPreferences(String, int) which causes recursive StackOverflowError with EncryptedSharedPreferences",
+                myAppCode.contains("public SharedPreferences getSharedPreferences(String name"));
+
+        java.io.File appDbSrc = new java.io.File("src/main/java/com/github/vortexvpn/database/AppDatabase.java");
+        if (!appDbSrc.exists()) {
+            appDbSrc = new java.io.File("app/src/main/java/com/github/vortexvpn/database/AppDatabase.java");
+        }
+        assertTrue(appDbSrc.exists());
+        String appDbCode = org.apache.commons.io.FileUtils.readFileToString(appDbSrc, StandardCharsets.UTF_8);
+        assertTrue("AppDatabase.java must use newCachedThreadPool to prevent thread-pool starvation deadlock on startup",
+                appDbCode.contains("Executors.newCachedThreadPool"));
+        assertFalse("AppDatabase.java must NOT share DB_IO_EXECUTOR with Room's internal transaction executor",
+                appDbCode.contains(".setTransactionExecutor(DB_IO_EXECUTOR)"));
 
         com.github.vortexvpn.database.AppDatabase db = com.github.vortexvpn.database.AppDatabase.getInstance();
         if (db == null) {
             db = com.github.vortexvpn.database.AppDatabase.buildEncryptedDatabase(ctx, com.github.vortexvpn.MyApplication.DB_NAME);
         }
         assertNotNull(db);
-        Proxy p3 = createSshFullTunnelProxy("Vortex-3.0-OffMainThread");
+        Proxy p3 = createSshFullTunnelProxy("Vortex-2.0.28-OffMainThread");
         db.proxyDao().add(p3);
-        Proxy fetched = db.proxyDao().find("Vortex-3.0-OffMainThread", "none");
+        Proxy fetched = db.proxyDao().find("Vortex-2.0.28-OffMainThread", "none");
         assertNotNull("Off-main-thread ProxyDao wrapper must persist and retrieve proxy cleanly", fetched);
         assertEquals("ssh", fetched.protocol);
-        db.proxyDao().delete("Vortex-3.0-OffMainThread", "none");
+        db.proxyDao().delete("Vortex-2.0.28-OffMainThread", "none");
 
         // 5. Pillar 3.2 & 3.3: Dynamic Go Socket Buffer Sizing & Modern Activity Result API
         java.io.File goSrc = new java.io.File("../native/core/vortexcore.go");

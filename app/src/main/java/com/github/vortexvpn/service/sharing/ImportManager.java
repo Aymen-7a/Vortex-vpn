@@ -334,9 +334,11 @@ public class ImportManager {
             }
 
             if (context != null) {
-                SharedPreferences sp = context.getSharedPreferences(MyApplication.PREFS_NAME, Context.MODE_PRIVATE);
+                SharedPreferences sp = MyApplication.getSecureSharedPreferences(context);
                 try {
-                    Rules.resetDeletedProxies(sp, filesDir);
+                    if (sp != null) {
+                        Rules.resetDeletedProxies(sp, filesDir);
+                    }
                 } catch (IOException ignored) {
                 }
                 VortexVpnService.markConfigStale(context);

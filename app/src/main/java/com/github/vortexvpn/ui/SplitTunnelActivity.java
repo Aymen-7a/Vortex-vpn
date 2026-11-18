@@ -10,15 +10,18 @@ public class SplitTunnelActivity extends BaseAppListActivity {
 
     @Override
     protected Set<String> loadSelectedPackages() {
-        return getSharedPreferences(MyApplication.PREFS_NAME, MODE_PRIVATE).getStringSet("APP_LIST", new HashSet<>());
+        android.content.SharedPreferences sp = MyApplication.getSecureSharedPreferences(this);
+        return sp != null ? sp.getStringSet("APP_LIST", new HashSet<>()) : new HashSet<>();
     }
 
     @Override
     protected void saveSelectedPackages(Set<String> packages) {
-        getSharedPreferences(MyApplication.PREFS_NAME, MODE_PRIVATE)
-                .edit()
-                .putStringSet("APP_LIST", packages)
-                .apply();
+        android.content.SharedPreferences sp = MyApplication.getSecureSharedPreferences(this);
+        if (sp != null) {
+            sp.edit()
+                    .putStringSet("APP_LIST", packages)
+                    .apply();
+        }
     }
 
     @Override
