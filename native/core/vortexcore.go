@@ -18,7 +18,12 @@ import (
 )
 
 const (
-	vortexDefaultSocketBufferBytes = 524288 // 512 KB (matches LocalTunnelEngine.HIGH_SPEED_SOCKET_BUFFER_BYTES)
+	vortexLowRamSocketBufferBytes  = 131072  // 128 KB (low RAM / constrained cellular)
+	vortexCellularBufferBytes      = 262144  // 256 KB (standard cellular / moderate RAM)
+	vortexDefaultSocketBufferBytes = 524288  // 512 KB (standard Wi-Fi / balanced RAM)
+	vortexHighRamWifiBufferBytes   = 1048576 // 1 MB (high RAM >= 6 GB + Wi-Fi)
+	vortexMinSocketBufferBytes     = 65536   // 64 KB floor
+	vortexMaxSocketBufferBytes     = 4194304 // 4 MB ceiling
 	vortexTcpKeepIdleSeconds       = 8
 	vortexTcpKeepIntvlSeconds      = 4
 	vortexTcpKeepCnt               = 3
@@ -35,6 +40,90 @@ var (
 
 func vortexcoreVersion() string {
 	return "VortexCore (" + strings.Join(core.VersionStatement(), " | ") + ")"
+}
+
+// detectSystemRamStatsMB returns (totalRamMB, availRamMB) using syscall.Sysinfo
+// with a fallback to /proc/meminfo so Go sockets adapt dynamically to device memory pressure.
+func detectSystemRamStatsMB() (uint64, uint64) {
+	var info syscall.Sysinfo_t
+	if err := syscall.Sysinfo(&info); err == nil && info.Totalram > 0 {
+		unit := uint64(info.Unit)
+		if unit == 0 {
+			unit = 1
+		}
+		totalMB := (uint64(info.Totalram) * unit) / (1024 * 1024)
+		availBytes := (uint64(info.Freeram) + uint64(info.Bufferram)) * unit
+		availMB := availBytes / (1024 * 1024)
+		return totalMB, availMB
+	}
+	data, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return 4096, 1024
+	}
+	var totalKB, availKB uint64
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		if fields[0] == "MemTotal:" {
+			totalKB, _ = strconv.ParseUint(fields[1], 10, 64)
+		} else if fields[0] == "MemAvailable:" {
+			availKB, _ = strconv.ParseUint(fields[1], 10, 64)
+		}
+	}
+	if totalKB == 0 {
+		return 4096, 1024
+	}
+	return totalKB / 1024, availKB / 1024
+}
+
+// computeDynamicSocketBufferBytes adapts the per-socket SO_SNDBUF / SO_RCVBUF size
+// dynamically according to available device RAM and active network type (Wi-Fi vs Cellular).
+func computeDynamicSocketBufferBytes(network string) int {
+	if envBuf := strings.TrimSpace(os.Getenv("VORTEX_SOCKET_BUFFER_BYTES")); envBuf != "" {
+		if parsed, err := strconv.Atoi(envBuf); err == nil && parsed >= vortexMinSocketBufferBytes && parsed <= vortexMaxSocketBufferBytes {
+			return parsed
+		}
+	}
+
+	totalMB, availMB := detectSystemRamStatsMB()
+	netType := strings.ToLower(strings.TrimSpace(os.Getenv("VORTEX_NETWORK_TYPE")))
+	isCellular := strings.Contains(netType, "cell") || strings.Contains(netType, "mobile") || strings.Contains(netType, "lte") || strings.Contains(netType, "nr")
+	isWifiOrEthernet := strings.Contains(netType, "wifi") || strings.Contains(netType, "wi-fi") || strings.Contains(netType, "eth")
+
+	var bufSize int
+	switch {
+	case totalMB <= 2048 || (availMB > 0 && availMB < 384):
+		// Low-RAM device (<= 2 GB) or high memory pressure (< 384 MB free): conserve kernel sk_buff memory
+		bufSize = vortexLowRamSocketBufferBytes
+	case isCellular:
+		// Cellular network: avoid bufferbloat while preserving responsive throughput
+		if totalMB >= 4096 && availMB >= 768 {
+			bufSize = vortexCellularBufferBytes
+		} else {
+			bufSize = vortexLowRamSocketBufferBytes
+		}
+	case isWifiOrEthernet:
+		// High-bandwidth Wi-Fi / Ethernet: scale up only when ample RAM is available
+		if totalMB >= 6144 && availMB >= 1536 {
+			bufSize = vortexHighRamWifiBufferBytes
+		} else {
+			bufSize = vortexDefaultSocketBufferBytes
+		}
+	default:
+		if totalMB <= 3072 || (availMB > 0 && availMB < 640) {
+			bufSize = vortexCellularBufferBytes
+		} else {
+			bufSize = vortexDefaultSocketBufferBytes
+		}
+	}
+
+	// UDP sockets require half the per-socket reservation of full-window TCP streams
+	if strings.HasPrefix(network, "udp") && bufSize > vortexCellularBufferBytes {
+		bufSize /= 2
+	}
+	return bufSize
 }
 
 func resolveDnsServers() []string {
@@ -70,12 +159,7 @@ func resolveDnsServers() []string {
 }
 
 func tuneVortexSocket(fd int, network string) {
-	bufSize := vortexDefaultSocketBufferBytes
-	if envBuf := strings.TrimSpace(os.Getenv("VORTEX_SOCKET_BUFFER_BYTES")); envBuf != "" {
-		if parsed, err := strconv.Atoi(envBuf); err == nil && parsed >= 65536 && parsed <= 4194304 {
-			bufSize = parsed
-		}
-	}
+	bufSize := computeDynamicSocketBufferBytes(network)
 	_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_SNDBUF, bufSize)
 	_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, bufSize)
 

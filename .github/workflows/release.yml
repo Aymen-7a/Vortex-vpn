@@ -6,9 +6,10 @@ on:
       - main
   workflow_dispatch:
 
-# Needed only to publish the single verified APK directly to GitHub Releases.
+# Needed to publish the single verified APK and prune older releases/caches for Free-tier storage.
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: vortex-signed-${{ github.ref }}
@@ -351,6 +352,23 @@ jobs:
             --notes "" \
             --latest
           echo "Direct signed APK published: https://github.com/$GITHUB_REPOSITORY/releases/download/$release_tag/Vortex-VPN.apk"
+
+          # Prune all older releases and their git tags so only the latest release occupies storage
+          old_tags="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq ".[] | select(.tagName != \"$release_tag\") | .tagName" || true)"
+          while IFS= read -r old_tag; do
+            if [[ -n "$old_tag" ]]; then
+              gh release delete "$old_tag" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes || true
+              echo "Pruned old release and tag: $old_tag"
+            fi
+          done <<< "$old_tags"
+
+          # Prune stale GitHub Actions caches (keep only the 5 newest cache entries)
+          stale_cache_ids="$(gh api "/repos/$GITHUB_REPOSITORY/actions/caches?per_page=100" --jq '.actions_caches | sort_by(.created_at) | reverse | .[5:] | .[].id' || true)"
+          while IFS= read -r cid; do
+            if [[ -n "$cid" ]]; then
+              gh api --method DELETE "/repos/$GITHUB_REPOSITORY/actions/caches/$cid" || true
+            fi
+          done <<< "$stale_cache_ids"
 
       - name: Remove temporary JKS
         if: always()

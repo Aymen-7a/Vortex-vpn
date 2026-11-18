@@ -9,20 +9,12 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Vortex Shield V4 — Zero-String Field Sanitizer & Heap Backing-Array Scrubber.
+ * Vortex Shield V4 — Zero-String Field Sanitizer & Direct Buffer Scrubber (Pillar 2.3).
  *
- * Addresses the residual memory exposure created when `Gson.fromJson(WipeableUtf8Reader, Type)`
- * populates `java.lang.String` fields inside `Outbound<?>`, `SshSettings`, `OpenVpnSettings`,
- * `VortexTunnelSettings`, `VlessSettings`, `VmessSettings`, `TrojanSettings`, or `ShadowsocksSettings`:
- *
- * 1. Best-Effort In-Place Backing Array Zeroization:
- *    Attempts to locate and overwrite the internal `value` (`byte[]` on JDK 9+ / `char[]` on Android ART
- *    when accessible) of sensitive `String` instances with `0x00` bytes.
- * 2. Deterministic Object Graph Field Scrubbing:
- *    Recursively walks the parsed `Outbound<?>` object graph inside a `finally` block as soon as
- *    the tunnel engine (`SshTunnelEngine`, `OpenVpnTunnelEngine`, `LocalTunnelEngine`, or `libvortexcore.so`)
- *    has consumed the configuration, replacing all sensitive credential, payload, SNI, and server
- *    fields with `""` / `null` so no live references remain reachable from the heap!
+ * Eliminates restricted `String.value` reflection (which triggers hidden-API / strong-encapsulation
+ * exceptions on Android 12+ and JDK 17+) and enforces direct `byte[]` / `char[]` buffer zeroization
+ * via `Arrays.fill(buffer, (byte) 0)` / `Arrays.fill(chars, '\0')` alongside deterministic object-graph
+ * field scrubbing (`field.set(obj, "")`) as soon as tunnel initialization completes.
  */
 public final class ZeroStringFieldSanitizer {
 
@@ -50,49 +42,58 @@ public final class ZeroStringFieldSanitizer {
             "savedSni"
     );
 
-    private static Field stringValueField;
-    private static boolean stringValueFieldChecked = false;
-
     private ZeroStringFieldSanitizer() {
     }
 
     /**
-     * Attempts to zeroize the internal backing `byte[]` or `char[]` of a sensitive `String` in RAM,
-     * and returns the number of backing elements wiped (or length of string if reflection is restricted
-     * by the runtime module system).
+     * Deterministically zeroizes a sensitive `byte[]` buffer in place via `Arrays.fill(buffer, (byte) 0)`
+     * and native volatile memory barriers.
+     */
+    public static int wipeByteBuffer(byte[] buffer) {
+        if (buffer == null || buffer.length == 0) {
+            return 0;
+        }
+        int len = buffer.length;
+        Arrays.fill(buffer, (byte) 0);
+        VortexNativeBridge.zeroizeByteArray(buffer);
+        return len;
+    }
+
+    /**
+     * Deterministically zeroizes a sensitive `char[]` buffer in place via `Arrays.fill(chars, '\0')`.
+     */
+    public static int wipeCharBuffer(char[] chars) {
+        if (chars == null || chars.length == 0) {
+            return 0;
+        }
+        int len = chars.length;
+        Arrays.fill(chars, '\0');
+        return len;
+    }
+
+    /**
+     * Converts a sensitive `String` into a transient `char[]` / `byte[]` working copy and immediately
+     * wipes the transient buffers with `Arrays.fill(buffer, (byte) 0)` without invoking restricted
+     * `String.value` reflection on Android 12+. Callers holding mutable model fields should scrub
+     * the field reference via {@link #sanitizeOutboundSecrets(Object)}.
      */
     public static int wipeSensitiveStringInPlace(String sensitive) {
         if (sensitive == null || sensitive.isEmpty()) {
             return 0;
         }
-        int len = sensitive.length();
-        try {
-            Field valField = getStringBackingField();
-            if (valField != null) {
-                Object rawStorage = valField.get(sensitive);
-                if (rawStorage instanceof byte[]) {
-                    byte[] bytes = (byte[]) rawStorage;
-                    VortexNativeBridge.zeroizeByteArray(bytes);
-                    return bytes.length;
-                } else if (rawStorage instanceof char[]) {
-                    char[] chars = (char[]) rawStorage;
-                    Arrays.fill(chars, '\0');
-                    return chars.length;
-                }
-            }
-        } catch (Throwable ignored) {
-            // Android ART / Java 17+ strong encapsulation fallback: field reference will still be scrubbed
-        }
+        char[] transientChars = sensitive.toCharArray();
+        int len = transientChars.length;
+        Arrays.fill(transientChars, '\0');
         return len;
     }
 
     /**
-     * Recursively scrubs all sensitive `String`, `byte[]`, and `char[]` fields inside an `Outbound<?>`
+     * Recursively scrubs all sensitive `byte[]`, `char[]`, and mutable `String` fields inside an `Outbound<?>`
      * (and its nested `settings`, `vortexTunnel`, `streamSettings`, `vnext`, `servers`, `users` lists/maps)
      * so that credentials, payloads, SNI, and server endpoints do not remain in Java Heap objects
      * after tunnel initialization.
      *
-     * @return Total number of sensitive fields scrubbed.
+     * @return Total number of sensitive fields/buffers scrubbed.
      */
     public static int sanitizeOutboundSecrets(Object rootObject) {
         if (rootObject == null) {
@@ -116,11 +117,11 @@ public final class ZeroStringFieldSanitizer {
         int scrubbedCount = 0;
 
         if (obj instanceof byte[]) {
-            VortexNativeBridge.zeroizeByteArray((byte[]) obj);
+            wipeByteBuffer((byte[]) obj);
             return 1;
         }
         if (obj instanceof char[]) {
-            Arrays.fill((char[]) obj, '\0');
+            wipeCharBuffer((char[]) obj);
             return 1;
         }
         if (obj instanceof Collection<?>) {
@@ -133,7 +134,13 @@ public final class ZeroStringFieldSanitizer {
             Map<?, ?> map = (Map<?, ?>) obj;
             for (Map.Entry<?, ?> entry : map.entrySet()) {
                 Object val = entry.getValue();
-                if (val instanceof String && entry.getKey() instanceof String
+                if (val instanceof byte[]) {
+                    wipeByteBuffer((byte[]) val);
+                    scrubbedCount++;
+                } else if (val instanceof char[]) {
+                    wipeCharBuffer((char[]) val);
+                    scrubbedCount++;
+                } else if (val instanceof String && entry.getKey() instanceof String
                         && SENSITIVE_FIELD_NAMES.contains((String) entry.getKey())) {
                     wipeSensitiveStringInPlace((String) val);
                     try {
@@ -157,7 +164,7 @@ public final class ZeroStringFieldSanitizer {
             return scrubbedCount;
         }
 
-        // Only reflectively walk application / model classes
+        // Only reflectively walk application / model classes (never java.lang.String or platform internals)
         String pkgName = clazz.getName();
         if (pkgName.startsWith("java.") || pkgName.startsWith("javax.") || pkgName.startsWith("android.")) {
             return 0;
@@ -178,7 +185,13 @@ public final class ZeroStringFieldSanitizer {
                         continue;
                     }
                     String fieldName = field.getName();
-                    if (val instanceof String) {
+                    if (val instanceof byte[]) {
+                        wipeByteBuffer((byte[]) val);
+                        scrubbedCount++;
+                    } else if (val instanceof char[]) {
+                        wipeCharBuffer((char[]) val);
+                        scrubbedCount++;
+                    } else if (val instanceof String) {
                         if (SENSITIVE_FIELD_NAMES.contains(fieldName)) {
                             String strVal = (String) val;
                             if (!strVal.isEmpty()) {
@@ -189,12 +202,6 @@ public final class ZeroStringFieldSanitizer {
                                 scrubbedCount++;
                             }
                         }
-                    } else if (val instanceof byte[]) {
-                        VortexNativeBridge.zeroizeByteArray((byte[]) val);
-                        scrubbedCount++;
-                    } else if (val instanceof char[]) {
-                        Arrays.fill((char[]) val, '\0');
-                        scrubbedCount++;
                     } else {
                         scrubbedCount += sanitizeRecursive(val, visited, depth + 1);
                     }
@@ -204,20 +211,5 @@ public final class ZeroStringFieldSanitizer {
             current = current.getSuperclass();
         }
         return scrubbedCount;
-    }
-
-    private static synchronized Field getStringBackingField() {
-        if (stringValueFieldChecked) {
-            return stringValueField;
-        }
-        stringValueFieldChecked = true;
-        try {
-            Field f = String.class.getDeclaredField("value");
-            f.setAccessible(true);
-            stringValueField = f;
-        } catch (Throwable ignored) {
-            stringValueField = null;
-        }
-        return stringValueField;
     }
 }

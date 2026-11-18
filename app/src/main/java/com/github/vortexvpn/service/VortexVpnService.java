@@ -2277,7 +2277,10 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             vpnBuilder.addRoute("[::]", 0);
         }
 
-        Set<String> apps = getSharedPreferences(MyApplication.PREFS_NAME, MODE_PRIVATE).getStringSet("APP_LIST", new HashSet<>());
+        SharedPreferences securePrefs = MyApplication.getSecureSharedPreferences(this);
+        Set<String> apps = securePrefs != null
+                ? securePrefs.getStringSet("APP_LIST", new HashSet<>())
+                : new HashSet<>();
         boolean blacklist = PreferenceManager.getDefaultSharedPreferences(this).getString("split_tunnel_mode", "Blacklist").equals("Blacklist");
         String selfPkg = getPackageName();
 
@@ -2770,9 +2773,9 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             inbound.settings.put("MTU", 1400);
             config.inbounds.add(inbound);
 
-            SharedPreferences sp = getSharedPreferences(MyApplication.PREFS_NAME, Context.MODE_PRIVATE);
-            String selectedLabel = sp.getString("SELECTED_LABEL", "No Proxy (Bypass Mode)");
-            String selectedSubscription = sp.getString("SELECTED_SUBSCRIPTION", "none");
+            SharedPreferences sp = MyApplication.getSecureSharedPreferences(this);
+            String selectedLabel = sp != null ? sp.getString("SELECTED_LABEL", "No Proxy (Bypass Mode)") : "No Proxy (Bypass Mode)";
+            String selectedSubscription = sp != null ? sp.getString("SELECTED_SUBSCRIPTION", "none") : "none";
             Proxy catchAll = AppDatabase.getInstance().proxyDao().find(selectedLabel, selectedSubscription);
             if (catchAll == null) {
                 catchAll = AppDatabase.getInstance().proxyDao().find("No Proxy (Bypass Mode)", "none");

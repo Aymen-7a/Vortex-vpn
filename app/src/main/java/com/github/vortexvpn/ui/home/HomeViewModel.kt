@@ -1,7 +1,6 @@
 package com.github.vortexvpn.ui.home
 
 import android.app.Application
-import android.content.Context
 import android.content.SharedPreferences
 import android.util.Log
 import android.util.Pair
@@ -9,6 +8,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
 import com.github.vortexvpn.MyApplication
 import com.github.vortexvpn.database.AppDatabase
 import com.github.vortexvpn.database.Proxy
@@ -21,6 +21,9 @@ import com.github.vortexvpn.xrayconfig.ProxyGroupSettings
 import com.google.common.reflect.TypeToken
 import com.google.gson.Gson
 import com.google.gson.GsonBuilder
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import okio.IOException
 
 class HomeViewModel(application: Application) : AndroidViewModel(application) {
@@ -87,8 +90,8 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         activeTab = tab
     }
 
-    fun refreshSelectedProxy() {
-        val sp: SharedPreferences = getApplication<Application>().getSharedPreferences(MyApplication.PREFS_NAME, Context.MODE_PRIVATE)
+    private fun resolveSelectedProxyBlocking(): Proxy? {
+        val sp: SharedPreferences = MyApplication.getSecureSharedPreferences(getApplication()) ?: return null
         val selectedLabel = sp.getString("SELECTED_LABEL", "") ?: ""
         val selectedSubscription = sp.getString("SELECTED_SUBSCRIPTION", "none") ?: "none"
 
@@ -100,68 +103,84 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             if (selectedLabel.isNotEmpty()) {
                 Rules.setCatchAll(sp, "", "none")
             }
-            selectedProxy = null
-            return
+            return null
         }
 
         val found = try {
-            AppDatabase.getInstance().proxyDao().find(selectedLabel, selectedSubscription)
+            AppDatabase.getInstance()?.proxyDao()?.find(selectedLabel, selectedSubscription)
         } catch (e: Exception) {
             null
         }
 
         val proto = (found?.protocol ?: "").lowercase()
-        if (found != null && proto != "freedom" && proto != "blackhole" && proto != "dns") {
-            selectedProxy = found
+        return if (found != null && proto != "freedom" && proto != "blackhole" && proto != "dns") {
+            found
         } else {
             Rules.setCatchAll(sp, "", "none")
-            selectedProxy = null
+            null
+        }
+    }
+
+    fun refreshSelectedProxy() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val proxy = resolveSelectedProxyBlocking()
+            withContext(Dispatchers.Main.immediate) {
+                selectedProxy = proxy
+            }
         }
     }
 
     fun refreshGroups() {
-        refreshSelectedProxy()
+        viewModelScope.launch(Dispatchers.IO) {
+            val proxy = resolveSelectedProxyBlocking()
+            val map = HashMap<LabelSubscription, Pair<List<LabelSubscription>, LabelSubscription>>()
+            for (groupProxy in findUsedProxyGroups()) {
+                val key = LabelSubscription(groupProxy.label, groupProxy.subscription)
 
-        // update proxy groups
-        val map = HashMap<LabelSubscription, Pair<List<LabelSubscription>, LabelSubscription>>()
-        for (proxy in findUsedProxyGroups()) {
-            val key = LabelSubscription(proxy.label, proxy.subscription)
+                val gson = Gson()
+                val proxyGroupSettings: Outbound<ProxyGroupSettings> =
+                    gson.fromJson(groupProxy.config, object : TypeToken<Outbound<ProxyGroupSettings>>() {}.type)
 
-            val gson = Gson()
-            val proxyGroupSettings: Outbound<ProxyGroupSettings> =
-                gson.fromJson(proxy.config, object : TypeToken<Outbound<ProxyGroupSettings>>() {}.type)
+                if (proxyGroupSettings.settings.selected == null && proxyGroupSettings.settings.proxies.isNotEmpty()) {
+                    proxyGroupSettings.settings.selected = proxyGroupSettings.settings.proxies[0]
+                }
 
-            if (proxyGroupSettings.settings.selected == null && proxyGroupSettings.settings.proxies.isNotEmpty()) {
-                proxyGroupSettings.settings.selected = proxyGroupSettings.settings.proxies[0]
+                if (proxyGroupSettings.settings.selected != null) {
+                    map[key] = Pair(proxyGroupSettings.settings.proxies, proxyGroupSettings.settings.selected)
+                }
             }
-
-            if (proxyGroupSettings.settings.selected != null) {
-                map[key] = Pair(proxyGroupSettings.settings.proxies, proxyGroupSettings.settings.selected)
+            val firstTab = map.keys.firstOrNull()
+            withContext(Dispatchers.Main.immediate) {
+                selectedProxy = proxy
+                groups = map
+                activeTab = firstTab
             }
         }
-
-        groups = map
-        activeTab = map.keys.firstOrNull()
     }
 
     fun onServerSelected(group: LabelSubscription, selected: LabelSubscription) {
-        val proxyGroup = AppDatabase.getInstance().proxyDao().find(group.label, group.subscription) ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val db = AppDatabase.getInstance() ?: return@launch
+            val proxyGroup = db.proxyDao().find(group.label, group.subscription) ?: return@launch
 
-        val gson = GsonBuilder().setPrettyPrinting().create()
-        val proxyGroupSettings: Outbound<ProxyGroupSettings> =
-            gson.fromJson(proxyGroup.config, object : TypeToken<Outbound<ProxyGroupSettings>>() {}.type)
+            val gson = GsonBuilder().setPrettyPrinting().create()
+            val proxyGroupSettings: Outbound<ProxyGroupSettings> =
+                gson.fromJson(proxyGroup.config, object : TypeToken<Outbound<ProxyGroupSettings>>() {}.type)
 
-        proxyGroupSettings.settings.selected = selected
+            proxyGroupSettings.settings.selected = selected
 
-        val json = gson.toJson(proxyGroupSettings)
+            val json = gson.toJson(proxyGroupSettings)
 
-        AppDatabase.getInstance().proxyDao().updateConfig(group.label, group.subscription, json)
+            db.proxyDao().updateConfig(group.label, group.subscription, json)
 
-        VortexVpnService.markConfigStale(getApplication())
+            VortexVpnService.markConfigStale(getApplication())
 
-        val current = groups[group] ?: return
-        groups = groups.toMutableMap().apply {
-            put(group, Pair(current.first, selected))
+            withContext(Dispatchers.Main.immediate) {
+                val current = groups[group] ?: return@withContext
+                groups = groups.toMutableMap().apply {
+                    put(group, Pair(current.first, selected))
+                }
+            }
         }
     }
 
@@ -169,9 +188,9 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         val proxies = ArrayList<Proxy>()
         val visited = HashSet<LabelSubscription>()
 
-        val sp: SharedPreferences = getApplication<Application>().getSharedPreferences(MyApplication.PREFS_NAME, Context.MODE_PRIVATE)
-        val selectedLabel = sp.getString("SELECTED_LABEL", "No Proxy (Bypass Mode)")
-        val selectedSubscription = sp.getString("SELECTED_SUBSCRIPTION", "none")
+        val sp: SharedPreferences? = MyApplication.getSecureSharedPreferences(getApplication())
+        val selectedLabel = sp?.getString("SELECTED_LABEL", "No Proxy (Bypass Mode)") ?: "No Proxy (Bypass Mode)"
+        val selectedSubscription = sp?.getString("SELECTED_SUBSCRIPTION", "none") ?: "none"
         recurseUsedProxyGroups(LabelSubscription(selectedLabel, selectedSubscription), proxies, visited)
 
         try {
@@ -192,7 +211,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         }
         visited.add(labelSub)
 
-        val newProxy = AppDatabase.getInstance().proxyDao().find(labelSub.label, labelSub.subscription) ?: return
+        val newProxy = AppDatabase.getInstance()?.proxyDao()?.find(labelSub.label, labelSub.subscription) ?: return
 
         if (newProxy.protocol == "proxy-group") {
             proxies.add(newProxy)
@@ -215,3 +234,4 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 }
+

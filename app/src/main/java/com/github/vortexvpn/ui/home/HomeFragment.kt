@@ -1,5 +1,6 @@
 package com.github.vortexvpn.ui.home
 
+import android.app.Activity
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -10,6 +11,7 @@ import android.util.Log
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.animation.AnimatedContent
@@ -96,6 +98,14 @@ class HomeFragment : Fragment() {
 
     private val viewModel: HomeViewModel by lazy {
         ViewModelProvider(this)[HomeViewModel::class.java]
+    }
+
+    private val vpnPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            startVpnServiceInternal()
+        }
     }
 
     private var binder: VortexVpnService.VortexVpnBinder? = null
@@ -649,51 +659,11 @@ class HomeFragment : Fragment() {
 
             val intent = VortexVpnService.prepare(requireContext())
             if (intent != null) {
-                startActivityForResult(intent, 200)
+                vpnPermissionLauncher.launch(intent)
                 return
             }
 
-            try {
-                var geoip = false
-                var geosite = false
-                for (routingRule in Rules.readRules(requireContext().filesDir)) {
-                    for (s in routingRule.ip) {
-                        if (s.startsWith("geoip:")) {
-                            geoip = true
-                        }
-                        if (s.startsWith("geosite:")) {
-                            geosite = true
-                        }
-                    }
-                    for (s in routingRule.domain) {
-                        if (s.startsWith("geoip:")) {
-                            geoip = true
-                        }
-                        if (s.startsWith("geosite:")) {
-                            geosite = true
-                        }
-                    }
-                }
-                if ((geoip && !File(requireContext().filesDir, "geoip.dat").isFile) || (geosite && !File(requireContext().filesDir, "geosite.dat").isFile)) {
-                    AlertDialog.Builder(requireContext())
-                        .setTitle(R.string.warning)
-                        .setMessage(R.string.geoip_not_downloaded)
-                        .setPositiveButton(R.string.download) { _, _ ->
-                            startActivity(Intent(requireContext(), GeoAssetsActivity::class.java))
-                        }
-                        .show()
-                    return
-                }
-            } catch (e: IOException) {
-                Log.e(TAG, "read rules", e)
-            }
-
-            com.github.vortexvpn.tunnel.VortexLogManager.clear()
-
-            val intent2 = Intent(requireContext(), VortexVpnService::class.java)
-            intent2.action = VortexVpnService.ACTION_START
-            intent2.putExtra("always-on", false)
-            requireContext().startForegroundService(intent2)
+            startVpnServiceInternal()
 
         } else {
             viewModel.updateVpnState(VortexVpnService.VPNState.STOPPING_VPN)
@@ -702,5 +672,50 @@ class HomeFragment : Fragment() {
             intent2.putExtra("always-on", false)
             requireContext().startService(intent2)
         }
+    }
+
+    private fun startVpnServiceInternal() {
+        if (!isAdded) return
+        try {
+            var geoip = false
+            var geosite = false
+            for (routingRule in Rules.readRules(requireContext().filesDir)) {
+                for (s in routingRule.ip) {
+                    if (s.startsWith("geoip:")) {
+                        geoip = true
+                    }
+                    if (s.startsWith("geosite:")) {
+                        geosite = true
+                    }
+                }
+                for (s in routingRule.domain) {
+                    if (s.startsWith("geoip:")) {
+                        geoip = true
+                    }
+                    if (s.startsWith("geosite:")) {
+                        geosite = true
+                    }
+                }
+            }
+            if ((geoip && !File(requireContext().filesDir, "geoip.dat").isFile) || (geosite && !File(requireContext().filesDir, "geosite.dat").isFile)) {
+                AlertDialog.Builder(requireContext())
+                    .setTitle(R.string.warning)
+                    .setMessage(R.string.geoip_not_downloaded)
+                    .setPositiveButton(R.string.download) { _, _ ->
+                        startActivity(Intent(requireContext(), GeoAssetsActivity::class.java))
+                    }
+                    .show()
+                return
+            }
+        } catch (e: IOException) {
+            Log.e(TAG, "read rules", e)
+        }
+
+        com.github.vortexvpn.tunnel.VortexLogManager.clear()
+
+        val intent2 = Intent(requireContext(), VortexVpnService::class.java)
+        intent2.action = VortexVpnService.ACTION_START
+        intent2.putExtra("always-on", false)
+        requireContext().startForegroundService(intent2)
     }
 }

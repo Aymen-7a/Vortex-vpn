@@ -39,7 +39,11 @@ native/core/.go/
 
 # Agent/session artifacts and local preview files are not part of the Android app.
 /.agents/
+/.claude/
+/agent/
+/skills-lock.json
 /.gemini/
 /.aistudio/
 /tmp/
 /public/assets/aistudio/
+

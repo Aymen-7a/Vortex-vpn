@@ -2394,5 +2394,115 @@ public class UniversalShareBackupTest {
             com.github.vortexvpn.service.sharing.VortexNativeBridge.clearSimulatedRuntimeIntegrityStateForTest();
         }
     }
+
+    @Test
+    public void testSuite18_ExecutiveSecurityAndPerformancePillarsV3() throws Exception {
+        android.content.Context ctx = androidx.test.core.app.ApplicationProvider.getApplicationContext();
+
+        // 1. Pillar 1: Anti-Tamper, R8 Full Mode & ProGuard Log Stripping / Native Bridge Rules
+        java.io.File gradlePropsFile = new java.io.File("gradle.properties");
+        if (!gradlePropsFile.exists()) {
+            gradlePropsFile = new java.io.File("../gradle.properties");
+        }
+        assertTrue("gradle.properties must exist", gradlePropsFile.exists());
+        String gradlePropsText = org.apache.commons.io.FileUtils.readFileToString(gradlePropsFile, StandardCharsets.UTF_8);
+        assertTrue("gradle.properties must enable R8 full mode (android.enableR8.fullMode=true)",
+                gradlePropsText.contains("android.enableR8.fullMode=true"));
+
+        java.io.File proguardFile = new java.io.File("proguard-rules.pro");
+        if (!proguardFile.exists()) {
+            proguardFile = new java.io.File("app/proguard-rules.pro");
+        }
+        assertTrue("app/proguard-rules.pro must exist", proguardFile.exists());
+        String proguardText = org.apache.commons.io.FileUtils.readFileToString(proguardFile, StandardCharsets.UTF_8);
+        assertTrue("ProGuard rules must strip android.util.Log calls in release",
+                proguardText.contains("-assumenosideeffects class android.util.Log"));
+        assertTrue("ProGuard rules must protect VortexNativeBridge",
+                proguardText.contains("-keep class com.github.vortexvpn.service.sharing.VortexNativeBridge { *; }"));
+        assertTrue("ProGuard rules must protect VortexPolymorphicGenerated",
+                proguardText.contains("-keep class com.github.vortexvpn.service.sharing.VortexPolymorphicGenerated { *; }"));
+        assertTrue("ProGuard rules must protect database classes",
+                proguardText.contains("-keep class com.github.vortexvpn.database.** { *; }"));
+
+        // 2. Pillar 2.1 & 2.2: EncryptedSharedPreferences & 256-bit AES SQLCipher Key Management
+        android.content.SharedPreferences securePrefs = com.github.vortexvpn.MyApplication.getSecureSharedPreferences(ctx);
+        assertNotNull("EncryptedSharedPreferences instance must be available", securePrefs);
+        securePrefs.edit().putString("SELECTED_LABEL", "Vortex-3.0-Secure").apply();
+        assertEquals("Vortex-3.0-Secure", securePrefs.getString("SELECTED_LABEL", ""));
+
+        byte[] dbKey1 = com.github.vortexvpn.database.VortexSecurityStorage.getOrCreateDatabasePassphrase(ctx);
+        byte[] dbKey2 = com.github.vortexvpn.database.VortexSecurityStorage.getOrCreateDatabasePassphrase(ctx);
+        assertNotNull(dbKey1);
+        assertEquals("SQLCipher passphrase must be 256-bit (32 bytes)", 32, dbKey1.length);
+        assertTrue("SQLCipher passphrase must be deterministically persisted across launches",
+                Arrays.equals(dbKey1, dbKey2));
+
+        // 3. Pillar 2.3: ZeroStringFieldSanitizer Direct Buffer Zeroization without Restricted String.value Reflection
+        java.io.File sanitizerSrc = new java.io.File("src/main/java/com/github/vortexvpn/service/sharing/ZeroStringFieldSanitizer.java");
+        if (!sanitizerSrc.exists()) {
+            sanitizerSrc = new java.io.File("app/src/main/java/com/github/vortexvpn/service/sharing/ZeroStringFieldSanitizer.java");
+        }
+        assertTrue(sanitizerSrc.exists());
+        String sanitizerCode = org.apache.commons.io.FileUtils.readFileToString(sanitizerSrc, StandardCharsets.UTF_8);
+        assertFalse("ZeroStringFieldSanitizer must NOT use restricted String.class.getDeclaredField(\"value\") reflection",
+                sanitizerCode.contains("getDeclaredField(\"value\")"));
+
+        assertEquals(32, com.github.vortexvpn.service.sharing.ZeroStringFieldSanitizer.wipeByteBuffer(dbKey1));
+        for (byte b : dbKey1) {
+            assertEquals("wipeByteBuffer must zeroize every byte via Arrays.fill", (byte) 0, b);
+        }
+        com.github.vortexvpn.service.sharing.ZeroStringFieldSanitizer.wipeByteBuffer(dbKey2);
+
+        char[] sensitiveChars = "SecretPasswordCharBuffer2026".toCharArray();
+        assertEquals(sensitiveChars.length, com.github.vortexvpn.service.sharing.ZeroStringFieldSanitizer.wipeCharBuffer(sensitiveChars));
+        for (char c : sensitiveChars) {
+            assertEquals("wipeCharBuffer must zeroize every char to '\\0'", '\0', c);
+        }
+
+        // 4. Pillar 3.1: Off-Main-Thread Room Database Execution & Removal of allowMainThreadQueries()
+        java.io.File myAppSrc = new java.io.File("src/main/java/com/github/vortexvpn/MyApplication.java");
+        if (!myAppSrc.exists()) {
+            myAppSrc = new java.io.File("app/src/main/java/com/github/vortexvpn/MyApplication.java");
+        }
+        assertTrue(myAppSrc.exists());
+        String myAppCode = org.apache.commons.io.FileUtils.readFileToString(myAppSrc, StandardCharsets.UTF_8);
+        assertFalse("MyApplication.java must NOT enable .allowMainThreadQueries()",
+                myAppCode.contains(".allowMainThreadQueries()"));
+
+        com.github.vortexvpn.database.AppDatabase db = com.github.vortexvpn.database.AppDatabase.getInstance();
+        if (db == null) {
+            db = com.github.vortexvpn.database.AppDatabase.buildEncryptedDatabase(ctx, com.github.vortexvpn.MyApplication.DB_NAME);
+        }
+        assertNotNull(db);
+        Proxy p3 = createSshFullTunnelProxy("Vortex-3.0-OffMainThread");
+        db.proxyDao().add(p3);
+        Proxy fetched = db.proxyDao().find("Vortex-3.0-OffMainThread", "none");
+        assertNotNull("Off-main-thread ProxyDao wrapper must persist and retrieve proxy cleanly", fetched);
+        assertEquals("ssh", fetched.protocol);
+        db.proxyDao().delete("Vortex-3.0-OffMainThread", "none");
+
+        // 5. Pillar 3.2 & 3.3: Dynamic Go Socket Buffer Sizing & Modern Activity Result API
+        java.io.File goSrc = new java.io.File("../native/core/vortexcore.go");
+        if (!goSrc.exists()) {
+            goSrc = new java.io.File("native/core/vortexcore.go");
+        }
+        assertTrue(goSrc.exists());
+        String goCode = org.apache.commons.io.FileUtils.readFileToString(goSrc, StandardCharsets.UTF_8);
+        assertTrue("vortexcore.go must implement computeDynamicSocketBufferBytes",
+                goCode.contains("func computeDynamicSocketBufferBytes"));
+        assertTrue("vortexcore.go must inspect system RAM via detectSystemRamStatsMB",
+                goCode.contains("func detectSystemRamStatsMB"));
+
+        java.io.File homeFragSrc = new java.io.File("src/main/java/com/github/vortexvpn/ui/home/HomeFragment.kt");
+        if (!homeFragSrc.exists()) {
+            homeFragSrc = new java.io.File("app/src/main/java/com/github/vortexvpn/ui/home/HomeFragment.kt");
+        }
+        assertTrue(homeFragSrc.exists());
+        String homeFragCode = org.apache.commons.io.FileUtils.readFileToString(homeFragSrc, StandardCharsets.UTF_8);
+        assertTrue("HomeFragment.kt must use registerForActivityResult(ActivityResultContracts.StartActivityForResult())",
+                homeFragCode.contains("registerForActivityResult") && homeFragCode.contains("ActivityResultContracts.StartActivityForResult()"));
+        assertFalse("HomeFragment.kt must NOT call deprecated startActivityForResult(",
+                homeFragCode.contains("startActivityForResult("));
+    }
 }
 

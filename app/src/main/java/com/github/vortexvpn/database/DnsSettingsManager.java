@@ -62,14 +62,14 @@ public class DnsSettingsManager {
 
     public static DnsMode getCurrentMode(Context context) {
         if (context == null) return DnsMode.DEFAULT;
-        SharedPreferences sp = context.getSharedPreferences(MyApplication.PREFS_NAME, Context.MODE_PRIVATE);
-        return DnsMode.fromName(sp.getString(PREF_DNS_MODE, DnsMode.DEFAULT.name()));
+        SharedPreferences sp = MyApplication.getSecureSharedPreferences(context);
+        return DnsMode.fromName(sp != null ? sp.getString(PREF_DNS_MODE, DnsMode.DEFAULT.name()) : DnsMode.DEFAULT.name());
     }
 
     public static DnsMode getLastNonDefaultMode(Context context) {
         if (context == null) return DnsMode.CLOUDFLARE;
-        SharedPreferences sp = context.getSharedPreferences(MyApplication.PREFS_NAME, Context.MODE_PRIVATE);
-        DnsMode mode = DnsMode.fromName(sp.getString(PREF_LAST_ACTIVE_DNS_MODE, DnsMode.CLOUDFLARE.name()));
+        SharedPreferences sp = MyApplication.getSecureSharedPreferences(context);
+        DnsMode mode = DnsMode.fromName(sp != null ? sp.getString(PREF_LAST_ACTIVE_DNS_MODE, DnsMode.CLOUDFLARE.name()) : DnsMode.CLOUDFLARE.name());
         return mode == DnsMode.DEFAULT ? DnsMode.CLOUDFLARE : mode;
     }
 
@@ -96,14 +96,14 @@ public class DnsSettingsManager {
 
     public static String getCustomDns1(Context context) {
         if (context == null) return "";
-        SharedPreferences sp = context.getSharedPreferences(MyApplication.PREFS_NAME, Context.MODE_PRIVATE);
-        return sp.getString(PREF_CUSTOM_DNS_1, "8.8.8.8");
+        SharedPreferences sp = MyApplication.getSecureSharedPreferences(context);
+        return sp != null ? sp.getString(PREF_CUSTOM_DNS_1, "8.8.8.8") : "8.8.8.8";
     }
 
     public static String getCustomDns2(Context context) {
         if (context == null) return "";
-        SharedPreferences sp = context.getSharedPreferences(MyApplication.PREFS_NAME, Context.MODE_PRIVATE);
-        return sp.getString(PREF_CUSTOM_DNS_2, "8.8.4.4");
+        SharedPreferences sp = MyApplication.getSecureSharedPreferences(context);
+        return sp != null ? sp.getString(PREF_CUSTOM_DNS_2, "8.8.4.4") : "8.8.4.4";
     }
 
     public static void saveDnsConfiguration(
@@ -114,19 +114,21 @@ public class DnsSettingsManager {
     ) {
         if (context == null) return;
         DnsMode safeMode = mode != null ? mode : DnsMode.DEFAULT;
-        SharedPreferences sp = context.getSharedPreferences(MyApplication.PREFS_NAME, Context.MODE_PRIVATE);
-        SharedPreferences.Editor editor = sp.edit();
-        editor.putString(PREF_DNS_MODE, safeMode.name());
-        if (safeMode != DnsMode.DEFAULT) {
-            editor.putString(PREF_LAST_ACTIVE_DNS_MODE, safeMode.name());
+        SharedPreferences sp = MyApplication.getSecureSharedPreferences(context);
+        if (sp != null) {
+            SharedPreferences.Editor editor = sp.edit();
+            editor.putString(PREF_DNS_MODE, safeMode.name());
+            if (safeMode != DnsMode.DEFAULT) {
+                editor.putString(PREF_LAST_ACTIVE_DNS_MODE, safeMode.name());
+            }
+            if (customDns1 != null && !customDns1.trim().isEmpty()) {
+                editor.putString(PREF_CUSTOM_DNS_1, customDns1.trim());
+            }
+            if (customDns2 != null) {
+                editor.putString(PREF_CUSTOM_DNS_2, customDns2.trim());
+            }
+            editor.apply();
         }
-        if (customDns1 != null && !customDns1.trim().isEmpty()) {
-            editor.putString(PREF_CUSTOM_DNS_1, customDns1.trim());
-        }
-        if (customDns2 != null) {
-            editor.putString(PREF_CUSTOM_DNS_2, customDns2.trim());
-        }
-        editor.apply();
 
         syncToDnsJsonFile(context.getFilesDir(), safeMode, customDns1, customDns2);
     }

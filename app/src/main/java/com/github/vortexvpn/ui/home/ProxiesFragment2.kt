@@ -77,7 +77,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.lifecycleScope
 import com.github.vortexvpn.MyApplication
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.github.vortexvpn.R
 import com.github.vortexvpn.database.AppDatabase
 import com.github.vortexvpn.database.ProfileRenameHelper
@@ -212,7 +216,7 @@ class ProxiesFragment2 : Fragment() {
 
     @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
-        val sp = requireContext().getSharedPreferences(MyApplication.PREFS_NAME, Context.MODE_PRIVATE)
+        val sp = MyApplication.getSecureSharedPreferences(requireContext())
         refresh()
 
         val composeView = view.findViewById<ComposeView>(R.id.compose_view)
@@ -696,26 +700,41 @@ class ProxiesFragment2 : Fragment() {
     }
 
     private fun refresh() {
-        viewModel.setProxies(AppDatabase.getInstance().proxyDao().findAll())
-        val sp = requireContext().getSharedPreferences(MyApplication.PREFS_NAME, Context.MODE_PRIVATE)
-        val rawLabel = sp.getString("SELECTED_LABEL", "") ?: ""
-        val rawSub = sp.getString("SELECTED_SUBSCRIPTION", "none") ?: "none"
-        if (rawLabel == "No Proxy (Bypass Mode)" || rawLabel == "Direct" || rawLabel == "Block") {
-            Rules.setCatchAll(sp, "", "none")
-            viewModel.setSelection("", "none")
-        } else {
-            viewModel.setSelection(rawLabel, rawSub)
+        val ctx = context ?: return
+        lifecycleScope.launch(Dispatchers.IO) {
+            val all = AppDatabase.getInstance()?.proxyDao()?.findAll() ?: emptyList()
+            val sp = MyApplication.getSecureSharedPreferences(ctx)
+            val rawLabel = sp?.getString("SELECTED_LABEL", "") ?: ""
+            val rawSub = sp?.getString("SELECTED_SUBSCRIPTION", "none") ?: "none"
+            val clearedSelection = rawLabel == "No Proxy (Bypass Mode)" || rawLabel == "Direct" || rawLabel == "Block"
+            if (clearedSelection && sp != null) {
+                Rules.setCatchAll(sp, "", "none")
+            }
+            withContext(Dispatchers.Main.immediate) {
+                if (!isAdded) return@withContext
+                viewModel.setProxies(all)
+                if (clearedSelection) {
+                    viewModel.setSelection("", "none")
+                } else {
+                    viewModel.setSelection(rawLabel, rawSub)
+                }
+            }
         }
     }
 
     private fun onRenameProxy(p: Proxy) {
-        val fresh = AppDatabase.getInstance().proxyDao().find(p.label, p.subscription) ?: p
-        if (LockedProfileVault.isLockedConfig(fresh.config)) {
-            ShareUiHelper.showLockedProfileSnackbar(requireView(), requireContext())
-            return
-        }
-        ProfileRenameHelper.showRenameDialog(requireContext(), fresh.label, fresh.subscription) {
-            refresh()
+        lifecycleScope.launch(Dispatchers.IO) {
+            val fresh = AppDatabase.getInstance()?.proxyDao()?.find(p.label, p.subscription) ?: p
+            withContext(Dispatchers.Main.immediate) {
+                if (!isAdded) return@withContext
+                if (LockedProfileVault.isLockedConfig(fresh.config)) {
+                    ShareUiHelper.showLockedProfileSnackbar(requireView(), requireContext())
+                    return@withContext
+                }
+                ProfileRenameHelper.showRenameDialog(requireContext(), fresh.label, fresh.subscription) {
+                    refresh()
+                }
+            }
         }
     }
 
@@ -724,80 +743,97 @@ class ProxiesFragment2 : Fragment() {
             .setTitle(R.string.warning)
             .setMessage(R.string.delete_confirm)
             .setPositiveButton(R.string.ok) { _, _ ->
-                AppDatabase.getInstance().proxyDao().delete(p.label, p.subscription)
-                try {
-                    Rules.resetDeletedProxies(
-                        requireContext().getSharedPreferences(MyApplication.PREFS_NAME, Context.MODE_PRIVATE),
-                        requireContext().filesDir
-                    )
-                } catch (e: IOException) {
-                    Log.e("ProxiesFragment", "reset deleted proxies", e)
+                val ctx = requireContext().applicationContext
+                lifecycleScope.launch(Dispatchers.IO) {
+                    AppDatabase.getInstance()?.proxyDao()?.delete(p.label, p.subscription)
+                    try {
+                        val sp = MyApplication.getSecureSharedPreferences(ctx)
+                        if (sp != null) {
+                            Rules.resetDeletedProxies(sp, ctx.filesDir)
+                        }
+                    } catch (e: IOException) {
+                        Log.e("ProxiesFragment", "reset deleted proxies", e)
+                    }
+                    VortexVpnService.markConfigStale(ctx)
+                    withContext(Dispatchers.Main.immediate) {
+                        if (isAdded) {
+                            refresh()
+                        }
+                    }
                 }
-                VortexVpnService.markConfigStale(requireContext())
-                refresh()
             }
             .setNegativeButton(R.string.cancel, null)
             .show()
     }
 
     private fun onEditProxy(p: Proxy) {
-        val fresh = AppDatabase.getInstance().proxyDao().find(p.label, p.subscription) ?: p
-        if (LockedProfileVault.isLockedConfig(fresh.config)) {
-            ShareUiHelper.showLockedProfileSnackbar(requireView(), requireContext())
-            return
-        }
-        var cls: Class<out AppCompatActivity?>? = null
-        when (p.protocol) {
-            "shadowsocks" -> cls = ShadowsocksActivity::class.java
-            "vmess" -> cls = VmessActivity::class.java
-            "vless" -> cls = VlessActivity::class.java
-            "trojan" -> cls = TrojanActivity::class.java
-            "wireguard" -> cls = WireguardActivity::class.java
-            "proxy-chain" -> cls = ProxyChainActivity::class.java
-            "proxy-group" -> cls = ProxyGroupActivity::class.java
-            "http" -> cls = HttpActivity::class.java
-            "socks" -> cls = Socks5Activity::class.java
-            "hysteria" -> cls = HysteriaActivity::class.java
-            "ssh" -> cls = SshActivity::class.java
-            "openvpn" -> cls = OpenVpnActivity::class.java
-        }
+        lifecycleScope.launch(Dispatchers.IO) {
+            val fresh = AppDatabase.getInstance()?.proxyDao()?.find(p.label, p.subscription) ?: p
+            withContext(Dispatchers.Main.immediate) {
+                if (!isAdded) return@withContext
+                if (LockedProfileVault.isLockedConfig(fresh.config)) {
+                    ShareUiHelper.showLockedProfileSnackbar(requireView(), requireContext())
+                    return@withContext
+                }
+                var cls: Class<out AppCompatActivity?>? = null
+                when (p.protocol) {
+                    "shadowsocks" -> cls = ShadowsocksActivity::class.java
+                    "vmess" -> cls = VmessActivity::class.java
+                    "vless" -> cls = VlessActivity::class.java
+                    "trojan" -> cls = TrojanActivity::class.java
+                    "wireguard" -> cls = WireguardActivity::class.java
+                    "proxy-chain" -> cls = ProxyChainActivity::class.java
+                    "proxy-group" -> cls = ProxyGroupActivity::class.java
+                    "http" -> cls = HttpActivity::class.java
+                    "socks" -> cls = Socks5Activity::class.java
+                    "hysteria" -> cls = HysteriaActivity::class.java
+                    "ssh" -> cls = SshActivity::class.java
+                    "openvpn" -> cls = OpenVpnActivity::class.java
+                }
 
-        if (cls != null) {
-            val intent = Intent(requireContext(), cls)
-            intent.putExtra("LABEL", fresh.label)
-            intent.putExtra("SUBSCRIPTION", fresh.subscription)
-            intent.putExtra("CONFIG", fresh.config)
-            startActivity(intent)
+                if (cls != null) {
+                    val intent = Intent(requireContext(), cls)
+                    intent.putExtra("LABEL", fresh.label)
+                    intent.putExtra("SUBSCRIPTION", fresh.subscription)
+                    intent.putExtra("CONFIG", fresh.config)
+                    startActivity(intent)
+                }
+            }
         }
     }
 
     private fun onShareProxy(p: Proxy) {
-        val fresh = AppDatabase.getInstance().proxyDao().find(p.label, p.subscription) ?: p
-        ShareUiHelper.showShareProfileDialog(
-            requireContext(),
-            fresh,
-            object : ShareUiHelper.VtxExportHandler {
-                override fun onRequestExportVtx(proxyToExport: Proxy, includeCreds: Boolean) {
-                    onRequestExportVtxWithPolicy(proxyToExport, includeCreds, null)
-                }
+        lifecycleScope.launch(Dispatchers.IO) {
+            val fresh = AppDatabase.getInstance()?.proxyDao()?.find(p.label, p.subscription) ?: p
+            withContext(Dispatchers.Main.immediate) {
+                if (!isAdded) return@withContext
+                ShareUiHelper.showShareProfileDialog(
+                    requireContext(),
+                    fresh,
+                    object : ShareUiHelper.VtxExportHandler {
+                        override fun onRequestExportVtx(proxyToExport: Proxy, includeCreds: Boolean) {
+                            onRequestExportVtxWithPolicy(proxyToExport, includeCreds, null)
+                        }
 
-                override fun onRequestExportVtxWithPolicy(
-                    proxyToExport: Proxy,
-                    includeCreds: Boolean,
-                    policy: VortexCryptoEngine.SecurityPolicy?
-                ) {
-                    pendingExportProxy = proxyToExport
-                    pendingExportIncludeCredentials = includeCreds
-                    pendingExportPolicy = policy
-                    exportVtxLauncher.launch(ShareUiHelper.sanitizeFilename(proxyToExport.label, ".vtx"))
-                }
-            },
-            { ovpnProxy, includeCreds ->
-                pendingExportProxy = ovpnProxy
-                pendingExportIncludeCredentials = includeCreds
-                exportOvpnLauncher.launch(ShareUiHelper.sanitizeFilename(ovpnProxy.label, ".ovpn"))
+                        override fun onRequestExportVtxWithPolicy(
+                            proxyToExport: Proxy,
+                            includeCreds: Boolean,
+                            policy: VortexCryptoEngine.SecurityPolicy?
+                        ) {
+                            pendingExportProxy = proxyToExport
+                            pendingExportIncludeCredentials = includeCreds
+                            pendingExportPolicy = policy
+                            exportVtxLauncher.launch(ShareUiHelper.sanitizeFilename(proxyToExport.label, ".vtx"))
+                        }
+                    },
+                    { ovpnProxy, includeCreds ->
+                        pendingExportProxy = ovpnProxy
+                        pendingExportIncludeCredentials = includeCreds
+                        exportOvpnLauncher.launch(ShareUiHelper.sanitizeFilename(ovpnProxy.label, ".ovpn"))
+                    }
+                )
             }
-        )
+        }
     }
 
     override fun onCreateOptionsMenu(menu: Menu, inflater: MenuInflater) {

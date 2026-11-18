@@ -23,7 +23,7 @@ android {
     // Local baseline: 72. Official GitHub signed builds use a monotonically increasing
     // VORTEX_VERSION_CODE derived from the release workflow run number.
     versionCode = System.getenv("VORTEX_VERSION_CODE")?.toIntOrNull() ?: 72
-    versionName = "2.0.27"
+    versionName = "3.0.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -49,7 +49,8 @@ android {
   buildTypes {
     release {
       isCrunchPngs = false
-      isMinifyEnabled = false
+      isMinifyEnabled = true
+      isShrinkResources = true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.
@@ -136,6 +137,10 @@ secrets {
   propertiesFileName = if (rootProject.file(".env").exists()) ".env" else ".env.example"
   defaultPropertiesFileName = ".env.example"
   ignoreList.add("FIREBASE_APPCHECK_DEBUG_TOKEN")
+  ignoreList.add("Git")
+  ignoreList.add("GITHUB_TOKEN")
+  ignoreList.add("GEMINI_API_KEY")
+  ignoreList.add("VORTEX_BUILD_SECRET_HEX")
 }
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
@@ -159,9 +164,12 @@ dependencies {
   implementation(libs.androidx.lifecycle.viewmodel.compose)
   implementation(libs.androidx.room.ktx)
   implementation(libs.androidx.room.runtime)
+  implementation(libs.androidx.security.crypto)
+  implementation(libs.androidx.sqlite.ktx)
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
   implementation(libs.okhttp)
+  implementation("net.zetetic:sqlcipher-android:4.6.1@aar")
 
   implementation("com.google.guava:guava:33.3.1-android")
   implementation("com.google.code.gson:gson:2.11.0")
@@ -213,25 +221,47 @@ val generatePolymorphicShield by tasks.registering {
     val isCiEnv = System.getenv("CI")?.equals("true", ignoreCase = true) == true
     val envMap = System.getenv()
 
-    val rawSecret: String? = when {
-      forceMissingTest -> null
-      envMap.containsKey("VORTEX_BUILD_SECRET_HEX") -> envMap["VORTEX_BUILD_SECRET_HEX"]
-      gradlePropSecret.isPresent -> gradlePropSecret.get()
-      !isCiEnv -> {
-        var found: String? = null
-        for (candidate in listOf(rootLocalPropsFile, rootEnvFile)) {
-          if (found == null && candidate.isFile) {
-            candidate.readLines(Charsets.UTF_8).forEach { line ->
-              val trimmedLine = line.trim()
-              if (!trimmedLine.startsWith("#") && trimmedLine.startsWith("VORTEX_BUILD_SECRET_HEX=")) {
-                found = trimmedLine.substringAfter("VORTEX_BUILD_SECRET_HEX=")
+    var ghToken: String? = envMap["GITHUB_TOKEN"]?.trim()?.takeIf { it.isNotEmpty() }
+      ?: envMap["Git"]?.trim()?.takeIf { it.isNotEmpty() }
+    var fileSecret: String? = null
+    if (!isCiEnv) {
+      for (candidate in listOf(rootEnvFile, rootLocalPropsFile)) {
+        if (candidate.isFile) {
+          candidate.readLines(Charsets.UTF_8).forEach { line ->
+            val trimmedLine = line.trim()
+            if (!trimmedLine.startsWith("#") && trimmedLine.startsWith("VORTEX_BUILD_SECRET_HEX=") && fileSecret == null) {
+              val v = trimmedLine.substringAfter("VORTEX_BUILD_SECRET_HEX=").trim().removeSurrounding("\"").removeSurrounding("'")
+              if (v.isNotEmpty()) {
+                fileSecret = v
+              }
+            }
+            if (!trimmedLine.startsWith("#") && (trimmedLine.startsWith("GITHUB_TOKEN=") || trimmedLine.startsWith("Git=")) && ghToken == null) {
+              val t = trimmedLine.substringAfter("=").trim().removeSurrounding("\"").removeSurrounding("'")
+              if (t.isNotEmpty()) {
+                ghToken = t
               }
             }
           }
         }
-        found
       }
+    }
+
+    val rawSecret: String? = when {
+      forceMissingTest -> null
+      !envMap["VORTEX_BUILD_SECRET_HEX"].isNullOrBlank() -> envMap["VORTEX_BUILD_SECRET_HEX"]
+      gradlePropSecret.isPresent && gradlePropSecret.get().isNotBlank() -> gradlePropSecret.get()
+      !isCiEnv -> fileSecret
       else -> null
+    }
+
+    if (!isCiEnv && rootLocalPropsFile.isFile && (rawSecret != null || ghToken != null)) {
+      val cleanSecret = rawSecret?.trim()?.removeSurrounding("\"")?.removeSurrounding("'")
+      val existingLines = rootLocalPropsFile.readLines(Charsets.UTF_8)
+        .filterNot { it.trim().startsWith("VORTEX_BUILD_SECRET_HEX=") || it.trim().startsWith("GITHUB_TOKEN=") }
+        .toMutableList()
+      if (!cleanSecret.isNullOrEmpty()) existingLines.add("VORTEX_BUILD_SECRET_HEX=$cleanSecret")
+      if (!ghToken.isNullOrEmpty()) existingLines.add("GITHUB_TOKEN=$ghToken")
+      rootLocalPropsFile.writeText(existingLines.joinToString("\n") + "\n", Charsets.UTF_8)
     }
 
     if (rawSecret == null) {

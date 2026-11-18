@@ -20,17 +20,47 @@
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
 
+# ==============================================================================
+# Vortex VPN 3.0 — R8 Full Mode & Anti-Tamper ProGuard Rules (Pillar 1.2)
+# ==============================================================================
+
+# 1. Strip Android Log calls (d, v, i, w) in release builds to prevent port/IP leakage
+-assumenosideeffects class android.util.Log {
+    public static *** d(...);
+    public static *** v(...);
+    public static *** i(...);
+    public static *** w(...);
+}
+
+# 2. Protect Shield V4 C++ / Go Native JNI Bridges
+-keepclasseswithmembernames class * {
+    native <methods>;
+}
+-keep class com.github.vortexvpn.service.sharing.VortexNativeBridge { *; }
+-keep class com.github.vortexvpn.service.sharing.VortexPolymorphicGenerated { *; }
+
+# 3. Protect Core Data Models, Room Entities/DAOs, and JSON Serialization Models
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
+-keepclassmembers class * implements java.io.Serializable { *; }
+-keep class com.github.vortexvpn.database.** { *; }
 -keep class com.github.vortexvpn.xrayconfig.** { *; }
 -keep class com.github.vortexvpn.tunnel.** { *; }
--keep class com.github.vortexvpn.database.Proxy { *; }
--keep class com.github.vortexvpn.database.Subscription { *; }
+-keep class com.github.vortexvpn.service.sharing.** { *; }
 
+# 4. Gson, Guava TypeToken, JSch, BouncyCastle, SQLCipher, and AndroidX Security Crypto Rules
 -keep class com.google.gson.reflect.TypeToken
 -keep class * extends com.google.gson.reflect.TypeToken
 -keep class com.google.common.reflect.TypeToken
 -keep class * extends com.google.common.reflect.TypeToken
 -keep public class * implements java.lang.reflect.Type
 -keep class com.jcraft.jsch.** { *; }
+-keep class net.zetetic.database.** { *; }
+-keep interface net.zetetic.database.** { *; }
+-keep class com.google.crypto.tink.** { *; }
+-dontwarn com.google.crypto.tink.**
+-dontwarn com.google.errorprone.annotations.**
+-dontwarn javax.annotation.**
 -dontwarn com.jcraft.jsch.**
 -dontwarn org.bouncycastle.**
-
+-dontwarn org.conscrypt.**
+-dontwarn org.openjsse.**

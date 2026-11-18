@@ -38,15 +38,45 @@ public class MyApplication extends Application {
 
     private static final String TAG = "MyApplication";
     public static final String PREFS_NAME = "VORTEX_VPN";
+    public static final String SECURE_PREFS_NAME = "vortex_secure_prefs";
     public static final String PREF_APP_LANGUAGE = "VORTEX_APP_LANGUAGE";
     public static final String LEGACY_PREFS_NAME = "XIVPN";
     public static final String DB_NAME = "vortexvpn";
     public static final String LEGACY_DB_NAME = "xivpn";
 
+    /**
+     * Returns hardware-backed {@link androidx.security.crypto.EncryptedSharedPreferences} ("vortex_secure_prefs")
+     * using {@link androidx.security.crypto.MasterKey.KeyScheme#AES256_GCM} (Pillar 2.1).
+     */
+    public static SharedPreferences getSecureSharedPreferences(Context context) {
+        return com.github.vortexvpn.database.VortexSecurityStorage.getSecureSharedPreferences(context);
+    }
+
+    @Override
+    public SharedPreferences getSharedPreferences(String name, int mode) {
+        if (PREFS_NAME.equals(name) || SECURE_PREFS_NAME.equals(name)) {
+            try {
+                androidx.security.crypto.MasterKey masterKey = new androidx.security.crypto.MasterKey.Builder(this)
+                        .setKeyScheme(androidx.security.crypto.MasterKey.KeyScheme.AES256_GCM)
+                        .build();
+                return androidx.security.crypto.EncryptedSharedPreferences.create(
+                        this,
+                        SECURE_PREFS_NAME,
+                        masterKey,
+                        androidx.security.crypto.EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                        androidx.security.crypto.EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+                );
+            } catch (Throwable keystoreFallback) {
+                return super.getSharedPreferences(SECURE_PREFS_NAME, mode);
+            }
+        }
+        return super.getSharedPreferences(name, mode);
+    }
+
     public static String getAppLanguage(Context context) {
         if (context == null) return "";
         try {
-            SharedPreferences sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            SharedPreferences sp = getSecureSharedPreferences(context);
             return sp != null ? sp.getString(PREF_APP_LANGUAGE, "") : "";
         } catch (Throwable ignored) {
             return "";
@@ -56,8 +86,10 @@ public class MyApplication extends Application {
     public static void setAppLanguage(Context context, String langTag) {
         String normalized = langTag != null ? langTag.trim() : "";
         if (context != null) {
-            SharedPreferences sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-            sp.edit().putString(PREF_APP_LANGUAGE, normalized).apply();
+            SharedPreferences sp = getSecureSharedPreferences(context);
+            if (sp != null) {
+                sp.edit().putString(PREF_APP_LANGUAGE, normalized).apply();
+            }
         }
         androidx.core.os.LocaleListCompat locales = normalized.isEmpty()
                 ? androidx.core.os.LocaleListCompat.getEmptyLocaleList()
@@ -181,29 +213,8 @@ public class MyApplication extends Application {
         // Purge any legacy on-disk logs (/files/logs/*.txt) or lingering config.json artifacts
         purgeSensitiveDiskArtifacts(getFilesDir(), getCacheDir());
 
-        // database
-        AppDatabase db = Room.databaseBuilder(getApplicationContext(), AppDatabase.class, DB_NAME)
-                .setQueryCallback((s, list) -> {
-                }, Executors.newSingleThreadExecutor())
-                .allowMainThreadQueries()
-                .addMigrations(new Migration(1, 2) {
-                    @Override
-                    public void migrate(@NonNull SupportSQLiteDatabase db) {
-                        db.execSQL("ALTER TABLE subscription ADD COLUMN type TEXT;");
-                        db.execSQL("UPDATE subscription SET type = 'v2rayng';");
-                    }
-                }, new Migration(2, 3) {
-                    @Override
-                    public void migrate(@NonNull SupportSQLiteDatabase db) {
-                        db.execSQL("ALTER TABLE subscription ADD COLUMN ignoreRoutingDns INTEGER NOT NULL DEFAULT 0;");
-                    }
-                })
-                .build();
-        AppDatabase.setInstance(db);
-
-        db.proxyDao().addFreedom();
-        db.proxyDao().addBlackhole();
-        db.proxyDao().addDNSOutbound();
+        // Initialize SQLCipher 256-bit AES Room database off the main thread (Pillar 2.2 & 3.1)
+        AppDatabase.buildEncryptedDatabase(getApplicationContext(), DB_NAME);
 
         // background work
         WorkManager workManager = WorkManager.getInstance(this);
@@ -324,13 +335,14 @@ public class MyApplication extends Application {
                 }
             }
 
-            SharedPreferences newPrefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-            if (!newPrefs.getBoolean("_migrated_from_legacy", false)) {
-                SharedPreferences legacyPrefs = getSharedPreferences(LEGACY_PREFS_NAME, Context.MODE_PRIVATE);
+            SharedPreferences newPrefs = getSecureSharedPreferences(this);
+            if (newPrefs != null && !newPrefs.getBoolean("_migrated_from_legacy", false)) {
+                SharedPreferences legacyPrefs = super.getSharedPreferences(LEGACY_PREFS_NAME, Context.MODE_PRIVATE);
                 Map<String, ?> allLegacy = legacyPrefs.getAll();
                 SharedPreferences.Editor editor = newPrefs.edit();
                 if (allLegacy != null && !allLegacy.isEmpty()) {
                     copyEntriesToEditor(allLegacy, editor);
+                    legacyPrefs.edit().clear().apply();
                 }
                 editor.putBoolean("_migrated_from_legacy", true);
                 editor.apply();
