@@ -341,7 +341,20 @@ public class ImportManager {
                     }
                 } catch (IOException ignored) {
                 }
-                VortexVpnService.markConfigStale(context);
+                boolean affectsActiveVpn = result.rulesUpdated
+                        || result.dnsUpdated
+                        || policy == ImportPreview.ConflictResolutionPolicy.FULL_BACKUP_REPLACE_ALL;
+                if (!affectsActiveVpn && policy == ImportPreview.ConflictResolutionPolicy.REPLACE_DUPLICATES) {
+                    for (Proxy p : result.finalProxies) {
+                        if (p != null && VortexVpnService.isProfileUsedInActiveSession(context, p.label, p.subscription)) {
+                            affectsActiveVpn = true;
+                            break;
+                        }
+                    }
+                }
+                if (affectsActiveVpn) {
+                    VortexVpnService.markConfigStale(context);
+                }
             }
 
             return result;

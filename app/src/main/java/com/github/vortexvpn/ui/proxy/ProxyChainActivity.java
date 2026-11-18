@@ -191,6 +191,7 @@ public class ProxyChainActivity extends AppCompatActivity {
                 proxyDao.add(proxy);
             }
 
+            com.github.vortexvpn.service.VortexVpnService.markConfigStaleIfProfileActive(this, label, subscription);
             finish();
             return true;
 

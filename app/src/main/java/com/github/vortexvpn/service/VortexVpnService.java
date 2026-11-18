@@ -447,7 +447,70 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         }
     }
 
+    private static volatile VPNState lastKnownStaticState = VPNState.DISCONNECTED;
+    private static volatile VortexVpnService activeServiceInstance;
+    private static final Set<String> activeSessionProfileKeys = Collections.synchronizedSet(new HashSet<>());
+
+    public static boolean isVpnActive() {
+        VPNState s = lastKnownStaticState;
+        return s != null && s != VPNState.DISCONNECTED && s != VPNState.STOPPING_VPN;
+    }
+
+    public static String toProfileKey(String label, String subscription) {
+        String l = label != null ? label.trim() : "";
+        String s = (subscription == null || subscription.trim().isEmpty()) ? "none" : subscription.trim();
+        return l + "\u0000" + s;
+    }
+
+    public static boolean isProfileUsedInActiveSession(Context context, String label, String subscription) {
+        if (label == null || label.trim().isEmpty()) {
+            return false;
+        }
+        String key = toProfileKey(label, subscription);
+        if (activeSessionProfileKeys.contains(key)) {
+            return true;
+        }
+        if (context != null) {
+            SharedPreferences sp = MyApplication.getSecureSharedPreferences(context);
+            if (sp != null) {
+                String selectedLabel = sp.getString("SELECTED_LABEL", "");
+                String selectedSub = sp.getString("SELECTED_SUBSCRIPTION", "none");
+                if (key.equals(toProfileKey(selectedLabel, selectedSub))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    public static void markConfigStaleIfProfileActive(Context context, String label, String subscription) {
+        if (!isVpnActive()) {
+            return;
+        }
+        if (isProfileUsedInActiveSession(context, label, subscription)) {
+            markConfigStale(context);
+        }
+    }
+
+    public static void onProfileRenamedInPlace(Context context, String oldLabel, String newLabel, String subscription) {
+        if (oldLabel == null || newLabel == null) {
+            return;
+        }
+        String oldKey = toProfileKey(oldLabel, subscription);
+        String newKey = toProfileKey(newLabel, subscription);
+        if (activeSessionProfileKeys.remove(oldKey)) {
+            activeSessionProfileKeys.add(newKey);
+        }
+        VortexVpnService svc = activeServiceInstance;
+        if (svc != null && oldLabel.trim().equals(svc.connectedProxy)) {
+            svc.connectedProxy = newLabel.trim();
+        }
+    }
+
     public static void markConfigStale(Context context) {
+        if (!isVpnActive()) {
+            return;
+        }
         Intent intent = new Intent(context, VortexVpnService.class);
         intent.setAction(ACTION_RELOAD);
         try {
@@ -1646,6 +1709,10 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         }
 
         vpnState = newState;
+        lastKnownStaticState = newState;
+        if (newState == VPNState.DISCONNECTED) {
+            activeSessionProfileKeys.clear();
+        }
     }
 
     private void setState(VPNState newState) {
@@ -1727,15 +1794,18 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             stopVtxWatchdogTimer();
             stopKeepAliveHeartbeat();
             cancelAutoReconnect();
-            closeSocketQuietly(activeVerifierSocket);
-            abortAllEnginesForDisconnect();
-            Process proc = vortexCoreProcess;
-            if (proc != null) {
-                try {
-                    proc.destroyForcibly();
-                } catch (Throwable ignored) {
+            final Socket verifierSock = activeVerifierSocket;
+            final Process proc = vortexCoreProcess;
+            AppDatabase.getIoExecutor().execute(() -> {
+                closeSocketQuietly(verifierSock);
+                abortAllEnginesForDisconnect();
+                if (proc != null) {
+                    try {
+                        proc.destroyForcibly();
+                    } catch (Throwable ignored) {
+                    }
                 }
-            }
+            });
             synchronized (vpnStateLock) {
                 isXrayConfigStale = false;
                 mustDisconnectVpn = true;
@@ -1809,6 +1879,16 @@ public class VortexVpnService extends VpnService implements SocketProtect {
 
     private void stopAllTunnelEngines() {
         stopKeepAliveHeartbeat();
+        synchronized (activeTunnelEngines) {
+            for (LocalTunnelEngine engine : activeTunnelEngines) {
+                try {
+                    engine.stop();
+                } catch (Exception e) {
+                    Log.e(TAG, "Error stopping local tunnel engine", e);
+                }
+            }
+            activeTunnelEngines.clear();
+        }
         synchronized (activeSshEngines) {
             for (SshTunnelEngine engine : activeSshEngines) {
                 try {
@@ -1829,20 +1909,11 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             }
             activeOpenVpnEngines.clear();
         }
-        synchronized (activeTunnelEngines) {
-            for (LocalTunnelEngine engine : activeTunnelEngines) {
-                try {
-                    engine.stop();
-                } catch (Exception e) {
-                    Log.e(TAG, "Error stopping local tunnel engine", e);
-                }
-            }
-            activeTunnelEngines.clear();
-        }
     }
 
     @Override
     public void onCreate() {
+        activeServiceInstance = this;
         Log.i(TAG, "on create");
 
         IntentFilter intentFilter = new IntentFilter();
@@ -2603,12 +2674,25 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     private void stopVortexCore() {
         synchronized (coreProcessLock) {
             stoppingCoreIntentionally = true;
+            closeSocketQuietly(activeVerifierSocket);
+            abortAllEnginesForDisconnect();
             stopAllTunnelEngines();
             try {
                 if (getBaseContext() != null && getFilesDir() != null) {
-                    com.github.vortexvpn.service.sharing.VortexNativeBridge.secureWipeAndDeleteFile(
-                            new File(getFilesDir(), "config.json")
-                    );
+                    File cfg = new File(getFilesDir(), "config.json");
+                    if (cfg.exists()) {
+                        File tempWipe = new File(getFilesDir(), "config.json.wipe." + System.nanoTime());
+                        if (cfg.renameTo(tempWipe)) {
+                            AppDatabase.getIoExecutor().execute(() -> {
+                                try {
+                                    com.github.vortexvpn.service.sharing.VortexNativeBridge.secureWipeAndDeleteFile(tempWipe);
+                                } catch (Throwable ignored) {
+                                }
+                            });
+                        } else {
+                            com.github.vortexvpn.service.sharing.VortexNativeBridge.secureWipeAndDeleteFile(cfg);
+                        }
+                    }
                 }
             } catch (Throwable ignored) {
             }
@@ -2626,13 +2710,13 @@ public class VortexVpnService extends VpnService implements SocketProtect {
 
             try {
                 if (vortexCoreProcess != null) {
-                    if (!vortexCoreProcess.waitFor(800, TimeUnit.MILLISECONDS)) {
+                    if (!vortexCoreProcess.waitFor(250, TimeUnit.MILLISECONDS)) {
                         vortexCoreProcess.destroyForcibly();
-                        vortexCoreProcess.waitFor(500, TimeUnit.MILLISECONDS);
+                        vortexCoreProcess.waitFor(250, TimeUnit.MILLISECONDS);
                     }
                 }
-                if (ipcThread != null) ipcThread.join(500);
-                if (loggerThread != null) loggerThread.join(500);
+                if (ipcThread != null) ipcThread.join(250);
+                if (loggerThread != null) loggerThread.join(250);
             } catch (InterruptedException e) {
                 Log.e(TAG, "wait for VortexCore", e);
             }
@@ -3010,6 +3094,8 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             }
 
             connectedProxy = Objects.requireNonNullElse(catchAll.label, "null");
+            activeSessionProfileKeys.clear();
+            activeSessionProfileKeys.add(toProfileKey(catchAll.label, catchAll.subscription));
             VortexLogManager.log("VPN", "Selected profile: " + connectedProxy + " (" + catchAll.protocol.toUpperCase(Locale.ROOT) + ")");
 
             ArrayList<Long> proxyIdsList = new ArrayList<>(proxyIds);
@@ -3019,10 +3105,16 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             int idx = 0;
             for (Long id : proxyIdsList) {
                 Proxy proxy = AppDatabase.getInstance().proxyDao().findById(id);
+                if (proxy != null) {
+                    activeSessionProfileKeys.add(toProfileKey(proxy.label, proxy.subscription));
+                }
                 String tag = String.format(Locale.ROOT, "#%d %s (%s)", id, proxy.label, proxy.subscription);
 
                 if (proxy.protocol.equals("proxy-group")) {
                     proxy = resolveProxyGroup(proxy.label, proxy.subscription, new ArrayList<>());
+                    if (proxy != null) {
+                        activeSessionProfileKeys.add(toProfileKey(proxy.label, proxy.subscription));
+                    }
                     Log.i(TAG, "resolved proxy group " + tag + " => " + proxy.label + " " + proxy.subscription);
                 }
 
@@ -3038,9 +3130,13 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                         if (p == null) {
                             throw new IllegalArgumentException(String.format(Locale.ROOT, getString(R.string.proxy_chain_not_found), proxy.label, each.label));
                         }
+                        activeSessionProfileKeys.add(toProfileKey(p.label, p.subscription));
 
                         if (p.protocol.equals("proxy-group")) {
                             p = resolveProxyGroup(p.label, p.subscription, new ArrayList<>());
+                            if (p != null) {
+                                activeSessionProfileKeys.add(toProfileKey(p.label, p.subscription));
+                            }
                             Log.i(TAG, "resolved proxy group " + tag + " => " + p.label + " " + p.subscription);
                         }
 

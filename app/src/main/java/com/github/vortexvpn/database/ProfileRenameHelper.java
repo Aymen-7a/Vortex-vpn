@@ -89,7 +89,7 @@ public final class ProfileRenameHelper {
             } catch (Exception ignored) {
             }
 
-            VortexVpnService.markConfigStale(context);
+            VortexVpnService.onProfileRenamedInPlace(context, oldLabel, trimmedNew, sub);
         }
 
         return true;

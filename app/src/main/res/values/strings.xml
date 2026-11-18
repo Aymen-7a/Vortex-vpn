@@ -361,4 +361,10 @@
     <string name="log_network_restored_reconnecting">Cellular network restored — resuming tunnel immediately on new IP</string>
     <string name="log_auth_failed_auto_retrying">Authentication or tunnel verification did not complete — retrying automatically</string>
     <string name="log_core_restarting_auto">Tunnel core stopped — restarting automatically</string>
+
+    <!-- Switch Active Profile Confirmation -->
+    <string name="switch_profile_confirm_title">Switch Profile</string>
+    <string name="switch_profile_confirm_message">Do you want to switch the connection profile?</string>
+    <string name="yes_action">Yes</string>
+    <string name="no_action">No</string>
 </resources>

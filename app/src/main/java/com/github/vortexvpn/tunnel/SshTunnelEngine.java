@@ -18,8 +18,10 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -311,56 +313,71 @@ public class SshTunnelEngine {
             }
             activeSockets.clear();
         }
-        Session pending = connectingSession;
+        final Session pending = connectingSession;
+        connectingSession = null;
         if (pending != null) {
-            try {
-                pending.disconnect();
-            } catch (Exception ignored) {
-            }
-            connectingSession = null;
+            Thread disconnector = new Thread(() -> {
+                try {
+                    pending.disconnect();
+                } catch (Exception ignored) {
+                }
+            }, "SSH-AsyncAbort");
+            disconnector.setDaemon(true);
+            disconnector.start();
         }
     }
 
-    public synchronized void stop() {
+    public void stop() {
         abortInFlightHandshake();
-        if (socksServerSocket != null) {
+        ServerSocket srv = socksServerSocket;
+        socksServerSocket = null;
+        if (srv != null) {
             try {
-                socksServerSocket.close();
+                srv.close();
             } catch (IOException ignored) {
             }
-            socksServerSocket = null;
         }
 
-        if (acceptThread != null) {
-            acceptThread.interrupt();
-            acceptThread = null;
+        Thread accept = acceptThread;
+        acceptThread = null;
+        if (accept != null) {
+            accept.interrupt();
         }
 
+        final List<Session> sessionsToClose = new ArrayList<>(MAX_SSH_CYLINDERS + 1);
         for (int i = 0; i < MAX_SSH_CYLINDERS; i++) {
             Session s = sessionCylinders[i];
             sessionCylinders[i] = null;
             cylinderActiveChannels[i].set(0);
             if (s != null) {
-                try {
-                    s.disconnect();
-                } catch (Exception ignored) {
-                }
+                sessionsToClose.add(s);
             }
         }
         Session primary = sshSession;
         sshSession = null;
-        if (primary != null) {
-            try {
-                primary.disconnect();
-            } catch (Exception ignored) {
-            }
+        if (primary != null && !sessionsToClose.contains(primary)) {
+            sessionsToClose.add(primary);
         }
         lastFailureTimeMs = 0L;
         lastFailureMessage = null;
 
-        if (threadPool != null) {
-            threadPool.shutdownNow();
-            threadPool = null;
+        ExecutorService pool = threadPool;
+        threadPool = null;
+        if (pool != null) {
+            pool.shutdownNow();
+        }
+
+        if (!sessionsToClose.isEmpty()) {
+            Thread disconnector = new Thread(() -> {
+                for (Session s : sessionsToClose) {
+                    try {
+                        s.disconnect();
+                    } catch (Exception ignored) {
+                    }
+                }
+            }, "SSH-AsyncStop");
+            disconnector.setDaemon(true);
+            disconnector.start();
         }
 
         VortexLogManager.log("SSH", "SSH tunnel stopped");

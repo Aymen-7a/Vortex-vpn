@@ -273,7 +273,16 @@ class HomeFragment : Fragment() {
                             ),
                             modifier = Modifier.fillMaxWidth(),
                             onClick = {
-                                viewModel.onServerSelected(activeTab!!, proxy)
+                                if (!highlighted) {
+                                    AlertDialog.Builder(requireContext())
+                                        .setTitle(R.string.switch_profile_confirm_title)
+                                        .setMessage(R.string.switch_profile_confirm_message)
+                                        .setPositiveButton(R.string.yes_action) { _, _ ->
+                                            viewModel.onServerSelected(activeTab!!, proxy)
+                                        }
+                                        .setNegativeButton(R.string.no_action, null)
+                                        .show()
+                                }
                             }
                         ) {
                             Column(modifier = Modifier.padding(12.dp)) {

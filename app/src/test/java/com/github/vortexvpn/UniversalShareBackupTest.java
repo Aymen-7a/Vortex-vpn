@@ -2517,6 +2517,25 @@ public class UniversalShareBackupTest {
         String vpnSvcCode = org.apache.commons.io.FileUtils.readFileToString(vpnSvcSrc, StandardCharsets.UTF_8);
         assertTrue("VortexVpnService.java must pass VORTEX_NETWORK_TYPE and use computeAdaptiveSocketBufferBytes()",
                 vpnSvcCode.contains("VORTEX_NETWORK_TYPE") && vpnSvcCode.contains("computeAdaptiveSocketBufferBytes()"));
+        assertTrue("VortexVpnService.java must isolate active profile reloads via markConfigStaleIfProfileActive and onProfileRenamedInPlace",
+                vpnSvcCode.contains("markConfigStaleIfProfileActive") && vpnSvcCode.contains("onProfileRenamedInPlace"));
+
+        securePrefs.edit().putString("SELECTED_LABEL", "Active-Connected-Profile").putString("SELECTED_SUBSCRIPTION", "none").apply();
+        assertTrue("Selected profile must be recognized as used in active session",
+                com.github.vortexvpn.service.VortexVpnService.isProfileUsedInActiveSession(ctx, "Active-Connected-Profile", "none"));
+        assertFalse("Unrelated profile must NOT be recognized as used in active session",
+                com.github.vortexvpn.service.VortexVpnService.isProfileUsedInActiveSession(ctx, "Unrelated-Edited-Profile", "none"));
+
+        java.io.File proxiesFragSrc = new java.io.File("src/main/java/com/github/vortexvpn/ui/home/ProxiesFragment2.kt");
+        if (!proxiesFragSrc.exists()) {
+            proxiesFragSrc = new java.io.File("app/src/main/java/com/github/vortexvpn/ui/home/ProxiesFragment2.kt");
+        }
+        assertTrue(proxiesFragSrc.exists());
+        String proxiesFragCode = org.apache.commons.io.FileUtils.readFileToString(proxiesFragSrc, StandardCharsets.UTF_8);
+        assertTrue("ProxiesFragment2.kt must prompt with switch_profile_confirm_title when switching profiles while connected",
+                proxiesFragCode.contains("R.string.switch_profile_confirm_title")
+                        && proxiesFragCode.contains("R.string.yes_action")
+                        && proxiesFragCode.contains("R.string.no_action"));
 
         java.io.File homeFragSrc = new java.io.File("src/main/java/com/github/vortexvpn/ui/home/HomeFragment.kt");
         if (!homeFragSrc.exists()) {

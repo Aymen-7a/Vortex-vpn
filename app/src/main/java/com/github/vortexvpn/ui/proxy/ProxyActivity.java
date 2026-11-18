@@ -106,6 +106,7 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
 
     private boolean syncingTlsControls = false;
     private String lastKnownAddress = "";
+    private String initialLoadedConfig = null;
     private Proxy pendingShareProxy = null;
     private boolean pendingShareIncludeCreds = true;
 
@@ -192,6 +193,7 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                     adapter.setValue(k, v);
                 });
             }
+            initialLoadedConfig = new GsonBuilder().setPrettyPrinting().create().toJson(buildOutboundConfig(this.adapter));
         }
     }
 
@@ -353,20 +355,24 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                         }
                     }
                     ProxyDao proxyDao = AppDatabase.getInstance().proxyDao();
+                    boolean configChanged = initialLoadedConfig == null || !initialLoadedConfig.trim().equals(json.trim());
                     if (proxyDao.exists(label, subscription) > 0) {
-                        // update
-                        proxyDao.updateConfig(label, subscription, json);
+                        if (configChanged) {
+                            proxyDao.updateConfig(label, subscription, json);
+                        }
                     } else {
-                        // insert
                         Proxy proxy = new Proxy();
                         proxy.subscription = subscription;
                         proxy.label = label;
                         proxy.config = json;
                         proxy.protocol = getProtocolName();
                         proxyDao.add(proxy);
+                        configChanged = true;
                     }
 
-                    VortexVpnService.markConfigStale(this);
+                    if (configChanged) {
+                        VortexVpnService.markConfigStaleIfProfileActive(this, label, subscription);
+                    }
                 } else {
                     Log.i(TAG, "inline result: " + json);
                     Intent intent = new Intent();

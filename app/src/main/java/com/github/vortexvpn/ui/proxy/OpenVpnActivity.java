@@ -94,6 +94,7 @@ public class OpenVpnActivity extends AppCompatActivity {
     private TextView headerOvpnGeneral;
     private TextInputLayout layoutOvpnRawConfig;
     private TextInputEditText editOvpnRawConfig;
+    private String initialLoadedConfig = null;
 
     private final ActivityResultLauncher<String[]> openOvpnFileLauncher = registerForActivityResult(
             new ActivityResultContracts.OpenDocument(),
@@ -127,6 +128,7 @@ public class OpenVpnActivity extends AppCompatActivity {
             } catch (Exception ignored) {
             }
         }
+        initialLoadedConfig = config;
 
         if (getSupportActionBar() != null) {
             getSupportActionBar().setTitle(label != null && !label.isEmpty() ? label : "OpenVPN");
@@ -650,12 +652,18 @@ public class OpenVpnActivity extends AppCompatActivity {
 
         if (!inline) {
             ProxyDao proxyDao = AppDatabase.getInstance().proxyDao();
+            boolean configChanged = initialLoadedConfig == null || !initialLoadedConfig.trim().equals(json.trim());
             if (proxyDao.exists(label, subscription) > 0) {
-                proxyDao.updateConfig(label, subscription, json);
+                if (configChanged) {
+                    proxyDao.updateConfig(label, subscription, json);
+                }
             } else {
                 proxyDao.add(snapshot);
+                configChanged = true;
             }
-            VortexVpnService.markConfigStale(this);
+            if (configChanged) {
+                VortexVpnService.markConfigStaleIfProfileActive(this, label, subscription);
+            }
         } else {
             Intent intent = new Intent();
             intent.putExtra("CONFIG", json);

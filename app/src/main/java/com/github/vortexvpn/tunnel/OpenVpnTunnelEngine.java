@@ -198,46 +198,57 @@ public class OpenVpnTunnelEngine {
             }
             activeSockets.clear();
         }
-        Session pending = connectingSession;
+        final Session pending = connectingSession;
         connectingSession = null;
         if (pending != null) {
-            try {
-                pending.disconnect();
-            } catch (Exception ignored) {
-            }
+            Thread disconnector = new Thread(() -> {
+                try {
+                    pending.disconnect();
+                } catch (Exception ignored) {
+                }
+            }, "OVPN-AsyncAbort");
+            disconnector.setDaemon(true);
+            disconnector.start();
         }
     }
 
-    public synchronized void stop() {
+    public void stop() {
         abortInFlightHandshake();
-        if (socksServerSocket != null) {
+        ServerSocket srv = socksServerSocket;
+        socksServerSocket = null;
+        if (srv != null) {
             try {
-                socksServerSocket.close();
+                srv.close();
             } catch (IOException ignored) {
             }
-            socksServerSocket = null;
         }
 
-        if (acceptThread != null) {
-            acceptThread.interrupt();
-            acceptThread = null;
+        Thread accept = acceptThread;
+        acceptThread = null;
+        if (accept != null) {
+            accept.interrupt();
         }
 
-        Session current = fallbackSshSession;
+        final Session current = fallbackSshSession;
         fallbackSshSession = null;
         if (current != null) {
-            try {
-                current.disconnect();
-            } catch (Exception ignored) {
-            }
+            Thread disconnector = new Thread(() -> {
+                try {
+                    current.disconnect();
+                } catch (Exception ignored) {
+                }
+            }, "OVPN-AsyncStop");
+            disconnector.setDaemon(true);
+            disconnector.start();
         }
         nativeOpenVpnDetected = false;
         lastFailureTimeMs = 0L;
         lastFailureMessage = null;
 
-        if (threadPool != null) {
-            threadPool.shutdownNow();
-            threadPool = null;
+        ExecutorService pool = threadPool;
+        threadPool = null;
+        if (pool != null) {
+            pool.shutdownNow();
         }
 
         VortexLogManager.log("OpenVPN", "OpenVPN tunnel stopped");

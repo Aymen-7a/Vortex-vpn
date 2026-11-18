@@ -355,4 +355,10 @@
     <string name="log_network_restored_reconnecting">عادت البيانات الخلوية — استئناف الاتصال فوراً بالعنوان الجديد</string>
     <string name="log_auth_failed_auto_retrying">لم تتم المصادقة أو التحقق من الاتصال — جارٍ إعادة المحاولة تلقائياً</string>
     <string name="log_core_restarting_auto">توقفت النواة — جارٍ إعادة التشغيل تلقائياً</string>
+
+    <!-- Switch Active Profile Confirmation -->
+    <string name="switch_profile_confirm_title">تغيير ملف الاتصال</string>
+    <string name="switch_profile_confirm_message">هل تريد تغيير ملف الاتصال؟</string>
+    <string name="yes_action">نعم</string>
+    <string name="no_action">لا</string>
 </resources>

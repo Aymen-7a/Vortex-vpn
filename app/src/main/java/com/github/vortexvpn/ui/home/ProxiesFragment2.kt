@@ -577,9 +577,24 @@ class ProxiesFragment2 : Fragment() {
                                         modifier = Modifier
                                             .combinedClickable(
                                                 onClick = {
-                                                    Rules.setCatchAll(sp, p.label, p.subscription)
-                                                    VortexVpnService.markConfigStale(ctx)
-                                                    viewModel.setSelection(p.label, p.subscription)
+                                                    if (p.label == viewModel.currentLabel && p.subscription == viewModel.currentSub) {
+                                                        return@combinedClickable
+                                                    }
+                                                    if (VortexVpnService.isVpnActive()) {
+                                                        AlertDialog.Builder(requireContext())
+                                                            .setTitle(R.string.switch_profile_confirm_title)
+                                                            .setMessage(R.string.switch_profile_confirm_message)
+                                                            .setPositiveButton(R.string.yes_action) { _, _ ->
+                                                                Rules.setCatchAll(sp, p.label, p.subscription)
+                                                                viewModel.setSelection(p.label, p.subscription)
+                                                                VortexVpnService.markConfigStale(ctx)
+                                                            }
+                                                            .setNegativeButton(R.string.no_action, null)
+                                                            .show()
+                                                    } else {
+                                                        Rules.setCatchAll(sp, p.label, p.subscription)
+                                                        viewModel.setSelection(p.label, p.subscription)
+                                                    }
                                                 },
                                                 onLongClick = { menuExpanded = true }
                                             )
@@ -745,6 +760,7 @@ class ProxiesFragment2 : Fragment() {
             .setPositiveButton(R.string.ok) { _, _ ->
                 val ctx = requireContext().applicationContext
                 lifecycleScope.launch(Dispatchers.IO) {
+                    val wasActive = VortexVpnService.isProfileUsedInActiveSession(ctx, p.label, p.subscription)
                     AppDatabase.getInstance()?.proxyDao()?.delete(p.label, p.subscription)
                     try {
                         val sp = MyApplication.getSecureSharedPreferences(ctx)
@@ -754,7 +770,9 @@ class ProxiesFragment2 : Fragment() {
                     } catch (e: IOException) {
                         Log.e("ProxiesFragment", "reset deleted proxies", e)
                     }
-                    VortexVpnService.markConfigStale(ctx)
+                    if (wasActive) {
+                        VortexVpnService.markConfigStale(ctx)
+                    }
                     withContext(Dispatchers.Main.immediate) {
                         if (isAdded) {
                             refresh()

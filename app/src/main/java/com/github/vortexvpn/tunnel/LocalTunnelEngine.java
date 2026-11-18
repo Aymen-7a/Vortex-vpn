@@ -1300,37 +1300,37 @@ public class LocalTunnelEngine {
         }
     }
 
-    public synchronized void stop() {
+    public void stop() {
         transitionState(TunnelState.CLOSING);
         isRunning = false;
         reconnectingPaused.set(true);
         drainWarmPool();
-        if (serverSocket != null) {
+        ServerSocket srv = serverSocket;
+        serverSocket = null;
+        if (srv != null) {
             try {
-                serverSocket.close();
+                srv.close();
             } catch (IOException ignored) {
             }
-            serverSocket = null;
         }
 
-        if (acceptThread != null) {
-            acceptThread.interrupt();
-            acceptThread = null;
+        Thread accept = acceptThread;
+        acceptThread = null;
+        if (accept != null) {
+            accept.interrupt();
         }
 
         synchronized (activeSockets) {
             for (Socket s : activeSockets) {
-                try {
-                    s.close();
-                } catch (IOException ignored) {
-                }
+                closeQuietly(s);
             }
             activeSockets.clear();
         }
 
-        if (threadPool != null) {
-            threadPool.shutdownNow();
-            threadPool = null;
+        ThreadPoolExecutor pool = threadPool;
+        threadPool = null;
+        if (pool != null) {
+            pool.shutdownNow();
         }
 
         transitionState(TunnelState.DISCONNECTED);
