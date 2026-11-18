@@ -2394,7 +2394,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         if (effectiveDns != null && !effectiveDns.isEmpty()) {
             env.put("VORTEX_DNS_SERVERS", String.join(",", effectiveDns));
         }
-        env.put("VORTEX_SOCKET_BUFFER_BYTES", String.valueOf(LocalTunnelEngine.HIGH_SPEED_SOCKET_BUFFER_BYTES));
+        env.put("VORTEX_NETWORK_TYPE", detectActiveNetworkTransportType());
 
         LocalSocket socket = new LocalSocket(LocalSocket.SOCKET_STREAM);
         try {
@@ -2662,11 +2662,63 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         stopSelf();
     }
 
+    private String detectActiveNetworkTransportType() {
+        try {
+            ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+            if (cm != null) {
+                Network active = cm.getActiveNetwork();
+                if (active != null) {
+                    NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+                    if (caps != null) {
+                        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
+                            return "ethernet";
+                        }
+                        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                            return "wifi";
+                        }
+                        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                            return "cellular";
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return "wifi";
+    }
+
+    private int computeAdaptiveSocketBufferBytes() {
+        int buf = 256 * 1024;
+        try {
+            android.app.ActivityManager am = getSystemService(android.app.ActivityManager.class);
+            if (am != null) {
+                android.app.ActivityManager.MemoryInfo mi = new android.app.ActivityManager.MemoryInfo();
+                am.getMemoryInfo(mi);
+                long totalMb = mi.totalMem / (1024L * 1024L);
+                long availMb = mi.availMem / (1024L * 1024L);
+                if (mi.lowMemory || (totalMb > 0 && totalMb <= 2048) || (availMb > 0 && availMb < 350)) {
+                    buf = 64 * 1024;
+                } else if ((totalMb > 0 && totalMb <= 4096) || (availMb > 0 && availMb < 800)) {
+                    buf = 128 * 1024;
+                } else if (totalMb >= 6144 && availMb >= 1500) {
+                    buf = 384 * 1024;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        String netType = detectActiveNetworkTransportType();
+        if ("cellular".equals(netType) && buf > 128 * 1024) {
+            buf = 128 * 1024;
+        }
+        return buf;
+    }
+
     private void configureNativeProtectedFd(FileDescriptor fd) {
         if (fd == null || !fd.valid()) return;
+        int dynamicBuf = computeAdaptiveSocketBufferBytes();
         try {
-            Os.setsockoptInt(fd, OsConstants.SOL_SOCKET, OsConstants.SO_SNDBUF, LocalTunnelEngine.HIGH_SPEED_SOCKET_BUFFER_BYTES);
-            Os.setsockoptInt(fd, OsConstants.SOL_SOCKET, OsConstants.SO_RCVBUF, LocalTunnelEngine.HIGH_SPEED_SOCKET_BUFFER_BYTES);
+            Os.setsockoptInt(fd, OsConstants.SOL_SOCKET, OsConstants.SO_SNDBUF, dynamicBuf);
+            Os.setsockoptInt(fd, OsConstants.SOL_SOCKET, OsConstants.SO_RCVBUF, dynamicBuf);
         } catch (Throwable ignored) {
         }
         try {

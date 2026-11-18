@@ -143,7 +143,7 @@ public class MyApplication extends Application {
     @Override
     public void onCreate() {
         super.onCreate();
-        verifyPolymorphicShieldStartup(getApplicationContext());
+        final Context appContext = getApplicationContext();
 
         // Apply saved in-app language override (if chosen by the user)
         String savedLang = getAppLanguage(this);
@@ -189,11 +189,35 @@ public class MyApplication extends Application {
         } catch (Throwable ignored) {
         }
 
-        // Purge any legacy on-disk logs (/files/logs/*.txt) or lingering config.json artifacts
-        purgeSensitiveDiskArtifacts(getFilesDir(), getCacheDir());
-
         // Initialize SQLCipher 256-bit AES Room database off the main thread (Pillar 2.2 & 3.1)
-        AppDatabase.buildEncryptedDatabase(getApplicationContext(), DB_NAME);
+        AppDatabase.buildEncryptedDatabase(appContext, DB_NAME);
+
+        // Offload polymorphic shield startup verification, disk artifact scrubbing, and file migrations
+        // from the main UI thread so cold start never stalls on /proc/self/maps or base.apk I/O
+        final File filesDir = getFilesDir();
+        final File cacheDir = getCacheDir();
+        AppDatabase.getIoExecutor().execute(() -> {
+            try {
+                verifyPolymorphicShieldStartup(appContext);
+            } catch (Throwable ignored) {
+            }
+            try {
+                purgeSensitiveDiskArtifacts(filesDir, cacheDir);
+            } catch (Throwable ignored) {
+            }
+            try {
+                File rulesFile = new File(filesDir, "rules.json");
+                migrateRulesFileSafely(rulesFile);
+                writeAsset("default_rules.json", rulesFile);
+                enforceOwnerOnlyPermissions(rulesFile);
+
+                File dnsFile = new File(filesDir, "dns.json");
+                migrateDnsFileSafely(dnsFile);
+                writeAsset("default_dns.json", dnsFile);
+                enforceOwnerOnlyPermissions(dnsFile);
+            } catch (Throwable ignored) {
+            }
+        });
 
         // background work
         WorkManager workManager = WorkManager.getInstance(this);
@@ -204,17 +228,6 @@ public class MyApplication extends Application {
                 new PeriodicWorkRequest.Builder(SubscriptionWork.class, Duration.ofDays(1))
                         .build()
         );
-
-        // Safely migrate legacy rules.json and dns.json with .bak backup (preserving user DNS servers)
-        File rulesFile = new File(getFilesDir(), "rules.json");
-        migrateRulesFileSafely(rulesFile);
-        writeAsset("default_rules.json", rulesFile);
-        enforceOwnerOnlyPermissions(rulesFile);
-
-        File dnsFile = new File(getFilesDir(), "dns.json");
-        migrateDnsFileSafely(dnsFile);
-        writeAsset("default_dns.json", dnsFile);
-        enforceOwnerOnlyPermissions(dnsFile);
     }
 
     /**

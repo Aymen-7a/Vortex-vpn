@@ -2424,6 +2424,8 @@ public class UniversalShareBackupTest {
         assertTrue("ProGuard rules must protect all app classes & ViewModel/Worker constructors under R8 Full Mode",
                 proguardText.contains("-keep class com.github.vortexvpn.** { *; }")
                         && proguardText.contains("androidx.lifecycle.AndroidViewModel"));
+        assertFalse("ProGuard rules must NOT disable shrinking (-dontshrink) which triggers R8 LocationManagerCompat NPE on compileSdk 36.1",
+                proguardText.contains("-dontshrink"));
 
         // 2. Pillar 2.1 & 2.2: EncryptedSharedPreferences & 256-bit AES SQLCipher Key Management
         android.content.SharedPreferences securePrefs = com.github.vortexvpn.MyApplication.getSecureSharedPreferences(ctx);
@@ -2506,6 +2508,15 @@ public class UniversalShareBackupTest {
                 goCode.contains("func computeDynamicSocketBufferBytes"));
         assertTrue("vortexcore.go must inspect system RAM via detectSystemRamStatsMB",
                 goCode.contains("func detectSystemRamStatsMB"));
+
+        java.io.File vpnSvcSrc = new java.io.File("src/main/java/com/github/vortexvpn/service/VortexVpnService.java");
+        if (!vpnSvcSrc.exists()) {
+            vpnSvcSrc = new java.io.File("app/src/main/java/com/github/vortexvpn/service/VortexVpnService.java");
+        }
+        assertTrue(vpnSvcSrc.exists());
+        String vpnSvcCode = org.apache.commons.io.FileUtils.readFileToString(vpnSvcSrc, StandardCharsets.UTF_8);
+        assertTrue("VortexVpnService.java must pass VORTEX_NETWORK_TYPE and use computeAdaptiveSocketBufferBytes()",
+                vpnSvcCode.contains("VORTEX_NETWORK_TYPE") && vpnSvcCode.contains("computeAdaptiveSocketBufferBytes()"));
 
         java.io.File homeFragSrc = new java.io.File("src/main/java/com/github/vortexvpn/ui/home/HomeFragment.kt");
         if (!homeFragSrc.exists()) {

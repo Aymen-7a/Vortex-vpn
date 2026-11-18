@@ -96,8 +96,28 @@ public class LockedProfileVault {
     }
 
     public static boolean isExpired(Context context, String configJson) {
-        long exp = getExpirationTimestamp(configJson);
-        long cat = getCreatedAtTimestamp(configJson);
+        if (configJson == null || !configJson.contains(KEY_EXPIRES_AT)) {
+            return false;
+        }
+        long exp = 0L;
+        long cat = 0L;
+        try {
+            JsonElement el = JsonParser.parseString(configJson);
+            if (el.isJsonObject()) {
+                JsonObject obj = el.getAsJsonObject();
+                if (obj.has(KEY_EXPIRES_AT) && !obj.get(KEY_EXPIRES_AT).isJsonNull()) {
+                    exp = obj.get(KEY_EXPIRES_AT).getAsLong();
+                }
+                if (obj.has(KEY_CREATED_AT) && !obj.get(KEY_CREATED_AT).isJsonNull()) {
+                    cat = obj.get(KEY_CREATED_AT).getAsLong();
+                }
+            }
+        } catch (Exception ignored) {
+            return false;
+        }
+        if (exp <= 0L && cat <= 0L) {
+            return false;
+        }
         return SecureTimeKeeper.isExpired(context, exp, cat);
     }
 

@@ -46,6 +46,9 @@ public final class SecureTimeKeeper {
     private static volatile long anchorElapsedRealtimeMs = 0L;
     private static volatile boolean storageTamperDetected = false;
     private static volatile long testSimulatedWallClockOverrideMs = -1L;
+    private static volatile long cachedPackageInstallFloorMs = -1L;
+    private static volatile long lastVerifiedStoredMs = -1L;
+    private static volatile String lastVerifiedStoredHmac = null;
 
     private SecureTimeKeeper() {
     }
@@ -61,16 +64,25 @@ public final class SecureTimeKeeper {
         if (maxAuthenticatedEnvelopeTimeMs > floor) {
             floor = maxAuthenticatedEnvelopeTimeMs;
         }
-        Context ctx = VortexCryptoEngine.resolveContext(context);
-        if (ctx != null) {
-            try {
-                PackageInfo pi = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0);
-                if (pi != null) {
-                    if (pi.firstInstallTime > floor) floor = pi.firstInstallTime;
-                    if (pi.lastUpdateTime > floor) floor = pi.lastUpdateTime;
+        long pkgFloor = cachedPackageInstallFloorMs;
+        if (pkgFloor < 0L) {
+            Context ctx = VortexCryptoEngine.resolveContext(context);
+            if (ctx != null) {
+                try {
+                    PackageInfo pi = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0);
+                    if (pi != null) {
+                        long computed = Math.max(pi.firstInstallTime, pi.lastUpdateTime);
+                        if (computed > 0L) {
+                            cachedPackageInstallFloorMs = computed;
+                            pkgFloor = computed;
+                        }
+                    }
+                } catch (Exception ignored) {
                 }
-            } catch (Exception ignored) {
             }
+        }
+        if (pkgFloor > floor) {
+            floor = pkgFloor;
         }
         return floor;
     }
@@ -164,7 +176,7 @@ public final class SecureTimeKeeper {
     }
 
     public static boolean isExpired(Context context, long expiresAtMillis, long authenticatedCreatedAtMillis) {
-        if (authenticatedCreatedAtMillis > 0L) {
+        if (authenticatedCreatedAtMillis > 0L && authenticatedCreatedAtMillis > maxAuthenticatedEnvelopeTimeMs) {
             observeAuthenticatedTimestamp(context, authenticatedCreatedAtMillis);
         }
         if (expiresAtMillis <= 0L) {
@@ -198,11 +210,19 @@ public final class SecureTimeKeeper {
             }
             long storedMs = sp.getLong(KEY_MAX_OBSERVED_MS, 0L);
             String storedHmac = sp.getString(KEY_HMAC_TAG, "");
+            if (storedMs > 0L
+                    && storedMs == lastVerifiedStoredMs
+                    && storedHmac != null
+                    && storedHmac.equals(lastVerifiedStoredHmac)) {
+                return storedMs;
+            }
             String expectedHmac = computeHighWaterMarkHmac(context, storedMs);
             if (storedMs <= 0L || storedHmac == null || !constantTimeEquals(storedHmac, expectedHmac)) {
                 storageTamperDetected = true;
                 return Long.MAX_VALUE / 4;
             }
+            lastVerifiedStoredMs = storedMs;
+            lastVerifiedStoredHmac = storedHmac;
             return storedMs;
         } catch (Exception e) {
             return memoryHighWaterMarkMs;
@@ -220,6 +240,8 @@ public final class SecureTimeKeeper {
                     .putLong(KEY_MAX_OBSERVED_MS, highWaterMarkMs)
                     .putString(KEY_HMAC_TAG, hmac)
                     .apply();
+            lastVerifiedStoredMs = highWaterMarkMs;
+            lastVerifiedStoredHmac = hmac;
         } catch (Exception ignored) {
         }
     }
@@ -283,6 +305,8 @@ public final class SecureTimeKeeper {
             anchorElapsedRealtimeMs = 0L;
             storageTamperDetected = false;
             testSimulatedWallClockOverrideMs = rolledBackWallClockMs;
+            lastVerifiedStoredMs = -1L;
+            lastVerifiedStoredHmac = null;
             if (context != null) {
                 try {
                     context.getSharedPreferences(PREFS_TIME_GUARD, Context.MODE_PRIVATE).edit().clear().commit();
@@ -300,6 +324,8 @@ public final class SecureTimeKeeper {
             anchorElapsedRealtimeMs = 0L;
             storageTamperDetected = false;
             testSimulatedWallClockOverrideMs = -1L;
+            lastVerifiedStoredMs = -1L;
+            lastVerifiedStoredHmac = null;
             if (context != null) {
                 try {
                     context.getSharedPreferences(PREFS_TIME_GUARD, Context.MODE_PRIVATE).edit().clear().commit();
