@@ -76,7 +76,7 @@ android {
   }
   sourceSets {
     getByName("main") {
-      jniLibs.srcDir(vortexCoreOutputDir.get().asFile)
+      jniLibs.directories.add(vortexCoreOutputDir.get().asFile.path)
     }
   }
   packaging {
@@ -913,6 +913,10 @@ val buildVortexCore by tasks.registering {
 tasks.matching { it.name == "preBuild" }.configureEach {
   dependsOn(buildVortexCore)
   dependsOn(generatePolymorphicShield)
+}
+
+tasks.matching { it.name.startsWith("ksp") && (it.name.contains("UnitTest") || it.name.contains("AndroidTest")) }.configureEach {
+  enabled = false
 }
 
 tasks.matching { it.name == "validateSigningRelease" }.configureEach {
