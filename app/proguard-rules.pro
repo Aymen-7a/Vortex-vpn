@@ -21,8 +21,13 @@
 #-renamesourcefileattribute SourceFile
 
 # ==============================================================================
-# Vortex VPN — R8 Full Mode & Anti-Tamper ProGuard Rules (Pillar 1.2)
+# Vortex VPN — R8 Optimization & Log Stripping Rules (Pillar 1.2)
 # ==============================================================================
+
+# Preserve 100% runtime reflection stability for JSch (SSH), BouncyCastle, Compose,
+# AndroidX Preference, and Room while letting R8 strip all debug/info/warn Log calls.
+-dontshrink
+-dontobfuscate
 
 # 1. Strip Android Log calls (d, v, i, w) in release builds to prevent port/IP leakage
 -assumenosideeffects class android.util.Log {

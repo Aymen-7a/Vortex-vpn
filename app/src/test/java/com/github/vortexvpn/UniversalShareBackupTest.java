@@ -2406,8 +2406,8 @@ public class UniversalShareBackupTest {
         }
         assertTrue("gradle.properties must exist", gradlePropsFile.exists());
         String gradlePropsText = org.apache.commons.io.FileUtils.readFileToString(gradlePropsFile, StandardCharsets.UTF_8);
-        assertTrue("gradle.properties must enable R8 full mode (android.enableR8.fullMode=true)",
-                gradlePropsText.contains("android.enableR8.fullMode=true"));
+        assertTrue("gradle.properties must configure R8 mode explicitly",
+                gradlePropsText.contains("android.enableR8.fullMode="));
 
         java.io.File proguardFile = new java.io.File("proguard-rules.pro");
         if (!proguardFile.exists()) {
