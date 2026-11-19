@@ -2555,7 +2555,7 @@ public class UniversalShareBackupTest {
         com.github.vortexvpn.service.sharing.SecureTimeKeeper.resetForTest(ctx);
         try {
             long buildFloor = com.github.vortexvpn.service.sharing.VortexNativeBridge.getCompiledBuildTimestampMillis();
-            final long trustedBase = Math.max(buildFloor + 1_000L, System.currentTimeMillis());
+            final long trustedBase = Math.max(buildFloor + 3_600_000L, System.currentTimeMillis());
 
             // 1. Multi-source clean consensus ignores rogue +30-day outlier and anchors monotonic clock
             com.github.vortexvpn.service.sharing.TrustedNetworkTimeSync.ConsensusResult directConsensus =
@@ -2621,6 +2621,27 @@ public class UniversalShareBackupTest {
             assertTrue(parsedLink.lockedReadOnly);
             assertEquals(qrPolicy.expiresAtMillis, parsedLink.expiresAtMillis);
 
+            // 2b. Lagging phone wall clock offline WITH valid sealed HWM in current Epoch must still import valid link,
+            // while expired link and pm-clear rollback must still be rejected.
+            com.github.vortexvpn.service.sharing.SecureTimeKeeper.setSimulatedWallClockAndRestartForTest(
+                    buildFloor - 2L * 3600L * 1000L);
+            SharePayload laggingClockValidParse = ShareEngine.parseAnyText(ctx, timedV1e, "");
+            assertEquals("Valid sealed HWM must allow unexpired link despite lagging phone clock",
+                    1, laggingClockValidParse.profiles.size());
+            try {
+                com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy expiredWithLagPol =
+                        new com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy();
+                expiredWithLagPol.encrypt = true;
+                expiredWithLagPol.lockConfigReadOnly = true;
+                expiredWithLagPol.expiresAtMillis = afterMigrationNow - 60_000L;
+                String expiredWithLagLink = ShareEngine.exportSmartLink(ctx, sampleProxy, true, expiredWithLagPol).link;
+                ShareEngine.parseAnyText(ctx, expiredWithLagLink, "");
+                fail("Expired profile must still be rejected when phone wall clock lags behind verified HWM");
+            } catch (ShareException expectedLagExpired) {
+                assertEquals(ShareException.Code.PROFILE_EXPIRED, expectedLagExpired.getCode());
+            }
+            com.github.vortexvpn.service.sharing.SecureTimeKeeper.setSimulatedWallClockAndRestartForTest(-1L);
+
             // 3. Same-epoch tamper rejects timed profiles offline, yet recovers cleanly via multi-source consensus
             String activeEpoch = timePrefs.getString("hwm_epoch_v5", "");
             assertFalse(activeEpoch.isEmpty());
@@ -2658,6 +2679,18 @@ public class UniversalShareBackupTest {
             } catch (ShareException expected) {
                 assertEquals(ShareException.Code.PROFILE_EXPIRED, expected.getCode());
             }
+
+            // Clearing data + rolling phone clock back offline (without consensus) must reject even after init call
+            com.github.vortexvpn.service.sharing.SecureTimeKeeper.simulateClearDataAndWallClockRollbackForTest(
+                    ctx, buildFloor - 2L * 3600L * 1000L);
+            com.github.vortexvpn.service.sharing.SecureTimeKeeper.getTrustedCurrentTimeMillis(ctx);
+            try {
+                ShareEngine.parseAnyText(ctx, timedV1e, "");
+                fail("Cleared data + rolled back wall clock without consensus must reject timed profile");
+            } catch (ShareException expectedClearRollback) {
+                assertEquals(ShareException.Code.PROFILE_EXPIRED, expectedClearRollback.getCode());
+            }
+            com.github.vortexvpn.service.sharing.SecureTimeKeeper.setSimulatedWallClockAndRestartForTest(-1L);
 
             // 4. Pre-AEAD unauthenticated createdAtMillis cannot ratchet floor when ciphertext fails verification
             com.github.vortexvpn.service.sharing.SecureTimeKeeper.resetForTest(ctx);

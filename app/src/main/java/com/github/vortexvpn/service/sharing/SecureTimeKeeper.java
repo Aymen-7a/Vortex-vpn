@@ -51,6 +51,8 @@ public final class SecureTimeKeeper {
     private static volatile long cachedPackageInstallFloorMs = -1L;
     private static volatile long lastVerifiedStoredMs = -1L;
     private static volatile String lastVerifiedStoredHmac = null;
+    private static volatile String lastVerifiedEpochId = null;
+    private static volatile boolean hasVerifiedSealedHwm = false;
     private static volatile String cachedEpochId = null;
 
     private SecureTimeKeeper() {
@@ -70,7 +72,9 @@ public final class SecureTimeKeeper {
                     memoryHighWaterMarkMs = netNow;
                     anchorWallClockMs = netNow;
                     anchorElapsedRealtimeMs = getSafeElapsedRealtime();
-                    persistHighWaterMark(VortexCryptoEngine.resolveContext(context), netNow);
+                    if (persistHighWaterMark(VortexCryptoEngine.resolveContext(context), netNow)) {
+                        hasVerifiedSealedHwm = true;
+                    }
                 }
             }
         }
@@ -130,7 +134,9 @@ public final class SecureTimeKeeper {
                 anchorWallClockMs = authoritativeNow;
                 anchorElapsedRealtimeMs = elapsedNow;
                 if (lastVerifiedStoredMs <= 0L || Math.abs(authoritativeNow - lastVerifiedStoredMs) > 5_000L) {
-                    persistHighWaterMark(ctx, authoritativeNow);
+                    if (persistHighWaterMark(ctx, authoritativeNow)) {
+                        hasVerifiedSealedHwm = true;
+                    }
                 }
                 return authoritativeNow;
             }
@@ -158,8 +164,12 @@ public final class SecureTimeKeeper {
             if (trustedNow > memoryHighWaterMarkMs) {
                 memoryHighWaterMarkMs = trustedNow;
             }
-            if (!storageTamperDetected && trustedNow > persistedHwm + 5_000L) {
-                persistHighWaterMark(ctx, trustedNow);
+            if (!storageTamperDetected
+                    && trustedNow > persistedHwm + 5_000L
+                    && (hasVerifiedSealedHwm || (wallNow + CLOCK_ROLLBACK_TOLERANCE_MS) >= minFloor)) {
+                if (persistHighWaterMark(ctx, trustedNow)) {
+                    hasVerifiedSealedHwm = true;
+                }
             }
             return trustedNow;
         }
@@ -189,7 +199,9 @@ public final class SecureTimeKeeper {
                 long elapsedNow = getSafeElapsedRealtime();
                 anchorWallClockMs = Math.max(anchorWallClockMs, authenticatedTimestampMs);
                 anchorElapsedRealtimeMs = elapsedNow;
-                persistHighWaterMark(VortexCryptoEngine.resolveContext(context), authenticatedTimestampMs);
+                if (!storageTamperDetected) {
+                    persistHighWaterMark(VortexCryptoEngine.resolveContext(context), authenticatedTimestampMs);
+                }
             }
         }
     }
@@ -236,16 +248,24 @@ public final class SecureTimeKeeper {
             return true;
         }
 
-        // When verified multi-source external time consensus is available, rely directly on it
-        // rather than triggering false rollbacks from cross-device skew or historical local state.
+        // Case A: Verified multi-source external time consensus is available.
         if (TrustedNetworkTimeSync.hasValidConsensus()) {
             return false;
         }
 
+        // Case C: Local storage tamper detected without external consensus.
         if (storageTamperDetected) {
             return true;
         }
 
+        // Case B: Valid HMAC-sealed HWM in current Epoch anchors trustedNow monotonically;
+        // a lagging phone wall clock alone does not expire an unexpired link.
+        if (hasVerifiedSealedHwm) {
+            return createdAtMillis > 0L && (trustedNow + OFFLINE_ENVELOPE_SKEW_TOLERANCE_MS) < createdAtMillis;
+        }
+
+        // Fallback (no consensus and no verified sealed HWM, e.g., fresh install or pm clear):
+        // enforce strict wall-clock rollback guard against build floor and envelope creation time.
         long wallNow = getCurrentWallClockMillis();
         long buildFloor = VortexNativeBridge.getCompiledBuildTimestampMillis();
         if ((wallNow + CLOCK_ROLLBACK_TOLERANCE_MS) < buildFloor) {
@@ -261,11 +281,13 @@ public final class SecureTimeKeeper {
 
     private static long loadVerifiedHighWaterMark(Context context, long minFloor, long wallNow) {
         if (context == null) {
+            hasVerifiedSealedHwm = false;
             return memoryHighWaterMarkMs;
         }
         try {
             SharedPreferences sp = context.getSharedPreferences(PREFS_TIME_GUARD, Context.MODE_PRIVATE);
             if (!sp.contains(KEY_MAX_OBSERVED_MS)) {
+                hasVerifiedSealedHwm = false;
                 return memoryHighWaterMarkMs;
             }
             String currentEpoch = computeEpochId(context);
@@ -274,58 +296,90 @@ public final class SecureTimeKeeper {
             String storedHmac = sp.getString(KEY_HMAC_TAG, "");
 
             // Legitimate APK update or build/install epoch upgrade changes seal key material:
-            // migrate smoothly instead of falsely tripping storageTamperDetected, without
-            // pulling the baseline arbitrarily into the future from an unverified epoch entry.
+            // reject malformed/empty entries as tamper, otherwise migrate smoothly within tight
+            // bounds without allowing an unverified epoch entry to jump into the future.
             if (storedEpoch == null || !storedEpoch.equals(currentEpoch)) {
+                if (storedMs <= 0L || storedHmac == null || storedHmac.trim().isEmpty()) {
+                    storageTamperDetected = true;
+                    hasVerifiedSealedHwm = false;
+                    lastVerifiedStoredMs = -1L;
+                    lastVerifiedStoredHmac = null;
+                    lastVerifiedEpochId = null;
+                    return Math.max(memoryHighWaterMarkMs, Math.max(minFloor, wallNow));
+                }
                 storageTamperDetected = false;
                 long safeBaseline = Math.max(minFloor, wallNow);
                 if (storedMs > safeBaseline && storedMs <= safeBaseline + CLOCK_ROLLBACK_TOLERANCE_MS) {
                     safeBaseline = storedMs;
                 }
-                persistHighWaterMarkWithEpoch(context, sp, safeBaseline, currentEpoch);
+                boolean sealed = persistHighWaterMarkWithEpoch(context, sp, safeBaseline, currentEpoch);
+                hasVerifiedSealedHwm = sealed && ((wallNow + CLOCK_ROLLBACK_TOLERANCE_MS) >= minFloor);
                 return safeBaseline;
             }
 
-            if (storedMs > 0L
-                    && storedMs == lastVerifiedStoredMs
-                    && storedHmac != null
+            if (storedMs <= 0L || storedHmac == null || storedHmac.trim().isEmpty()) {
+                storageTamperDetected = true;
+                hasVerifiedSealedHwm = false;
+                lastVerifiedStoredMs = -1L;
+                lastVerifiedStoredHmac = null;
+                lastVerifiedEpochId = null;
+                return Math.max(memoryHighWaterMarkMs, Math.max(minFloor, wallNow));
+            }
+
+            if (storedMs == lastVerifiedStoredMs
+                    && currentEpoch.equals(lastVerifiedEpochId)
                     && storedHmac.equals(lastVerifiedStoredHmac)) {
                 storageTamperDetected = false;
+                hasVerifiedSealedHwm = true;
                 return storedMs;
             }
 
             String expectedHmac = computeHighWaterMarkHmac(context, storedMs, currentEpoch);
-            if (storedMs <= 0L || storedHmac == null || !constantTimeEquals(storedHmac, expectedHmac)) {
+            if (expectedHmac.isEmpty() || !constantTimeEquals(storedHmac, expectedHmac)) {
                 storageTamperDetected = true;
+                hasVerifiedSealedHwm = false;
+                lastVerifiedStoredMs = -1L;
+                lastVerifiedStoredHmac = null;
+                lastVerifiedEpochId = null;
                 return Math.max(memoryHighWaterMarkMs, Math.max(minFloor, wallNow));
             }
             storageTamperDetected = false;
+            hasVerifiedSealedHwm = true;
             lastVerifiedStoredMs = storedMs;
             lastVerifiedStoredHmac = storedHmac;
+            lastVerifiedEpochId = currentEpoch;
             return storedMs;
         } catch (Exception e) {
+            hasVerifiedSealedHwm = false;
             return memoryHighWaterMarkMs;
         }
     }
 
-    private static void persistHighWaterMark(Context context, long highWaterMarkMs) {
+    private static boolean persistHighWaterMark(Context context, long highWaterMarkMs) {
         if (context == null || highWaterMarkMs <= 0L) {
-            return;
+            return false;
         }
         try {
             SharedPreferences sp = context.getSharedPreferences(PREFS_TIME_GUARD, Context.MODE_PRIVATE);
-            persistHighWaterMarkWithEpoch(context, sp, highWaterMarkMs, computeEpochId(context));
+            return persistHighWaterMarkWithEpoch(context, sp, highWaterMarkMs, computeEpochId(context));
         } catch (Exception ignored) {
+            return false;
         }
     }
 
-    private static void persistHighWaterMarkWithEpoch(
+    private static boolean persistHighWaterMarkWithEpoch(
             Context context,
             SharedPreferences sp,
             long highWaterMarkMs,
             String epochId
     ) {
+        if (epochId == null || epochId.isEmpty() || highWaterMarkMs <= 0L) {
+            return false;
+        }
         String hmac = computeHighWaterMarkHmac(context, highWaterMarkMs, epochId);
+        if (hmac == null || hmac.isEmpty()) {
+            return false;
+        }
         sp.edit()
                 .putString(KEY_EPOCH_ID, epochId)
                 .putLong(KEY_MAX_OBSERVED_MS, highWaterMarkMs)
@@ -333,6 +387,8 @@ public final class SecureTimeKeeper {
                 .apply();
         lastVerifiedStoredMs = highWaterMarkMs;
         lastVerifiedStoredHmac = hmac;
+        lastVerifiedEpochId = epochId;
+        return true;
     }
 
     private static String computeEpochId(Context context) {
@@ -401,7 +457,26 @@ public final class SecureTimeKeeper {
             memoryHighWaterMarkMs = Math.max(memoryHighWaterMarkMs, observedFutureTimeMs);
             anchorWallClockMs = Math.max(anchorWallClockMs, observedFutureTimeMs);
             anchorElapsedRealtimeMs = getSafeElapsedRealtime();
-            persistHighWaterMark(context, memoryHighWaterMarkMs);
+            if (persistHighWaterMark(context, memoryHighWaterMarkMs)) {
+                hasVerifiedSealedHwm = true;
+            }
+        }
+    }
+
+    public static void setSimulatedWallClockAndRestartForTest(long wallClockMs) {
+        synchronized (LOCK) {
+            memoryHighWaterMarkMs = 0L;
+            maxAuthenticatedEnvelopeTimeMs = 0L;
+            anchorWallClockMs = 0L;
+            anchorElapsedRealtimeMs = 0L;
+            storageTamperDetected = false;
+            hasVerifiedSealedHwm = false;
+            lastVerifiedStoredMs = -1L;
+            lastVerifiedStoredHmac = null;
+            lastVerifiedEpochId = null;
+            cachedEpochId = null;
+            testSimulatedWallClockOverrideMs = wallClockMs;
+            TrustedNetworkTimeSync.resetForTest();
         }
     }
 
@@ -416,9 +491,11 @@ public final class SecureTimeKeeper {
             anchorWallClockMs = 0L;
             anchorElapsedRealtimeMs = 0L;
             storageTamperDetected = false;
+            hasVerifiedSealedHwm = false;
             testSimulatedWallClockOverrideMs = rolledBackWallClockMs;
             lastVerifiedStoredMs = -1L;
             lastVerifiedStoredHmac = null;
+            lastVerifiedEpochId = null;
             cachedEpochId = null;
             TrustedNetworkTimeSync.resetForTest();
             if (context != null) {
@@ -437,9 +514,11 @@ public final class SecureTimeKeeper {
             anchorWallClockMs = 0L;
             anchorElapsedRealtimeMs = 0L;
             storageTamperDetected = false;
+            hasVerifiedSealedHwm = false;
             testSimulatedWallClockOverrideMs = -1L;
             lastVerifiedStoredMs = -1L;
             lastVerifiedStoredHmac = null;
+            lastVerifiedEpochId = null;
             cachedEpochId = null;
             TrustedNetworkTimeSync.resetForTest();
             if (context != null) {
