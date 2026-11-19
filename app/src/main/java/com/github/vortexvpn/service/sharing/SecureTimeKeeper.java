@@ -37,6 +37,7 @@ public final class SecureTimeKeeper {
     private static final String KEY_EPOCH_ID = "hwm_epoch_v5";
 
     public static final long CLOCK_ROLLBACK_TOLERANCE_MS = 120_000L;
+    private static final long OFFLINE_ENVELOPE_SKEW_TOLERANCE_MS = 15 * 60_000L;
     private static final long MAX_ENVELOPE_FUTURE_SKEW_MS = 10 * 60_000L;
 
     private static final Object LOCK = new Object();
@@ -246,8 +247,11 @@ public final class SecureTimeKeeper {
         }
 
         long wallNow = getCurrentWallClockMillis();
-        long minReference = Math.max(VortexNativeBridge.getCompiledBuildTimestampMillis(), createdAtMillis);
-        return (wallNow + CLOCK_ROLLBACK_TOLERANCE_MS) < minReference;
+        long buildFloor = VortexNativeBridge.getCompiledBuildTimestampMillis();
+        if ((wallNow + CLOCK_ROLLBACK_TOLERANCE_MS) < buildFloor) {
+            return true;
+        }
+        return createdAtMillis > 0L && (wallNow + OFFLINE_ENVELOPE_SKEW_TOLERANCE_MS) < createdAtMillis;
     }
 
     private static long getCurrentWallClockMillis() {
@@ -270,11 +274,12 @@ public final class SecureTimeKeeper {
             String storedHmac = sp.getString(KEY_HMAC_TAG, "");
 
             // Legitimate APK update or build/install epoch upgrade changes seal key material:
-            // migrate smoothly instead of falsely tripping storageTamperDetected.
+            // migrate smoothly instead of falsely tripping storageTamperDetected, without
+            // pulling the baseline arbitrarily into the future from an unverified epoch entry.
             if (storedEpoch == null || !storedEpoch.equals(currentEpoch)) {
                 storageTamperDetected = false;
                 long safeBaseline = Math.max(minFloor, wallNow);
-                if (storedMs > safeBaseline && storedMs <= safeBaseline + 24L * 3600L * 1000L) {
+                if (storedMs > safeBaseline && storedMs <= safeBaseline + CLOCK_ROLLBACK_TOLERANCE_MS) {
                     safeBaseline = storedMs;
                 }
                 persistHighWaterMarkWithEpoch(context, sp, safeBaseline, currentEpoch);

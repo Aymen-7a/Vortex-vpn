@@ -2555,7 +2555,7 @@ public class UniversalShareBackupTest {
         com.github.vortexvpn.service.sharing.SecureTimeKeeper.resetForTest(ctx);
         try {
             long buildFloor = com.github.vortexvpn.service.sharing.VortexNativeBridge.getCompiledBuildTimestampMillis();
-            final long trustedBase = Math.max(buildFloor + 3_600_000L, System.currentTimeMillis());
+            final long trustedBase = Math.max(buildFloor + 1_000L, System.currentTimeMillis());
 
             // 1. Multi-source clean consensus ignores rogue +30-day outlier and anchors monotonic clock
             com.github.vortexvpn.service.sharing.TrustedNetworkTimeSync.ConsensusResult directConsensus =
