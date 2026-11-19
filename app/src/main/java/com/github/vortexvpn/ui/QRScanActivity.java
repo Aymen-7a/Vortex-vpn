@@ -41,6 +41,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.EnumMap;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import com.github.vortexvpn.R;
 import com.github.vortexvpn.service.SubscriptionWork;
@@ -48,6 +49,7 @@ import com.github.vortexvpn.service.SubscriptionWork;
 public class QRScanActivity extends AppCompatActivity {
 
     private final String TAG = "QRScanActivity";
+    private final AtomicBoolean scanHandled = new AtomicBoolean(false);
     private PreviewView previewView;
 
     @Override
@@ -130,52 +132,55 @@ public class QRScanActivity extends AppCompatActivity {
         QRCodeMultiReader multiReader = new QRCodeMultiReader();
 
         imageAnalysis.setAnalyzer(getMainExecutor(), imageProxy -> {
-
-            if (imageProxy.getFormat() != ImageFormat.YUV_420_888 && imageProxy.getFormat() != ImageFormat.YUV_422_888 && imageProxy.getFormat() != ImageFormat.YUV_444_888) {
-                imageProxy.close();
-                return;
-            }
-
-            ByteBuffer byteBuffer = imageProxy.getPlanes()[0].getBuffer();
-
-            byte[] imageData = new byte[byteBuffer.capacity()];
-            byteBuffer.get(imageData);
-
-            PlanarYUVLuminanceSource source = new PlanarYUVLuminanceSource(
-                    imageData,
-                    imageProxy.getWidth(), imageProxy.getHeight(),
-                    0, 0,
-                    imageProxy.getWidth(), imageProxy.getHeight(),
-                    false
-            );
-
             try {
-                Result result;
-                try {
-                    result = multiReader.decode(new BinaryBitmap(new HybridBinarizer(source)), decodeHints);
-                } catch (FormatException | ChecksumException | NotFoundException firstErr) {
-                    result = multiReader.decode(new BinaryBitmap(new GlobalHistogramBinarizer(source)), decodeHints);
+                if (scanHandled.get()
+                        || (imageProxy.getFormat() != ImageFormat.YUV_420_888
+                        && imageProxy.getFormat() != ImageFormat.YUV_422_888
+                        && imageProxy.getFormat() != ImageFormat.YUV_444_888)) {
+                    return;
                 }
-                String text = result.getText();
 
-                Log.i(TAG, "decode: " + text);
+                ByteBuffer byteBuffer = imageProxy.getPlanes()[0].getBuffer();
+                byte[] imageData = new byte[byteBuffer.capacity()];
+                byteBuffer.get(imageData);
 
-                cameraProvider.unbind(preview);
-                cameraProvider.unbind(imageAnalysis);
-
-                ShareUiHelper.inspectAndShowTextImport(
-                        QRScanActivity.this,
-                        text,
-                        QRScanActivity.this::finish,
-                        QRScanActivity.this::finish
+                PlanarYUVLuminanceSource source = new PlanarYUVLuminanceSource(
+                        imageData,
+                        imageProxy.getWidth(), imageProxy.getHeight(),
+                        0, 0,
+                        imageProxy.getWidth(), imageProxy.getHeight(),
+                        false
                 );
 
-            } catch (FormatException | ChecksumException | NotFoundException e) {
-                // ignored
+                try {
+                    Result result;
+                    try {
+                        result = multiReader.decode(new BinaryBitmap(new HybridBinarizer(source)), decodeHints);
+                    } catch (FormatException | ChecksumException | NotFoundException firstErr) {
+                        result = multiReader.decode(new BinaryBitmap(new GlobalHistogramBinarizer(source)), decodeHints);
+                    }
+                    String text = result.getText();
+                    if (text == null || !scanHandled.compareAndSet(false, true)) {
+                        return;
+                    }
+
+                    Log.i(TAG, "decode: " + text);
+
+                    cameraProvider.unbind(preview);
+                    cameraProvider.unbind(imageAnalysis);
+
+                    ShareUiHelper.inspectAndShowTextImport(
+                            QRScanActivity.this,
+                            text,
+                            QRScanActivity.this::finish,
+                            QRScanActivity.this::finish
+                    );
+                } catch (FormatException | ChecksumException | NotFoundException e) {
+                    // ignored
+                }
+            } finally {
+                imageProxy.close();
             }
-
-            imageProxy.close();
-
         });
 
         // bind to camera provider

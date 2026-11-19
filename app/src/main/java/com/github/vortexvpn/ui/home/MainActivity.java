@@ -132,43 +132,55 @@ public class MainActivity extends AppCompatActivity {
 
         android.net.Uri uri = intent.getData();
         String scheme = uri.getScheme();
-        try {
-            if ("vortexvpn".equalsIgnoreCase(scheme)) {
-                com.github.vortexvpn.ui.ShareUiHelper.inspectAndShowTextImport(
-                        this,
-                        uri.toString(),
-                        null,
-                        null
-                );
-            } else if ("content".equalsIgnoreCase(scheme) || "file".equalsIgnoreCase(scheme)) {
-                try (java.io.InputStream is = getContentResolver().openInputStream(uri)) {
-                    if (is != null) {
-                        byte[] rawBytes = org.apache.commons.io.IOUtils.toByteArray(is);
-                        boolean isZipOrVtx = rawBytes.length >= 4 && rawBytes[0] == 0x50 && rawBytes[1] == 0x4B;
+        if ("vortexvpn".equalsIgnoreCase(scheme)) {
+            com.github.vortexvpn.ui.ShareUiHelper.inspectAndShowTextImport(
+                    this,
+                    uri.toString(),
+                    null,
+                    null
+            );
+        } else if ("content".equalsIgnoreCase(scheme) || "file".equalsIgnoreCase(scheme)) {
+            final android.content.Context appCtx = getApplicationContext();
+            com.github.vortexvpn.database.AppDatabase.getIoExecutor().execute(() -> {
+                try (java.io.InputStream is = appCtx.getContentResolver().openInputStream(uri)) {
+                    if (is == null) {
+                        return;
+                    }
+                    byte[] rawBytes = org.apache.commons.io.IOUtils.toByteArray(is);
+                    boolean isZipOrVtx = rawBytes.length >= 4 && rawBytes[0] == 0x50 && rawBytes[1] == 0x4B;
+                    runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) {
+                            return;
+                        }
                         if (isZipOrVtx) {
                             com.github.vortexvpn.ui.ShareUiHelper.inspectAndShowArchiveImport(
-                                    this,
+                                    MainActivity.this,
                                     rawBytes,
                                     null,
                                     null
                             );
                         } else {
                             com.github.vortexvpn.ui.ShareUiHelper.inspectAndShowTextImport(
-                                    this,
+                                    MainActivity.this,
                                     new String(rawBytes, java.nio.charset.StandardCharsets.UTF_8),
                                     null,
                                     null
                             );
                         }
-                    }
+                    });
+                } catch (Exception e) {
+                    runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) {
+                            return;
+                        }
+                        new androidx.appcompat.app.AlertDialog.Builder(MainActivity.this)
+                                .setTitle(R.string.error)
+                                .setMessage(e.getMessage())
+                                .setPositiveButton(R.string.ok, null)
+                                .show();
+                    });
                 }
-            }
-        } catch (Exception e) {
-            new androidx.appcompat.app.AlertDialog.Builder(this)
-                    .setTitle(R.string.error)
-                    .setMessage(e.getMessage())
-                    .setPositiveButton(R.string.ok, null)
-                    .show();
+            });
         }
     }
 

@@ -151,8 +151,10 @@ public class VortexFileCodec {
             OutputStream out
     ) throws ShareException {
         if (policy != null && policy.isEncryptionRequired()) {
+            VortexCryptoEngine.resolvePolicyPresetExpiry(context, policy);
             payload.lockedReadOnly = policy.lockConfigReadOnly;
             payload.expiresAtMillis = Math.max(0L, policy.expiresAtMillis);
+            payload.createdAt = SecureTimeKeeper.getTrustedCurrentTimeMillis(context);
         }
         ShareValidator.validatePayload(payload);
         if (payload.checksumSha256 == null || payload.checksumSha256.isEmpty()) {
@@ -166,7 +168,7 @@ public class VortexFileCodec {
         manifest.format = FORMAT_VORTEX_BACKUP;
         manifest.schemaVersion = CURRENT_SCHEMA_VERSION;
         manifest.kind = payload.kind != null ? payload.kind : SharePayload.KIND_BACKUP;
-        manifest.createdAt = payload.createdAt > 0 ? payload.createdAt : System.currentTimeMillis();
+        manifest.createdAt = payload.createdAt > 0 ? payload.createdAt : SecureTimeKeeper.getTrustedCurrentTimeMillis(context);
         manifest.appVersion = payload.appVersion != null ? payload.appVersion : BuildConfig.VERSION_NAME;
         manifest.profileCount = payload.profiles.size();
         manifest.includesCredentials = payload.includesCredentials;

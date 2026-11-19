@@ -109,6 +109,7 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
     private String initialLoadedConfig = null;
     private Proxy pendingShareProxy = null;
     private boolean pendingShareIncludeCreds = true;
+    private com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy pendingSharePolicy = null;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -398,15 +399,28 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                 com.github.vortexvpn.ui.ShareUiHelper.showShareProfileDialog(
                         this,
                         snapshot,
-                        (proxyToExport, includeCreds) -> {
-                            pendingShareProxy = proxyToExport;
-                            pendingShareIncludeCreds = includeCreds;
-                            Intent exportIntent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
-                            exportIntent.addCategory(Intent.CATEGORY_OPENABLE);
-                            exportIntent.setType("application/octet-stream");
-                            exportIntent.putExtra(Intent.EXTRA_TITLE,
-                                    com.github.vortexvpn.ui.ShareUiHelper.sanitizeFilename(proxyToExport.label, ".vtx"));
-                            startActivityForResult(exportIntent, 1001);
+                        new com.github.vortexvpn.ui.ShareUiHelper.VtxExportHandler() {
+                            @Override
+                            public void onRequestExportVtx(Proxy proxyToExport, boolean includeCreds) {
+                                onRequestExportVtxWithPolicy(proxyToExport, includeCreds, null);
+                            }
+
+                            @Override
+                            public void onRequestExportVtxWithPolicy(
+                                    Proxy proxyToExport,
+                                    boolean includeCreds,
+                                    com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy policy
+                            ) {
+                                pendingShareProxy = proxyToExport;
+                                pendingShareIncludeCreds = includeCreds;
+                                pendingSharePolicy = policy;
+                                Intent exportIntent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                                exportIntent.addCategory(Intent.CATEGORY_OPENABLE);
+                                exportIntent.setType("application/octet-stream");
+                                exportIntent.putExtra(Intent.EXTRA_TITLE,
+                                        com.github.vortexvpn.ui.ShareUiHelper.sanitizeFilename(proxyToExport.label, ".vtx"));
+                                startActivityForResult(exportIntent, 1001);
+                            }
                         },
                         null
                 );
@@ -1449,18 +1463,42 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
         if (resultCode == RESULT_OK && requestCode == 2) {
             xhttpDownload = data.getStringExtra("CONFIG");
         } else if (resultCode == RESULT_OK && requestCode == 1001 && data.getData() != null && pendingShareProxy != null) {
-            try (java.io.OutputStream os = getContentResolver().openOutputStream(data.getData())) {
-                if (os != null) {
-                    byte[] bytes = com.github.vortexvpn.service.sharing.ShareEngine.exportVtxBytes(
-                            java.util.Collections.singletonList(pendingShareProxy),
-                            pendingShareIncludeCreds
-                    );
-                    os.write(bytes);
-                    android.widget.Toast.makeText(this, R.string.export_vtx_success, android.widget.Toast.LENGTH_SHORT).show();
+            final android.net.Uri targetUri = data.getData();
+            final Proxy proxyToExport = pendingShareProxy;
+            final boolean includeCreds = pendingShareIncludeCreds;
+            final com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy policy = pendingSharePolicy;
+            pendingShareProxy = null;
+            pendingSharePolicy = null;
+            final android.content.Context appCtx = getApplicationContext();
+            AppDatabase.getIoExecutor().execute(() -> {
+                try {
+                    if (policy != null && (policy.expiresAtMillis > 0L || policy.presetDurationMillis > 0L)) {
+                        com.github.vortexvpn.service.sharing.SecureTimeKeeper.syncTrustedTimeBlocking(appCtx, false);
+                    }
+                    try (java.io.OutputStream os = appCtx.getContentResolver().openOutputStream(targetUri)) {
+                        if (os != null) {
+                            byte[] bytes = com.github.vortexvpn.service.sharing.ShareEngine.exportVtxBytes(
+                                    appCtx,
+                                    java.util.Collections.singletonList(proxyToExport),
+                                    includeCreds,
+                                    policy
+                            );
+                            os.write(bytes);
+                            runOnUiThread(() -> {
+                                if (!isFinishing() && !isDestroyed()) {
+                                    android.widget.Toast.makeText(this, R.string.export_vtx_success, android.widget.Toast.LENGTH_SHORT).show();
+                                }
+                            });
+                        }
+                    }
+                } catch (Exception e) {
+                    runOnUiThread(() -> {
+                        if (!isFinishing() && !isDestroyed()) {
+                            android.widget.Toast.makeText(this, e.getMessage(), android.widget.Toast.LENGTH_LONG).show();
+                        }
+                    });
                 }
-            } catch (Exception e) {
-                android.widget.Toast.makeText(this, e.getMessage(), android.widget.Toast.LENGTH_LONG).show();
-            }
+            });
         }
     }
 }

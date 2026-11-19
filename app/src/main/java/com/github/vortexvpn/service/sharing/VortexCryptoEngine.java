@@ -84,6 +84,7 @@ public class VortexCryptoEngine {
         public String password = "";
         public boolean lockConfigReadOnly = false;
         public long expiresAtMillis = 0L; // 0 = never expires
+        public transient long presetDurationMillis = 0L; // relative duration resolved after network time sync
         public String targetHwid = "";    // empty = any device
         public int envelopeVersion = 3;   // 3 (default V3/V4 compatible), 4, or 5 (explicit V5 domain-separated)
         public String domainContext = CONTEXT_DEFAULT;
@@ -93,7 +94,15 @@ public class VortexCryptoEngine {
                     || (password != null && !password.isEmpty())
                     || lockConfigReadOnly
                     || expiresAtMillis > 0L
+                    || presetDurationMillis > 0L
                     || (targetHwid != null && !targetHwid.trim().isEmpty());
+        }
+    }
+
+    static void resolvePolicyPresetExpiry(Context context, SecurityPolicy policy) {
+        if (policy != null && policy.presetDurationMillis > 0L) {
+            long trustedNow = SecureTimeKeeper.getTrustedCurrentTimeMillis(context);
+            policy.expiresAtMillis = trustedNow + policy.presetDurationMillis;
         }
     }
 
@@ -228,6 +237,7 @@ public class VortexCryptoEngine {
             env.cipherSuite = ENCRYPTION_SHIELD_V3;
             env.version = 3;
         }
+        resolvePolicyPresetExpiry(context, policy);
         env.kdfIterations = PBKDF2_ITERATIONS_DEFAULT;
         env.requiresPassword = policy.password != null && !policy.password.isEmpty();
         env.lockedReadOnly = policy.lockConfigReadOnly;
@@ -388,8 +398,8 @@ public class VortexCryptoEngine {
             );
         }
 
-        // 2. Check expiration timestamp against Anti-Rollback & Anti-Clear-Data Monotonic Time Guard
-        if (env.expiresAtMillis > 0L && SecureTimeKeeper.isExpired(context, env.expiresAtMillis, env.createdAtMillis)) {
+        // 2. Read-only pre-check before expensive KDF (never mutates HWM prior to AEAD verification)
+        if (env.expiresAtMillis > 0L && SecureTimeKeeper.isExpiredReadOnly(context, env.expiresAtMillis, env.createdAtMillis)) {
             throw new ShareException(
                     ShareException.Code.PROFILE_EXPIRED,
                     "انتهت صلاحية هذا الإعداد المقفول ولا يمكن استيراده (محمي ضد إرجاع الساعة ومسح البيانات)."

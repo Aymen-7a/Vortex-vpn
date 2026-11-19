@@ -2548,5 +2548,180 @@ public class UniversalShareBackupTest {
         assertFalse("HomeFragment.kt must NOT call deprecated startActivityForResult(",
                 homeFragCode.contains("startActivityForResult("));
     }
+
+    @Test
+    public void testSuite19_MultiSourceTrustedTimeConsensusEpochMigrationAndVtxPolicy() throws Exception {
+        android.content.Context ctx = androidx.test.core.app.ApplicationProvider.getApplicationContext();
+        com.github.vortexvpn.service.sharing.SecureTimeKeeper.resetForTest(ctx);
+        try {
+            long buildFloor = com.github.vortexvpn.service.sharing.VortexNativeBridge.getCompiledBuildTimestampMillis();
+            final long trustedBase = Math.max(buildFloor + 3_600_000L, System.currentTimeMillis());
+
+            // 1. Multi-source clean consensus ignores rogue +30-day outlier and anchors monotonic clock
+            com.github.vortexvpn.service.sharing.TrustedNetworkTimeSync.ConsensusResult directConsensus =
+                    com.github.vortexvpn.service.sharing.TrustedNetworkTimeSync.selectConsensus(
+                            Arrays.asList(
+                                    trustedBase - 400L,
+                                    trustedBase + 150L,
+                                    trustedBase + 50L,
+                                    trustedBase + 350L,
+                                    trustedBase + 30L * 24L * 3600L * 1000L
+                            ),
+                            com.github.vortexvpn.service.sharing.TrustedNetworkTimeSync.CONSENSUS_TOLERANCE_MS
+                    );
+            assertTrue(directConsensus.hasMultiSourceConsensus());
+            assertEquals(4, directConsensus.agreedSources);
+            assertTrue(Math.abs(directConsensus.consensusUtcMs - trustedBase) < 1_000L);
+
+            com.github.vortexvpn.service.sharing.TrustedNetworkTimeSync.setTimeSourceFetcherForTest(source -> {
+                switch (source.id) {
+                    case "google":
+                        return trustedBase + 400L;
+                    case "cloudflare":
+                        return trustedBase - 300L;
+                    case "apple":
+                        return trustedBase + 150L;
+                    case "wikipedia":
+                        return trustedBase + 50L;
+                    case "microsoft":
+                        return trustedBase + 30L * 24L * 3600L * 1000L; // outlier
+                    default:
+                        return 0L;
+                }
+            });
+            assertTrue("Multi-source consensus sync must succeed with clean sources",
+                    com.github.vortexvpn.service.sharing.SecureTimeKeeper.syncTrustedTimeBlocking(ctx, true));
+            long syncedNow = com.github.vortexvpn.service.sharing.SecureTimeKeeper.getTrustedCurrentTimeMillis(ctx);
+            assertTrue("Trusted time must match clean consensus median within tolerance",
+                    Math.abs(syncedNow - trustedBase) < 5_000L);
+
+            // 2. Cross-epoch / APK upgrade migration does NOT poison HWM or falsely expire fresh timed QR links
+            com.github.vortexvpn.service.sharing.SecureTimeKeeper.resetForTest(ctx);
+            android.content.SharedPreferences timePrefs =
+                    ctx.getSharedPreferences("vortex_shield_v4_time_guard", android.content.Context.MODE_PRIVATE);
+            timePrefs.edit()
+                    .putString("hwm_epoch_v5", "legacy-epoch-v4")
+                    .putLong("hwm_max_ms", trustedBase - 60_000L)
+                    .putString("hwm_hmac_v4", "OLD-KEY-HMAC-SIGNATURE")
+                    .commit();
+
+            Proxy sampleProxy = createSshFullTunnelProxy("Timed-Share-V28");
+            com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy qrPolicy =
+                    new com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy();
+            qrPolicy.encrypt = true;
+            qrPolicy.lockConfigReadOnly = true;
+            qrPolicy.expiresAtMillis = trustedBase + 24L * 3600L * 1000L;
+
+            String timedV1e = ShareEngine.exportSmartLink(ctx, sampleProxy, true, qrPolicy).link;
+            long afterMigrationNow = com.github.vortexvpn.service.sharing.SecureTimeKeeper.getTrustedCurrentTimeMillis(ctx);
+            assertTrue("Migrated trusted clock must never poison to Long.MAX_VALUE/4",
+                    afterMigrationNow < (Long.MAX_VALUE / 8L));
+            SharePayload parsedLink = ShareEngine.parseAnyText(ctx, timedV1e, "");
+            assertEquals(1, parsedLink.profiles.size());
+            assertTrue(parsedLink.lockedReadOnly);
+            assertEquals(qrPolicy.expiresAtMillis, parsedLink.expiresAtMillis);
+
+            // 3. Same-epoch tamper rejects timed profiles offline, yet recovers cleanly via multi-source consensus
+            String activeEpoch = timePrefs.getString("hwm_epoch_v5", "");
+            assertFalse(activeEpoch.isEmpty());
+            timePrefs.edit()
+                    .putLong("hwm_max_ms", afterMigrationNow - 1_500L)
+                    .putString("hwm_hmac_v4", "TAMPERED-OFFLINE-HMAC")
+                    .commit();
+            long offlineAfterTamper = com.github.vortexvpn.service.sharing.SecureTimeKeeper.getTrustedCurrentTimeMillis(ctx);
+            assertTrue("Offline tamper must never poison timestamp to Long.MAX_VALUE/4",
+                    offlineAfterTamper < (Long.MAX_VALUE / 8L));
+            assertTrue("Offline tampered HWM must reject timed profile",
+                    com.github.vortexvpn.service.sharing.SecureTimeKeeper.isExpired(
+                            ctx, qrPolicy.expiresAtMillis, trustedBase));
+
+            com.github.vortexvpn.service.sharing.TrustedNetworkTimeSync.setDirectConsensusForTest(trustedBase, 4);
+            assertFalse("Verified external consensus must allow valid unexpired profile",
+                    com.github.vortexvpn.service.sharing.SecureTimeKeeper.isExpired(
+                            ctx, qrPolicy.expiresAtMillis, trustedBase));
+            SharePayload recoveredParse = ShareEngine.parseAnyText(ctx, timedV1e, "");
+            assertEquals(1, recoveredParse.profiles.size());
+
+            // Genuinely expired profile must still be rejected even with phone clock rolled back
+            com.github.vortexvpn.service.sharing.SecureTimeKeeper.simulateClearDataAndWallClockRollbackForTest(
+                    ctx, buildFloor - 30L * 24L * 3600L * 1000L);
+            com.github.vortexvpn.service.sharing.TrustedNetworkTimeSync.setDirectConsensusForTest(trustedBase, 4);
+            try {
+                com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy expiredPolicy =
+                        new com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy();
+                expiredPolicy.encrypt = true;
+                expiredPolicy.lockConfigReadOnly = true;
+                expiredPolicy.expiresAtMillis = trustedBase - 60_000L;
+                String expiredLink = ShareEngine.exportSmartLink(ctx, sampleProxy, true, expiredPolicy).link;
+                ShareEngine.parseAnyText(ctx, expiredLink, "");
+                fail("Expired profile must still be rejected under external consensus");
+            } catch (ShareException expected) {
+                assertEquals(ShareException.Code.PROFILE_EXPIRED, expected.getCode());
+            }
+
+            // 4. Pre-AEAD unauthenticated createdAtMillis cannot ratchet floor when ciphertext fails verification
+            com.github.vortexvpn.service.sharing.SecureTimeKeeper.resetForTest(ctx);
+            com.github.vortexvpn.service.sharing.TrustedNetworkTimeSync.setDirectConsensusForTest(trustedBase, 4);
+            long floorBeforeSpoof = com.github.vortexvpn.service.sharing.SecureTimeKeeper.getMinimumTrustedFloorMillis(ctx);
+            byte[] pt = "{\"vortex\":\"aead-floor-check\"}".getBytes(StandardCharsets.UTF_8);
+            com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy v5Pol =
+                    new com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy();
+            v5Pol.encrypt = true;
+            com.github.vortexvpn.service.sharing.VortexCryptoEngine.EncryptedEnvelope spoofEnv =
+                    com.github.vortexvpn.service.sharing.VortexCryptoEngine.encryptV5(
+                            ctx, pt, v5Pol, com.github.vortexvpn.service.sharing.VortexCryptoEngine.CONTEXT_CONFIG);
+            spoofEnv.createdAtMillis = trustedBase + 90L * 24L * 3600L * 1000L; // forged +90 days
+            byte[] corruptCt = android.util.Base64.decode(
+                    spoofEnv.ciphertextB64, android.util.Base64.URL_SAFE | android.util.Base64.NO_WRAP);
+            corruptCt[0] ^= 0x55;
+            spoofEnv.ciphertextB64 = android.util.Base64.encodeToString(
+                    corruptCt, android.util.Base64.URL_SAFE | android.util.Base64.NO_WRAP | android.util.Base64.NO_PADDING);
+            try {
+                com.github.vortexvpn.service.sharing.VortexCryptoEngine.decrypt(ctx, spoofEnv, "");
+                fail("Corrupted envelope must fail AEAD check");
+            } catch (ShareException expected) {
+                assertEquals(ShareException.Code.CHECKSUM_MISMATCH, expected.getCode());
+            }
+            assertEquals("Failed unauthenticated AEAD must not advance trusted floor",
+                    floorBeforeSpoof,
+                    com.github.vortexvpn.service.sharing.SecureTimeKeeper.getMinimumTrustedFloorMillis(ctx));
+
+            // 5. Timed .vtx export/import round-trip + presetDurationMillis resolution + Activity handler wiring
+            com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy vtxPolicy =
+                    new com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy();
+            vtxPolicy.encrypt = true;
+            vtxPolicy.lockConfigReadOnly = true;
+            vtxPolicy.presetDurationMillis = 24L * 3600L * 1000L;
+
+            byte[] vtxBytes = ShareEngine.exportVtxBytes(
+                    ctx, Collections.singletonList(sampleProxy), true, vtxPolicy);
+            SharePayload vtxDecoded = VortexFileCodec.decodeFromBytes(ctx, vtxBytes, "");
+            assertEquals(1, vtxDecoded.profiles.size());
+            assertTrue(".vtx locked flag must be preserved", vtxDecoded.lockedReadOnly);
+            assertTrue(".vtx expiration timestamp must be resolved against trusted time",
+                    vtxDecoded.expiresAtMillis >= trustedBase + 23L * 3600L * 1000L);
+
+            String[] activityFiles = new String[]{
+                    "src/main/java/com/github/vortexvpn/ui/proxy/ProxyActivity.java",
+                    "src/main/java/com/github/vortexvpn/ui/proxy/SshActivity.java",
+                    "src/main/java/com/github/vortexvpn/ui/proxy/OpenVpnActivity.java"
+            };
+            for (String relPath : activityFiles) {
+                java.io.File src = new java.io.File(relPath);
+                if (!src.exists()) {
+                    src = new java.io.File("app/" + relPath);
+                }
+                assertTrue("Expected file must exist: " + relPath, src.exists());
+                String code = org.apache.commons.io.FileUtils.readFileToString(src, StandardCharsets.UTF_8);
+                assertTrue(relPath + " must implement onRequestExportVtxWithPolicy",
+                        code.contains("onRequestExportVtxWithPolicy"));
+                assertTrue(relPath + " must pass pendingSharePolicy to ShareEngine.exportVtxBytes",
+                        code.contains("pendingSharePolicy"));
+            }
+        } finally {
+            com.github.vortexvpn.service.sharing.SecureTimeKeeper.resetForTest(ctx);
+        }
+    }
 }
+
 

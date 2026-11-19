@@ -115,8 +115,10 @@ public class VortexLinkCodec {
         if (policy.domainContext == null || VortexCryptoEngine.CONTEXT_DEFAULT.equals(policy.domainContext)) {
             policy.domainContext = VortexCryptoEngine.CONTEXT_CONFIG;
         }
+        VortexCryptoEngine.resolvePolicyPresetExpiry(context, policy);
         payload.lockedReadOnly = policy.lockConfigReadOnly;
         payload.expiresAtMillis = Math.max(0L, policy.expiresAtMillis);
+        payload.createdAt = SecureTimeKeeper.getTrustedCurrentTimeMillis(context);
 
         ShareValidator.validatePayload(payload);
         if (payload.checksumSha256 == null || payload.checksumSha256.isEmpty()) {

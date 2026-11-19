@@ -118,7 +118,7 @@ public class LockedProfileVault {
         if (exp <= 0L && cat <= 0L) {
             return false;
         }
-        return SecureTimeKeeper.isExpired(context, exp, cat);
+        return SecureTimeKeeper.isExpiredReadOnly(context, exp, cat);
     }
 
     /**
@@ -209,7 +209,7 @@ public class LockedProfileVault {
             long createdAt = wrapper.has(KEY_CREATED_AT) && !wrapper.get(KEY_CREATED_AT).isJsonNull()
                     ? wrapper.get(KEY_CREATED_AT).getAsLong() : 0L;
 
-            if (expiresAt > 0L && SecureTimeKeeper.isExpired(context, expiresAt, createdAt)) {
+            if (expiresAt > 0L && SecureTimeKeeper.isExpiredReadOnly(context, expiresAt, createdAt)) {
                 throw new IllegalStateException("انتهت صلاحية هذا الإعداد المقفول (Expired Locked Profile - Anti-Rollback Guard)");
             }
 
@@ -234,6 +234,10 @@ public class LockedProfileVault {
             }
             if (createdAt > 0L) {
                 SecureTimeKeeper.observeAuthenticatedTimestamp(context, createdAt);
+            }
+            if (expiresAt > 0L && SecureTimeKeeper.isExpired(context, expiresAt, createdAt)) {
+                VortexCryptoEngine.zeroize(plain);
+                throw new IllegalStateException("انتهت صلاحية هذا الإعداد المقفول (Expired Locked Profile - Anti-Rollback Guard)");
             }
             return plain;
         } catch (IllegalStateException e) {

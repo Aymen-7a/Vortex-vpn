@@ -89,6 +89,7 @@ import com.github.vortexvpn.database.Proxy
 import com.github.vortexvpn.database.Rules
 import com.github.vortexvpn.service.VortexVpnService
 import com.github.vortexvpn.service.sharing.LockedProfileVault
+import com.github.vortexvpn.service.sharing.SecureTimeKeeper
 import com.github.vortexvpn.service.sharing.ShareEngine
 import com.github.vortexvpn.service.sharing.VortexCryptoEngine
 import com.github.vortexvpn.ui.QRScanActivity
@@ -139,20 +140,39 @@ class ProxiesFragment2 : Fragment() {
         ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { uri ->
         val proxy = pendingExportProxy
+        val includeCreds = pendingExportIncludeCredentials
+        val policy = pendingExportPolicy
+        pendingExportProxy = null
+        pendingExportPolicy = null
         if (uri != null && proxy != null) {
-            try {
-                val bytes = ShareEngine.exportVtxBytes(
-                    requireContext(),
-                    Collections.singletonList(proxy),
-                    pendingExportIncludeCredentials,
-                    pendingExportPolicy
-                )
-                requireContext().contentResolver.openOutputStream(uri)?.use { out ->
-                    out.write(bytes)
+            val hostCtx = context ?: return@registerForActivityResult
+            val appCtx = hostCtx.applicationContext ?: hostCtx
+            viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+                try {
+                    if (policy != null && (policy.expiresAtMillis > 0L || policy.presetDurationMillis > 0L)) {
+                        SecureTimeKeeper.syncTrustedTimeBlocking(appCtx, false)
+                    }
+                    val bytes = ShareEngine.exportVtxBytes(
+                        appCtx,
+                        Collections.singletonList(proxy),
+                        includeCreds,
+                        policy
+                    )
+                    appCtx.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(bytes)
+                    }
+                    withContext(Dispatchers.Main.immediate) {
+                        if (isAdded) {
+                            Toast.makeText(requireContext(), R.string.export_vtx_success, Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                } catch (e: Exception) {
+                    withContext(Dispatchers.Main.immediate) {
+                        if (isAdded) {
+                            Toast.makeText(requireContext(), e.message ?: "Export error", Toast.LENGTH_LONG).show()
+                        }
+                    }
                 }
-                Toast.makeText(requireContext(), R.string.export_vtx_success, Toast.LENGTH_SHORT).show()
-            } catch (e: Exception) {
-                Toast.makeText(requireContext(), e.message, Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -178,26 +198,36 @@ class ProxiesFragment2 : Fragment() {
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            try {
-                val rawBytes = requireContext().contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                if (rawBytes == null || rawBytes.isEmpty()) {
-                    throw IllegalArgumentException("Empty file")
+            val hostCtx = context ?: return@registerForActivityResult
+            val appCtx = hostCtx.applicationContext ?: hostCtx
+            viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+                try {
+                    val rawBytes = appCtx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    if (rawBytes == null || rawBytes.isEmpty()) {
+                        throw IllegalArgumentException("Empty file")
+                    }
+                    val isZipOrVtx = rawBytes.size >= 4 &&
+                            rawBytes[0] == 0x50.toByte() &&
+                            rawBytes[1] == 0x4B.toByte()
+                    withContext(Dispatchers.Main.immediate) {
+                        if (!isAdded) return@withContext
+                        if (isZipOrVtx) {
+                            ShareUiHelper.inspectAndShowArchiveImport(requireContext(), rawBytes, { refresh() }, null)
+                        } else {
+                            val text = String(rawBytes, StandardCharsets.UTF_8)
+                            ShareUiHelper.inspectAndShowTextImport(requireContext(), text, { refresh() }, null)
+                        }
+                    }
+                } catch (e: Exception) {
+                    withContext(Dispatchers.Main.immediate) {
+                        if (!isAdded) return@withContext
+                        AlertDialog.Builder(requireContext())
+                            .setTitle(R.string.error)
+                            .setMessage(e.message)
+                            .setPositiveButton(R.string.ok, null)
+                            .show()
+                    }
                 }
-                val isZipOrVtx = rawBytes.size >= 4 &&
-                        rawBytes[0] == 0x50.toByte() &&
-                        rawBytes[1] == 0x4B.toByte()
-                if (isZipOrVtx) {
-                    ShareUiHelper.inspectAndShowArchiveImport(requireContext(), rawBytes, { refresh() }, null)
-                } else {
-                    val text = String(rawBytes, StandardCharsets.UTF_8)
-                    ShareUiHelper.inspectAndShowTextImport(requireContext(), text, { refresh() }, null)
-                }
-            } catch (e: Exception) {
-                AlertDialog.Builder(requireContext())
-                    .setTitle(R.string.error)
-                    .setMessage(e.message)
-                    .setPositiveButton(R.string.ok, null)
-                    .show()
             }
         }
     }
@@ -228,6 +258,16 @@ class ProxiesFragment2 : Fragment() {
                 var selectedSubTabIndex by rememberSaveable { mutableIntStateOf(0) }
                 var searchQuery by rememberSaveable { mutableStateOf("") }
                 var selectedCategoryKey by rememberSaveable { mutableStateOf("ALL") }
+                var timeSyncVersion by remember { mutableIntStateOf(0) }
+
+                LaunchedEffect(Unit) {
+                    val synced = withContext(Dispatchers.IO) {
+                        SecureTimeKeeper.syncTrustedTimeBlocking(ctx.applicationContext, false)
+                    }
+                    if (synced) {
+                        timeSyncVersion++
+                    }
+                }
 
                 val userProxies = viewModel.allProxies.filter { p ->
                     val proto = (p.protocol ?: "").lowercase()
@@ -258,8 +298,10 @@ class ProxiesFragment2 : Fragment() {
                     selectedSub.isEmpty() || selectedSub == (p.subscription ?: "none")
                 }
 
-                val expiredCount = subFilteredProxies.count { p ->
-                    LockedProfileVault.isExpired(ctx, p.config)
+                val expiredCount = remember(subFilteredProxies, timeSyncVersion) {
+                    subFilteredProxies.count { p ->
+                        LockedProfileVault.isExpired(ctx, p.config)
+                    }
                 }
                 val lockedCount = subFilteredProxies.count { p ->
                     LockedProfileVault.isLockedConfig(p.config)
@@ -336,7 +378,7 @@ class ProxiesFragment2 : Fragment() {
                     val protoLower = (p.protocol ?: "").lowercase()
                     val matchesCategory = when {
                         selectedCategoryKey == "ALL" -> true
-                        selectedCategoryKey == "EXPIRED" -> LockedProfileVault.isExpired(ctx, p.config)
+                        selectedCategoryKey == "EXPIRED" -> timeSyncVersion >= 0 && LockedProfileVault.isExpired(ctx, p.config)
                         selectedCategoryKey == "LOCKED" -> LockedProfileVault.isLockedConfig(p.config)
                         selectedCategoryKey == "PROTO:groups" -> protoLower == "proxy-group" || protoLower == "proxy-chain"
                         selectedCategoryKey.startsWith("PROTO:") -> protoLower == selectedCategoryKey.removePrefix("PROTO:")
@@ -552,7 +594,9 @@ class ProxiesFragment2 : Fragment() {
                                 val p = filteredProxies[i]
                                 val highlighted = p.subscription == viewModel.currentSub && p.label == viewModel.currentLabel
                                 val isLocked = LockedProfileVault.isLockedConfig(p.config)
-                                val isExpired = LockedProfileVault.isExpired(ctx, p.config)
+                                val isExpired = remember(p.config, timeSyncVersion) {
+                                    LockedProfileVault.isExpired(ctx, p.config)
+                                }
                                 var menuExpanded by remember { mutableStateOf(false) }
 
                                 val cardContainerColor = when {

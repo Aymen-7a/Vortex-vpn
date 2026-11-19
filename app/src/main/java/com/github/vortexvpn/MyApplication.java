@@ -202,6 +202,10 @@ public class MyApplication extends Application {
             } catch (Throwable ignored) {
             }
             try {
+                com.github.vortexvpn.service.sharing.SecureTimeKeeper.syncTrustedTimeBlocking(appContext, false);
+            } catch (Throwable ignored) {
+            }
+            try {
                 purgeSensitiveDiskArtifacts(filesDir, cacheDir);
             } catch (Throwable ignored) {
             }
