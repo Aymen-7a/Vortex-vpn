@@ -68,6 +68,9 @@ import com.github.vortexvpn.tunnel.VortexLogManager.ErrorCode;
 public class LocalTunnelEngine {
 
     private static final String TAG = "LocalTunnelEngine";
+    private static final Set<String> DIAGNOSTIC_TRANSPORTS = Set.of(
+            "tcp", "raw", "ws", "ws-framed", "grpc", "xhttp", "splithttp",
+            "httpupgrade", "ssh", "openvpn", "kcp", "quic", "h2", "http");
     private static final String DEFAULT_USER_AGENT = "Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
     private static final String WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
     private static final long DNS_CACHE_TTL_MS = 300_000L;
@@ -1283,8 +1286,7 @@ public class LocalTunnelEngine {
         acceptThread = new Thread(this::acceptLoop, "LocalTunnelEngine-Accept");
         acceptThread.start();
 
-        Log.i(TAG, "Started LocalTunnelEngine on 127.0.0.1:" + localPort + " for " + serverHost + ":" + serverPort
-                + " (coreThreads=" + coreThreads + ", maxThreads=" + maxThreads + ")");
+        Log.i(TAG, "Local tunnel listener started");
         return localPort;
     }
 
@@ -1392,7 +1394,7 @@ public class LocalTunnelEngine {
                 if (!isRunning) {
                     break;
                 }
-                Log.e(TAG, "Error accepting client connection", e);
+                Log.e(TAG, "Error accepting client connection");
             }
         }
     }
@@ -1434,8 +1436,7 @@ public class LocalTunnelEngine {
 
             notifyPhase(hasProxy ? "CONNECTING_PROXY" : "RESOLVING_DNS");
             if (shouldLogVerbose) {
-                VortexLogManager.log("Tunnel", "Connecting to " + connectHost + ":" + connectPort
-                        + (hasProxy ? (proxyInfo.isSocks5 ? " (SOCKS5 Proxy)" : " (Remote Proxy)") : " (Direct)"));
+                VortexLogManager.log("Tunnel", hasProxy ? "Connecting through proxy" : "Connecting directly");
             }
 
             // Transparent upstream handshake retry:
@@ -1721,20 +1722,20 @@ public class LocalTunnelEngine {
 
         } catch (TunnelException te) {
             invalidateHostCache(connectHost);
-            handleTunnelFailure(te.errorCode, te.getMessage(), te);
+            handleTunnelFailure(te.errorCode);
         } catch (SocketTimeoutException ste) {
             invalidateHostCache(connectHost);
-            handleTunnelFailure(ErrorCode.REMOTE_TIMEOUT, "Timed out waiting for remote endpoint: " + ste.getMessage(), ste);
+            handleTunnelFailure(ErrorCode.REMOTE_TIMEOUT);
         } catch (UnknownHostException uhe) {
             invalidateHostCache(connectHost);
-            handleTunnelFailure(ErrorCode.DNS_RESOLUTION_FAILED, "Could not resolve host: " + uhe.getMessage(), uhe);
+            handleTunnelFailure(ErrorCode.DNS_RESOLUTION_FAILED);
         } catch (SSLException ssle) {
             invalidateHostCache(connectHost);
             ErrorCode code = classifySslError(ssle);
-            handleTunnelFailure(code, ssle.getMessage(), ssle);
+            handleTunnelFailure(code);
         } catch (Exception e) {
             invalidateHostCache(connectHost);
-            handleTunnelFailure(ErrorCode.PROXY_CONNECT_REJECTED, e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName(), e);
+            handleTunnelFailure(ErrorCode.PROXY_CONNECT_REJECTED);
         } finally {
             if (handshakeCounted) {
                 inFlightHandshakes.decrementAndGet();
@@ -1779,9 +1780,11 @@ public class LocalTunnelEngine {
             VortexLogManager.DiagnosticRecord rec = new VortexLogManager.DiagnosticRecord();
             rec.connectionId = connId;
             rec.attemptId = attemptId;
-            rec.protocol = transportNetwork;
+            String network = transportNetwork.toLowerCase(Locale.ROOT);
+            rec.protocol = DIAGNOSTIC_TRANSPORTS.contains(network) ? network : "other";
             rec.httpVersion = hsResult != null ? hsResult.httpVersion : "HTTP/1.1";
-            rec.alpn = lastNegotiatedAlpn;
+            rec.alpn = ("http/1.1".equals(lastNegotiatedAlpn) || "h2".equals(lastNegotiatedAlpn))
+                    ? lastNegotiatedAlpn : "-";
             rec.requestNumber = 1;
             rec.responseStatus = hsResult != null ? hsResult.finalStatusCode : 200;
             rec.responseLayer = hsResult != null ? hsResult.responseLayer : mode.name();
@@ -1803,7 +1806,7 @@ public class LocalTunnelEngine {
         }
     }
 
-    private void handleTunnelFailure(ErrorCode code, String msg, Throwable cause) {
+    private void handleTunnelFailure(ErrorCode code) {
         if (!isRunning || reconnectingPaused.get()) {
             return;
         }
@@ -1815,7 +1818,7 @@ public class LocalTunnelEngine {
             if (activeRelayStreams.get() > 0) {
                 consecutiveFailures.set(0);
             }
-            Log.d(TAG, "Self-healing stream failure on verified tunnel [" + code + "]: " + msg);
+            Log.d(TAG, "Self-healing stream failure on verified tunnel [" + code + "]");
             return;
         }
 
@@ -1824,7 +1827,7 @@ public class LocalTunnelEngine {
             int activeStreams = activeRelayStreams.get();
             long sinceLastActivity = now - lastRelayActivityTimeMs.get();
             if (activeStreams > 0 || sinceLastActivity < 25_000L) {
-                Log.d(TAG, "Ignoring secondary stream failure while tunnel is active (activeStreams=" + activeStreams + "): " + msg);
+                Log.d(TAG, "Ignoring secondary stream failure while tunnel is active (activeStreams=" + activeStreams + ")");
                 return;
             }
             int fails = consecutiveFailures.incrementAndGet();
@@ -1841,15 +1844,15 @@ public class LocalTunnelEngine {
             return;
         }
 
-        Log.e(TAG, "Tunnel session failed [" + code + "]: " + msg, cause);
+        Log.e(TAG, "Tunnel session failed [" + code + "]");
         long prevLog = lastErrorLogTime.get();
         if (now - prevLog > ERROR_LOG_COOLDOWN_MS && lastErrorLogTime.compareAndSet(prevLog, now)) {
-            VortexLogManager.logError("Tunnel", code, msg != null ? msg : "Connection failed");
+            VortexLogManager.logError("Tunnel", code, "");
         }
 
         TunnelEventListener listener = this.eventListener;
         if (listener != null) {
-            listener.onHandshakeFailure(code, msg != null ? msg : code.name());
+            listener.onHandshakeFailure(code, code.name());
         }
     }
 
@@ -2449,7 +2452,7 @@ public class LocalTunnelEngine {
         boolean hasAuth = proxyInfo.username != null && !proxyInfo.username.isEmpty();
 
         if (shouldLogVerbose) {
-            VortexLogManager.log("Proxy", "Performing SOCKS5 handshake via " + proxyInfo.host + ":" + proxyInfo.port);
+            VortexLogManager.log("Proxy", "Performing SOCKS5 handshake");
         }
 
         if (hasAuth) {
@@ -2596,7 +2599,7 @@ public class LocalTunnelEngine {
             sslSocket.setSSLParameters(sslParams);
 
             if (shouldLogVerbose) {
-                VortexLogManager.log("TLS", "SNI hostname: " + effectiveSni + " (TLS Version: " + (tlsVersion != null ? tlsVersion : "Default") + ")");
+                VortexLogManager.log("TLS", "Starting TLS handshake");
             }
             sslSocket.setSoTimeout(tlsHandshakeTimeoutMs);
             sslSocket.startHandshake();
@@ -2607,11 +2610,6 @@ public class LocalTunnelEngine {
                 lastNegotiatedAlpn = (alpn != null && !alpn.isEmpty()) ? alpn : defaultAlpnFallback;
             } catch (Throwable ignored) {
                 lastNegotiatedAlpn = defaultAlpnFallback;
-            }
-
-            String peerCn = extractPeerCertificateCn(session);
-            if (shouldLogVerbose && peerCn != null && !peerCn.isEmpty()) {
-                VortexLogManager.log("TLS", peerCn);
             }
 
             // Verify certificate pinning if configured
@@ -2644,8 +2642,7 @@ public class LocalTunnelEngine {
             }
 
             if (shouldLogVerbose) {
-                VortexLogManager.log("TLS", "Established " + session.getProtocol() + " connection with "
-                        + host + ":" + port + " using " + session.getCipherSuite());
+                VortexLogManager.log("TLS", "Established " + session.getProtocol() + " connection using " + session.getCipherSuite());
             }
             return sslSocket;
         } catch (TunnelException te) {
@@ -3394,11 +3391,10 @@ public class LocalTunnelEngine {
             String reqMethod = fp.getMethodForRequest(r);
             String responseLayer = (r < expectedRequests - 1 || "CONNECT".equalsIgnoreCase(reqMethod)) ? "PROXY_OR_STAGE_" + (r + 1) : "ORIGIN";
 
-            if (shouldLogVerbose) {
-                VortexLogManager.log("HTTP", "Server response [" + (r + 1) + "/" + expectedRequests + "] (" + reqMethod + "): " + firstLine);
-            }
-
             int statusCode = parseHttpStatusCode(firstLine);
+            if (shouldLogVerbose) {
+                VortexLogManager.log("HTTP", "Server response [" + (r + 1) + "/" + expectedRequests + "] " + statusCode);
+            }
             lastStatusCode = statusCode;
 
             // 1xx Informational responses (100 Continue, 102 Processing, 103 Early Hints, 104..199):

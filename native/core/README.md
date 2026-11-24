@@ -9,7 +9,7 @@ VortexCore runs as the native tunnel process managed by `VortexVpnService` and p
 - **TUN Interface & Xray-Core Execution**: Receives the Android VPN TUN file descriptor (`XRAY_TUN_FD`) over Unix domain socket IPC and routes traffic through the embedded Xray-core instance.
 - **Socket Protection & Kernel Tuning**: Protects outbound sockets via `VpnService.protect(fd)` over IPC and applies Vortex VPN's socket buffer (`SO_SNDBUF` / `SO_RCVBUF`) and TCP keepalive/nodelay tuning.
 - **Resilient Multi-Server DNS Resolution**: Resolves hostnames through the configured `VORTEX_DNS_SERVERS` list with automatic per-server fallback.
-- **Zero-Trace Ephemeral Config Handling**: Immediately zero-wipes and unlinks the temporary `config.json` file upon loading it into memory without logging sensitive configuration contents.
+- The Android service streams the runtime configuration to the core through its private stdin pipe.
 - **Traffic Telemetry**: Reports cumulative uplink and downlink byte counters across `tun-in` and `verifier-in` inbounds over IPC (`stats` / `stats_resp`).
 
 ## Build Requirements

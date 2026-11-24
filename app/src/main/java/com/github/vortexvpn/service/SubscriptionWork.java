@@ -102,10 +102,9 @@ public class SubscriptionWork extends Worker {
                 continue;
             }
 
-            Log.i(TAG, "begin update: " + subscription.label + ", " + subscription.url);
+            Log.i(TAG, "Updating subscription");
 
             Response response = null;
-            String body = null;
             int statusCode = -1;
             try {
 
@@ -119,7 +118,7 @@ public class SubscriptionWork extends Worker {
                 AppDatabase.getInstance().proxyDao().deleteBySubscription(subscription.label);
 
                 statusCode = response.code();
-                body = response.body().string();
+                String body = response.body().string();
 
                 if ("v2rayng".equals(subscription.type)) {
                     parseV2rayng(body, subscription.label);
@@ -137,30 +136,17 @@ public class SubscriptionWork extends Worker {
 
             } catch (Exception e) {
 
-                Log.e(TAG, "update " + subscription.label, e);
+                Log.e(TAG, "Subscription update failed");
 
                 String fileName = "subscription_" + UUID.randomUUID() + ".txt";
                 File file = new File(getApplicationContext().getCacheDir(), fileName);
 
                 try {
-                    StringBuilder sb = new StringBuilder();
-                    sb.append("Could not update subscription: ").append(subscription.label).append("\n\n");
-                    sb.append(e.getClass().getSimpleName()).append(": ").append(e.getMessage()).append("\n\n");
-
-                    if (statusCode > 0) {
-                        sb.append("Response status code: ").append(statusCode).append("\n\n");
-                        if (body != null) {
-                            String truncatedBody = body.length() > 2048 ? body.substring(0, 2048) + "\n...[truncated]" : body;
-                            sb.append("Response Body:\n")
-                                    .append(com.github.vortexvpn.tunnel.VortexLogManager.redactSensitive(truncatedBody))
-                                    .append("\n\n");
-                        }
+                    String report = "Could not update subscription (" + e.getClass().getSimpleName() + ")"
+                            + (statusCode > 0 ? "\nHTTP status " + statusCode : "");
+                    try (FileOutputStream outputStream = new FileOutputStream(file)) {
+                        outputStream.write(report.getBytes(StandardCharsets.UTF_8));
                     }
-                    String safeReport = com.github.vortexvpn.tunnel.VortexLogManager.redactSensitive(sb.toString());
-                    FileOutputStream outputStream = new FileOutputStream(file);
-                    outputStream.write(safeReport.getBytes(StandardCharsets.UTF_8));
-                    outputStream.close();
-                    com.github.vortexvpn.MyApplication.enforceOwnerOnlyPermissions(file);
                 } catch (IOException e2) {
                     Log.e(TAG, "write crash log", e2);
                 }
@@ -240,13 +226,11 @@ public class SubscriptionWork extends Worker {
 
         for (String line : lines) {
             line = line.replace(" ", "%20").replace("|", "%7c");
-            Log.i(TAG, "parse " + line);
 
             try {
                 parseLine(line, label);
             } catch (Exception e) {
-                Log.e(TAG, "line: " + line);
-                Log.e(TAG, "parse line", e);
+                Log.e(TAG, "Invalid subscription entry");
             }
         }
     }

@@ -1,5 +1,7 @@
 package com.github.vortexvpn.service.sharing;
 
+import android.content.Context;
+
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
@@ -210,6 +212,14 @@ public class SharePayload {
         }
         proxy.config = gson.toJson(cfg);
         return proxy;
+    }
+
+    /** Apply the authenticated import policy before a proxy leaves the import path. */
+    public void protectImportedProxy(Context context, Proxy proxy) throws ShareException {
+        if (lockedReadOnly || expiresAtMillis > 0L) {
+            proxy.config = LockedProfileVault.sealConfigForAtRestStorage(
+                    context, proxy.protocol, proxy.config, expiresAtMillis);
+        }
     }
 
     public List<Proxy> toProxies() {

@@ -11,7 +11,6 @@ import (
 	"net"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,38 +24,6 @@ var ipcConn *net.UnixConn
 
 func log(msg string) {
 	fmt.Fprintln(os.Stderr, "VortexCore", time.Now().Format(time.DateTime), msg)
-}
-
-// secureWipeAndDeleteConfig overwrites the ephemeral config.json file with zeros before unlinking it.
-func secureWipeAndDeleteConfig(path string) {
-	if path == "" {
-		return
-	}
-	if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
-		size := info.Size()
-		if size > 0 && size <= 16*1024*1024 {
-			if f, err := os.OpenFile(path, os.O_WRONLY, 0600); err == nil {
-				zeros := make([]byte, 4096)
-				var written int64
-				for written < size {
-					chunk := size - written
-					if chunk > int64(len(zeros)) {
-						chunk = int64(len(zeros))
-					}
-					n, wErr := f.Write(zeros[:chunk])
-					if n > 0 {
-						written += int64(n)
-					}
-					if wErr != nil {
-						break
-					}
-				}
-				_ = f.Sync()
-				_ = f.Close()
-			}
-		}
-	}
-	_ = os.Remove(path)
 }
 
 func recvFd() int {
@@ -149,19 +116,7 @@ func main() {
 		}
 	})
 
-	configPath := filepath.Join(os.Getenv("XRAY_LOCATION_ASSET"), "config.json")
-	configBytes, err := os.ReadFile(configPath)
-	if err != nil {
-		log("Failed to start: read config.json: " + err.Error())
-		panic(fmt.Errorf("read config.json: %w", err))
-	}
-	configStr := string(configBytes)
-	for i := range configBytes {
-		configBytes[i] = 0
-	}
-	// Immediately wipe and unlink config.json from disk as soon as it is read into memory
-	secureWipeAndDeleteConfig(configPath)
-
+	var err error
 	ipcConn, err = net.DialUnix("unix", nil, &net.UnixAddr{Name: os.Getenv("IPC_PATH"), Net: "unix"})
 	if err != nil {
 		log("Failed to start: dial ipc conn: " + err.Error())
@@ -175,11 +130,11 @@ func main() {
 
 	go func() {
 		log("xray starting")
-		err := vortexcoreStart(configStr, tunFd)
-		configStr = ""
+		err := vortexcoreStart(os.Stdin, tunFd)
+		_ = os.Stdin.Close()
 		if err != nil {
-			log("Failed to start: " + err.Error())
-			panic(fmt.Errorf("start vortexcore: %w", err))
+			log("Failed to start: core startup failed")
+			os.Exit(1)
 		}
 		log("xray started")
 	}()

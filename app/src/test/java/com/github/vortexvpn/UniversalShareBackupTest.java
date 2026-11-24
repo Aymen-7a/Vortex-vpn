@@ -36,6 +36,8 @@ import com.github.vortexvpn.service.VortexVpnService;
 import com.github.vortexvpn.service.sharelink.ShareLinkRegistry;
 import com.github.vortexvpn.service.sharing.ImportManager;
 import com.github.vortexvpn.service.sharing.ImportPreview;
+import com.github.vortexvpn.service.sharing.LockedProfileVault;
+import com.github.vortexvpn.service.sharing.VortexCryptoEngine;
 import com.github.vortexvpn.service.sharing.ShareEngine;
 import com.github.vortexvpn.service.sharing.ShareException;
 import com.github.vortexvpn.service.sharing.ShareFormatDetector;
@@ -283,6 +285,36 @@ public class UniversalShareBackupTest {
     // =========================================================================
     // 1-4. Standard Protocol Links Round-Trip (VLESS, VMess, Trojan, Shadowsocks)
     // =========================================================================
+
+    @Test
+    public void lockedLinksStaySealedInSubscriptionImportAndPreview() throws Exception {
+        String password = "fixture-only-password";
+        Proxy original = createStandardTrojanProxy("Shared profile", password);
+        VortexCryptoEngine.SecurityPolicy policy = new VortexCryptoEngine.SecurityPolicy();
+        policy.lockConfigReadOnly = true;
+        String link = ShareEngine.exportSmartLink(null, original, true, policy).link;
+
+        Proxy subscriptionProxy = ShareLinkRegistry.parse(link);
+        ImportPreview preview = ShareEngine.inspectText(link, Collections.emptyList());
+        for (Proxy proxy : Arrays.asList(subscriptionProxy, preview.items.get(0).incomingProxy)) {
+            assertTrue(LockedProfileVault.isLockedConfig(proxy.config));
+            assertFalse(proxy.config.contains(password));
+            Outbound<?> outbound = VortexVpnService.parseTypedOutbound(GSON, proxy.protocol, proxy.config);
+            assertTrue(GSON.toJson(outbound).contains(password));
+
+            JsonObject damaged = JsonParser.parseString(proxy.config).getAsJsonObject();
+            damaged.addProperty("vortexLocked", false);
+            proxy.config = damaged.toString();
+            assertTrue(LockedProfileVault.isLockedConfig(proxy.config));
+            org.junit.Assert.assertThrows(IllegalStateException.class,
+                    () -> VortexVpnService.parseTypedOutbound(GSON, proxy.protocol, proxy.config));
+            ShareException rejected = org.junit.Assert.assertThrows(ShareException.class,
+                    () -> ShareEngine.exportSmartLink(proxy, true));
+            assertEquals(ShareException.Code.PROFILE_LOCKED, rejected.getCode());
+        }
+        org.junit.Assert.assertThrows(IllegalStateException.class, () -> ImportManager.applyToMemoryList(
+                preview, ImportPreview.ConflictResolutionPolicy.ADD_AND_RENAME_CONFLICTS, Collections.emptyList()));
+    }
 
     @Test
     public void test01_04_StandardLinksRoundTripAllFourProtocols() throws Exception {

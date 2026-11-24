@@ -345,8 +345,31 @@ func TestVortexCoreAcceptsVlessVmessTrojanShadowsocksAndAllowInsecureConfigs(t *
 	}
 }
 
+func TestVortexCoreStartsFromConfigurationPipe(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	// Exceed the pipe buffer so startup must consume the stream while Android writes.
+	body := strings.Repeat(" ", 256*1024) + `{"stats":{},"outbounds":[{"protocol":"freedom"}]}`
+	written := make(chan error, 1)
+	go func() {
+		_, err := io.WriteString(writer, body)
+		writer.Close()
+		written <- err
+	}()
+	if err := vortexcoreStart(reader, -1); err != nil {
+		t.Fatalf("starting core from pipe: %v", err)
+	}
+	defer vortexcoreStop()
+	if err := <-written; err != nil {
+		t.Fatalf("writing config to pipe: %v", err)
+	}
+}
+
 func TestVortexCoreExpectedErrorOnInvalidConfig(t *testing.T) {
-	err := vortexcoreStart("{invalid-json", -1)
+	err := vortexcoreStart(strings.NewReader("{invalid-json"), -1)
 	if err == nil {
 		t.Fatalf("expected error on invalid JSON config, got nil")
 	}

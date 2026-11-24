@@ -270,7 +270,7 @@ func tuneVortexSocket(fd int, network string) {
 	}
 }
 
-func vortexcoreStart(config string, tunFd int) error {
+func vortexcoreStart(config io.Reader, tunFd int) error {
 	registerControllerOnce.Do(func() {
 		log("register vortex socket controllers")
 
@@ -298,13 +298,13 @@ func vortexcoreStart(config string, tunFd int) error {
 	})
 
 	// Never log plaintext config JSON contents to stderr/logcat to protect server credentials.
-	log(fmt.Sprintf("vortexcore start tun_fd=%d config_bytes=%d", tunFd, len(config)))
+	log("vortexcore start")
 
 	_ = os.Setenv("XRAY_TUN_FD", strconv.Itoa(tunFd))
 
-	xrayConfig, err := core.LoadConfig("json", strings.NewReader(config))
+	xrayConfig, err := core.LoadConfig("json", config)
 	if err != nil {
-		log("Failed to start: config parse error: " + err.Error())
+		log("Failed to start: config parse error")
 		return err
 	}
 
@@ -319,7 +319,7 @@ func vortexcoreStart(config string, tunFd int) error {
 
 	instance, err := core.New(xrayConfig)
 	if err != nil {
-		log("Failed to start: core init error: " + err.Error())
+		log("Failed to start: core init error")
 		return err
 	}
 
@@ -333,7 +333,7 @@ func vortexcoreStart(config string, tunFd int) error {
 
 	if err := instance.Start(); err != nil {
 		_ = instance.Close()
-		log("Failed to start: core start error: " + err.Error())
+		log("Failed to start: core start error")
 		return err
 	}
 

@@ -177,10 +177,7 @@ public class VortexFileCodec {
             if (policy.domainContext == null || VortexCryptoEngine.CONTEXT_DEFAULT.equals(policy.domainContext)) {
                 policy.domainContext = VortexCryptoEngine.CONTEXT_FILE;
             }
-            Gson compactGson = new GsonBuilder().excludeFieldsWithoutExposeAnnotation().disableHtmlEscaping().create();
-            byte[] payloadUtf8 = compactGson.toJson(payload).getBytes(StandardCharsets.UTF_8);
-            byte[] compressedPayload = VortexLinkCodec.deflateRaw(payloadUtf8);
-            VortexCryptoEngine.EncryptedEnvelope env = VortexCryptoEngine.encrypt(context, compressedPayload, policy);
+            VortexCryptoEngine.EncryptedEnvelope env = VortexLinkCodec.encryptPayload(context, payload, policy).envelope();
             byte[] rawEnvBytes = gson.toJson(env).getBytes(StandardCharsets.UTF_8);
             byte[] envBytes = VortexNativeBridge.cloakStealthEnvelopeBytes(rawEnvBytes);
             VortexCryptoEngine.zeroize(rawEnvBytes);

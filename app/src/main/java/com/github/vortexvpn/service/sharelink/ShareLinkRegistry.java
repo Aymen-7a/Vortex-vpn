@@ -12,6 +12,7 @@ import java.util.regex.Pattern;
 
 import com.github.vortexvpn.database.Proxy;
 import com.github.vortexvpn.service.sharing.ShareEngine;
+import com.github.vortexvpn.service.sharing.SharePayload;
 import com.github.vortexvpn.service.sharing.ShareException;
 
 public class ShareLinkRegistry {
@@ -149,13 +150,14 @@ public class ShareLinkRegistry {
         String lower = uri.toLowerCase(Locale.ROOT);
         if (lower.startsWith("vortexvpn://")) {
             try {
-                com.github.vortexvpn.service.sharing.SharePayload payload =
+                SharePayload payload =
                         com.github.vortexvpn.service.sharing.VortexLinkCodec.decode(uri);
-                List<Proxy> proxies = payload.toProxies();
-                if (proxies.isEmpty()) {
+                if (payload.profiles.isEmpty()) {
                     throw new BadShareLinkException("Empty vortexvpn:// payload");
                 }
-                return proxies.get(0);
+                Proxy proxy = SharePayload.entryToProxy(payload.profiles.get(0));
+                payload.protectImportedProxy(null, proxy);
+                return proxy;
             } catch (ShareException e) {
                 throw new BadShareLinkException(e.getMessage(), e);
             }

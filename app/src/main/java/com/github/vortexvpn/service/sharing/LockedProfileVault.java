@@ -14,6 +14,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.Locale;
+import java.util.Set;
 
 /**
  * Vortex Shield V4 — Zero-String & Zero-`javax.crypto` At-Rest SQLite Vault & DirectByteBuffer Unsealer.
@@ -37,24 +38,44 @@ public class LockedProfileVault {
     private static final String KEY_CREATED_AT = "vortexCreatedAt";
     private static final String KEY_SEALED_BLOB = "vortexSealed";
     private static final String KEY_SEAL_IV = "vortexSealIv";
+    private static final Set<String> CURRENT_VAULT_FIELDS = Set.of(
+            "protocol", KEY_LOCKED, KEY_EXPIRES_AT, KEY_CREATED_AT, KEY_SEAL_IV, KEY_SEALED_BLOB);
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
+    static boolean hasVaultFields(JsonObject object) {
+        return object.has(KEY_LOCKED) || object.has(KEY_SEALED_BLOB) || object.has(KEY_SEAL_IV);
+    }
+
+    private static boolean hasSealedEnvelope(JsonObject wrapper) {
+        JsonElement lock = wrapper.get(KEY_LOCKED);
+        return lock != null && lock.isJsonPrimitive() && lock.getAsJsonPrimitive().isBoolean()
+                && lock.getAsBoolean() && wrapper.has(KEY_SEAL_IV) && wrapper.has(KEY_SEALED_BLOB);
+    }
+
+    // Only wrappers produced during preview may enter storage. Reject mixed plaintext/encrypted fields.
+    static boolean isSealedForImport(String json, String protocol, long expiresAt) {
+        try {
+            JsonObject wrapper = JsonParser.parseString(json).getAsJsonObject();
+            return wrapper.keySet().equals(CURRENT_VAULT_FIELDS) && hasSealedEnvelope(wrapper)
+                    && wrapper.get("protocol").getAsString().equalsIgnoreCase(protocol)
+                    && wrapper.get(KEY_EXPIRES_AT).getAsLong() == expiresAt;
+        } catch (RuntimeException invalid) {
+            return false;
+        }
+    }
+
     public static boolean isLockedConfig(String configJson) {
-        if (configJson == null || !configJson.contains(KEY_LOCKED)) {
+        if (configJson == null || !(configJson.contains(KEY_LOCKED) || configJson.contains(KEY_SEALED_BLOB)
+                || configJson.contains(KEY_SEAL_IV) || configJson.contains("\\u"))) {
             return false;
         }
         try {
-            JsonElement el = JsonParser.parseString(configJson);
-            if (el.isJsonObject()) {
-                JsonObject obj = el.getAsJsonObject();
-                return obj.has(KEY_LOCKED)
-                        && !obj.get(KEY_LOCKED).isJsonNull()
-                        && obj.get(KEY_LOCKED).getAsBoolean()
-                        && obj.has(KEY_SEALED_BLOB);
-            }
-        } catch (Exception ignored) {
+            JsonElement element = JsonParser.parseString(configJson);
+            return element.isJsonObject() && hasVaultFields(element.getAsJsonObject());
+        } catch (RuntimeException malformed) {
+            // Never send a damaged vault record to a plain-text editor or exporter.
+            return true;
         }
-        return false;
     }
 
     public static long getExpirationTimestamp(String configJson) {
@@ -131,7 +152,7 @@ public class LockedProfileVault {
             long expiresAtMillis
     ) throws ShareException {
         if (isLockedConfig(rawConfigJson)) {
-            return rawConfigJson;
+            throw new ShareException(ShareException.Code.PROFILE_LOCKED, "Cannot import a local vault record");
         }
         byte[] plainBytes = rawConfigJson != null ? rawConfigJson.getBytes(StandardCharsets.UTF_8) : new byte[0];
         try {
@@ -159,6 +180,7 @@ public class LockedProfileVault {
             SECURE_RANDOM.nextBytes(iv);
 
             String protoNorm = protocol != null ? protocol.toLowerCase(Locale.ROOT) : "vless";
+            expiresAtMillis = Math.max(0L, expiresAtMillis);
             long createdAtMillis = SecureTimeKeeper.getTrustedCurrentTimeMillis(context);
             String aadStr = "VORTEX-LOCAL-SEAL-V4|" + protoNorm + "|" + expiresAtMillis + "|" + createdAtMillis;
 
@@ -173,7 +195,7 @@ public class LockedProfileVault {
             JsonObject wrapper = new JsonObject();
             wrapper.addProperty("protocol", protoNorm);
             wrapper.addProperty(KEY_LOCKED, true);
-            wrapper.addProperty(KEY_EXPIRES_AT, Math.max(0L, expiresAtMillis));
+            wrapper.addProperty(KEY_EXPIRES_AT, expiresAtMillis);
             wrapper.addProperty(KEY_CREATED_AT, createdAtMillis);
             wrapper.addProperty(KEY_SEAL_IV, Base64.encodeToString(iv, Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING));
             wrapper.addProperty(KEY_SEALED_BLOB, Base64.encodeToString(ciphertext, Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING));
@@ -200,8 +222,12 @@ public class LockedProfileVault {
         byte[] key = null;
         byte[] iv = null;
         byte[] ciphertext = null;
+        byte[] plain = null;
         try {
             JsonObject wrapper = JsonParser.parseString(configJson).getAsJsonObject();
+            if (!hasSealedEnvelope(wrapper)) {
+                throw new IllegalStateException("Invalid locked profile");
+            }
             String protoNorm = wrapper.has("protocol") && !wrapper.get("protocol").isJsonNull()
                     ? wrapper.get("protocol").getAsString().toLowerCase(Locale.ROOT) : "vless";
             long expiresAt = wrapper.has(KEY_EXPIRES_AT) && !wrapper.get(KEY_EXPIRES_AT).isJsonNull()
@@ -216,12 +242,14 @@ public class LockedProfileVault {
             iv = Base64.decode(wrapper.get(KEY_SEAL_IV).getAsString(), Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
             ciphertext = Base64.decode(wrapper.get(KEY_SEALED_BLOB).getAsString(), Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
 
+            if (iv.length != 12 || ciphertext.length < 16) {
+                throw new IllegalStateException("Invalid locked profile");
+            }
             key = VortexCryptoEngine.getLocalDeviceAndCertSealKey(context);
             String aadStr = (createdAt > 0L)
                     ? ("VORTEX-LOCAL-SEAL-V4|" + protoNorm + "|" + expiresAt + "|" + createdAt)
                     : ("VORTEX-LOCAL-SEAL|" + protoNorm + "|" + expiresAt);
 
-            byte[] plain;
             try (VortexNativeBridge.SplitKeySession splitSealKey = new VortexNativeBridge.SplitKeySession(key)) {
                 plain = splitSealKey.open(
                         iv,
@@ -236,15 +264,17 @@ public class LockedProfileVault {
                 SecureTimeKeeper.observeAuthenticatedTimestamp(context, createdAt);
             }
             if (expiresAt > 0L && SecureTimeKeeper.isExpired(context, expiresAt, createdAt)) {
-                VortexCryptoEngine.zeroize(plain);
                 throw new IllegalStateException("انتهت صلاحية هذا الإعداد المقفول (Expired Locked Profile - Anti-Rollback Guard)");
             }
-            return plain;
+            byte[] result = plain;
+            plain = null; // Transfer ownership to the caller.
+            return result;
         } catch (IllegalStateException e) {
             throw e;
         } catch (Exception e) {
             throw new IllegalStateException("تعذر فك تشفير الإعداد المقفول (قد يكون مرتبطًا بجهاز آخر أو تم التلاعب بتوقيع التطبيق)", e);
         } finally {
+            VortexCryptoEngine.zeroize(plain);
             VortexCryptoEngine.zeroize(key);
             VortexCryptoEngine.zeroize(iv);
             VortexCryptoEngine.zeroize(ciphertext);

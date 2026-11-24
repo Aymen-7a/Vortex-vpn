@@ -10,6 +10,8 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStreamWriter;
+import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.zip.Deflater;
@@ -125,13 +127,8 @@ public class VortexLinkCodec {
             payload.checksumSha256 = ShareValidator.computeProfilesChecksum(payload.profiles);
         }
 
-        Gson gson = new GsonBuilder().excludeFieldsWithoutExposeAnnotation().disableHtmlEscaping().create();
-        String json = gson.toJson(payload);
-        byte[] utf8Bytes = json.getBytes(StandardCharsets.UTF_8);
-
-        byte[] compressed = deflateRaw(utf8Bytes);
-        VortexCryptoEngine.EncryptedEnvelope env = VortexCryptoEngine.encrypt(context, compressed, policy);
-        byte[] rawEnvBytes = VortexCryptoEngine.envelopeToJson(env).getBytes(StandardCharsets.UTF_8);
+        EncryptedPayload encrypted = encryptPayload(context, payload, policy);
+        byte[] rawEnvBytes = VortexCryptoEngine.envelopeToJson(encrypted.envelope()).getBytes(StandardCharsets.UTF_8);
         byte[] compressedEnv = deflateRaw(rawEnvBytes);
         VortexCryptoEngine.zeroize(rawEnvBytes);
         byte[] cloakedEnv = VortexNativeBridge.cloakStealthEnvelopeBytes(compressedEnv);
@@ -143,7 +140,44 @@ public class VortexLinkCodec {
         );
         VortexCryptoEngine.zeroize(cloakedEnv);
         String fullUrl = V1_ENCRYPTED_PREFIX + b64Url;
-        return new EncodedLinkResult(fullUrl, utf8Bytes.length, b64Url.length());
+        return new EncodedLinkResult(fullUrl, encrypted.rawJsonBytes(), encrypted.compressedBytes());
+    }
+
+    record EncryptedPayload(VortexCryptoEngine.EncryptedEnvelope envelope, int rawJsonBytes, int compressedBytes) {}
+
+    private static final class WipeableOutput extends ByteArrayOutputStream {
+        WipeableOutput(int size) {
+            super(size);
+        }
+
+        @Override
+        public void close() {
+            VortexCryptoEngine.zeroize(buf);
+            reset();
+        }
+    }
+
+    static EncryptedPayload encryptPayload(Context context, SharePayload payload,
+                                            VortexCryptoEngine.SecurityPolicy policy) throws ShareException {
+        Gson gson = new GsonBuilder().excludeFieldsWithoutExposeAnnotation().disableHtmlEscaping().create();
+        Deflater deflater = new Deflater(Deflater.BEST_COMPRESSION, true);
+        byte[] compressed = null;
+        try (WipeableOutput buffer = new WipeableOutput(4096)) {
+            DeflaterOutputStream stream = new DeflaterOutputStream(buffer, deflater);
+            // Closing the writer must not close the wipeable buffer before encryption.
+            Writer writer = new OutputStreamWriter(stream, StandardCharsets.UTF_8);
+            gson.toJson(payload, writer);
+            writer.flush();
+            stream.finish();
+            compressed = buffer.toByteArray();
+            return new EncryptedPayload(VortexCryptoEngine.encrypt(context, compressed, policy),
+                    deflater.getTotalIn(), compressed.length);
+        } catch (IOException e) {
+            throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Could not compress share payload", e);
+        } finally {
+            deflater.end();
+            VortexCryptoEngine.zeroize(compressed);
+        }
     }
 
     public static String encode(SharePayload payload) throws ShareException {
@@ -279,9 +313,9 @@ public class VortexLinkCodec {
 
     public static byte[] inflateBounded(byte[] compressed, int maxBytes) throws ShareException {
         Inflater inflater = new Inflater(true);
+        byte[] buf = new byte[4096];
         try (InputStream in = new InflaterInputStream(new ByteArrayInputStream(compressed), inflater);
-             ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(4096, maxBytes))) {
-            byte[] buf = new byte[4096];
+             WipeableOutput out = new WipeableOutput(Math.min(4096, maxBytes))) {
             int total = 0;
             int n;
             while ((n = in.read(buf)) != -1) {
@@ -301,6 +335,7 @@ public class VortexLinkCodec {
             throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Decompression failed: corrupted DEFLATE stream", e);
         } finally {
             inflater.end();
+            VortexCryptoEngine.zeroize(buf);
         }
     }
 }

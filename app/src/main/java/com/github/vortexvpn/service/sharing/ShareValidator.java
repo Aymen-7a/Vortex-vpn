@@ -92,6 +92,9 @@ public class ShareValidator {
         if (entry.outboundConfig == null || !entry.outboundConfig.isJsonObject()) {
             throw new ShareException(ShareException.Code.SCHEMA_VALIDATION_FAILED, "Profile #" + index + " has invalid outboundConfig");
         }
+        if (LockedProfileVault.hasVaultFields(entry.outboundConfig)) {
+            throw new ShareException(ShareException.Code.PROFILE_LOCKED, "Local vault records cannot be imported");
+        }
         if (entry.label == null || entry.label.trim().isEmpty()) {
             entry.label = proto.toUpperCase(Locale.ROOT) + " Profile";
         }

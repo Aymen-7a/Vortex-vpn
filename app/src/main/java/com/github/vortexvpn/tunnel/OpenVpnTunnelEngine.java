@@ -160,8 +160,7 @@ public class OpenVpnTunnelEngine {
         isRunning = true;
 
         String protoUpper = isUdp ? "UDP" : "TCP";
-        OvpnParser.PairHostPort remoteTarget = OvpnParser.splitHostPort(settings.remoteHostPort, 1194);
-        VortexLogManager.log("OpenVPN", "Starting V8 OpenVPN (" + protoUpper + ") engine for " + remoteTarget.host + ":" + remoteTarget.port);
+        VortexLogManager.log("OpenVPN", "Starting OpenVPN (" + protoUpper + ")");
 
         threadPool.execute(() -> {
             try {
@@ -272,7 +271,7 @@ public class OpenVpnTunnelEngine {
                 }
                 InetAddress addr = LocalTunnelEngine.resolveHostAddress(remoteTarget.host, socketProtect);
                 if (!isRunning) return;
-                VortexLogManager.log("OpenVPN", "Sending P_CONTROL_HARD_RESET_CLIENT_V2 over UDP to " + addr.getHostAddress() + ":" + remoteTarget.port);
+                VortexLogManager.log("OpenVPN", "Sending P_CONTROL_HARD_RESET_CLIENT_V2 over UDP");
                 byte[] resetPacket = buildOpenVpnHardResetPacket();
                 DatagramPacket dp = new DatagramPacket(resetPacket, resetPacket.length, addr, remoteTarget.port);
                 udpSocket.setSoTimeout(8000);
@@ -288,7 +287,7 @@ public class OpenVpnTunnelEngine {
                 VortexLogManager.log("VPN", "Connected — تم الاتصال بنجاح");
             } catch (Exception e) {
                 if (isRunning) {
-                    VortexLogManager.log("OpenVPN", "OpenVPN UDP handshake notice: " + e.getMessage());
+                    VortexLogManager.log("OpenVPN", "OpenVPN UDP handshake failed");
                 }
             } finally {
                 if (activeUdpSocket == udpSocket) {
@@ -330,7 +329,7 @@ public class OpenVpnTunnelEngine {
                 socketProtect.protectSocket(tcpSocket);
             }
 
-            VortexLogManager.log("OpenVPN", "Connecting TCP socket to " + remoteTarget.host + ":" + remoteTarget.port + "...");
+            VortexLogManager.log("OpenVPN", "Connecting TCP socket");
             tcpSocket.connect(new InetSocketAddress(addr, connectPort), 10000);
             LocalTunnelEngine.configureHighSpeedSocket(tcpSocket);
 
@@ -355,7 +354,7 @@ public class OpenVpnTunnelEngine {
                 }
                 String ascii = new String(peek, 0, n, StandardCharsets.ISO_8859_1);
                 if (ascii.contains("SSH-2.0-") || ascii.contains("SSH-1.99-")) {
-                    VortexLogManager.log("OpenVPN", "Detected unified SSH/OpenVPN gateway (" + ascii.trim() + "), authenticating with ssh-ed25519 support...");
+                    VortexLogManager.log("OpenVPN", "Detected unified SSH/OpenVPN gateway, authenticating");
                     closeQuietly(tcpSocket);
                     activeSockets.remove(tcpSocket);
                     if (isRunning) {
@@ -392,7 +391,7 @@ public class OpenVpnTunnelEngine {
                 }
                 String ascii = new String(peek, 0, n, StandardCharsets.ISO_8859_1);
                 if (ascii.contains("SSH-2.0-") || ascii.contains("SSH-1.99-")) {
-                    VortexLogManager.log("OpenVPN", "Detected unified SSH/OpenVPN gateway (" + ascii.trim() + "), authenticating with ssh-ed25519 support...");
+                    VortexLogManager.log("OpenVPN", "Detected unified SSH/OpenVPN gateway, authenticating");
                     closeQuietly(tcpSocket);
                     activeSockets.remove(tcpSocket);
                     if (isRunning) {
@@ -404,7 +403,7 @@ public class OpenVpnTunnelEngine {
                     int pktLen = ((peek[0] & 0xFF) << 8) | (peek[1] & 0xFF);
                     VortexLogManager.log("OpenVPN", "Received P_CONTROL_HARD_RESET_SERVER_V2 (frame length: " + pktLen + " bytes)");
                     if (settings.username != null && !settings.username.isEmpty()) {
-                        VortexLogManager.log("OpenVPN", "Authenticating OpenVPN user '" + settings.username + "'...");
+                        VortexLogManager.log("OpenVPN", "Authenticating OpenVPN user");
                     } else {
                         VortexLogManager.log("OpenVPN", "Authenticating with inline client certificate...");
                     }
@@ -426,7 +425,7 @@ public class OpenVpnTunnelEngine {
             }
         } catch (Exception e) {
             if (isRunning) {
-                VortexLogManager.log("OpenVPN", "OpenVPN TCP connection notice: " + e.getMessage());
+                VortexLogManager.log("OpenVPN", "OpenVPN TCP connection failed");
             }
             closeQuietly(tcpSocket);
             if (tcpSocket != null) {
@@ -569,9 +568,8 @@ public class OpenVpnTunnelEngine {
                         LocalTunnelEngine.pinVerifiedHostAddress(targetHostForSession);
                     }
 
-                    String serverVersion = session.getServerVersion();
-                    VortexLogManager.log("OpenVPN", "Handshake complete (" + serverVersion + ")");
-                    VortexLogManager.log("OpenVPN", "Authenticated user '" + user + "' & tunnel active");
+                    VortexLogManager.log("OpenVPN", "Handshake complete");
+                    VortexLogManager.log("OpenVPN", "Authentication succeeded");
                     VortexLogManager.log("VPN", "Connected — تم الاتصال بنجاح");
 
                     lastFailureTimeMs = 0L;
@@ -668,7 +666,7 @@ public class OpenVpnTunnelEngine {
                 }
             } catch (IOException e) {
                 if (!isRunning) break;
-                Log.e(TAG, "Accept error", e);
+                Log.e(TAG, "Accept error");
             }
         }
     }
@@ -853,7 +851,7 @@ public class OpenVpnTunnelEngine {
             }
             t1.join(2500);
         } catch (Exception e) {
-            Log.e(TAG, "OpenVPN tunnel forward error: " + e.getMessage());
+            Log.e(TAG, "OpenVPN tunnel forward error");
         } finally {
             if (channel != null) {
                 try {

@@ -489,6 +489,8 @@ public class TunnelEngineOverhaulTest {
 
     @Test
     public void testSocks5ProxyWithAuthenticationAndRelay() throws Exception {
+        VortexLogManager.clear();
+        org.robolectric.shadows.ShadowLog.clear();
         try (ServerSocket socksServer = new ServerSocket()) {
             socksServer.bind(new InetSocketAddress("127.0.0.1", 0));
             int socksPort = socksServer.getLocalPort();
@@ -572,6 +574,17 @@ public class TunnelEngineOverhaulTest {
                 engine.stop();
             }
             serverThread.join(3000);
+            String logs = VortexLogManager.getAllLogsAsText();
+            assertTrue(logs.contains("Connecting through proxy"));
+            assertFalse(logs.contains("127.0.0.1:" + socksPort));
+            assertFalse(logs.contains("backend.internal"));
+            assertFalse(logs.contains("sockspass"));
+            for (org.robolectric.shadows.ShadowLog.LogItem item : org.robolectric.shadows.ShadowLog.getLogs()) {
+                if ("LocalTunnelEngine".equals(item.tag) || "VortexLog".equals(item.tag)) {
+                    assertFalse(item.msg.contains("backend.internal"));
+                    assertFalse(item.msg.contains("127.0.0.1:" + socksPort));
+                }
+            }
         }
     }
 
@@ -1729,7 +1742,8 @@ public class TunnelEngineOverhaulTest {
 
         // Build HTTP 101 response + an unmasked server->client WebSocket binary frame (0x82, len=5, "HELLO") in the SAME buffer,
         // and feed it through an InputStream that only returns at most 2 bytes per read() call!
-        byte[] http101Bytes = ("HTTP/1.1 101 Switching Protocols\r\n"
+        VortexLogManager.clear();
+        byte[] http101Bytes = ("HTTP/1.1 101 private-banner.example\r\n"
                 + "Upgrade: websocket\r\n"
                 + "Connection: Upgrade\r\n"
                 + "Sec-WebSocket-Accept: " + fp.expectedWsAccept + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII);
@@ -1761,6 +1775,9 @@ public class TunnelEngineOverhaulTest {
         PushbackInputStream pbis = new PushbackInputStream(twoByteDripStream, 65536);
         LocalTunnelEngine.HandshakeResult hs = engine.consumeHttpHandshakeResponses(pbis, fp, true);
         assertEquals(101, hs.finalStatusCode);
+        String logs = VortexLogManager.getAllLogsAsText();
+        assertTrue(logs.contains("Server response [1/1] 101"));
+        assertFalse(logs.contains("private-banner.example"));
         assertTrue(hs.isWebSocketFramed);
 
         // Verify the trailing WebSocket frame is completely intact in pbis after 2-byte partial TCP reads

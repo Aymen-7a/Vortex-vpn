@@ -45,14 +45,13 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.ToNumberPolicy;
 
-import org.apache.commons.collections4.queue.CircularFifoQueue;
-
+import java.io.BufferedWriter;
 import java.io.File;
 import java.io.FileDescriptor;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.OutputStreamWriter;
 import java.io.PrintStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Type;
@@ -140,7 +139,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     public static final long V8_TURBO_RECONNECT_MAX_DELAY_MS = 30000L;
     private static final int MAX_AUTO_RECONNECT_ATTEMPTS = Integer.MAX_VALUE;
 
-    private final String TAG = "VortexVpnService";
+    private static final String TAG = "VortexVpnService";
 
     public enum ConnectionPhase {
         IDLE,
@@ -205,9 +204,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     // VortexCore native process (libvortexcore.so)
     public static final String VORTEX_CORE_BINARY_NAME = "libvortexcore.so";
     private ParcelFileDescriptor fileDescriptor;
-    private final CircularFifoQueue<String> stderrBuffer = new CircularFifoQueue<>(30);
     private Process vortexCoreProcess = null;
-    private Thread loggerThread = null;
     private Thread ipcThread = null;
 
     // ipc
@@ -2425,29 +2422,12 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         try {
             config = buildXrayConfig();
         } catch (RuntimeException | IOException e) {
-            Log.e(TAG, "build xray config", e);
+            Log.e(TAG, "Could not build core configuration");
             stopAllTunnelEngines();
             if (userRequestedDisconnect) {
-                sendMessage("Error: Could not build xray config: " + e.getClass().getName() + ": " + e.getMessage());
+                sendMessage("Could not build core configuration");
             }
             return false;
-        }
-
-        Gson gson = new GsonBuilder().setPrettyPrinting().create();
-        File configFile = new File(getFilesDir(), "config.json");
-        try (java.io.OutputStreamWriter writer = new java.io.OutputStreamWriter(
-                new FileOutputStream(configFile), StandardCharsets.UTF_8)) {
-            gson.toJson(config, writer);
-            writer.flush();
-            configFile.setReadable(false, false);
-            configFile.setReadable(true, true);
-        } catch (IOException e) {
-            Log.e(TAG, "write xray config", e);
-            stopAllTunnelEngines();
-            sendMessage("Error: Write xray config to file: " + e.getMessage());
-            return false;
-        } finally {
-            com.github.vortexvpn.service.sharing.ZeroStringFieldSanitizer.sanitizeOutboundSecrets(config);
         }
 
         String ipcPath = new File(getCacheDir(), "ipcsock").getAbsolutePath();
@@ -2455,6 +2435,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
 
         ProcessBuilder builder = new ProcessBuilder()
                 .redirectErrorStream(true)
+                .redirectOutput(new File("/dev/null"))
                 .directory(getFilesDir())
                 .command(coreBinaryPath);
         Map<String, String> env = builder.environment();
@@ -2466,80 +2447,50 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         }
         env.put("VORTEX_NETWORK_TYPE", detectActiveNetworkTransportType());
 
-        LocalSocket socket = new LocalSocket(LocalSocket.SOCKET_STREAM);
-        try {
-            socket.bind(new LocalSocketAddress(ipcPath, LocalSocketAddress.Namespace.FILESYSTEM));
-        } catch (IOException e) {
-            com.github.vortexvpn.service.sharing.VortexNativeBridge.secureWipeAndDeleteFile(configFile);
-            stopAllTunnelEngines();
-            Log.e(TAG, "bind ipc sock", e);
-            sendMessage("error: bind ipc socket to file: " + e.getMessage());
-            return false;
-        }
-        Log.i(TAG, "ipc sock bound");
-
-        LocalServerSocket serverSocket;
-        try {
-            serverSocket = new LocalServerSocket(socket.getFileDescriptor());
+        LocalSocket peer = null;
+        File socketFile = new File(ipcPath);
+        try (LocalSocket listener = new LocalSocket(LocalSocket.SOCKET_STREAM)) {
+            // The service serializes core startup. Remove a socket left by a previous process.
+            if (socketFile.exists() && !socketFile.delete()) {
+                throw new IOException("Could not replace stale IPC socket");
+            }
+            listener.bind(new LocalSocketAddress(ipcPath, LocalSocketAddress.Namespace.FILESYSTEM));
+            listener.setSoTimeout(15000);
+            LocalServerSocket server = new LocalServerSocket(listener.getFileDescriptor());
             vortexCoreProcess = builder.start();
-            socket = serverSocket.accept();
-            ipcWriter = socket.getOutputStream();
-        } catch (IOException e) {
-            com.github.vortexvpn.service.sharing.VortexNativeBridge.secureWipeAndDeleteFile(configFile);
-            stopAllTunnelEngines();
-            Log.e(TAG, "listen ipc sock", e);
-            sendMessage("error: listen on ipc socket: " + e.getMessage());
-            return false;
-        }
-
-        FileDescriptor[] fds = {fileDescriptor.getFileDescriptor()};
-        socket.setFileDescriptorsForSend(fds);
-        try {
+            peer = server.accept();
+            peer.setSoTimeout(0);
+            peer.setFileDescriptorsForSend(new FileDescriptor[]{fileDescriptor.getFileDescriptor()});
             synchronized (ipcWriteLock) {
+                ipcWriter = peer.getOutputStream();
                 ipcWriter.write("ping\n".getBytes(StandardCharsets.US_ASCII));
                 ipcWriter.flush();
+                peer.setFileDescriptorsForSend(null);
             }
-        } catch (IOException e) {
-            com.github.vortexvpn.service.sharing.VortexNativeBridge.secureWipeAndDeleteFile(configFile);
+            // The child reads stdin after receiving the TUN descriptor. EOF completes the JSON.
+            try (BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(
+                    vortexCoreProcess.getOutputStream(), StandardCharsets.UTF_8))) {
+                new Gson().toJson(config, writer);
+            }
+        } catch (IOException | RuntimeException e) {
+            if (peer != null) {
+                try {
+                    peer.close();
+                } catch (IOException ignored) {
+                }
+            }
+            ipcWriter = null;
+            if (vortexCoreProcess != null) vortexCoreProcess.destroyForcibly();
             stopAllTunnelEngines();
-            Log.e(TAG, "write tn ipc sock", e);
-            sendMessage("error: write to ipc socket: " + e.getMessage());
+            Log.e(TAG, "Core configuration handoff failed");
+            sendMessage("Core configuration handoff failed");
             return false;
+        } finally {
+            socketFile.delete();
+            com.github.vortexvpn.service.sharing.ZeroStringFieldSanitizer.sanitizeOutboundSecrets(config);
         }
 
-        // Schedule zero-trace wiping of config.json after VortexCore loads it into memory
-        reconnectScheduler.schedule(
-                () -> com.github.vortexvpn.service.sharing.VortexNativeBridge.secureWipeAndDeleteFile(configFile),
-                1200L,
-                TimeUnit.MILLISECONDS
-        );
-
-        // Purge any legacy /files/logs/*.txt files; never write core output to persistent disk files
-        MyApplication.purgeSensitiveDiskArtifacts(getFilesDir(), getCacheDir());
-
-        stderrBuffer.clear();
-
-        loggerThread = new Thread(() -> {
-            Scanner scanner = new Scanner(vortexCoreProcess.getInputStream());
-            while (scanner.hasNextLine()) {
-                String rawLine = scanner.nextLine();
-                if (rawLine.contains("xray starting") || rawLine.contains("vortexcore start")) {
-                    com.github.vortexvpn.service.sharing.VortexNativeBridge.secureWipeAndDeleteFile(configFile);
-                }
-
-                String safeLine = VortexLogManager.redactSensitive(rawLine);
-                Log.d("VortexCore", safeLine);
-
-                stderrBuffer.add(safeLine);
-                if (rawLine.contains("panic:") || rawLine.contains("Failed to start:")) {
-                    VortexLogManager.log("Core", safeLine);
-                }
-            }
-            scanner.close();
-        });
-        loggerThread.start();
-
-        LocalSocket finalSocket = socket;
+        LocalSocket finalSocket = peer;
         ipcThread = new Thread(() -> {
             ipcLoop(finalSocket);
 
@@ -2617,7 +2568,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                         Pattern re = Pattern.compile("find_process (tcp|udp) ([0-9a-z.:]+) (\\d+) ([0-9a-z.:]+) (\\d+)");
                         Matcher matcher = re.matcher(line);
                         if (!matcher.matches()) {
-                            Log.e(TAG, "bad find_process request: " + line);
+                            Log.e(TAG, "Invalid find_process request");
                             break;
                         }
 
@@ -2626,8 +2577,6 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                         int localPort = Integer.parseInt(Objects.requireNonNull(matcher.group(3)));
                         String remoteAddress = matcher.group(4);
                         int remotePort = Integer.parseInt(Objects.requireNonNull(matcher.group(5)));
-
-                        Log.d(TAG, "find_process: " + network + " " + localAddress + " " + localPort + " " + remoteAddress + " " + remotePort);
 
                         try {
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -2643,7 +2592,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                                 throw new UnsupportedOperationException("getConnectionOwnerUid requires android 10");
                             }
                         } catch (SecurityException | IllegalArgumentException | UnsupportedOperationException e) {
-                            Log.e(TAG, "getConnectionOwnerUid failed", e);
+                            Log.e(TAG, "getConnectionOwnerUid failed");
 
                             synchronized (ipcWriteLock) {
                                 ipcWriter.write("find_process_resp -1\n".getBytes(StandardCharsets.US_ASCII));
@@ -2663,7 +2612,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             scanner.close();
             Log.i(TAG, "protect loop exit");
         } catch (Exception e) {
-            Log.e(TAG, "protect loop", e);
+            Log.e(TAG, "IPC connection closed unexpectedly");
         } finally {
             ipcWriter = null;
         }
@@ -2675,26 +2624,6 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             closeSocketQuietly(activeVerifierSocket);
             abortAllEnginesForDisconnect();
             stopAllTunnelEngines();
-            try {
-                if (getBaseContext() != null && getFilesDir() != null) {
-                    File cfg = new File(getFilesDir(), "config.json");
-                    if (cfg.exists()) {
-                        File tempWipe = new File(getFilesDir(), "config.json.wipe." + System.nanoTime());
-                        if (cfg.renameTo(tempWipe)) {
-                            AppDatabase.getIoExecutor().execute(() -> {
-                                try {
-                                    com.github.vortexvpn.service.sharing.VortexNativeBridge.secureWipeAndDeleteFile(tempWipe);
-                                } catch (Throwable ignored) {
-                                }
-                            });
-                        } else {
-                            com.github.vortexvpn.service.sharing.VortexNativeBridge.secureWipeAndDeleteFile(cfg);
-                        }
-                    }
-                }
-            } catch (Throwable ignored) {
-            }
-
             try {
                 synchronized (ipcWriteLock) {
                     if (ipcWriter != null) {
@@ -2714,14 +2643,12 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                     }
                 }
                 if (ipcThread != null) ipcThread.join(250);
-                if (loggerThread != null) loggerThread.join(250);
             } catch (InterruptedException e) {
                 Log.e(TAG, "wait for VortexCore", e);
             }
 
             vortexCoreProcess = null;
             ipcThread = null;
-            loggerThread = null;
         }
     }
 
@@ -2779,7 +2706,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     }
 
     private Proxy resolveProxyGroup(String label, String subscription, List<Pair<String, String>> visited) {
-        Log.d(TAG, "resolve proxy group " + label + " " + subscription + " " + visited.toString());
+        Log.d(TAG, "Resolving proxy group");
 
         if (visited.contains(new Pair<>(label, subscription))) {
             StringBuilder sb = new StringBuilder(getString(R.string.proxy_group_cycle));
@@ -3012,7 +2939,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                     ruleProxy = AppDatabase.getInstance().proxyDao().find("No Proxy (Bypass Mode)", "none");
                 }
                 long id = ruleProxy.id;
-                Log.d(TAG, "build xray config: add proxy: " + id + " | " + rule.outboundLabel + " | " + rule.outboundSubscription);
+                Log.d(TAG, "Adding outbound #" + id);
                 proxyIds.add(id);
 
                 rule.outboundTag = String.format(Locale.ROOT, "#%d %s (%s)", id, ruleProxy.label, ruleProxy.subscription);
@@ -3049,7 +2976,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             connectedProxy = Objects.requireNonNullElse(catchAll.label, "null");
             activeSessionProfileKeys.clear();
             activeSessionProfileKeys.add(toProfileKey(catchAll.label, catchAll.subscription));
-            VortexLogManager.log("VPN", "Selected profile: " + connectedProxy + " (" + catchAll.protocol.toUpperCase(Locale.ROOT) + ")");
+            VortexLogManager.log("VPN", "Selected profile loaded");
 
             ArrayList<Long> proxyIdsList = new ArrayList<>(proxyIds);
             proxyIdsList.remove(catchAll.id);
@@ -3068,7 +2995,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                     if (proxy != null) {
                         activeSessionProfileKeys.add(toProfileKey(proxy.label, proxy.subscription));
                     }
-                    Log.i(TAG, "resolved proxy group " + tag + " => " + proxy.label + " " + proxy.subscription);
+                    Log.i(TAG, "Resolved proxy group");
                 }
 
                 if (proxy.protocol.equals("proxy-chain")) {
@@ -3090,7 +3017,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                             if (p != null) {
                                 activeSessionProfileKeys.add(toProfileKey(p.label, p.subscription));
                             }
-                            Log.i(TAG, "resolved proxy group " + tag + " => " + p.label + " " + p.subscription);
+                            Log.i(TAG, "Resolved proxy group");
                         }
 
                         if (p.protocol.equals("proxy-chain")) {
@@ -3807,7 +3734,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                         redirectOutboundToEndpoint(outbound, protocol, resolvedIp, serverPort);
                     }
                 } catch (Exception e) {
-                    Log.w(TAG, "Direct outbound DNS pre-resolve failed for " + serverHost + ", falling back to Xray dialer: " + e.getMessage());
+                    Log.w(TAG, "Direct outbound DNS pre-resolution failed, using the Xray dialer");
                 }
             }
         }
@@ -3951,7 +3878,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 }
             }
         } catch (Exception e) {
-            Log.e("VortexVpnService", "Error extracting endpoint from outbound", e);
+            Log.e(TAG, "Error extracting endpoint from outbound");
         }
         return null;
     }
@@ -4053,13 +3980,11 @@ public class VortexVpnService extends VpnService implements SocketProtect {
 
     @Override
     public void protectSocket(Socket socket) {
-        Log.d(TAG, "protect socket " + socket);
         protect(socket);
     }
 
     @Override
     public void protectDatagramSocket(java.net.DatagramSocket socket) {
-        Log.d(TAG, "protect datagram socket " + socket);
         protect(socket);
     }
 

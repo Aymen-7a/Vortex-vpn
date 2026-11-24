@@ -124,8 +124,8 @@ public final class JschConfigHelper {
 
         @Override
         public void showMessage(String message) {
-            if (message != null && !message.trim().isEmpty()) {
-                VortexLogManager.log("SSH", "Server banner: " + message.trim());
+            if (message != null && !message.isEmpty()) {
+                VortexLogManager.log("SSH", "Received server banner");
             }
         }
 

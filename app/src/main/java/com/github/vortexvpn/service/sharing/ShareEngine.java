@@ -351,7 +351,7 @@ public class ShareEngine {
     ) throws ShareException {
         ShareFormatDetector.FormatType format = ShareFormatDetector.detectTextFormat(inputText);
         SharePayload payload = parseAnyText(context, inputText, password);
-        return ImportManager.buildPreview(payload, format, existingProxies);
+        return ImportManager.buildPreview(context, payload, format, existingProxies);
     }
 
     public static ImportPreview inspectTextAgainstDatabase(String inputText) throws ShareException {
@@ -365,7 +365,7 @@ public class ShareEngine {
     ) throws ShareException {
         ShareFormatDetector.FormatType format = ShareFormatDetector.detectTextFormat(inputText);
         SharePayload payload = parseAnyText(context, inputText, password);
-        return ImportManager.buildPreviewFromDatabase(payload, format);
+        return ImportManager.buildPreviewFromDatabase(context, payload, format);
     }
 
     /**
@@ -383,7 +383,7 @@ public class ShareEngine {
             List<Proxy> existingProxies
     ) throws ShareException {
         SharePayload payload = VortexFileCodec.decodeFromStream(context, inputStream, password);
-        return ImportManager.buildPreview(payload, ShareFormatDetector.FormatType.VORTEX_FILE_VTX, existingProxies);
+        return ImportManager.buildPreview(context, payload, ShareFormatDetector.FormatType.VORTEX_FILE_VTX, existingProxies);
     }
 
     public static ImportPreview inspectArchiveStreamAgainstDatabase(InputStream inputStream) throws ShareException {
@@ -396,7 +396,7 @@ public class ShareEngine {
             String password
     ) throws ShareException {
         SharePayload payload = VortexFileCodec.decodeFromStream(context, inputStream, password);
-        return ImportManager.buildPreviewFromDatabase(payload, ShareFormatDetector.FormatType.VORTEX_FILE_VTX);
+        return ImportManager.buildPreviewFromDatabase(context, payload, ShareFormatDetector.FormatType.VORTEX_FILE_VTX);
     }
 
     /**

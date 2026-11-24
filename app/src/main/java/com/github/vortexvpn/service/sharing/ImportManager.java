@@ -46,6 +46,12 @@ public class ImportManager {
             ShareFormatDetector.FormatType formatType,
             List<Proxy> existingProxies
     ) throws ShareException {
+        return buildPreview(null, payload, formatType, existingProxies);
+    }
+
+    static ImportPreview buildPreview(Context context, SharePayload payload,
+                                      ShareFormatDetector.FormatType formatType,
+                                      List<Proxy> existingProxies) throws ShareException {
         ShareValidator.validatePayload(payload);
 
         Map<String, Proxy> existingByKey = new LinkedHashMap<>();
@@ -70,6 +76,7 @@ public class ImportManager {
             } else {
                 status = ImportPreview.ConflictStatus.CONFLICT_MODIFIED;
             }
+            payload.protectImportedProxy(context, incoming);
             items.add(new ImportPreview.PreviewItem(incoming, status));
         }
 
@@ -100,11 +107,16 @@ public class ImportManager {
             SharePayload payload,
             ShareFormatDetector.FormatType formatType
     ) throws ShareException {
+        return buildPreviewFromDatabase(null, payload, formatType);
+    }
+
+    static ImportPreview buildPreviewFromDatabase(Context context, SharePayload payload,
+                                                   ShareFormatDetector.FormatType formatType) throws ShareException {
         List<Proxy> existing = new ArrayList<>();
         if (AppDatabase.getInstance() != null) {
             existing = AppDatabase.getInstance().proxyDao().findAll();
         }
-        return buildPreview(payload, formatType, existing);
+        return buildPreview(context, payload, formatType, existing);
     }
 
     /**
@@ -134,15 +146,7 @@ public class ImportManager {
                 candidate.subscription = "none";
             }
             if (preview.lockedReadOnly || preview.expiresAtMillis > 0L) {
-                try {
-                    candidate.config = LockedProfileVault.sealConfigForAtRestStorage(
-                            null,
-                            candidate.protocol,
-                            candidate.config,
-                            preview.expiresAtMillis
-                    );
-                } catch (ShareException ignored) {
-                }
+                requireSealedPreview(candidate, preview);
             }
 
             String key = makeProfileKey(candidate.label, candidate.subscription);
@@ -242,16 +246,7 @@ public class ImportManager {
                         continue;
                     }
                     if (preview.lockedReadOnly || preview.expiresAtMillis > 0L) {
-                        try {
-                            incoming.config = LockedProfileVault.sealConfigForAtRestStorage(
-                                    context,
-                                    incoming.protocol,
-                                    incoming.config,
-                                    preview.expiresAtMillis
-                            );
-                        } catch (ShareException e) {
-                            throw new RuntimeException(e);
-                        }
+                        requireSealedPreview(incoming, preview);
                     }
 
                     boolean exists = proxyDao.exists(incoming.label, incoming.subscription) > 0;
@@ -372,6 +367,12 @@ public class ImportManager {
         String l = label != null ? label.trim() : "";
         String s = (subscription != null && !subscription.trim().isEmpty()) ? subscription.trim() : "none";
         return s + "::" + l;
+    }
+
+    private static void requireSealedPreview(Proxy proxy, ImportPreview preview) {
+        if (!LockedProfileVault.isSealedForImport(proxy.config, proxy.protocol, preview.expiresAtMillis)) {
+            throw new IllegalStateException("Protected import preview is missing its sealed configuration");
+        }
     }
 
     private static Proxy cloneProxy(Proxy p) {

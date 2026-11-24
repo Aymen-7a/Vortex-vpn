@@ -387,14 +387,12 @@ public class SshTunnelEngine {
         if (!isRunning) {
             throw new IOException("SSH engine stopped");
         }
-        OvpnParser.PairHostPort target = OvpnParser.splitHostPort(sshSettings.hostPort, 22);
-        String displayTarget = target.host + ":" + target.port;
         String user = (sshSettings.username != null && !sshSettings.username.trim().isEmpty())
                 ? sshSettings.username.trim() : "root";
         String pass = sshSettings.password != null ? sshSettings.password : "";
 
         if (logPrimaryBanner) {
-            VortexLogManager.log("SSH", "Connecting to SSH server " + displayTarget + " as user '" + user + "'...");
+            VortexLogManager.log("SSH", "Connecting to SSH server");
         }
 
         JSch jsch = new JSch();
@@ -467,19 +465,7 @@ public class SshTunnelEngine {
         }
 
         if (logPrimaryBanner) {
-            String serverVersion = session.getServerVersion();
-            try {
-                com.jcraft.jsch.HostKey hk = session.getHostKey();
-                if (hk != null) {
-                    String fp = hk.getFingerPrint(jsch);
-                    if (fp != null && !fp.isEmpty()) {
-                        VortexLogManager.log("SSH", "Host key fingerprint: " + fp);
-                    }
-                }
-            } catch (Throwable ignored) {
-            }
-            VortexLogManager.log("SSH", "Handshake complete (" + serverVersion + ")");
-            VortexLogManager.log("SSH", "Authenticated successfully as '" + user + "'. SSH tunnel established.");
+            VortexLogManager.log("SSH", "SSH authentication succeeded");
             VortexLogManager.log("VPN", "Connected — تم الاتصال بنجاح");
         }
         return session;
@@ -561,7 +547,7 @@ public class SshTunnelEngine {
             }
             lastFailureTimeMs = System.currentTimeMillis();
             lastFailureMessage = lastErr != null ? lastErr.getMessage() : "SSH handshake failed";
-            VortexLogManager.log("SSH", "SSH connection failed: " + lastFailureMessage);
+            VortexLogManager.log("SSH", "SSH connection failed");
             throw lastErr != null ? lastErr : new IOException("SSH connection failed");
         }
     }
@@ -682,7 +668,7 @@ public class SshTunnelEngine {
             Session reconnected = ensureSshSession();
             return reconnected != null && reconnected.isConnected();
         } catch (Exception e) {
-            Log.d(TAG, "SSH anti-idle pulse reconnecting: " + e.getMessage());
+            Log.d(TAG, "SSH keep-alive reconnecting");
             return false;
         }
     }
@@ -705,7 +691,7 @@ public class SshTunnelEngine {
                 }
             } catch (IOException e) {
                 if (!isRunning) break;
-                Log.e(TAG, "Accept error", e);
+                Log.e(TAG, "Accept error");
             }
         }
     }
@@ -883,7 +869,7 @@ public class SshTunnelEngine {
             t1.join(2500);
 
         } catch (Exception e) {
-            Log.e(TAG, "SSH SOCKS5 forward error: " + e.getMessage());
+            Log.e(TAG, "SSH SOCKS5 forward error");
         } finally {
             if (slotHolder[0] >= 0) {
                 cylinderActiveChannels[slotHolder[0]].updateAndGet(v -> Math.max(0, v - 1));
