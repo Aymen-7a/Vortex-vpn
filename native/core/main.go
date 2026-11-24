@@ -27,14 +27,6 @@ func log(msg string) {
 	fmt.Fprintln(os.Stderr, "VortexCore", time.Now().Format(time.DateTime), msg)
 }
 
-func ipcFd() int {
-	ipcfile, err := ipcConn.File()
-	if err != nil || ipcfile == nil {
-		return -1
-	}
-	return int(ipcfile.Fd())
-}
-
 // secureWipeAndDeleteConfig overwrites the ephemeral config.json file with zeros before unlinking it.
 func secureWipeAndDeleteConfig(path string) {
 	if path == "" {
@@ -68,14 +60,13 @@ func secureWipeAndDeleteConfig(path string) {
 }
 
 func recvFd() int {
-	buffer := syscall.CmsgSpace(1 * 4)
-	buf := make([]byte, buffer)
-	_, _, _, _, err := syscall.Recvmsg(ipcFd(), nil, buf, 0)
+	buf := make([]byte, syscall.CmsgSpace(4))
+	_, n, _, _, err := ipcConn.ReadMsgUnix(nil, buf)
 	if err != nil {
 		panic(fmt.Errorf("recv from ipc conn: %w", err))
 	}
 
-	msgs, err := syscall.ParseSocketControlMessage(buf)
+	msgs, err := syscall.ParseSocketControlMessage(buf[:n])
 	if err != nil {
 		panic(fmt.Errorf("parse socket control msgs: %w", err))
 	}
@@ -107,14 +98,8 @@ func protectFd(fd uintptr) {
 	protectLock.Lock()
 	defer protectLock.Unlock()
 
-	sockFd := ipcFd()
-	if sockFd < 0 {
-		return
-	}
-
 	ipcWriteLock.Lock()
-	rights := syscall.UnixRights(int(fd))
-	err := syscall.Sendmsg(sockFd, []byte("protect\n"), rights, nil, 0)
+	err := sendProtectRequest(ipcConn, int(fd))
 	ipcWriteLock.Unlock()
 	if err != nil {
 		log(fmt.Sprintf("protectFd %d send error: %v", fd, err))

@@ -62,7 +62,6 @@ import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
@@ -2581,8 +2580,6 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 String line = scanner.nextLine();
                 String[] splits = line.split(" ");
 
-                Log.i(TAG, "ipc packet: " + Arrays.toString(splits));
-
                 switch (splits[0]) {
                     case "ping":
                     case "pong":
@@ -2593,22 +2590,23 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                             Log.e(TAG, "null array");
                             break;
                         }
-                        if (fds.length != 1) {
-                            Log.e(TAG, "expect 1 fd, found " + fds.length);
-                            break;
-                        }
-
-                        int fd = fdField.getInt(fds[0]);
-                        protectFd(fd);
-                        configureNativeProtectedFd(fds[0]);
-
                         try {
-                            Os.close(fds[0]);
-                        } catch (ErrnoException e) {
-                            Log.e(TAG, "protect os.close", e);
+                            if (fds.length != 1) {
+                                Log.e(TAG, "expect 1 fd, found " + fds.length);
+                                break;
+                            }
+                            if (!protect(fdField.getInt(fds[0]))) {
+                                Log.w(TAG, "Could not protect native socket");
+                            }
+                        } finally {
+                            for (FileDescriptor fd : fds) {
+                                try {
+                                    Os.close(fd);
+                                } catch (ErrnoException e) {
+                                    Log.e(TAG, "protect os.close", e);
+                                }
+                            }
                         }
-
-                        Log.i(TAG, "ipc protect " + fd);
 
                         synchronized (ipcWriteLock) {
                             ipcWriter.write("protect_ack\n".getBytes(StandardCharsets.US_ASCII));
@@ -2769,51 +2767,6 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         } catch (Throwable ignored) {
         }
         return "wifi";
-    }
-
-    private int computeAdaptiveSocketBufferBytes() {
-        int buf = 256 * 1024;
-        try {
-            android.app.ActivityManager am = getSystemService(android.app.ActivityManager.class);
-            if (am != null) {
-                android.app.ActivityManager.MemoryInfo mi = new android.app.ActivityManager.MemoryInfo();
-                am.getMemoryInfo(mi);
-                long totalMb = mi.totalMem / (1024L * 1024L);
-                long availMb = mi.availMem / (1024L * 1024L);
-                if (mi.lowMemory || (totalMb > 0 && totalMb <= 2048) || (availMb > 0 && availMb < 350)) {
-                    buf = 64 * 1024;
-                } else if ((totalMb > 0 && totalMb <= 4096) || (availMb > 0 && availMb < 800)) {
-                    buf = 128 * 1024;
-                } else if (totalMb >= 6144 && availMb >= 1500) {
-                    buf = 384 * 1024;
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-        String netType = detectActiveNetworkTransportType();
-        if ("cellular".equals(netType) && buf > 128 * 1024) {
-            buf = 128 * 1024;
-        }
-        return buf;
-    }
-
-    private void configureNativeProtectedFd(FileDescriptor fd) {
-        if (fd == null || !fd.valid()) return;
-        int dynamicBuf = computeAdaptiveSocketBufferBytes();
-        try {
-            Os.setsockoptInt(fd, OsConstants.SOL_SOCKET, OsConstants.SO_SNDBUF, dynamicBuf);
-            Os.setsockoptInt(fd, OsConstants.SOL_SOCKET, OsConstants.SO_RCVBUF, dynamicBuf);
-        } catch (Throwable ignored) {
-        }
-        try {
-            Os.setsockoptInt(fd, OsConstants.SOL_SOCKET, OsConstants.SO_KEEPALIVE, 1);
-            Os.setsockoptInt(fd, OsConstants.IPPROTO_TCP, OsConstants.TCP_NODELAY, 1);
-            Os.setsockoptInt(fd, OsConstants.IPPROTO_TCP, 4, LocalTunnelEngine.KERNEL_TCP_KEEPIDLE_SECONDS);
-            Os.setsockoptInt(fd, OsConstants.IPPROTO_TCP, 5, LocalTunnelEngine.KERNEL_TCP_KEEPINTVL_SECONDS);
-            Os.setsockoptInt(fd, OsConstants.IPPROTO_TCP, 6, LocalTunnelEngine.KERNEL_TCP_KEEPCNT);
-            Os.setsockoptInt(fd, OsConstants.IPPROTO_TCP, 18, LocalTunnelEngine.KERNEL_TCP_USER_TIMEOUT_MS);
-        } catch (Throwable ignored) {
-        }
     }
 
     @Override

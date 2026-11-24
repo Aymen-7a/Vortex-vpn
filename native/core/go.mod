@@ -2,7 +2,10 @@ module vortexcore
 
 go 1.26.4
 
-require github.com/xtls/xray-core v1.260327.1-0.20260728075948-5ca6f4b7d4dc
+require (
+	github.com/miekg/dns v1.1.72
+	github.com/xtls/xray-core v1.260327.1-0.20260728075948-5ca6f4b7d4dc
+)
 
 require (
 	github.com/andybalholm/brotli v1.0.6 // indirect
@@ -15,7 +18,6 @@ require (
 	github.com/juju/ratelimit v1.0.2 // indirect
 	github.com/klauspost/compress v1.17.4 // indirect
 	github.com/klauspost/cpuid/v2 v2.4.0 // indirect
-	github.com/miekg/dns v1.1.72 // indirect
 	github.com/pelletier/go-toml v1.9.5 // indirect
 	github.com/pion/dtls/v3 v3.1.4 // indirect
 	github.com/pion/logging v0.2.4 // indirect

@@ -2515,8 +2515,8 @@ public class UniversalShareBackupTest {
         }
         assertTrue(vpnSvcSrc.exists());
         String vpnSvcCode = org.apache.commons.io.FileUtils.readFileToString(vpnSvcSrc, StandardCharsets.UTF_8);
-        assertTrue("VortexVpnService.java must pass VORTEX_NETWORK_TYPE and use computeAdaptiveSocketBufferBytes()",
-                vpnSvcCode.contains("VORTEX_NETWORK_TYPE") && vpnSvcCode.contains("computeAdaptiveSocketBufferBytes()"));
+        assertTrue("VortexVpnService.java must pass VORTEX_NETWORK_TYPE to native UDP socket tuning",
+                vpnSvcCode.contains("VORTEX_NETWORK_TYPE"));
         assertTrue("VortexVpnService.java must isolate active profile reloads via markConfigStaleIfProfileActive and onProfileRenamedInPlace",
                 vpnSvcCode.contains("markConfigStaleIfProfileActive") && vpnSvcCode.contains("onProfileRenamedInPlace"));
 

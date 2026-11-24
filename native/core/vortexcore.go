@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -11,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/miekg/dns"
 	"github.com/xtls/xray-core/core"
 	corestats "github.com/xtls/xray-core/features/stats"
 	_ "github.com/xtls/xray-core/main/distro/all"
@@ -29,6 +32,8 @@ const (
 	vortexTcpKeepCnt               = 3
 	vortexTcpUserTimeoutMs         = 20000
 	tcpUserTimeoutOpt              = 18 // Linux TCP_USER_TIMEOUT
+	bootstrapDNSFallbackDelay      = time.Second
+	bootstrapDNSFinalTimeout       = 4 * time.Second
 )
 
 var (
@@ -78,15 +83,17 @@ func detectSystemRamStatsMB() (uint64, uint64) {
 	return totalKB / 1024, availKB / 1024
 }
 
-// computeDynamicSocketBufferBytes adapts the per-socket SO_SNDBUF / SO_RCVBUF size
-// dynamically according to available device RAM and active network type (Wi-Fi vs Cellular).
-func computeDynamicSocketBufferBytes(network string) int {
+func configuredSocketBufferBytes() int {
 	if envBuf := strings.TrimSpace(os.Getenv("VORTEX_SOCKET_BUFFER_BYTES")); envBuf != "" {
 		if parsed, err := strconv.Atoi(envBuf); err == nil && parsed >= vortexMinSocketBufferBytes && parsed <= vortexMaxSocketBufferBytes {
 			return parsed
 		}
 	}
+	return 0
+}
 
+// computeDynamicSocketBufferBytes sizes UDP queues based on device memory and network type.
+func computeDynamicSocketBufferBytes() int {
 	totalMB, availMB := detectSystemRamStatsMB()
 	netType := strings.ToLower(strings.TrimSpace(os.Getenv("VORTEX_NETWORK_TYPE")))
 	isCellular := strings.Contains(netType, "cell") || strings.Contains(netType, "mobile") || strings.Contains(netType, "lte") || strings.Contains(netType, "nr")
@@ -119,49 +126,139 @@ func computeDynamicSocketBufferBytes(network string) int {
 		}
 	}
 
-	// UDP sockets require half the per-socket reservation of full-window TCP streams
-	if strings.HasPrefix(network, "udp") && bufSize > vortexCellularBufferBytes {
+	if bufSize > vortexCellularBufferBytes {
 		bufSize /= 2
 	}
 	return bufSize
 }
 
-func resolveDnsServers() []string {
-	defaults := []string{"8.8.8.8:53", "1.1.1.1:53", "8.8.4.4:53", "9.9.9.9:53"}
+type bootstrapDNSServer struct {
+	network string
+	address string
+}
+
+func resolveDnsServers() []bootstrapDNSServer {
 	raw := strings.TrimSpace(os.Getenv("VORTEX_DNS_SERVERS"))
 	if raw == "" {
-		return defaults
+		raw = "8.8.8.8,1.1.1.1,8.8.4.4,9.9.9.9"
 	}
-	seen := make(map[string]bool)
-	var result []string
+	seen := make(map[bootstrapDNSServer]bool)
+	var result []bootstrapDNSServer
 	for _, part := range strings.Split(raw, ",") {
 		entry := strings.TrimSpace(part)
-		if entry == "" {
+		network := "udp"
+		if scheme, address, ok := strings.Cut(entry, "://"); ok {
+			network, entry = strings.ToLower(scheme), address
+		}
+		if network != "udp" && network != "tcp" {
 			continue
 		}
-		entry = strings.TrimPrefix(entry, "tcp://")
-		entry = strings.TrimPrefix(entry, "udp://")
-		if !strings.Contains(entry, ":") {
-			entry = entry + ":53"
+		addr, err := netip.ParseAddrPort(entry)
+		if err != nil {
+			// Bootstrap resolvers use numeric addresses to avoid recursive resolution.
+			ip, parseErr := netip.ParseAddr(strings.TrimSuffix(strings.TrimPrefix(entry, "["), "]"))
+			if parseErr != nil {
+				continue
+			}
+			addr = netip.AddrPortFrom(ip, 53)
 		}
-		if !seen[entry] {
-			seen[entry] = true
-			result = append(result, entry)
-		}
-	}
-	for _, d := range defaults {
-		if !seen[d] {
-			seen[d] = true
-			result = append(result, d)
+		server := bootstrapDNSServer{network: network, address: addr.String()}
+		if addr.Port() != 0 && !seen[server] {
+			seen[server] = true
+			result = append(result, server)
 		}
 	}
 	return result
 }
 
+func newBootstrapResolver(servers []bootstrapDNSServer) *net.Resolver {
+	dialer := &net.Dialer{
+		Control: func(network, address string, conn syscall.RawConn) error {
+			return conn.Control(func(fd uintptr) {
+				tuneVortexSocket(int(fd), network)
+				protectFd(fd)
+			})
+		},
+	}
+	return &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			// A connected UDP socket cannot tell us whether a resolver answered.
+			// Run failover on the DNS exchange and use the stream framing supported by net.Resolver.
+			client, pipe := net.Pipe()
+			go func() {
+				defer pipe.Close()
+				stop := context.AfterFunc(ctx, func() { _ = pipe.Close() })
+				defer stop()
+				conn := &dns.Conn{Conn: pipe}
+				request, err := conn.ReadMsg()
+				if err != nil {
+					return
+				}
+				response := exchangeBootstrapDNS(ctx, dialer, servers, request)
+				if response != nil {
+					_ = conn.WriteMsg(response)
+				}
+			}()
+			return client, nil
+		},
+	}
+}
+
+func exchangeBootstrapDNS(ctx context.Context, dialer *net.Dialer, servers []bootstrapDNSServer, request *dns.Msg) *dns.Msg {
+	var lastResponse *dns.Msg
+	for i, server := range servers {
+		if ctx.Err() != nil {
+			break
+		}
+		timeout := bootstrapDNSFallbackDelay
+		if i == len(servers)-1 {
+			timeout = bootstrapDNSFinalTimeout
+		}
+		attemptCtx, cancel := context.WithTimeout(ctx, timeout)
+		client := dns.Client{Net: server.network, Dialer: dialer}
+		response, _, err := client.ExchangeContext(attemptCtx, request, server.address)
+		if err == nil && response.Truncated && server.network == "udp" {
+			client.Net = "tcp"
+			response, _, err = client.ExchangeContext(attemptCtx, request, server.address)
+		}
+		cancel()
+		if err != nil || !response.Response || response.Truncated ||
+			len(request.Question) != 1 || len(response.Question) != 1 {
+			continue
+		}
+		q, answer := request.Question[0], response.Question[0]
+		if q.Qtype != answer.Qtype || q.Qclass != answer.Qclass || !strings.EqualFold(q.Name, answer.Name) {
+			continue
+		}
+		if response.Rcode == dns.RcodeSuccess || response.Rcode == dns.RcodeNameError {
+			return response
+		}
+		lastResponse = response
+	}
+	return lastResponse
+}
+
+func sendProtectRequest(conn *net.UnixConn, fd int) error {
+	payload := []byte("protect\n")
+	rights := syscall.UnixRights(fd)
+	n, oobn, err := conn.WriteMsgUnix(payload, rights, nil)
+	if err == nil && (n != len(payload) || oobn != len(rights)) {
+		return io.ErrShortWrite
+	}
+	return err
+}
+
 func tuneVortexSocket(fd int, network string) {
-	bufSize := computeDynamicSocketBufferBytes(network)
-	_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_SNDBUF, bufSize)
-	_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, bufSize)
+	bufSize := configuredSocketBufferBytes()
+	if bufSize == 0 && strings.HasPrefix(network, "udp") {
+		bufSize = computeDynamicSocketBufferBytes()
+	}
+	// An explicit SO_RCVBUF disables Linux TCP receive-window autotuning.
+	if bufSize > 0 {
+		_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_SNDBUF, bufSize)
+		_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, bufSize)
+	}
 
 	if strings.HasPrefix(network, "tcp") {
 		_ = syscall.SetsockoptInt(fd, syscall.IPPROTO_TCP, syscall.TCP_NODELAY, 1)
@@ -197,33 +294,7 @@ func vortexcoreStart(config string, tunFd int) error {
 			log("failed to register listener controller: " + err.Error())
 		}
 
-		net.DefaultResolver = &net.Resolver{
-			PreferGo: true,
-			Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-				servers := resolveDnsServers()
-				var lastErr error
-				for _, srv := range servers {
-					dialer := &net.Dialer{
-						Timeout: 4 * time.Second,
-						Control: func(netw, addr string, c syscall.RawConn) error {
-							return c.Control(func(fd uintptr) {
-								tuneVortexSocket(int(fd), netw)
-								protectFd(fd)
-							})
-						},
-					}
-					conn, dialErr := dialer.DialContext(ctx, network, srv)
-					if dialErr == nil {
-						return conn, nil
-					}
-					lastErr = dialErr
-				}
-				if lastErr == nil {
-					lastErr = fmt.Errorf("no DNS servers available")
-				}
-				return nil, lastErr
-			},
-		}
+		net.DefaultResolver = newBootstrapResolver(resolveDnsServers())
 	})
 
 	// Never log plaintext config JSON contents to stderr/logcat to protect server credentials.

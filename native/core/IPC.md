@@ -9,8 +9,8 @@ This document defines the Unix Domain Socket IPC protocol between the **Vortex V
 ## Environment Variables
 - `IPC_PATH`: Path to the Unix domain socket listener (typically `/data/data/com.github.vortexvpn/cache/ipcsock`).
 - `XRAY_LOCATION_ASSET`: Application files directory containing the ephemeral `config.json` (which `libvortexcore.so` securely wipes and deletes immediately upon reading) and geo assets.
-- `VORTEX_DNS_SERVERS`: Optional comma-separated list of DNS servers configured in Vortex VPN (`host:port` or IP) for resilient multi-server DNS fallback.
-- `VORTEX_SOCKET_BUFFER_BYTES`: Optional socket send/receive buffer size in bytes (defaults to `524288` / 512 KB).
+- `VORTEX_DNS_SERVERS`: Optional comma-separated bootstrap DNS IP addresses, with optional port and `tcp://` or `udp://` prefix. The core retries the next configured server when a query times out or fails. The built-in list is used when the variable is unset or blank.
+- `VORTEX_SOCKET_BUFFER_BYTES`: Optional socket send/receive buffer size in bytes. The kernel sizes TCP buffers automatically by default, while the core sizes UDP queues according to device memory and network type.
 
 ## Packets
 
