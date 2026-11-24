@@ -90,7 +90,7 @@ public class LocalTunnelEngine {
     public static final int KERNEL_TCP_KEEPINTVL_SECONDS = 4;
     public static final int KERNEL_TCP_KEEPCNT = 3;
     public static final int KERNEL_TCP_USER_TIMEOUT_MS = 20_000;
-    private static final String RFC6455_SAMPLE_ACCEPT = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+    private static final Pattern CONNECTION_HEADER = Pattern.compile("(?im)^Connection:[ \\t]*([^\\r\\n]*)");
     private static final int MAX_HTTP_HEADER_BYTES = 65_536;
     private static final long MAX_WS_FRAME_PAYLOAD_BYTES = 16L * 1024L * 1024L;
     public static final int RELAY_BUFFER_SIZE = 65_536; // 64 KB zero-allocation pooled relay buffers for maximum throughput
@@ -1513,7 +1513,7 @@ public class LocalTunnelEngine {
                         relayIn = remoteIn;
                         relayOut = payloadOut;
                         isWsFramed = hs.isWebSocketFramed;
-                        transitionState(hs.finalStatusCode == 101 ? TunnelState.WEBSOCKET_ESTABLISHED : TunnelState.PROXY_TUNNEL_ESTABLISHED);
+                        transitionState(hs.isWebSocketFramed ? TunnelState.WEBSOCKET_ESTABLISHED : TunnelState.PROXY_TUNNEL_ESTABLISHED);
 
                     } else if (!plan.usePayload && plan.useTls) {
                         // TLS_ONLY or PROXY_TLS
@@ -1599,7 +1599,7 @@ public class LocalTunnelEngine {
                             relayIn = sslIn;
                             relayOut = tlsOrPlainSocket.getOutputStream();
                             isWsFramed = hs.isWebSocketFramed;
-                            transitionState(hs.finalStatusCode == 101 ? TunnelState.WEBSOCKET_ESTABLISHED : TunnelState.PROXY_TUNNEL_ESTABLISHED);
+                            transitionState(hs.isWebSocketFramed ? TunnelState.WEBSOCKET_ESTABLISHED : TunnelState.PROXY_TUNNEL_ESTABLISHED);
 
                         } else if (isPureConnectBeforeTls) {
                             notifyPhase("PROXY_HANDSHAKE");
@@ -1655,7 +1655,7 @@ public class LocalTunnelEngine {
                             relayIn = sslIn;
                             relayOut = tlsOrPlainSocket.getOutputStream();
                             isWsFramed = hs.isWebSocketFramed;
-                            transitionState(hs.finalStatusCode == 101 ? TunnelState.WEBSOCKET_ESTABLISHED : TunnelState.PROXY_TUNNEL_ESTABLISHED);
+                            transitionState(hs.isWebSocketFramed ? TunnelState.WEBSOCKET_ESTABLISHED : TunnelState.PROXY_TUNNEL_ESTABLISHED);
                         }
 
                     } else {
@@ -2738,10 +2738,9 @@ public class LocalTunnelEngine {
         public final PayloadFinalKind finalKind;
         public final String expectedWsAccept;
         public final List<String> requestMethods;
-        public final boolean explicitWsKeyInTemplate;
 
         public FormattedPayloadResult(String payload, int expectedResponses, PayloadFinalKind finalKind, String expectedWsAccept) {
-            this(payload, expectedResponses, finalKind, expectedWsAccept, extractRequestMethods(payload), false);
+            this(payload, expectedResponses, finalKind, expectedWsAccept, extractRequestMethods(payload));
         }
 
         public FormattedPayloadResult(
@@ -2749,14 +2748,12 @@ public class LocalTunnelEngine {
                 int expectedResponses,
                 PayloadFinalKind finalKind,
                 String expectedWsAccept,
-                List<String> requestMethods,
-                boolean explicitWsKeyInTemplate) {
+                List<String> requestMethods) {
             this.payload = payload;
             this.expectedResponses = expectedResponses;
             this.finalKind = finalKind;
             this.expectedWsAccept = expectedWsAccept;
             this.requestMethods = requestMethods != null ? requestMethods : Collections.singletonList("GET");
-            this.explicitWsKeyInTemplate = explicitWsKeyInTemplate;
         }
 
         public String getMethodForRequest(int index) {
@@ -2828,8 +2825,6 @@ public class LocalTunnelEngine {
         }
 
         String p = rawPayload;
-        boolean hadExplicitWsKey = p.toLowerCase(Locale.ROOT).contains("sec-websocket-key:")
-                || p.toLowerCase(Locale.ROOT).contains("[ws_key]");
 
         String hostPortFormatted = formatHostPort(sHost, sPort);
         p = replaceIgnoreCase(p, "[host_port]", hostPortFormatted);
@@ -2950,7 +2945,18 @@ public class LocalTunnelEngine {
             if (!finalBlockLower.contains("upgrade:")) {
                 finalBlock += "\r\nUpgrade: websocket";
             }
-            if (!finalBlockLower.contains("connection:")) {
+            if (isWsTransport && prefix.isEmpty() && trailingNonRequestSuffix.isEmpty()
+                    && "GET".equals(finalBlockMethod)) {
+                Matcher connection = CONNECTION_HEADER.matcher(finalBlock);
+                if (!connection.find()) {
+                    finalBlock += "\r\nConnection: Upgrade";
+                } else if (!containsHeaderToken(connection.group(1), "upgrade")) {
+                    String tokens = connection.group(1).trim();
+                    finalBlock = finalBlock.substring(0, connection.start(1))
+                            + (tokens.isEmpty() ? "Upgrade" : tokens + ", Upgrade")
+                            + finalBlock.substring(connection.end(1));
+                }
+            } else if (!finalBlockLower.contains("connection:")) {
                 finalBlock += "\r\nConnection: Upgrade";
             }
             String wsKey = extractHeaderValue(finalBlock, "Sec-WebSocket-Key");
@@ -2983,7 +2989,7 @@ public class LocalTunnelEngine {
         }
         List<String> reqMethods = extractRequestMethods(p);
         int reqCount = Math.max(1, reqMethods.size());
-        return new FormattedPayloadResult(p, reqCount, finalKind, expectedWsAccept, reqMethods, hadExplicitWsKey);
+        return new FormattedPayloadResult(p, reqCount, finalKind, expectedWsAccept, reqMethods);
     }
 
     public static String computeWebSocketAccept(String secWebSocketKey) {
@@ -2994,6 +3000,44 @@ public class LocalTunnelEngine {
             return Base64.encodeToString(digest, Base64.NO_WRAP);
         } catch (Exception e) {
             return null;
+        }
+    }
+
+    private static boolean containsHeaderToken(String values, String token) {
+        if (values == null) return false;
+        for (String value : values.split(",")) {
+            if (token.equalsIgnoreCase(value.trim())) return true;
+        }
+        return false;
+    }
+
+    private static void validateWebSocketUpgrade(String headers, String expectedAccept) throws TunnelException {
+        boolean upgrade = false;
+        boolean connection = false;
+        String accept = null;
+        for (String line : headers.split("\r\n")) {
+            int colon = line.indexOf(':');
+            if (colon <= 0) continue;
+            String value = line.substring(colon + 1).trim();
+            switch (line.substring(0, colon).toLowerCase(Locale.ROOT)) {
+                case "upgrade":
+                    upgrade |= containsHeaderToken(value, "websocket");
+                    break;
+                case "connection":
+                    connection |= containsHeaderToken(value, "upgrade");
+                    break;
+                case "sec-websocket-accept":
+                    if (accept != null) {
+                        throw new TunnelException(ErrorCode.WS_UPGRADE_REJECTED, "Duplicate WebSocket accept header", 101, 0L);
+                    }
+                    accept = value;
+                    break;
+                case "sec-websocket-extensions":
+                    throw new TunnelException(ErrorCode.WS_UPGRADE_REJECTED, "Unsupported WebSocket extension", 101, 0L);
+            }
+        }
+        if (!upgrade || !connection || expectedAccept == null || !expectedAccept.equals(accept)) {
+            throw new TunnelException(ErrorCode.WS_UPGRADE_REJECTED, "Incomplete or invalid WebSocket handshake", 101, 0L);
         }
     }
 
@@ -3371,8 +3415,6 @@ public class LocalTunnelEngine {
             FormattedPayloadResult fp,
             boolean shouldLogVerbose) throws IOException {
         int expectedRequests = Math.max(1, fp.expectedResponses);
-        boolean hasWsAccept = false;
-        int lastStatusCode = -1;
         String lastHttpVer = "HTTP/1.1";
         boolean useRfc6455Framing = ("ws".equalsIgnoreCase(transportNetwork) || "ws-framed".equalsIgnoreCase(transportNetwork))
                 && fp.finalKind == PayloadFinalKind.WEBSOCKET_UPGRADE;
@@ -3395,7 +3437,6 @@ public class LocalTunnelEngine {
             if (shouldLogVerbose) {
                 VortexLogManager.log("HTTP", "Server response [" + (r + 1) + "/" + expectedRequests + "] " + statusCode);
             }
-            lastStatusCode = statusCode;
 
             // 1xx Informational responses (100 Continue, 102 Processing, 103 Early Hints, 104..199):
             // Consume headers only and continue reading the actual response for the same request slot.
@@ -3405,71 +3446,35 @@ public class LocalTunnelEngine {
             }
 
             String lowerHeader = headerStr.toLowerCase(Locale.ROOT);
-            String receivedWsAccept = extractHeaderValue(headerStr, "Sec-WebSocket-Accept");
-            if (receivedWsAccept != null && !receivedWsAccept.isEmpty()) {
-                String trimmedAccept = receivedWsAccept.trim();
-                if (trimmedAccept.length() != 28 || !trimmedAccept.endsWith("=")) {
-                    lastWsVerifyStatus = "MALFORMED_ACCEPT";
-                    throw new TunnelException(ErrorCode.WS_UPGRADE_REJECTED,
-                            "Malformed Sec-WebSocket-Accept header in 101 response: " + trimmedAccept, statusCode, 0L);
-                }
-                if (fp.expectedWsAccept != null && !fp.expectedWsAccept.isEmpty()) {
-                    boolean matchesExpected = fp.expectedWsAccept.equals(trimmedAccept);
-                    boolean matchesStaticSample = !strictWebSocketHandshake
-                            && !fp.explicitWsKeyInTemplate
-                            && settings.allowInsecure
-                            && RFC6455_SAMPLE_ACCEPT.equals(trimmedAccept);
-                    if (!matchesExpected && !matchesStaticSample) {
-                        lastWsVerifyStatus = "INVALID_ACCEPT_HASH";
-                        throw new TunnelException(ErrorCode.WS_UPGRADE_REJECTED,
-                                "Sec-WebSocket-Accept mismatch: expected " + fp.expectedWsAccept + " but got " + trimmedAccept, statusCode, 0L);
-                    }
-                }
-                hasWsAccept = true;
-            }
-
-            // If the server returned 101 Switching Protocols:
             if (statusCode == 101) {
-                String upgradeVal = extractHeaderValue(headerStr, "Upgrade");
-                String connVal = extractHeaderValue(headerStr, "Connection");
-                if (strictWebSocketHandshake || (useRfc6455Framing && fp.explicitWsKeyInTemplate)) {
-                    if (upgradeVal == null || !upgradeVal.toLowerCase(Locale.ROOT).contains("websocket")) {
-                        lastWsVerifyStatus = "MISSING_UPGRADE_HEADER";
-                        throw new TunnelException(ErrorCode.WS_UPGRADE_REJECTED,
-                                "HTTP 101 response missing 'Upgrade: websocket' header", 101, 0L);
+                if (useRfc6455Framing || strictWebSocketHandshake) {
+                    if (r != expectedRequests - 1 || !"GET".equals(reqMethod)
+                            || !firstLine.startsWith("HTTP/1.1 ")) {
+                        throw new TunnelException(ErrorCode.WS_UPGRADE_REJECTED, "Unexpected WebSocket upgrade", 101, 0L);
                     }
-                    if (connVal == null || !connVal.toLowerCase(Locale.ROOT).contains("upgrade")) {
-                        lastWsVerifyStatus = "MISSING_CONNECTION_UPGRADE";
-                        throw new TunnelException(ErrorCode.WS_UPGRADE_REJECTED,
-                                "HTTP 101 response missing 'Connection: Upgrade' header", 101, 0L);
-                    }
-                    if (fp.expectedWsAccept != null && !hasWsAccept) {
-                        lastWsVerifyStatus = "MISSING_WS_ACCEPT";
-                        throw new TunnelException(ErrorCode.WS_UPGRADE_REJECTED,
-                                "HTTP 101 response missing required Sec-WebSocket-Accept header", 101, 0L);
+                    validateWebSocketUpgrade(headerStr, fp.expectedWsAccept);
+                } else {
+                    String accept = extractHeaderValue(headerStr, "Sec-WebSocket-Accept");
+                    if (accept != null && (accept.length() != 28 || !accept.endsWith("=")
+                            || (fp.expectedWsAccept != null && !fp.expectedWsAccept.equals(accept)))) {
+                        throw new TunnelException(ErrorCode.WS_UPGRADE_REJECTED, "Invalid WebSocket accept header", 101, 0L);
                     }
                 }
-                String extVal = extractHeaderValue(headerStr, "Sec-WebSocket-Extensions");
-                if (strictWebSocketHandshake && extVal != null && extVal.toLowerCase(Locale.ROOT).contains("permessage-deflate")) {
-                    lastWsVerifyStatus = "UNSUPPORTED_EXTENSION";
-                    throw new TunnelException(ErrorCode.WS_UPGRADE_REJECTED,
-                            "Unrequested WebSocket extension returned by server: " + extVal, 101, 0L);
-                }
-                boolean framed = (useRfc6455Framing && hasWsAccept) || "ws-framed".equalsIgnoreCase(transportNetwork);
-                if (!framed) {
+                if (!useRfc6455Framing) {
                     inspectBufferedPostHandshakeStreamForContamination(in, 101);
                 }
-                lastWsVerifyStatus = framed ? "RFC6455_VERIFIED" : "RAW_101_UPGRADE";
-                return new HandshakeResult(framed, 101, lastHttpVer, responseLayer, lastWsVerifyStatus);
+                lastWsVerifyStatus = useRfc6455Framing ? "RFC6455_VERIFIED" : "RAW_101_UPGRADE";
+                return new HandshakeResult(useRfc6455Framing, 101, lastHttpVer, responseLayer, lastWsVerifyStatus);
             }
-
+            boolean isLastRequest = r == expectedRequests - 1;
+            boolean rejectedWebSocket = useRfc6455Framing && (isLastRequest || statusCode >= 300);
             // Consume any body attached to a non-101 response unless the request was HEAD or CONNECT,
             // or status is 204/205/304, or it is a bodyless "200 Connection established" response.
             long contentLength = 0;
             boolean isChunked = isChunkedTransferEncoding(headerStr);
             boolean isHeadOrConnect = "HEAD".equalsIgnoreCase(reqMethod) || "CONNECT".equalsIgnoreCase(reqMethod);
             boolean isBodylessStatus = (statusCode == 204 || statusCode == 205 || statusCode == 304);
-            if (!isHeadOrConnect && !isBodylessStatus && !lowerHeader.contains("connection established")) {
+            if (!rejectedWebSocket && !isHeadOrConnect && !isBodylessStatus && !lowerHeader.contains("connection established")) {
                 contentLength = parseContentLength(headerStr);
                 if (contentLength > 0 && contentLength <= 1048576) {
                     discardBytes(in, contentLength);
@@ -3478,15 +3483,10 @@ public class LocalTunnelEngine {
                 }
             }
 
-            boolean isLastRequest = (r == expectedRequests - 1);
-            if (!isLastRequest) {
-                // Universal Intermediate Stage Bypass:
-                // Any HTTP status code (200..599: e.g. 200, 201, 202, 203, 204, 205, 206,
-                // 300, 301, 302, 303, 304, 305, 307, 308, 400, 401, 402, 403, 404, 405, 406, 407,
-                // 408, 409, 410, 411, 412, 413, 414, 415, 416, 417, 429, 500, 501, 502, 503, 504, 520..599)
-                // on an intermediate payload stage is bypassed and its body drained by skipUntilNextHttpHeader(in)
-                // so the engine always reaches the subsequent 101 Switching Protocols or 200 OK TCP tunnel response!
-                if (statusCode == 200 && contentLength == 0 && !isChunked && !"HEAD".equalsIgnoreCase(reqMethod)) {
+            if (!isLastRequest && (!useRfc6455Framing || statusCode / 100 == 2)) {
+                // A WebSocket handshake must receive its own final 101. A previous response
+                // cannot establish a raw tunnel or authorize a rejected WebSocket request.
+                if (!useRfc6455Framing && statusCode == 200 && contentLength == 0 && !isChunked && !"HEAD".equalsIgnoreCase(reqMethod)) {
                     if (!waitForNextHttpHeader(remoteSocket, in, 350)) {
                         inspectBufferedPostHandshakeStreamForContamination(in, 200);
                         lastWsVerifyStatus = "TUNNEL_200_EARLY";
@@ -3503,7 +3503,7 @@ public class LocalTunnelEngine {
 
             // Only allow an extra queued response when the current response is 200..203 (e.g. proxy 200 + server 101/200).
             // Never allow a terminal 3xx/4xx/5xx error on a single request to be ignored in favor of a trailing 101!
-            if ((statusCode >= 200 && statusCode <= 203) && hasBufferedNextHttpHeader(in)) {
+            if (!useRfc6455Framing && (statusCode >= 200 && statusCode <= 203) && hasBufferedNextHttpHeader(in)) {
                 expectedRequests++;
                 continue;
             }
@@ -3511,13 +3511,9 @@ public class LocalTunnelEngine {
             // HTTP 200 OK / 200 Connection established (and 201 Created / 202 Accepted / 203 Non-Authoritative on raw TCP tunnels):
             // Accepted for all CONNECT requests (even when Upgrade: websocket headers are present in the CONNECT block),
             // and for TCP/tunnel modes with bodyless 200 responses.
-            // Rejected when transportNetwork is "ws" on a non-CONNECT request AND server returned a static webpage (Content-Length > 0 or chunked) or strict WS mode is set.
             if (statusCode >= 200 && statusCode <= 203) {
                 boolean isConnectMethod = "CONNECT".equalsIgnoreCase(reqMethod) || fp.finalKind == PayloadFinalKind.HTTP_CONNECT;
-                if (!isConnectMethod
-                        && "ws".equalsIgnoreCase(transportNetwork)
-                        && fp.finalKind == PayloadFinalKind.WEBSOCKET_UPGRADE
-                        && (statusCode != 200 || contentLength > 0 || isChunked || strictWebSocketHandshake)) {
+                if (useRfc6455Framing) {
                     lastWsVerifyStatus = "REJECTED_STATIC_" + statusCode;
                     throw new TunnelException(ErrorCode.WS_UPGRADE_REJECTED,
                             "Expected HTTP 101 Switching Protocols for WebSocket, but received " + statusCode + " response (" + firstLine + ")", statusCode, 0L);
@@ -3585,7 +3581,7 @@ public class LocalTunnelEngine {
                     "Unexpected final HTTP status: " + firstLine, statusCode, 0L);
         }
 
-        return new HandshakeResult(useRfc6455Framing && hasWsAccept, lastStatusCode, lastHttpVer, "ORIGIN", lastWsVerifyStatus);
+        throw new TunnelException(ErrorCode.PAYLOAD_INVALID, "Incomplete HTTP handshake");
     }
 
     public static final int MAX_STAGE_BODY_DRAIN_BYTES = 65_536;

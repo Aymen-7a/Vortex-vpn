@@ -20,6 +20,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.File;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.PushbackInputStream;
@@ -588,82 +589,49 @@ public class TunnelEngineOverhaulTest {
         }
     }
 
+    private static String websocketResponse(ByteArrayOutputStream request) throws IOException {
+        String headers = request.toString(StandardCharsets.US_ASCII.name());
+        java.util.regex.Matcher key = java.util.regex.Pattern.compile(
+                "(?im)^Sec-WebSocket-Key:[ \\t]*([^\\r\\n]+)").matcher(headers);
+        if (!key.find()) throw new IOException("Missing WebSocket challenge");
+        return "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                + "Sec-WebSocket-Accept: " + LocalTunnelEngine.computeWebSocketAccept(key.group(1).trim()) + "\r\n\r\n";
+    }
+
     @Test
-    public void testSplitPayloadIntermediate409ConflictThen101SwitchingProtocolsAndRelay() throws Exception {
-        // Exact reproduction of real-world CDN split-payload handshake:
-        // Response [1/2]: HTTP/1.1 409 Conflict (with HTML body)
-        // Response [2/2]: HTTP/1.1 101 Switching Protocols
-        // Followed by bidirectional tunnel relay
-        try (ServerSocket cdnServer = new ServerSocket()) {
-            cdnServer.bind(new InetSocketAddress("127.0.0.1", 0));
-            int cdnPort = cdnServer.getLocalPort();
-
-            Thread serverThread = new Thread(() -> {
-                try (Socket s = cdnServer.accept()) {
-                    InputStream in = s.getInputStream();
-                    OutputStream out = s.getOutputStream();
-
-                    // Read until the second request's "\r\n\r\n" arrives
-                    ByteArrayOutputStream reqBuf = new ByteArrayOutputStream();
-                    int b;
-                    while ((b = in.read()) != -1) {
-                        reqBuf.write(b);
-                        String str = reqBuf.toString(StandardCharsets.ISO_8859_1.name());
-                        int firstEnd = str.indexOf("\r\n\r\n");
-                        if (firstEnd >= 0 && str.indexOf("\r\n\r\n", firstEnd + 4) >= 0) {
-                            break;
-                        }
-                    }
-
-                    String body409 = "<html><body>409 Conflict: Direct IP access not allowed</body></html>";
-                    String resp1 = "HTTP/1.1 409 Conflict\r\n"
-                            + "Server: cloudflare\r\n"
-                            + "Content-Length: " + body409.length() + "\r\n"
-                            + "Connection: keep-alive\r\n\r\n"
-                            + body409;
-                    String resp2 = "HTTP/1.1 101 Switching Protocols\r\n"
-                            + "Upgrade: websocket\r\n"
-                            + "Connection: Upgrade\r\n\r\n";
-
-                    out.write((resp1 + resp2).getBytes(StandardCharsets.ISO_8859_1));
-                    out.flush();
-
-                    // Echo tunnel data after 101 Switching Protocols
-                    byte[] payload = new byte[16];
-                    new DataInputStream(in).readFully(payload);
-                    out.write(payload);
-                    out.flush();
-                } catch (Exception e) {
-                    e.printStackTrace();
-                }
-            });
-            serverThread.start();
-
-            VortexTunnelSettings vt = new VortexTunnelSettings();
-            vt.useProxy = true;
-            vt.proxyEnabled = true;
-            vt.remoteProxy = "127.0.0.1:" + cdnPort;
-            vt.usePayload = true;
-            vt.customPayload = "GET / HTTP/1.1[crlf]Host: api.braintreegateway.com[crlf][split][crlf]"
-                    + "GET / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]";
-
-            LocalTunnelEngine engine = new LocalTunnelEngine(null, vt, "vpn.xserver.cc.cd", 80, "ws", "smarty.uk", "/");
-            int localPort = engine.start();
-
-            try (Socket client = new Socket("127.0.0.1", localPort)) {
-                client.setSoTimeout(5000);
-                byte[] msg = "VLESS_WS_STREAM!".getBytes(StandardCharsets.US_ASCII);
-                client.getOutputStream().write(msg);
-                client.getOutputStream().flush();
-
-                byte[] echoed = new byte[msg.length];
-                new DataInputStream(client.getInputStream()).readFully(echoed);
-                assertArrayEquals("Bare 101 without Sec-WebSocket-Accept must relay raw unframed bytes even when transport=ws", msg, echoed);
-            } finally {
-                engine.stop();
-            }
-            serverThread.join(3000);
+    public void testWebSocketUpgradeRequiresProofForTheCurrentRequest() throws Exception {
+        VortexTunnelSettings settings = new VortexTunnelSettings();
+        settings.usePayload = true;
+        settings.customPayload = "GET /chat HTTP/1.1[crlf]Host: localhost[crlf]"
+                + "Upgrade: websocket[crlf]Connection: keep-alive[crlf][crlf]";
+        for (String protocol : new String[]{"vless", "vmess", "trojan"}) {
+            LocalTunnelEngine.TunnelLayerPlan plan = LocalTunnelEngine.buildLayerPlan(protocol, "ws", "none", settings);
+            assertTrue(plan.engineOwnsWebSocket);
+            assertEquals("tcp", plan.effectiveXrayNetwork);
         }
+
+        LocalTunnelEngine engine = new LocalTunnelEngine(null, settings, "localhost", 80, "ws", "localhost", "/chat");
+        LocalTunnelEngine.FormattedPayloadResult request = engine.buildFormattedPayload(settings.customPayload,
+                "localhost", 80, "", null, LocalTunnelEngine.PayloadFinalKind.WEBSOCKET_UPGRADE);
+        assertTrue(request.payload.contains("Connection: keep-alive, Upgrade\r\n"));
+        String accept = "Sec-WebSocket-Accept: " + request.expectedWsAccept + "\r\n";
+        String required = "Upgrade: websocket\r\nConnection: Upgrade\r\n";
+        for (String headers : new String[]{required, required + accept + accept,
+                required + "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n",
+                "Upgrade: not-websocket\r\nConnection: Upgrade\r\n" + accept,
+                "Upgrade: websocket\r\nConnection: not-upgrade\r\n" + accept,
+                required + accept + "Sec-WebSocket-Extensions: permessage-deflate\r\n"}) {
+            String reply = "HTTP/1.1 101 Switching Protocols\r\n" + headers + "\r\n";
+            PushbackInputStream in = new PushbackInputStream(new ByteArrayInputStream(
+                    reply.getBytes(StandardCharsets.US_ASCII)), 65536);
+            LocalTunnelEngine.TunnelException error = org.junit.Assert.assertThrows(LocalTunnelEngine.TunnelException.class,
+                    () -> engine.consumeHttpHandshakeResponses(in, request, false));
+            assertEquals(ErrorCode.WS_UPGRADE_REJECTED, error.errorCode);
+        }
+        String reply = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: WebSocket\r\n"
+                + "Connection: keep-alive\r\nConnection: UpGrAdE\r\n" + accept + "\r\n";
+        PushbackInputStream in = new PushbackInputStream(new ByteArrayInputStream(reply.getBytes(StandardCharsets.US_ASCII)), 65536);
+        assertTrue(engine.consumeHttpHandshakeResponses(in, request, false).isWebSocketFramed);
     }
 
     @Test
@@ -738,7 +706,7 @@ public class TunnelEngineOverhaulTest {
                     }
 
                     // Send HTTP 101 header in tiny fragmented chunks
-                    String resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+                    String resp = websocketResponse(req);
                     byte[] respBytes = resp.getBytes(StandardCharsets.ISO_8859_1);
                     for (int i = 0; i < respBytes.length; i += 7) {
                         int len = Math.min(7, respBytes.length - i);
@@ -1325,11 +1293,7 @@ public class TunnelEngineOverhaulTest {
                         if (req.toString(StandardCharsets.ISO_8859_1.name()).contains("\r\n\r\n")) break;
                     }
                     // Respond with 101 Switching Protocols AND Sec-WebSocket-Accept so engine uses RFC 6455 framing
-                    out.write(("HTTP/1.1 101 Switching Protocols\r\n" +
-                            "Upgrade: websocket\r\n" +
-                            "Connection: Upgrade\r\n" +
-                            "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n")
-                            .getBytes(StandardCharsets.US_ASCII));
+                    out.write(websocketResponse(req).getBytes(StandardCharsets.US_ASCII));
                     out.flush();
 
                     // Wait for client engine to emit an on-demand RFC 6455 Ping frame (0x89) on idle read timeout
@@ -1635,7 +1599,7 @@ public class TunnelEngineOverhaulTest {
         assertTrue(res1xx.isWebSocketFramed);
 
         // 2. CRITICAL RULE: HTTP 404 followed by 101 WITHOUT a second request MUST FAIL!
-        String raw404Then101SingleReq = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+        String raw404Then101SingleReq = "HTTP/1.1 404 Not Found\r\nContent-Length: 65536\r\n\r\n"
                 + "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
         PushbackInputStream in404Single = new PushbackInputStream(
                 new ByteArrayInputStream(raw404Then101SingleReq.getBytes(StandardCharsets.US_ASCII)), 65536);
@@ -1647,7 +1611,7 @@ public class TunnelEngineOverhaulTest {
             assertEquals(VortexLogManager.ErrorCode.WS_UPGRADE_REJECTED, te.errorCode);
         }
 
-        // 3. HTTP 404 followed by 101 WITH a second request MUST SUCCEED!
+        // A queued upgrade cannot override a rejected request.
         String twoReqTemplate = "POST / HTTP/1.1[crlf]Host: example.com[crlf][crlf]"
                 + "GET / HTTP/1.1[crlf]Host: example.com[crlf]Upgrade: websocket[crlf][crlf]";
         LocalTunnelEngine.FormattedPayloadResult twoReqFp = engine.buildFormattedPayload(
@@ -1658,8 +1622,9 @@ public class TunnelEngineOverhaulTest {
                 + "Sec-WebSocket-Accept: " + twoReqFp.expectedWsAccept + "\r\n\r\n";
         PushbackInputStream in404Two = new PushbackInputStream(
                 new ByteArrayInputStream(raw404Then101TwoReq.getBytes(StandardCharsets.US_ASCII)), 65536);
-        LocalTunnelEngine.HandshakeResult res404Two = engine.consumeHttpHandshakeResponses(in404Two, twoReqFp, false);
-        assertEquals(101, res404Two.finalStatusCode);
+        LocalTunnelEngine.TunnelException refused = org.junit.Assert.assertThrows(LocalTunnelEngine.TunnelException.class,
+                () -> engine.consumeHttpHandshakeResponses(in404Two, twoReqFp, false));
+        assertEquals(404, refused.httpStatusCode);
 
         // 4. 204 No Content, 205 Reset Content, 206 Partial Content MUST NOT be treated as tunnel success
         for (int code : new int[]{204, 205, 206}) {
@@ -2729,18 +2694,14 @@ public class TunnelEngineOverhaulTest {
         assertFalse("sanitizeXrayV26RemovedFields must strip legacy v1.mux.cool 'mux' block so Xray uses independent parallel sockets instead of a single 630Kbps multiplexed socket",
                 trojanOb.has("mux"));
 
-        // 2. Verify buffered chunk HTTP handshake parser completes 2-stage (409 Conflict + 101 Switching Protocols)
-        // in minimal read(byte[], off, len) syscalls while preserving trailing Trojan/VLESS stream bytes losslessly
+        // Read an ordinary WebSocket response in bulk and leave the following frame intact.
         LocalTunnelEngine.FormattedPayloadResult fp = turboEngine.buildFormattedPayload(
-                vtTurbo.customPayload, "origin.example.com", 80, "origin.example.com", null,
-                LocalTunnelEngine.PayloadFinalKind.WEBSOCKET_UPGRADE);
-        assertEquals(2, fp.expectedResponses);
-
-        String stage1Body = "<html><body>409 Conflict Cloudflare Edge</body></html>";
-        String combinedWire = "HTTP/1.1 409 Conflict\r\nContent-Length: " + stage1Body.length() + "\r\n\r\n"
-                + stage1Body
-                + "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
-                + "TROJAN_FAST_PARALLEL_STREAM_PAYLOAD_9876543210";
+                "GET /chat HTTP/1.1[crlf]Host: localhost[crlf]Upgrade: websocket[crlf][crlf]",
+                "localhost", 80, "", null, LocalTunnelEngine.PayloadFinalKind.WEBSOCKET_UPGRADE);
+        assertEquals(1, fp.expectedResponses);
+        String frame = "\u0082\u0002OK";
+        String combinedWire = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                + "Sec-WebSocket-Accept: " + fp.expectedWsAccept + "\r\n\r\n" + frame;
         final AtomicInteger bulkReadSyscalls = new AtomicInteger(0);
         final AtomicInteger singleByteReadSyscalls = new AtomicInteger(0);
         ByteArrayInputStream rawWireIn = new ByteArrayInputStream(combinedWire.getBytes(StandardCharsets.ISO_8859_1)) {
@@ -2761,13 +2722,13 @@ public class TunnelEngineOverhaulTest {
         assertEquals(101, hs.finalStatusCode);
         assertEquals("Buffered chunk HTTP parser must not execute 1-byte-at-a-time read() syscalls on PushbackInputStream",
                 0, singleByteReadSyscalls.get());
-        assertTrue("Buffered chunk HTTP parser must complete 2-stage handshake in <= 3 bulk chunk reads",
+        assertTrue("Buffered chunk HTTP parser must complete handshake in <= 3 bulk chunk reads",
                 bulkReadSyscalls.get() <= 3);
 
-        byte[] trailing = new byte["TROJAN_FAST_PARALLEL_STREAM_PAYLOAD_9876543210".length()];
+        byte[] trailing = new byte[frame.length()];
         int readTrailing = pIn.read(trailing);
         assertEquals(trailing.length, readTrailing);
-        assertEquals("TROJAN_FAST_PARALLEL_STREAM_PAYLOAD_9876543210",
+        assertEquals(frame,
                 new String(trailing, StandardCharsets.ISO_8859_1));
     }
 
@@ -2801,7 +2762,7 @@ public class TunnelEngineOverhaulTest {
     }
 
     @Test
-    public void testCloudflare403ChallengeDrainAndPreFlightSshBannerGateAndZeroDropChallengeFailover() throws Exception {
+    public void testWebSocketRejects403AndSshRejectsHtmlChallenge() throws Exception {
         // 1. Reproduce exact user log payload:
         // POST / HTTP/1.1[crlf]Host: api.braintreegateway.com [crlf][crlf]CF-RAY / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf]Connection: Keep-Alive[crlf]User-Agent: [ua][crlf]Upgrade: websocket[crlf][crlf]
         String userPayload = "POST / HTTP/1.1[crlf]Host: api.braintreegateway.com [crlf][crlf]"
@@ -2841,8 +2802,7 @@ public class TunnelEngineOverhaulTest {
         assertTrue("isContaminatedChallengeOrHtmlPayload must detect Cloudflare JSD challenge script",
                 LocalTunnelEngine.isContaminatedChallengeOrHtmlPayload(cfBytes, 0, cfBytes.length));
 
-        // 2. Test Stage 1 (403 Forbidden WITHOUT Content-Length, draining via skipUntilNextHttpHeader past embedded 'HTTP/1.1 fake' JS string)
-        // followed by Stage 2 (101 Switching Protocols) and clean SSH-2.0 banner
+        // An access denial is terminal even if unrelated bytes follow it.
         String sshServerBanner = "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.10\r\n";
         String wireStream = "HTTP/1.1 403 Forbidden\r\nServer: cloudflare\r\nCF-Ray: a597a3fd1ae2ced6-RUH\r\n\r\n"
                 + cfJsdChallengeBody
@@ -2851,17 +2811,10 @@ public class TunnelEngineOverhaulTest {
 
         PushbackInputStream pIn = new PushbackInputStream(
                 new ByteArrayInputStream(wireStream.getBytes(StandardCharsets.ISO_8859_1)), 65536);
-        LocalTunnelEngine.HandshakeResult hs = engine.consumeHttpHandshakeResponses(pIn, formatted, false);
-        assertEquals("Engine must drain 403 Cloudflare JSD body and land cleanly on 101 Switching Protocols",
-                101, hs.finalStatusCode);
-
-        // Pass the post-handshake stream through SshTunnelEngine.verifyAndAlignSshBannerStream (RFC 4253 Pre-Flight Gate)
-        InputStream alignedSshIn = com.github.vortexvpn.tunnel.SshTunnelEngine.verifyAndAlignSshBannerStream(pIn);
-        byte[] bannerBuf = new byte[sshServerBanner.length()];
-        int readLen = alignedSshIn.read(bannerBuf);
-        assertEquals(sshServerBanner.length(), readLen);
-        assertEquals("JSch must receive the exact clean SSH-2.0 banner with zero Cloudflare JS leakage",
-                sshServerBanner, new String(bannerBuf, StandardCharsets.ISO_8859_1));
+        TunnelException denied = org.junit.Assert.assertThrows(TunnelException.class,
+                () -> engine.consumeHttpHandshakeResponses(pIn, formatted, false));
+        assertEquals(403, denied.httpStatusCode);
+        assertEquals(ErrorCode.PROXY_CONNECT_REJECTED, denied.errorCode);
 
         // 3. Test RFC 4253 Pre-Flight SSH Banner Gate rejecting a stream where proxy returned 200 OK + raw Cloudflare JSD challenge instead of SSH-2.0-
         ByteArrayInputStream poisonedSshStream = new ByteArrayInputStream(cfBytes);
@@ -2880,12 +2833,10 @@ public class TunnelEngineOverhaulTest {
                 LocalTunnelEngine.PayloadFinalKind.WEBSOCKET_UPGRADE);
         PushbackInputStream poisonedPIn = new PushbackInputStream(
                 new ByteArrayInputStream(poisonedSingleStage.getBytes(StandardCharsets.ISO_8859_1)), 65536);
-        try {
-            engine.consumeHttpHandshakeResponses(poisonedPIn, singleStage, false);
-            fail("consumeHttpHandshakeResponses must reject 200 OK followed immediately by Cloudflare JSD challenge HTML/JS");
-        } catch (java.io.IOException expected) {
-            assertTrue(expected.getMessage().contains("Blocked contaminated Cloudflare/HTML challenge stream"));
-        }
+        TunnelException notUpgraded = org.junit.Assert.assertThrows(TunnelException.class,
+                () -> engine.consumeHttpHandshakeResponses(poisonedPIn, singleStage, false));
+        assertEquals(200, notUpgraded.httpStatusCode);
+        assertEquals(ErrorCode.WS_UPGRADE_REJECTED, notUpgraded.errorCode);
     }
 
     @Test
@@ -2946,12 +2897,9 @@ public class TunnelEngineOverhaulTest {
 
             PushbackInputStream pIn101 = new PushbackInputStream(
                     new ByteArrayInputStream(wireTo101.getBytes(StandardCharsets.ISO_8859_1)), 65536);
-            LocalTunnelEngine.HandshakeResult hs101 = wsEngine.consumeHttpHandshakeResponses(pIn101, wsFp, false);
-            assertEquals("Status code " + code + " followed by 101 Switching Protocols must succeed with 101",
-                    101, hs101.finalStatusCode);
-            byte[] buf101 = new byte[trailingPayload.length()];
-            assertEquals(trailingPayload.length(), pIn101.read(buf101));
-            assertEquals(trailingPayload, new String(buf101, StandardCharsets.ISO_8859_1));
+            LocalTunnelEngine.TunnelException failure = org.junit.Assert.assertThrows(LocalTunnelEngine.TunnelException.class,
+                    () -> wsEngine.consumeHttpHandshakeResponses(pIn101, wsFp, false));
+            assertEquals(is1xx ? 403 : (code >= 300 ? code : 101), failure.httpStatusCode);
 
             // Case B: Intermediate status code -> HTTP/1.1 200 OK (Normal TCP tunnel response)
             String wireTo200;

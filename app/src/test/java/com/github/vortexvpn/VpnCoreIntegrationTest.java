@@ -68,7 +68,7 @@ public class VpnCoreIntegrationTest {
     }
 
     @Test
-    public void testLocalTunnelEngineWebSocketFramingAndDoublePayload() throws Exception {
+    public void testWebSocketGetUpgradesAndEchoesBinaryFrames() throws Exception {
         try (ServerSocket mockRemoteServer = new ServerSocket()) {
             mockRemoteServer.bind(new InetSocketAddress("127.0.0.1", 0));
             int remotePort = mockRemoteServer.getLocalPort();
@@ -78,7 +78,7 @@ public class VpnCoreIntegrationTest {
                     InputStream in = s.getInputStream();
                     OutputStream out = s.getOutputStream();
 
-                    // Read two HTTP requests (double payload)
+                    // Read the WebSocket opening handshake.
                     ByteArrayOutputStream reqBuf = new ByteArrayOutputStream();
                     byte[] tmp = new byte[1024];
                     while (true) {
@@ -91,10 +91,17 @@ public class VpnCoreIntegrationTest {
                         }
                     }
 
-                    // Send first HTTP 200 OK chunked response + second HTTP 101 WebSocket response
-                    String resp1 = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
-                    String resp2 = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
-                    out.write((resp1 + resp2).getBytes(StandardCharsets.ISO_8859_1));
+                    String headers = reqBuf.toString(StandardCharsets.US_ASCII.name());
+                    assertTrue(headers.startsWith("GET /ws-path HTTP/1.1\r\n"));
+                    assertTrue(headers.contains("Connection: keep-alive, Upgrade\r\n"));
+                    java.util.regex.Matcher key = java.util.regex.Pattern.compile(
+                            "(?im)^Sec-WebSocket-Key: ([^\\r\\n]+)").matcher(headers);
+                    assertTrue(key.find());
+                    byte[] digest = java.security.MessageDigest.getInstance("SHA-1").digest(
+                            (key.group(1) + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").getBytes(StandardCharsets.US_ASCII));
+                    String response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                            + "Sec-WebSocket-Accept: " + java.util.Base64.getEncoder().encodeToString(digest) + "\r\n\r\n";
+                    out.write(response.getBytes(StandardCharsets.US_ASCII));
                     out.flush();
 
                     // Read RFC 6455 masked binary frame from LocalTunnelEngine
@@ -105,9 +112,10 @@ public class VpnCoreIntegrationTest {
                     assertTrue(masked);
                     int len = b1 & 0x7F;
                     byte[] maskKey = new byte[4];
-                    in.read(maskKey);
+                    java.io.DataInputStream frameInput = new java.io.DataInputStream(in);
+                    frameInput.readFully(maskKey);
                     byte[] payload = new byte[len];
-                    in.read(payload);
+                    frameInput.readFully(payload);
                     for (int i = 0; i < len; i++) {
                         payload[i] ^= maskKey[i & 3];
                     }
@@ -126,7 +134,8 @@ public class VpnCoreIntegrationTest {
             VortexTunnelSettings vt = new VortexTunnelSettings();
             vt.usePayload = true;
             vt.useTls = false;
-            vt.customPayload = "GET / HTTP/1.1[crlf]Host: bug.example.com[crlf][crlf][instant_split]CF-RAY / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf][crlf]";
+            vt.customPayload = "GET /ws-path HTTP/1.1[crlf]Host: localhost[crlf]"
+                    + "Upgrade: websocket[crlf]Connection: keep-alive[crlf][crlf]";
 
             LocalTunnelEngine engine = new LocalTunnelEngine(null, vt, "127.0.0.1", remotePort, "ws", "backend.example.com", "/ws-path");
             int localPort = engine.start();
