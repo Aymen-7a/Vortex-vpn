@@ -844,7 +844,10 @@ val buildVortexCore by tasks.registering {
     val goSrcStamp = maxOf(
       File(srcDir, "vortexcore.go").lastModified(),
       File(srcDir, "main.go").lastModified(),
-      File(srcDir, "go.mod").lastModified()
+      File(srcDir, "go.mod").lastModified(),
+      File(srcDir, "go.sum").lastModified(),
+      buildScript.lastModified(),
+      File(srcDir, "overlays").walkTopDown().filter { it.isFile }.maxOf { it.lastModified() }
     )
 
     for ((abiName, goArch, targetTriple) in requiredAbis) {

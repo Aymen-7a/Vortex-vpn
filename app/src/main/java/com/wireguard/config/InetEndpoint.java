@@ -52,6 +52,8 @@ public final class InetEndpoint {
         } catch (final URISyntaxException e) {
             throw new ParseException(InetEndpoint.class, endpoint, e);
         }
+        if (uri.getHost() == null || uri.getRawUserInfo() != null)
+            throw new ParseException(InetEndpoint.class, endpoint, "Invalid endpoint host");
         if (uri.getPort() < 0 || uri.getPort() > 65535)
             throw new ParseException(InetEndpoint.class, endpoint, "Missing/invalid port number");
         try {

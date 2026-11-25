@@ -8,31 +8,28 @@ import android.widget.Toast;
 import androidx.annotation.Nullable;
 
 import com.google.common.reflect.TypeToken;
-import com.wireguard.config.BadConfigException;
-import com.wireguard.config.Config;
-import com.wireguard.config.InetNetwork;
-import com.wireguard.config.Interface;
-import com.wireguard.config.Peer;
 import com.wireguard.crypto.Key;
 import com.wireguard.crypto.KeyFormatException;
-import com.wireguard.crypto.KeyPair;
 
+import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.lang.reflect.Type;
-import java.net.Inet4Address;
+import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
-import java.util.Objects;
-import java.util.StringJoiner;
 import java.util.regex.Pattern;
 
 import com.github.vortexvpn.R;
+import com.github.vortexvpn.service.sharelink.BadShareLinkException;
+import com.github.vortexvpn.service.sharelink.WireguardConfigParser;
 import com.github.vortexvpn.xrayconfig.Outbound;
 import com.github.vortexvpn.xrayconfig.WireguardPeer;
 import com.github.vortexvpn.xrayconfig.WireguardSettings;
 
 public class WireguardActivity extends ProxyActivity<WireguardSettings> {
 
+    private WireguardSettings loadedSettings = new WireguardSettings();
     private static final Pattern RESERVED_PATTERN = Pattern.compile("^\\d{1,3},\\d{1,3},\\d{1,3}$");
 
 
@@ -65,6 +62,12 @@ public class WireguardActivity extends ProxyActivity<WireguardSettings> {
         if (!address1.isEmpty()) wireguardSettings.address.add(address1);
         if (!address2.isEmpty()) wireguardSettings.address.add(address2);
 
+        if (loadedSettings.address.size() > 2) {
+            wireguardSettings.address.addAll(loadedSettings.address.subList(2, loadedSettings.address.size()));
+        }
+        wireguardSettings.mtu = loadedSettings.mtu;
+        wireguardSettings.workers = loadedSettings.workers;
+        wireguardSettings.kernelMode = loadedSettings.kernelMode;
         wireguardSettings.secretKey = adapter.getValue("PRIVATE_KEY");
         String[] splits = adapter.getValue("RESERVED").split(",");
         wireguardSettings.reserved[0] = Integer.parseInt(splits[0]);
@@ -75,14 +78,20 @@ public class WireguardActivity extends ProxyActivity<WireguardSettings> {
         peer.endpoint = adapter.getValue("PEER_ENDPOINT");
         peer.publicKey = adapter.getValue("PEER_PUBLIC_KEY");
         peer.preSharedKey = adapter.getValue("PEER_PRE_SHARED_KEY");
-        peer.allowedIPs = adapter.getValue("PEER_ALLOWED_IPS").split(",");
+        String allowed = adapter.getValue("PEER_ALLOWED_IPS").trim();
+        peer.allowedIPs = allowed.isEmpty() ? new String[0] : allowed.split("\\s*,\\s*");
+        if (!loadedSettings.peers.isEmpty()) peer.keepAlive = loadedSettings.peers.get(0).keepAlive;
         wireguardSettings.peers.add(peer);
+        if (loadedSettings.peers.size() > 1) {
+            wireguardSettings.peers.addAll(loadedSettings.peers.subList(1, loadedSettings.peers.size()));
+        }
 
         return wireguardSettings;
     }
 
     @Override
     protected LinkedHashMap<String, String> decodeOutboundConfig(Outbound<WireguardSettings> outbound) {
+        loadedSettings = outbound.settings;
         // wireguard does not support stream settings
         // so we are not calling super.decodeOutboundConfig
         LinkedHashMap<String, String> hashMap = new LinkedHashMap<>();
@@ -90,6 +99,7 @@ public class WireguardActivity extends ProxyActivity<WireguardSettings> {
         if (!outbound.settings.address.isEmpty()) {
             hashMap.put("ADDRESS1", outbound.settings.address.get(0));
         }
+        hashMap.put("ADDRESS2", "");
         if (outbound.settings.address.size() >= 2) {
             hashMap.put("ADDRESS2", outbound.settings.address.get(1));
         }
@@ -97,7 +107,7 @@ public class WireguardActivity extends ProxyActivity<WireguardSettings> {
         hashMap.put("RESERVED", outbound.settings.reserved[0] + "," + outbound.settings.reserved[1] + "," + outbound.settings.reserved[2]);
         hashMap.put("PEER_ENDPOINT", outbound.settings.peers.get(0).endpoint);
         hashMap.put("PEER_PUBLIC_KEY", outbound.settings.peers.get(0).publicKey);
-        hashMap.put("PEER_PRE_SHARED_KEY", outbound.settings.peers.get(0).preSharedKey);
+        hashMap.put("PEER_PRE_SHARED_KEY", java.util.Objects.toString(outbound.settings.peers.get(0).preSharedKey, ""));
         hashMap.put("PEER_ALLOWED_IPS", String.join(",", outbound.settings.peers.get(0).allowedIPs));
 
         return hashMap;
@@ -157,61 +167,20 @@ public class WireguardActivity extends ProxyActivity<WireguardSettings> {
         }
 
         if (requestCode == 1 && resultCode == RESULT_OK) {
-            // open config successful
-
             try (InputStream in = getContentResolver().openInputStream(uri)) {
-                Config config = Config.parse(Objects.requireNonNull(in));
-
-                // import interface
-                Interface interfaze = config.getInterface();
-
-                for (InetNetwork net : interfaze.getAddresses()) {
-                    String field = net.getAddress() instanceof Inet4Address ? "ADDRESS1" : "ADDRESS2";
-                    adapter.setValue(field, net.toString());
-                    adapter.notifyValueChanged(field);
-                }
-
-                KeyPair keypair = interfaze.getKeyPair();
-                adapter.setValue("PRIVATE_KEY", keypair.getPrivateKey().toBase64());
-                adapter.notifyValueChanged("PRIVATE_KEY");
-
-                String warning = null;
-                // import peer
-                if (!config.getPeers().isEmpty()) {
-                    Peer peer = config.getPeers().get(0);
-
-                    // endpoint
-                    if (peer.getEndpoint().isEmpty()) {
-                        warning = "Warning: No peer endpoint provided";
-                    } else {
-                        adapter.setValue("PEER_ENDPOINT", peer.getEndpoint().get().toString());
-                        adapter.notifyValueChanged("PEER_ENDPOINT");
-                    }
-
-                    // public key
-                    adapter.setValue("PEER_PUBLIC_KEY", peer.getPublicKey().toBase64());
-                    adapter.notifyValueChanged("PEER_PUBLIC_KEY");
-
-                    // pre-shared key (optional)
-                    peer.getPreSharedKey().ifPresent((psk) -> {
-                        adapter.setValue("PEER_PRE_SHARED_KEY", psk.toBase64());
-                        adapter.notifyValueChanged("PEER_PRE_SHARED_KEY");
-                    });
-
-                    // allowed IPs
-                    StringJoiner joiner = new StringJoiner(",");
-                    for (InetNetwork net : peer.getAllowedIps()) {
-                        joiner.add(net.toString());
-                    }
-                    adapter.setValue("PEER_ALLOWED_IPS", joiner.toString());
-                    adapter.notifyValueChanged("PEER_ALLOWED_IPS");
-                }
-
-                Toast.makeText(this, warning != null ? warning : "Import successful", Toast.LENGTH_SHORT).show();
-            } catch (NullPointerException | IOException | BadConfigException e) {
+                if (in == null) throw new IOException();
+                Outbound<WireguardSettings> outbound = new Outbound<>();
+                outbound.settings = WireguardConfigParser.readSettings(
+                        new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8)));
+                decodeOutboundConfig(outbound).forEach((key, value) -> {
+                    adapter.setValue(key, value);
+                    adapter.notifyValueChanged(key);
+                });
+                Toast.makeText(this, R.string.wireguard_interface_import_notice, Toast.LENGTH_LONG).show();
+            } catch (IOException | BadShareLinkException e) {
                 new AlertDialog.Builder(this)
                         .setTitle(R.string.error)
-                        .setMessage(getString(R.string.import_config_error) + e.getClass().getName() + ": " + e.getMessage())
+                        .setMessage(e instanceof BadShareLinkException ? e.getMessage() : getString(R.string.import_config_error))
                         .setPositiveButton(R.string.ok, null).show();
             }
         }

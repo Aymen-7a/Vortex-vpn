@@ -245,6 +245,7 @@ public class SharePayload {
         try {
             JsonObject root = JsonParser.parseString(proxy.config).getAsJsonObject();
             String proto = proxy.protocol != null ? proxy.protocol.toLowerCase(Locale.ROOT) : "";
+            if (processTransportCredentials(root, false)) return true;
             if (root.has("settings") && root.get("settings").isJsonObject()) {
                 JsonObject settings = root.getAsJsonObject("settings");
                 if ("ssh".equals(proto)) {
@@ -284,6 +285,7 @@ public class SharePayload {
         if (configObj == null) return;
         String proto = protocol != null ? protocol.toLowerCase(Locale.ROOT) : "";
 
+        processTransportCredentials(configObj, true);
         if (configObj.has("settings") && configObj.get("settings").isJsonObject()) {
             JsonObject settings = configObj.getAsJsonObject("settings");
             if ("ssh".equals(proto) || "openvpn".equals(proto)) {
@@ -375,6 +377,36 @@ public class SharePayload {
             }
         }
         return out.toString();
+    }
+
+    private static boolean processTransportCredentials(JsonObject root, boolean strip) {
+        boolean found = false;
+        JsonObject settings = childObject(root, "settings");
+        if (settings.has("peers") && settings.get("peers").isJsonArray()) {
+            for (JsonElement peer : settings.getAsJsonArray("peers")) {
+                if (peer.isJsonObject()) found |= processSecret(peer.getAsJsonObject(), "preSharedKey", strip);
+            }
+        }
+        JsonObject stream = childObject(root, "streamSettings");
+        found |= processSecret(childObject(stream, "hysteriaSettings"), "auth", strip);
+        JsonObject mask = childObject(stream, "finalmask");
+        if (mask.has("udp") && mask.get("udp").isJsonArray()) {
+            for (JsonElement item : mask.getAsJsonArray("udp")) {
+                if (item.isJsonObject()) found |= processSecret(childObject(item.getAsJsonObject(), "settings"), "password", strip);
+            }
+        }
+        return found;
+    }
+
+    private static JsonObject childObject(JsonObject parent, String name) {
+        JsonElement value = parent.get(name);
+        return value != null && value.isJsonObject() ? value.getAsJsonObject() : new JsonObject();
+    }
+
+    private static boolean processSecret(JsonObject obj, String name, boolean strip) {
+        if (getStr(obj, name).isEmpty()) return false;
+        if (strip) obj.addProperty(name, "");
+        return true;
     }
 
     private static String getStr(JsonObject obj, String key) {

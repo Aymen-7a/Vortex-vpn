@@ -1,0 +1,17 @@
+--- a/transport/internet/hysteria/dialer.go
++++ b/transport/internet/hysteria/dialer.go
+@@ -345,4 +345,10 @@
+-			c = &client{
+-				dest:           dest,
+-				config:         streamSettings.ProtocolSettings.(*Config),
+-				tlsConfig:      tlsConfig.GetTLSConfig(tls.WithDestination(dest)),
++			quicTLS := tlsConfig.GetTLSConfig(tls.WithDestination(dest))
++			// QUIC uses Go TLS directly. Verify the system chain and SNI unless
++			// the profile explicitly selects unsafe TLS or supplies its own pin.
++			if len(tlsConfig.PinnedPeerCertSha256) == 0 && tlsConfig.Fingerprint != "unsafe" {
++				quicTLS.InsecureSkipVerify = false
++			}
++			c = &client{
++				dest:           dest,
++				config:         streamSettings.ProtocolSettings.(*Config),
++				tlsConfig:      quicTLS,

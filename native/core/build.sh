@@ -95,6 +95,12 @@ if ! cmp -s "$SCRIPT_DIR/overlays/tls_config.go" "$XRAY_MOD_DIR/transport/intern
   cp -f "$SCRIPT_DIR/overlays/tls_config.go" "$XRAY_MOD_DIR/transport/internet/tls/config.go"
 fi
 
+HY2_TLS_PATCH="$SCRIPT_DIR/overlays/hysteria_client_tls.patch"
+if ! patch --force --fuzz=0 --dry-run -R -p1 -d "$XRAY_MOD_DIR" < "$HY2_TLS_PATCH" >/dev/null 2>&1; then
+  chmod u+w "$XRAY_MOD_DIR/transport/internet/hysteria" "$XRAY_MOD_DIR/transport/internet/hysteria/dialer.go"
+  patch --batch --fuzz=0 --forward -p1 -d "$XRAY_MOD_DIR" < "$HY2_TLS_PATCH"
+fi
+
 export GOOS=android
 export CGO_ENABLED=1
 export AR="$NDK/bin/llvm-ar"
@@ -110,11 +116,13 @@ is_so_up_to_date() {
   fi
   local src_file
   for src_file in \
+    "$SCRIPT_DIR/build.sh" \
     "$SCRIPT_DIR/go.mod" \
     "$SCRIPT_DIR/go.sum" \
     "$SCRIPT_DIR/main.go" \
     "$SCRIPT_DIR/vortexcore.go" \
     "$SCRIPT_DIR/overlays/transport_security.go" \
+    "$HY2_TLS_PATCH" \
     "$SCRIPT_DIR/overlays/tls_config.go"; do
     if [ "$src_file" -nt "$so_file" ]; then
       return 1

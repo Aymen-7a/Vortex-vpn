@@ -35,6 +35,7 @@ import java.util.Map;
 import com.github.vortexvpn.database.Proxy;
 import com.github.vortexvpn.service.sharelink.BadShareLinkException;
 import com.github.vortexvpn.service.sharelink.ShareLinkRegistry;
+import com.github.vortexvpn.service.sharelink.WireguardConfigParser;
 import com.github.vortexvpn.tunnel.OvpnParser;
 import com.github.vortexvpn.xrayconfig.OpenVpnSettings;
 import com.github.vortexvpn.xrayconfig.Outbound;
@@ -254,6 +255,13 @@ public class ShareEngine {
                 return VortexLinkCodec.decode(context, targetUri, password);
             }
 
+            case WIREGUARD_CONFIG: {
+                try {
+                    return SharePayload.fromSingleProxy(WireguardConfigParser.parse(trimmed), true);
+                } catch (BadShareLinkException e) {
+                    throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, e.getMessage(), e);
+                }
+            }
             case OVPN_RAW: {
                 OvpnParser.ParsedOvpn parsed = OvpnParser.parse(trimmed);
                 Outbound<OpenVpnSettings> ovpnOutbound = new Outbound<>();
@@ -313,6 +321,7 @@ public class ShareEngine {
             case STANDARD_TROJAN:
             case STANDARD_SHADOWSOCKS:
             case STANDARD_WIREGUARD:
+            case STANDARD_HYSTERIA2:
             case DARKTUNNEL_URL: {
                 try {
                     List<String> extracted = ShareLinkRegistry.extractShareUrisFromText(trimmed);

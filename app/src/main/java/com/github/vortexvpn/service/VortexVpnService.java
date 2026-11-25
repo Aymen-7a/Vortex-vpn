@@ -3748,6 +3748,11 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             if (outbound.streamSettings.tlsSettings == null) {
                 outbound.streamSettings.tlsSettings = new TLSSettings();
             }
+            if ("hysteria".equals(outbound.streamSettings.network)) {
+                // Hysteria uses Go QUIC TLS and has no browser fingerprint to preserve.
+                outbound.streamSettings.tlsSettings.fingerprint =
+                        Boolean.TRUE.equals(outbound.streamSettings.tlsSettings.allowInsecure) ? "unsafe" : null;
+            }
             if (outbound.streamSettings.tlsSettings.serverName == null || outbound.streamSettings.tlsSettings.serverName.trim().isEmpty()) {
                 outbound.streamSettings.tlsSettings.serverName = originalHost;
             }

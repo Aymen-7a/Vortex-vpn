@@ -367,4 +367,6 @@
     <string name="switch_profile_confirm_message">Do you want to switch the connection profile?</string>
     <string name="yes_action">Yes</string>
     <string name="no_action">No</string>
+    <string name="wireguard_interface_import_notice">WireGuard uses the VPN app settings for DNS. The local listen port is assigned automatically.</string>
+    <string name="download_profile_from_host">Download the profile from %1$s?</string>
 </resources>

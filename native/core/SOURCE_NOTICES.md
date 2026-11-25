@@ -42,3 +42,5 @@ In accordance with Section 5 of the GNU General Public License v3.0, the followi
    - Applied compile-time Go source overlays on `github.com/xtls/xray-core`:
      - `infra/conf/transport_security.go`: Retains backward compatibility with `allowInsecure` in `TLSConfig.Build()`.
      - `transport/internet/tls/config.go`: Delegates certificate verification through `RandCarrier.verifyPeerCert` and supports carrier bug-host SNI (`verifyPeerCertByName`) connections when no SHA-256 certificate pin (`pinnedPeerCertSha256`) is specified.
+
+On 2026-11-25, Vortex added `overlays/hysteria_client_tls.patch` to make the Hysteria 2 QUIC client verify the system certificate chain and server name. Profiles can also supply a certificate pin or explicitly enable insecure TLS.

@@ -14,6 +14,7 @@ import com.github.vortexvpn.service.sharelink.ShadowsocksShareLinkParser;
 import com.github.vortexvpn.service.sharelink.TrojanShareLinkParser;
 import com.github.vortexvpn.service.sharelink.VLessShareLinkParser;
 import com.github.vortexvpn.service.sharelink.VMessShareLinkParser;
+import com.github.vortexvpn.service.sharelink.WireguardConfigParser;
 import com.github.vortexvpn.service.sharelink.WireguardShareLinkParser;
 import com.github.vortexvpn.tunnel.OvpnParser;
 import com.github.vortexvpn.tunnel.VortexTunnelSettings;
@@ -31,6 +32,8 @@ public class ShareFormatDetector {
         STANDARD_TROJAN,
         STANDARD_SHADOWSOCKS,
         STANDARD_WIREGUARD,
+        STANDARD_HYSTERIA2,
+        WIREGUARD_CONFIG,
         DARKTUNNEL_URL,
         OVPN_RAW,
         VORTEX_FILE_VTX,
@@ -50,6 +53,7 @@ public class ShareFormatDetector {
         String trimmed = rawText.trim();
         if (trimmed.isEmpty()) return FormatType.UNKNOWN;
 
+        if (WireguardConfigParser.looksLikeConfig(trimmed)) return FormatType.WIREGUARD_CONFIG;
         if (OvpnParser.looksLikeOvpnConfig(trimmed)) {
             return FormatType.OVPN_RAW;
         }
@@ -81,6 +85,8 @@ public class ShareFormatDetector {
             return FormatType.STANDARD_SHADOWSOCKS;
         } else if (lower.startsWith("wireguard://") || lower.startsWith("wg://")) {
             return FormatType.STANDARD_WIREGUARD;
+        } else if (lower.startsWith("hy2://") || lower.startsWith("hysteria2://")) {
+            return FormatType.STANDARD_HYSTERIA2;
         } else if (lower.startsWith("darktunnel://")) {
             return FormatType.DARKTUNNEL_URL;
         }
@@ -226,6 +232,7 @@ public class ShareFormatDetector {
         if (lower.startsWith("trojan://")) return trojanParser.parse(sanitized);
         if (lower.startsWith("ss://")) return ssParser.parse(sanitized);
         if (lower.startsWith("wireguard://") || lower.startsWith("wg://")) return wgParser.parse(sanitized);
-        throw new IllegalArgumentException("Not a standard protocol URI: " + uri);
+        if (lower.startsWith("hy2://") || lower.startsWith("hysteria2://")) return ShareLinkRegistry.parse(sanitized);
+        throw new IllegalArgumentException("Not a standard protocol URI");
     }
 }

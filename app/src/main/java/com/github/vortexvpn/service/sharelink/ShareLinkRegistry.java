@@ -26,7 +26,7 @@ public class ShareLinkRegistry {
     private static final DarkTunnelShareLinkParser darktunnel = new DarkTunnelShareLinkParser();
 
     private static final Pattern SCHEME_FINDER = Pattern.compile(
-            "(?i)(vortexvpn|darktunnel|vless|vmess|trojan|ss|wireguard|wg)://"
+            "(?i)(vortexvpn|darktunnel|vless|vmess|trojan|ss|hysteria2|hy2|wireguard|wg)://"
     );
 
     private static final Pattern TRAILING_COPY_SUFFIX = Pattern.compile(
@@ -104,6 +104,8 @@ public class ShareLinkRegistry {
                 || lower.startsWith("vmess://")
                 || lower.startsWith("trojan://")
                 || lower.startsWith("ss://")
+                || lower.startsWith("hysteria2://")
+                || lower.startsWith("hy2://")
                 || lower.startsWith("wireguard://")
                 || lower.startsWith("wg://");
     }
@@ -180,6 +182,8 @@ public class ShareLinkRegistry {
             return shadowsocks.parse(uri);
         } else if (lower.startsWith("wireguard://") || lower.startsWith("wg://")) {
             return wireguard.parse(uri);
+        } else if (lower.startsWith("hysteria2://") || lower.startsWith("hy2://")) {
+            return Hysteria2ShareLinkParser.parse(uri);
         }
 
         try {

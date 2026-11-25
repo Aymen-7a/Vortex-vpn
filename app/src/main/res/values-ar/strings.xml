@@ -361,4 +361,6 @@
     <string name="switch_profile_confirm_message">هل تريد تغيير ملف الاتصال؟</string>
     <string name="yes_action">نعم</string>
     <string name="no_action">لا</string>
+    <string name="wireguard_interface_import_notice">يستخدم WireGuard إعدادات DNS الخاصة بالتطبيق، ويُعيّن منفذ الاستماع المحلي تلقائيًا.</string>
+    <string name="download_profile_from_host">هل تريد تنزيل ملف الإعدادات من %1$s؟</string>
 </resources>

@@ -164,8 +164,6 @@ public class QRScanActivity extends AppCompatActivity {
                         return;
                     }
 
-                    Log.i(TAG, "decode: " + text);
-
                     cameraProvider.unbind(preview);
                     cameraProvider.unbind(imageAnalysis);
 

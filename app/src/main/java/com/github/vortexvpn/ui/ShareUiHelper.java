@@ -34,6 +34,8 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.android.material.snackbar.Snackbar;
 
 import java.io.ByteArrayInputStream;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.Calendar;
 import java.util.Date;
@@ -46,6 +48,7 @@ import com.github.vortexvpn.service.sharing.ImportManager;
 import com.github.vortexvpn.service.sharing.ImportPreview;
 import com.github.vortexvpn.service.sharing.LockedProfileVault;
 import com.github.vortexvpn.service.sharing.SecureTimeKeeper;
+import com.github.vortexvpn.service.sharing.ProfileImportFile;
 import com.github.vortexvpn.service.sharing.ShareEngine;
 import com.github.vortexvpn.service.sharing.ShareException;
 import com.github.vortexvpn.service.sharing.ShareFormatDetector;
@@ -458,7 +461,47 @@ public class ShareUiHelper {
             Runnable onImportCommitted,
             Runnable onCancelled
     ) {
+        URI remote = ProfileImportFile.httpsUrl(inputText);
+        if (remote != null && isUiContextAlive(context)) {
+            new MaterialAlertDialogBuilder(context)
+                    .setMessage(context.getString(R.string.download_profile_from_host, remote.getHost()))
+                    .setPositiveButton(R.string.download, (dialog, which) ->
+                            downloadProfile(context, remote, onImportCommitted, onCancelled))
+                    .setNegativeButton(R.string.cancel, (dialog, which) -> {
+                        if (onCancelled != null) onCancelled.run();
+                    })
+                    .setOnCancelListener(dialog -> { if (onCancelled != null) onCancelled.run(); })
+                    .show();
+            return;
+        }
         inspectAndShowTextImportWithPassword(context, inputText, null, onImportCommitted, onCancelled);
+    }
+
+    private static void downloadProfile(Context context, URI url, Runnable onImported, Runnable onCancelled) {
+        Handler main = new Handler(Looper.getMainLooper());
+        AppDatabase.getIoExecutor().execute(() -> {
+            try {
+                byte[] bytes = ProfileImportFile.download(url);
+                main.post(() -> {
+                    if (!isUiContextAlive(context)) return;
+                    inspectAndShowFileImport(context, bytes, onImported, onCancelled);
+                });
+            } catch (java.io.IOException | IllegalArgumentException e) {
+                main.post(() -> {
+                    if (!isUiContextAlive(context)) return;
+                    Toast.makeText(context, R.string.downloading_error, Toast.LENGTH_LONG).show();
+                    if (onCancelled != null) onCancelled.run();
+                });
+            }
+        });
+    }
+
+    public static void inspectAndShowFileImport(Context context, byte[] bytes, Runnable onImported, Runnable onCancelled) {
+        if (bytes.length >= 4 && bytes[0] == 0x50 && bytes[1] == 0x4b) {
+            inspectAndShowArchiveImport(context, bytes, onImported, onCancelled);
+        } else {
+            inspectAndShowTextImportWithPassword(context, new String(bytes, StandardCharsets.UTF_8), null, onImported, onCancelled);
+        }
     }
 
     private static void inspectAndShowTextImportWithPassword(
@@ -686,6 +729,9 @@ public class ShareUiHelper {
                 preview.modifiedConflictCount
         ));
 
+        if (preview.detectedFormat == ShareFormatDetector.FormatType.WIREGUARD_CONFIG) {
+            summary.append("\n").append(context.getString(R.string.wireguard_interface_import_notice));
+        }
         if (preview.lockedReadOnly) {
             summary.append("\n").append(context.getString(R.string.import_summary_locked));
         }
@@ -871,6 +917,12 @@ public class ShareUiHelper {
         switch (formatType) {
             case VORTEX_URL:
                 return "Vortex URL";
+            case STANDARD_HYSTERIA2:
+                return "Hysteria 2";
+            case STANDARD_WIREGUARD:
+                return "WireGuard";
+            case WIREGUARD_CONFIG:
+                return "WireGuard (.conf)";
             case STANDARD_VLESS:
                 return "VLESS";
             case STANDARD_VMESS:

@@ -132,7 +132,7 @@ public class MainActivity extends AppCompatActivity {
 
         android.net.Uri uri = intent.getData();
         String scheme = uri.getScheme();
-        if ("vortexvpn".equalsIgnoreCase(scheme)) {
+        if (com.github.vortexvpn.service.sharelink.ShareLinkRegistry.isSupportedShareScheme(uri.toString())) {
             com.github.vortexvpn.ui.ShareUiHelper.inspectAndShowTextImport(
                     this,
                     uri.toString(),
@@ -146,27 +146,13 @@ public class MainActivity extends AppCompatActivity {
                     if (is == null) {
                         return;
                     }
-                    byte[] rawBytes = org.apache.commons.io.IOUtils.toByteArray(is);
-                    boolean isZipOrVtx = rawBytes.length >= 4 && rawBytes[0] == 0x50 && rawBytes[1] == 0x4B;
+                    byte[] rawBytes = com.github.vortexvpn.service.sharing.ProfileImportFile.read(is);
                     runOnUiThread(() -> {
                         if (isFinishing() || isDestroyed()) {
                             return;
                         }
-                        if (isZipOrVtx) {
-                            com.github.vortexvpn.ui.ShareUiHelper.inspectAndShowArchiveImport(
-                                    MainActivity.this,
-                                    rawBytes,
-                                    null,
-                                    null
-                            );
-                        } else {
-                            com.github.vortexvpn.ui.ShareUiHelper.inspectAndShowTextImport(
-                                    MainActivity.this,
-                                    new String(rawBytes, java.nio.charset.StandardCharsets.UTF_8),
-                                    null,
-                                    null
-                            );
-                        }
+                        com.github.vortexvpn.ui.ShareUiHelper.inspectAndShowFileImport(
+                                MainActivity.this, rawBytes, null, null);
                     });
                 } catch (Exception e) {
                     runOnUiThread(() -> {

@@ -90,6 +90,7 @@ import com.github.vortexvpn.database.Rules
 import com.github.vortexvpn.service.VortexVpnService
 import com.github.vortexvpn.service.sharing.LockedProfileVault
 import com.github.vortexvpn.service.sharing.SecureTimeKeeper
+import com.github.vortexvpn.service.sharing.ProfileImportFile
 import com.github.vortexvpn.service.sharing.ShareEngine
 import com.github.vortexvpn.service.sharing.VortexCryptoEngine
 import com.github.vortexvpn.ui.QRScanActivity
@@ -202,21 +203,13 @@ class ProxiesFragment2 : Fragment() {
             val appCtx = hostCtx.applicationContext ?: hostCtx
             viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
                 try {
-                    val rawBytes = appCtx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    val rawBytes = appCtx.contentResolver.openInputStream(uri)?.use { ProfileImportFile.read(it) }
                     if (rawBytes == null || rawBytes.isEmpty()) {
                         throw IllegalArgumentException("Empty file")
                     }
-                    val isZipOrVtx = rawBytes.size >= 4 &&
-                            rawBytes[0] == 0x50.toByte() &&
-                            rawBytes[1] == 0x4B.toByte()
                     withContext(Dispatchers.Main.immediate) {
                         if (!isAdded) return@withContext
-                        if (isZipOrVtx) {
-                            ShareUiHelper.inspectAndShowArchiveImport(requireContext(), rawBytes, { refresh() }, null)
-                        } else {
-                            val text = String(rawBytes, StandardCharsets.UTF_8)
-                            ShareUiHelper.inspectAndShowTextImport(requireContext(), text, { refresh() }, null)
-                        }
+                        ShareUiHelper.inspectAndShowFileImport(requireContext(), rawBytes, { refresh() }, null)
                     }
                 } catch (e: Exception) {
                     withContext(Dispatchers.Main.immediate) {

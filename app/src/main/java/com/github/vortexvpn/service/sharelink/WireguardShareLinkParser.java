@@ -29,6 +29,13 @@ public class WireguardShareLinkParser extends BaseVMessVLessParser {
             if (normalizedUri.regionMatches(true, 0, "wg://", 0, 5)) {
                 normalizedUri = "wireguard://" + normalizedUri.substring(5);
             }
+            // Several clients put an unescaped standard Base64 key in the authority.
+            int keyStart = "wireguard://".length();
+            int keyEnd = normalizedUri.indexOf('@', keyStart);
+            if (keyEnd > keyStart && normalizedUri.substring(keyStart, keyEnd).matches("[A-Za-z0-9+/=_-]+")) {
+                normalizedUri = normalizedUri.substring(0, keyStart)
+                        + normalizedUri.substring(keyStart, keyEnd).replace("/", "%2F") + normalizedUri.substring(keyEnd);
+            }
             URI parsed = new URI(normalizedUri);
 
             String hostname = parsed.getHost();
@@ -37,6 +44,9 @@ public class WireguardShareLinkParser extends BaseVMessVLessParser {
                 throw new BadShareLinkException("Missing WireGuard endpoint host");
             }
 
+            if (parsed.getPort() == 0 || parsed.getPort() > 65535 || parsed.getRawAuthority().endsWith(":")) {
+                throw new BadShareLinkException("Invalid WireGuard endpoint port");
+            }
             Map<String, String> query = splitQueryCaseInsensitive(parsed.getRawQuery());
 
             String rawUserInfo = parsed.getRawUserInfo();
@@ -59,8 +69,8 @@ public class WireguardShareLinkParser extends BaseVMessVLessParser {
                 throw new BadShareLinkException("WireGuard share link requires both privateKey and publicKey");
             }
 
-            privateKey = normalizeWireguardKey(privateKey);
-            publicKey = normalizeWireguardKey(publicKey);
+            privateKey = validatedKey(privateKey);
+            publicKey = validatedKey(publicKey);
 
             String preSharedKey = firstNonEmpty(
                     query.get("presharedkey"),
@@ -68,7 +78,7 @@ public class WireguardShareLinkParser extends BaseVMessVLessParser {
                     query.get("psk")
             );
             if (!preSharedKey.isEmpty()) {
-                preSharedKey = normalizeWireguardKey(preSharedKey);
+                preSharedKey = validatedKey(preSharedKey);
             }
 
             Outbound<WireguardSettings> outbound = new Outbound<>();
@@ -90,29 +100,14 @@ public class WireguardShareLinkParser extends BaseVMessVLessParser {
                 outbound.settings.address.add("10.0.0.2/32");
             }
 
-            String mtuParam = query.get("mtu");
-            if (mtuParam != null && !mtuParam.trim().isEmpty()) {
-                try {
-                    int parsedMtu = Integer.parseInt(mtuParam.trim());
-                    if (parsedMtu >= 576 && parsedMtu <= 9000) {
-                        outbound.settings.mtu = parsedMtu;
-                    }
-                } catch (NumberFormatException ignored) {
-                }
+            if (query.containsKey("mtu")) {
+                outbound.settings.mtu = parseInteger(query.get("mtu"), 576, 65535, "MTU");
             }
-
-            String reservedParam = query.get("reserved");
-            if (reservedParam != null && !reservedParam.trim().isEmpty()) {
-                String[] parts = reservedParam.trim().split(",");
-                if (parts.length == 3) {
-                    try {
-                        outbound.settings.reserved = new int[]{
-                                Integer.parseInt(parts[0].trim()) & 0xFF,
-                                Integer.parseInt(parts[1].trim()) & 0xFF,
-                                Integer.parseInt(parts[2].trim()) & 0xFF
-                        };
-                    } catch (NumberFormatException ignored) {
-                    }
+            if (query.containsKey("reserved")) {
+                String[] bytes = query.get("reserved").split(",", -1);
+                if (bytes.length != 3) throw new BadShareLinkException("WireGuard reserved requires three bytes");
+                for (int i = 0; i < bytes.length; i++) {
+                    outbound.settings.reserved[i] = parseInteger(bytes[i], 0, 255, "reserved byte");
                 }
             }
 
@@ -134,15 +129,7 @@ public class WireguardShareLinkParser extends BaseVMessVLessParser {
                     : cleanAllowed.toArray(new String[0]);
 
             String keepAliveParam = firstNonEmpty(query.get("keepalive"), query.get("persistentkeepalive"));
-            if (!keepAliveParam.isEmpty()) {
-                try {
-                    peer.keepAlive = Math.max(0, Integer.parseInt(keepAliveParam.trim()));
-                } catch (NumberFormatException ignored) {
-                    peer.keepAlive = 25;
-                }
-            } else {
-                peer.keepAlive = 25;
-            }
+            peer.keepAlive = keepAliveParam.isEmpty() ? 25 : parseInteger(keepAliveParam, 0, 65535, "keepalive");
 
             outbound.settings.peers.add(peer);
 
@@ -159,7 +146,7 @@ public class WireguardShareLinkParser extends BaseVMessVLessParser {
         } catch (BadShareLinkException e) {
             throw e;
         } catch (Exception e) {
-            throw new BadShareLinkException(e);
+            throw new BadShareLinkException("Malformed WireGuard share link");
         }
     }
 
@@ -185,6 +172,10 @@ public class WireguardShareLinkParser extends BaseVMessVLessParser {
         if (peer.preSharedKey != null && !peer.preSharedKey.isEmpty()) {
             queries.put("presharedkey", peer.preSharedKey);
         }
+        if (peer.allowedIPs != null && peer.allowedIPs.length > 0) {
+            queries.put("allowedips", String.join(",", peer.allowedIPs));
+        }
+        queries.put("keepalive", String.valueOf(peer.keepAlive));
         if (ws.reserved != null && ws.reserved.length == 3
                 && (ws.reserved[0] != 0 || ws.reserved[1] != 0 || ws.reserved[2] != 0)) {
             queries.put("reserved", ws.reserved[0] + "," + ws.reserved[1] + "," + ws.reserved[2]);
@@ -218,6 +209,24 @@ public class WireguardShareLinkParser extends BaseVMessVLessParser {
         } catch (Exception ignored) {
         }
         return cleaned;
+    }
+
+    private static int parseInteger(String input, int min, int max, String field) throws BadShareLinkException {
+        try {
+            int value = Integer.parseInt(input.trim());
+            if (value >= min && value <= max) return value;
+        } catch (NumberFormatException ignored) {
+        }
+        throw new BadShareLinkException("Invalid WireGuard " + field);
+    }
+
+    private static String validatedKey(String value) throws BadShareLinkException {
+        String normalized = normalizeWireguardKey(value);
+        try {
+            return com.wireguard.crypto.Key.fromBase64(normalized).toBase64();
+        } catch (com.wireguard.crypto.KeyFormatException e) {
+            throw new BadShareLinkException("Invalid WireGuard key");
+        }
     }
 
     private static Map<String, String> splitQueryCaseInsensitive(String query) throws java.io.UnsupportedEncodingException {
