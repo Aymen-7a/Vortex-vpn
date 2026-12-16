@@ -1,0 +1,355 @@
+name: Vortex signed update verification
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/verify-integrated.yml']
+
+permissions:
+  contents: read
+
+env:
+  CI: 'true'
+  GOMAXPROCS: '3'
+  VORTEX_JOBS: '3'
+
+jobs:
+  engine:
+    name: Linux engine and local protocol peers
+    if: &only-candidate >-
+      github.repository == 'Aymen-7a/Vortex-vpn' && github.ref == 'refs/heads/main' &&
+      github.event_name == 'push' && github.event.before == '238a733c7f402c394b7682328d8a53e8de4f14e0' &&
+      startsWith(github.event.head_commit.message, 'artifact-only:')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - &checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - &go
+        name: Prepare the pinned Go toolchain and transport overlays
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd native/core
+          grep -Fx 'go 1.26.4' go.mod
+          curl --retry 3 -fsSL https://go.dev/dl/go1.26.4.linux-amd64.tar.gz -o "$RUNNER_TEMP/go.tar.gz"
+          echo "1153d3d50e0ac764b447adfe05c2bcf08e889d42a02e0fe0259bd47f6733ad7f  $RUNNER_TEMP/go.tar.gz" | sha256sum -c -
+          mkdir .go
+          tar -xzf "$RUNNER_TEMP/go.tar.gz" -C .go --strip-components=1
+          patch -d .go -p1 < goruntime-boottime-over-monotonic.diff
+          echo "$PWD/.go/bin" >> "$GITHUB_PATH"
+          export GOMODCACHE="$RUNNER_TEMP/go-modules"
+          echo "GOMODCACHE=$GOMODCACHE" >> "$GITHUB_ENV"
+          bash build.sh prepare patch
+
+      - name: Build OpenVPN 3 client and the isolated OpenVPN 2.7 test server
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get -q update
+          sudo apt-get install -y --no-install-recommends libcap-ng-dev libssl-dev
+          bash native/core/openvpn/build.sh host
+          cd "$RUNNER_TEMP"
+          curl --retry 3 -fsSL https://github.com/OpenVPN/openvpn/releases/download/v2.7.10/openvpn-2.7.10.tar.gz -o server.tar.gz
+          echo '0584613ade97a5ab67bf3e7b99feaaf6a70d50f8a2600a66cc32ed2458d64d63  server.tar.gz' | sha256sum -c -
+          tar xzf server.tar.gz
+          cd openvpn-2.7.10
+          ./configure --quiet --disable-dco --disable-debug --disable-dependency-tracking \
+            --disable-plugin-down-root --disable-plugin-auth-pam --disable-unit-tests \
+            --disable-plugins --disable-lz4 --disable-lzo --enable-comp-stub --disable-dns-updown-by-default
+          make -s -j3
+          test -x src/openvpn/openvpn
+          echo "OPENVPN_TEST_SERVER=$PWD/src/openvpn/openvpn" >> "$GITHUB_ENV"
+
+      - name: Run all native tests including both OpenVPN transports
+        working-directory: native/core
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CGO_ENABLED=1
+          rc=0
+          go test -mod=readonly -tags openvpn -count=1 -timeout 8m -json . ./openvpn > "$RUNNER_TEMP/native.json" || rc=$?
+          python3 - "$RUNNER_TEMP/native.json" <<'PY'
+          import json, sys, re, pathlib
+          passed, skipped, failed = set(), set(), set()
+          for line in open(sys.argv[1]):
+              event = json.loads(line)
+              action, name = event["Action"], event.get("Test")
+              if action == "build-output":
+                  print(event["Output"].rstrip()[:300])
+              if name and action in ("pass", "fail", "skip"):
+                  print(action, name)
+                  {"pass":passed, "fail":failed, "skip":skipped}[action].add(name)
+              if name and action == "output" and re.match(r"\s*\w+_test\.go:\d+:", event["Output"]):
+                  print(event["Output"].strip().split(":", 2)[0:2])
+          print("PASS records including subtests", len(passed), "SKIP", sorted(skipped), "FAIL", sorted(failed))
+          # These are subprocess entrypoints. They run under JSch and the OpenVPN server.
+          unexpected = skipped - {"TestSSHPeer", "TestOpenVPNPeer"}
+          required = {"TestOpenVPNInterop/tcp", "TestOpenVPNInterop/udp", "TestResetAndHTTPAreNotAuthentication",
+                      "TestUpgradeSerializesInitialReads"}
+          required |= {"TestXrayTransportMatrix/" + p + "/" + t for p in ("vless","vmess","trojan")
+                       for t in ("tcp","ws","httpupgrade","xhttp")}
+          for source in [*pathlib.Path(".").glob("*_test.go"), *pathlib.Path("openvpn").glob("*_test.go")]:
+              required.update(re.findall(r"^func (Test\w+)\(", source.read_text(), re.M))
+          required -= {"TestSSHPeer", "TestOpenVPNPeer"}
+          if unexpected or failed or required - passed:
+              sys.exit("Missing required results: " + str(sorted(required - passed)))
+          PY
+          exit "$rc"
+
+  instrumentation:
+    name: Android 35 UI tests (ephemeral Debug installation)
+    if: *only-candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - *checkout
+      - &java
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - &sdk
+        name: Prepare Android SDK and NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            'platforms;android-36.1' 'build-tools;36.0.0' 'ndk;27.0.12077973' 'platform-tools'
+          ndk="$ANDROID_HOME/ndk/27.0.12077973"
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ndk" >> "$GITHUB_ENV"
+          echo "NDK=$ndk/toolchains/llvm/prebuilt/linux-x86_64" >> "$GITHUB_ENV"
+
+      - *go
+      - name: Create single-run Debug credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test ! -e debug.keystore
+          export VORTEX_LOCAL_DEBUG_PASSWORD="$(openssl rand -hex 24)"
+          echo "::add-mask::$VORTEX_LOCAL_DEBUG_PASSWORD"
+          material="$(openssl rand -hex 32)"
+          echo "::add-mask::$material"
+          echo "VORTEX_LOCAL_DEBUG_PASSWORD=$VORTEX_LOCAL_DEBUG_PASSWORD" >> "$GITHUB_ENV"
+          echo "VORTEX_BUILD_SECRET_HEX=$material" >> "$GITHUB_ENV"
+          keytool -genkeypair -keystore debug.keystore -storetype PKCS12 \
+            -storepass:env VORTEX_LOCAL_DEBUG_PASSWORD -keypass:env VORTEX_LOCAL_DEBUG_PASSWORD \
+            -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 30 -dname "CN=Vortex CI Debug"
+          # Bind only the two redacted Debug fields in this disposable checkout.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("app/build.gradle.kts")
+          data = p.read_text()
+          placeholder = '"__LOCAL_DEBUG_PASSWORD__"'
+          assert data.count(placeholder) == 2
+          assert data.split('create("debugConfig") {', 1)[1].split('\n    }', 1)[0].count(placeholder) == 2
+          p.write_text(data.replace(placeholder, 'System.getenv("VORTEX_LOCAL_DEBUG_PASSWORD")'))
+          PY
+
+      - name: Compile the isolated test app and instrumentation APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash gradlew --no-daemon --no-configuration-cache --no-build-cache --max-workers=3 \
+            --console=plain --continue :app:assembleDebug :app:assembleDebugAndroidTest
+
+      - name: Run the entire instrumented suite on Android 35
+
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          set -euo pipefail
+          tests=app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          test -s "$tests"
+          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          image='system-images;android-35;google_apis;x86_64'
+          sdkmanager --install emulator "$image"
+          if [[ ! -w /dev/kvm ]]; then
+            sudo chgrp "$(id -gn)" /dev/kvm
+            sudo chmod g+rw /dev/kvm
+          fi
+          test -w /dev/kvm
+          avdmanager create avd --name verify35 --package "$image" --device pixel_6 <<<no
+          emulator -avd verify35 -no-window -noaudio -no-snapshot -no-boot-anim \
+            -gpu swiftshader -accel on -cores 2 -memory 3072 > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          timeout 300 adb wait-for-device
+          timeout 360 bash -c 'until adb shell getprop sys.boot_completed | grep -q 1; do sleep 2; done'
+          adb shell input keyevent 82
+          for setting in window_animation_scale transition_animation_scale animator_duration_scale; do
+            adb shell settings put global "$setting" 0
+          done
+          adb install -t app/build/outputs/apk/debug/app-debug.apk
+          adb install -t "$tests"
+          timeout 600 adb shell am instrument -w -r \
+            com.github.vortexvpn.debug.test/androidx.test.runner.AndroidJUnitRunner > "$RUNNER_TEMP/instrumentation.txt"
+          python3 - "$RUNNER_TEMP/instrumentation.txt" <<'PY'
+          import sys, re
+          data = open(sys.argv[1]).read()
+          for line in data.splitlines():
+              if line.startswith(("INSTRUMENTATION_STATUS: test=", "INSTRUMENTATION_STATUS_CODE:", "INSTRUMENTATION_CODE:", "OK (")):
+                  print(line)
+              if re.match(r"\s*at com\.github\.vortexvpn\..*\.(kt|java):\d+\)", line):
+                  print(line.strip())
+              if re.match(r"(?:INSTRUMENTATION_STATUS: stack=)?[\w.$]+(?:Error|Exception):", line):
+                  print(line.split(":", 2)[0:2] if line.startswith("INSTRUMENTATION") else line.split(":")[0])
+          codes = re.findall(r"^INSTRUMENTATION_STATUS_CODE: (-?\d+)\s*$",data,re.M)
+          if (codes.count("0") != 4 or any(s.startswith("-") for s in codes)
+              or "OK (4 tests)" not in data or "INSTRUMENTATION_CODE: -1" not in data):
+              sys.exit("Android tests failed, skipped or incomplete")
+          PY
+
+  signed:
+    name: Owner-signed APK for update verification
+    if: *only-candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      VORTEX_VERSION_CODE: '1084'
+      SIGNER_SHA256: '9b875f193f521cc06cb0fa72d74c853f11086a911dfcb5150de03c19a6f20778'
+    steps:
+      - *checkout
+      - name: Verify the trusted main push and its commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == "refs/heads/main" && "$GITHUB_EVENT_NAME" == push ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$VORTEX_VERSION_CODE" -gt 1083 && "$VORTEX_VERSION_CODE" -le 2100000000 ]]
+          echo "Verified trusted main commit $GITHUB_SHA"
+
+      - *java
+      - *sdk
+      - *go
+      - name: Compile local Xray and SSH test peers for JVM integration
+        working-directory: native/core
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -mod=readonly -c -o "$RUNNER_TEMP/peer.test" .
+          test -x "$RUNNER_TEMP/peer.test"
+          echo "VORTEX_TEST_PEER=$RUNNER_TEMP/peer.test" >> "$GITHUB_ENV"
+
+      - name: Compile the application and run all JVM tests with the configured build material
+        id: build
+        shell: bash
+        env:
+          VORTEX_BUILD_SECRET_HEX: ${{ secrets.VORTEX_BUILD_SECRET_HEX }}
+        run: |
+          set -euo pipefail
+          export VORTEX_BUILD_SECRET_HEX="$(printf '%s' "$VORTEX_BUILD_SECRET_HEX" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+          [[ "$VORTEX_BUILD_SECRET_HEX" =~ ^([0-9a-fA-F]{2}){32,128}$ ]] || { echo "::error::Invalid build material"; exit 1; }
+          echo "::add-mask::$VORTEX_BUILD_SECRET_HEX"
+          export VORTEX_BUILD_TIMESTAMP_MS="$(($(date +%s) * 1000))"
+          echo "VORTEX_BUILD_TIMESTAMP_MS=$VORTEX_BUILD_TIMESTAMP_MS" >> "$GITHUB_ENV"
+          bash gradlew --no-daemon --no-configuration-cache --no-build-cache --max-workers=3 \
+            --console=plain :app:testDebugUnitTest
+
+      - name: Require complete JVM results including the two integration tests
+        if: ${{ !cancelled() && (steps.build.outcome == 'success' || hashFiles('app/build/test-results/testDebugUnitTest/TEST-*.xml') != '') }}
+        shell: python
+        run: |
+          import sys, pathlib, xml.etree.ElementTree as ET
+          results = list(pathlib.Path("app/build/test-results/testDebugUnitTest").glob("TEST-*.xml"))
+          totals = [0,0,0,0]
+          for path in sorted(results):
+              suite = ET.parse(path).getroot()
+              row = [int(suite.get(name, "0")) for name in ("tests","failures","errors","skipped")]
+              print(suite.get("name"), row)
+              totals = [a+b for a,b in zip(totals,row)]
+              for case in suite.findall("testcase"):
+                  for tag in ("failure","error","skipped"):
+                      node = case.find(tag)
+                      if node is not None:
+                          print(tag, case.get("name"), node.get("type"))
+          print("JVM tests, failures, errors, skipped", totals)
+          if totals != [95,0,0,0] or len(results) != 10:
+              sys.exit("JVM suite incomplete or unsuccessful")
+
+      - name: Validate the permanent signing key and assemble Release
+        shell: bash
+        env:
+          SIGNING_KEY_BASE64: ${{ secrets.VORTEX_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.VORTEX_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.VORTEX_KEY_PASSWORD }}
+          VORTEX_BUILD_SECRET_HEX: ${{ secrets.VORTEX_BUILD_SECRET_HEX }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == "refs/heads/main" && "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          git diff --exit-code --quiet HEAD --
+          [[ -n "$SIGNING_KEY_BASE64" && -n "$STORE_PASSWORD" && -n "$KEY_PASSWORD" ]] || {
+            echo "::error::Existing signing credentials are required"; exit 1;
+          }
+          export VORTEX_BUILD_SECRET_HEX="$(printf '%s' "$VORTEX_BUILD_SECRET_HEX" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+          echo "::add-mask::$VORTEX_BUILD_SECRET_HEX"
+          umask 077
+          export KEYSTORE_PATH="$RUNNER_TEMP/vortex-signing.jks"
+          trap 'rm -f "$KEYSTORE_PATH" "$RUNNER_TEMP/check.csr"' EXIT
+          printf '%s' "$SIGNING_KEY_BASE64" | tr -d '[:space:]' | base64 --decode > "$KEYSTORE_PATH"
+          unset SIGNING_KEY_BASE64
+          test -s "$KEYSTORE_PATH"
+          keytool -certreq -keystore "$KEYSTORE_PATH" -alias upload -storepass:env STORE_PASSWORD \
+            -keypass:env KEY_PASSWORD -file "$RUNNER_TEMP/check.csr" >/dev/null 2>&1 || {
+            echo "::error::Cannot validate the private key for the approved alias"; exit 1;
+          }
+          actual="$(keytool -exportcert -keystore "$KEYSTORE_PATH" -alias upload \
+            -storepass:env STORE_PASSWORD 2>/dev/null | sha256sum | cut -d' ' -f1)"
+          [[ "$actual" == "$SIGNER_SHA256" ]] || { echo "::error::Unexpected signing certificate"; exit 1; }
+          echo "Verified permanent certificate for versionCode=$VORTEX_VERSION_CODE"
+          bash gradlew --no-daemon --no-configuration-cache --no-build-cache --max-workers=3 \
+            --console=plain :app:assembleRelease
+
+      - name: Validate update identity, signature, APK structure and three native targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk=app/build/outputs/apk/release/app-release.apk
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          test -s "$apk"
+          "$tools/zipalign" -c 4 "$apk"
+          "$tools/apksigner" verify --verbose --print-certs "$apk" > "$RUNNER_TEMP/verification"
+          grep -E '^Verified using|^Number of signers|certificate SHA-256 digest:' "$RUNNER_TEMP/verification"
+          grep -Fx 'Number of signers: 1' "$RUNNER_TEMP/verification"
+          digests="$(sed -nE 's/^.*certificate SHA-256 digest:[[:space:]]*([0-9a-fA-F:]+)[[:space:]]*$/\1/p' \
+            "$RUNNER_TEMP/verification" | tr -d ':' | tr '[:upper:]' '[:lower:]' | sort -u)"
+          [[ "$digests" == "$SIGNER_SHA256" ]] || { echo "::error::APK certificate mismatch"; exit 1; }
+          "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging"
+          grep -F "package: name='com.github.vortexvpn' versionCode='$VORTEX_VERSION_CODE' versionName='2.0.28'" "$RUNNER_TEMP/badging"
+          grep -Fx "sdkVersion:'28'" "$RUNNER_TEMP/badging"
+          grep -Fx "targetSdkVersion:'36'" "$RUNNER_TEMP/badging"
+          if grep -Fq 'application-debuggable' "$RUNNER_TEMP/badging"; then exit 1; fi
+          python3 - "$apk" <<'PY'
+          import sys, zipfile, struct
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              assert z.testzip() is None
+              paths = set(z.namelist())
+              assert len(paths) == len(z.infolist()) and {"classes.dex","AndroidManifest.xml","resources.arsc"} <= paths
+              assert not any(n.lower().endswith((".jks",".keystore",".p12",".key",".ovpn",".log",".env")) for n in paths)
+              machines = {"arm64-v8a":(2,183),"armeabi-v7a":(1,40),"x86_64":(2,62)}
+              assert not any(n.endswith('/libxivpn.so') for n in paths)
+              for abi, (bits, machine) in machines.items():
+                  for lib in ("libvortexcore.so", "libvortex_shield.so"):
+                      f = z.getinfo("lib/" + abi + "/" + lib)
+                      b = z.open(f).read(20)
+                      assert b[:4] == b"\x7fELF" and b[4:6] == bytes([bits,1]) and struct.unpack("<HH",b[16:]) == (3,machine)
+                      print(f.filename, f.file_size)
+          PY
+          mkdir -p "$RUNNER_TEMP/verified"
+          cp "$apk" "$RUNNER_TEMP/verified/Vortex-VPN.apk"
+          sha256sum "$RUNNER_TEMP/verified/Vortex-VPN.apk"
+
+      - name: Save the signed APK only in Actions
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: Vortex-VPN-${{ env.VORTEX_VERSION_CODE }}-${{ github.sha }}
+          path: ${{ runner.temp }}/verified/Vortex-VPN.apk
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

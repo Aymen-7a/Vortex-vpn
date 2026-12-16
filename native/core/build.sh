@@ -95,11 +95,16 @@ if ! cmp -s "$SCRIPT_DIR/overlays/tls_config.go" "$XRAY_MOD_DIR/transport/intern
   cp -f "$SCRIPT_DIR/overlays/tls_config.go" "$XRAY_MOD_DIR/transport/internet/tls/config.go"
 fi
 
-HY2_TLS_PATCH="$SCRIPT_DIR/overlays/hysteria_client_tls.patch"
-if ! patch --force --fuzz=0 --dry-run -R -p1 -d "$XRAY_MOD_DIR" < "$HY2_TLS_PATCH" >/dev/null 2>&1; then
-  chmod u+w "$XRAY_MOD_DIR/transport/internet/hysteria" "$XRAY_MOD_DIR/transport/internet/hysteria/dialer.go"
-  patch --batch --fuzz=0 --forward -p1 -d "$XRAY_MOD_DIR" < "$HY2_TLS_PATCH"
-fi
+apply_transport_patch() {
+  local patch_file="$SCRIPT_DIR/overlays/$1"
+  local target_file="$XRAY_MOD_DIR/transport/internet/$2"
+  if ! patch --force --fuzz=0 --dry-run -R -p1 -d "$XRAY_MOD_DIR" < "$patch_file" >/dev/null 2>&1; then
+    chmod u+w "$(dirname "$target_file")" "$target_file"
+    patch --batch --fuzz=0 --forward -p1 -d "$XRAY_MOD_DIR" < "$patch_file"
+  fi
+}
+apply_transport_patch hysteria_client_tls.patch hysteria/dialer.go
+apply_transport_patch httpupgrade_client.patch httpupgrade/dialer.go
 
 export GOOS=android
 export CGO_ENABLED=1
@@ -119,11 +124,10 @@ is_so_up_to_date() {
     "$SCRIPT_DIR/build.sh" \
     "$SCRIPT_DIR/go.mod" \
     "$SCRIPT_DIR/go.sum" \
-    "$SCRIPT_DIR/main.go" \
-    "$SCRIPT_DIR/vortexcore.go" \
-    "$SCRIPT_DIR/overlays/transport_security.go" \
-    "$HY2_TLS_PATCH" \
-    "$SCRIPT_DIR/overlays/tls_config.go"; do
+    "$SCRIPT_DIR"/*.go \
+    "$SCRIPT_DIR"/overlays/* \
+    "$SCRIPT_DIR"/openvpn/* \
+    "$SCRIPT_DIR"/openvpn/native/*; do
     if [ "$src_file" -nt "$so_file" ]; then
       return 1
     fi
@@ -137,8 +141,8 @@ build_abi() {
   local target_triple="$3"
   local abi_dir="$4"
 
-  local cc_bin="$NDK/bin/${target_triple}21-clang"
-  local cxx_bin="$NDK/bin/${target_triple}21-clang++"
+  local cc_bin="$NDK/bin/${target_triple}28-clang"
+  local cxx_bin="$NDK/bin/${target_triple}28-clang++"
   if [ ! -x "$cc_bin" ]; then
     echo "ERROR: NDK compiler not found: $cc_bin" >&2
     exit 1
@@ -156,7 +160,7 @@ build_abi() {
   rm -f "$out_so"
 
   echo "Building libvortexcore.so for ABI ${abi_dir} (${target_triple})..."
-  export CGO_CFLAGS="-target ${target_triple}21"
+  export CGO_CFLAGS="-target ${target_triple}28"
   export GOARCH="$goarch"
   if [ -n "$goarm" ]; then
     export GOARM="$goarm"
@@ -167,6 +171,7 @@ build_abi() {
   export CXX="$cxx_bin"
   export TARGET="$target_triple"
 
+  NDK="$NDK" bash "$SCRIPT_DIR/openvpn/build.sh" "$abi_dir"
   go build \
     -buildmode=pie \
     -trimpath \

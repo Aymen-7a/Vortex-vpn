@@ -4,3 +4,4 @@ build.local.sh
 .idea
 .go
 go*.tar.gz
+.ovpn/

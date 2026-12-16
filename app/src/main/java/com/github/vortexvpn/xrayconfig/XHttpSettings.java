@@ -6,5 +6,6 @@ public class XHttpSettings {
     public String path;
     public String mode;
     public String host;
+    public java.util.Map<String, String> headers;
     public JsonObject extra;
 }

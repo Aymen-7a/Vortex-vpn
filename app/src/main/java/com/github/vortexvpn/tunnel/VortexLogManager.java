@@ -32,6 +32,8 @@ public class VortexLogManager {
         RATE_LIMITED(true),
         SERVER_ERROR(true),
         PROTOCOL_AUTH_FAILED(false),
+        PROTECTED_PROFILE_EXPIRED(false),
+        PROTECTED_PROFILE_UNAVAILABLE(false),
         KEY_EXCHANGE_FAILED(true),
         PAYLOAD_INVALID(false),
         REMOTE_TIMEOUT(true),
@@ -114,6 +116,7 @@ public class VortexLogManager {
     private static volatile ErrorCode lastErrorCode = null;
     private static volatile String lastErrorMessage = "";
     private static volatile DiagnosticRecord lastDiagnosticRecord = null;
+    private static volatile boolean protectedSessionLogging;
 
     private static Handler pickMainHandler() {
         try {
@@ -131,8 +134,25 @@ public class VortexLogManager {
         void onLogsCleared();
     }
 
+    /** Enable once the process handles a protected profile, including late transport callbacks. */
+    public static void setProtectedSessionLogging(boolean enabled) {
+        synchronized (logs) {
+            if (enabled && !protectedSessionLogging) {
+                lastDiagnosticRecord = null;
+                lastErrorMessage = "";
+            }
+            protectedSessionLogging = enabled;
+        }
+    }
+
     public static String redactSensitive(String input) {
         if (input == null || input.isEmpty()) return "";
+        if (input.contains("\"vortexSealed\"")
+                || input.contains("\"vortexSealIv\"")
+                || input.contains("\"ciphertextB64\"")
+                || input.contains("vortexvpn://import/v1e/")) {
+            return "[REDACTED_PROTECTED_PROFILE]";
+        }
         if (CORE_START_CONFIG_PATTERN.matcher(input).find()
                 || input.contains("\"vortexTunnel\"")
                 || input.contains("\"customPayload\"")
@@ -154,7 +174,10 @@ public class VortexLogManager {
 
     public static void logDiagnostics(DiagnosticRecord record) {
         if (record == null) return;
-        lastDiagnosticRecord = record;
+        synchronized (logs) {
+            if (protectedSessionLogging) return;
+            lastDiagnosticRecord = record;
+        }
         log("Diag", record.formatCompact());
     }
 
@@ -163,10 +186,17 @@ public class VortexLogManager {
     }
 
     public static void logError(String stage, ErrorCode code, String detail) {
-        lastErrorCode = code;
-        String safeDetail = redactSensitive(detail);
-        lastErrorMessage = code.name() + (safeDetail.isEmpty() ? "" : ": " + safeDetail);
-        log(stage, "[" + code.name() + "] " + safeDetail);
+        synchronized (logs) {
+            lastErrorCode = code;
+            if (protectedSessionLogging) {
+                lastErrorMessage = code.name();
+                appendLog("VPN", "[" + code.name() + "]");
+                return;
+            }
+            String safeDetail = redactSensitive(detail);
+            lastErrorMessage = code.name() + (safeDetail.isEmpty() ? "" : ": " + safeDetail);
+            appendLog(stage, "[" + code.name() + "] " + safeDetail);
+        }
     }
 
     public static ErrorCode getLastErrorCode() {
@@ -184,7 +214,17 @@ public class VortexLogManager {
 
     public static void log(String category, String message) {
         if (message == null) return;
-        String safeMessage = redactSensitive(message);
+        synchronized (logs) {
+            if (protectedSessionLogging) {
+                // Transport and parser details can contain unstructured secret values.
+                appendLog("VPN", "Protected profile details hidden");
+            } else {
+                appendLog(category, redactSensitive(message));
+            }
+        }
+    }
+
+    private static void appendLog(String category, String safeMessage) {
         long now = System.currentTimeMillis();
         String rawKey = category + "|" + safeMessage;
         String line;

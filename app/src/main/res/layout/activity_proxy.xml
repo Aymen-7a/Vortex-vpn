@@ -138,6 +138,7 @@
 
                         <com.google.android.material.textfield.TextInputEditText
                             android:id="@+id/edit_remote_proxy"
+                            android:textDirection="ltr"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:inputType="text|textNoSuggestions"
@@ -165,6 +166,7 @@
 
                         <com.google.android.material.textfield.TextInputEditText
                             android:id="@+id/edit_sni"
+                            android:textDirection="ltr"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:inputType="text|textNoSuggestions"

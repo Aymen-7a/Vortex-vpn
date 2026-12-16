@@ -14,6 +14,7 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import androidx.lifecycle.ViewModelProvider;
 import androidx.activity.EdgeToEdge;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
@@ -54,6 +55,8 @@ import com.github.vortexvpn.xrayconfig.Outbound;
 
 public class OpenVpnActivity extends AppCompatActivity {
 
+    private ProfileFormDraft formDraft;
+
     private String label;
     private String subscription;
     private boolean inline;
@@ -81,7 +84,6 @@ public class OpenVpnActivity extends AppCompatActivity {
     private TextInputEditText editFragInterval;
     private MaterialSwitch switchFragPayload;
 
-    private TextInputEditText editProfileLabel;
     private AutoCompleteTextView spinnerOvpnProto;
     private TextInputEditText editOvpnRemote;
     private MaterialSwitch switchOvpnCustomOptions;
@@ -181,15 +183,6 @@ public class OpenVpnActivity extends AppCompatActivity {
             });
         }
 
-        editProfileLabel = findViewById(R.id.edit_profile_label);
-        if (editProfileLabel != null) {
-            if (inline) {
-                View layoutLabel = findViewById(R.id.layout_profile_label);
-                if (layoutLabel != null) layoutLabel.setVisibility(View.GONE);
-            } else {
-                editProfileLabel.setText(label != null ? label : "OpenVPN");
-            }
-        }
         spinnerOvpnProto = findViewById(R.id.spinner_ovpn_proto);
         editOvpnRemote = findViewById(R.id.edit_ovpn_remote);
         switchOvpnCustomOptions = findViewById(R.id.switch_ovpn_custom_options);
@@ -285,6 +278,20 @@ public class OpenVpnActivity extends AppCompatActivity {
                 }
             }
         }
+        formDraft = new ViewModelProvider(this).get(ProfileFormDraft.class);
+        ProfileFormDraft.excludeFromViewState(editPayload, editRemoteProxy, editOvpnUsername, editOvpnPassword, editOvpnRawConfig, editOvpnCustomOptions);
+    }
+
+    @Override
+    protected void onSaveInstanceState(@NonNull Bundle outState) {
+        formDraft.capturePrivateFields(editPayload, editRemoteProxy, editOvpnUsername, editOvpnPassword, editOvpnRawConfig, editOvpnCustomOptions);
+        super.onSaveInstanceState(outState);
+    }
+
+    @Override
+    protected void onRestoreInstanceState(@NonNull Bundle savedInstanceState) {
+        super.onRestoreInstanceState(savedInstanceState);
+        formDraft.restorePrivateFields(editPayload, editRemoteProxy, editOvpnUsername, editOvpnPassword, editOvpnRawConfig, editOvpnCustomOptions);
     }
 
     /**
@@ -414,7 +421,7 @@ public class OpenVpnActivity extends AppCompatActivity {
     }
 
     private Proxy pendingShareProxy = null;
-    private boolean pendingShareIncludeCreds = true;
+    private boolean pendingShareIncludeCreds = false;
     private com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy pendingSharePolicy = null;
 
     @Override
@@ -428,24 +435,6 @@ public class OpenVpnActivity extends AppCompatActivity {
         int id = item.getItemId();
         if (id == android.R.id.home) {
             finish();
-            return true;
-        } else if (id == R.id.rename_profile) {
-            if (!inline) {
-                com.github.vortexvpn.database.ProfileRenameHelper.showRenameDialog(
-                        this,
-                        label,
-                        subscription,
-                        newName -> {
-                            label = newName;
-                            if (getSupportActionBar() != null) {
-                                getSupportActionBar().setTitle(label);
-                            }
-                            if (editProfileLabel != null) {
-                                editProfileLabel.setText(label);
-                            }
-                        }
-                );
-            }
             return true;
         } else if (id == R.id.import_clipboard) {
             importFromClipboard();
@@ -481,7 +470,7 @@ public class OpenVpnActivity extends AppCompatActivity {
                                 exportIntent.addCategory(Intent.CATEGORY_OPENABLE);
                                 exportIntent.setType("application/octet-stream");
                                 exportIntent.putExtra(Intent.EXTRA_TITLE,
-                                        com.github.vortexvpn.ui.ShareUiHelper.sanitizeFilename(proxyToExport.label, ".vtx"));
+                                        "vortex-config.vtx");
                                 startActivityForResult(exportIntent, 1001);
                             }
                         },
@@ -508,6 +497,13 @@ public class OpenVpnActivity extends AppCompatActivity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if ((requestCode == 1001 || requestCode == 1002)
+                && (resultCode != RESULT_OK || data == null || data.getData() == null)) {
+            if (pendingSharePolicy != null) pendingSharePolicy.password = "";
+            pendingSharePolicy = null;
+            pendingShareProxy = null;
+            return;
+        }
         if (resultCode == RESULT_OK && data != null && data.getData() != null && pendingShareProxy != null) {
             final android.net.Uri targetUri = data.getData();
             final Proxy proxyToExport = pendingShareProxy;
@@ -519,29 +515,17 @@ public class OpenVpnActivity extends AppCompatActivity {
             if (requestCode == 1001) {
                 AppDatabase.getIoExecutor().execute(() -> {
                     try {
-                        if (policy != null && (policy.expiresAtMillis > 0L || policy.presetDurationMillis > 0L)) {
-                            com.github.vortexvpn.service.sharing.SecureTimeKeeper.syncTrustedTimeBlocking(appCtx, false);
-                        }
-                        try (java.io.OutputStream os = appCtx.getContentResolver().openOutputStream(targetUri)) {
-                            if (os != null) {
-                                byte[] bytes = com.github.vortexvpn.service.sharing.ShareEngine.exportVtxBytes(
-                                        appCtx,
-                                        java.util.Collections.singletonList(proxyToExport),
-                                        includeCreds,
-                                        policy
-                                );
-                                os.write(bytes);
-                                runOnUiThread(() -> {
-                                    if (!isFinishing() && !isDestroyed()) {
-                                        Toast.makeText(this, R.string.export_vtx_success, Toast.LENGTH_SHORT).show();
-                                    }
-                                });
+                        com.github.vortexvpn.ui.ShareUiHelper.writeProtectedVtx(
+                                appCtx, targetUri, proxyToExport, includeCreds, policy);
+                        runOnUiThread(() -> {
+                            if (!isFinishing() && !isDestroyed()) {
+                                Toast.makeText(this, R.string.export_vtx_success, Toast.LENGTH_SHORT).show();
                             }
-                        }
+                        });
                     } catch (Exception e) {
                         runOnUiThread(() -> {
                             if (!isFinishing() && !isDestroyed()) {
-                                Toast.makeText(this, e.getMessage(), Toast.LENGTH_LONG).show();
+                                Toast.makeText(this, com.github.vortexvpn.ui.ShareUiHelper.shareExportFailureMessage(this, e), Toast.LENGTH_LONG).show();
                             }
                         });
                     }
@@ -664,26 +648,6 @@ public class OpenVpnActivity extends AppCompatActivity {
     }
 
     private void saveConfig() {
-        if (!inline && editProfileLabel != null && editProfileLabel.getText() != null) {
-            String newLabel = editProfileLabel.getText().toString().trim();
-            if (newLabel.isEmpty()) {
-                editProfileLabel.setError(getString(R.string.conflict_label));
-                return;
-            }
-            if (!newLabel.equals(label)) {
-                boolean ok = com.github.vortexvpn.database.ProfileRenameHelper.renameProfile(
-                        this, label, newLabel, subscription
-                );
-                if (!ok) {
-                    editProfileLabel.setError(getString(R.string.conflict_label));
-                    Toast.makeText(this, R.string.conflict_label, Toast.LENGTH_SHORT).show();
-                    return;
-                }
-                label = newLabel;
-            }
-            editProfileLabel.setError(null);
-        }
-
         Proxy snapshot = buildOpenVpnProxySnapshot();
         if (snapshot == null) return;
         String json = snapshot.config;

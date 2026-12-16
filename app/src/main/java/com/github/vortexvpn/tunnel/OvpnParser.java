@@ -1,7 +1,5 @@
 package com.github.vortexvpn.tunnel;
 
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -54,20 +52,10 @@ public class OvpnParser {
             result.requiresUserPass = true;
             String inner = authMatcher.group(1);
             if (inner != null) {
-                String[] rawLines = inner.split("\\r?\\n");
-                List<String> nonEmptyLines = new ArrayList<>();
-                for (String line : rawLines) {
-                    String trimmed = line.trim();
-                    if (!trimmed.isEmpty() && !trimmed.startsWith("#") && !trimmed.startsWith(";")) {
-                        nonEmptyLines.add(trimmed);
-                    }
-                }
-                if (!nonEmptyLines.isEmpty()) {
-                    result.username = nonEmptyLines.get(0);
-                }
-                if (nonEmptyLines.size() >= 2) {
-                    result.password = nonEmptyLines.get(1);
-                }
+                // Inside an auth block, '#' and ';' can be password characters.
+                String[] rawLines = inner.replaceFirst("^\\r?\\n", "").split("\\r?\\n", -1);
+                result.username = rawLines[0].trim();
+                if (rawLines.length > 1) result.password = rawLines[1];
             }
         }
 
@@ -80,7 +68,9 @@ public class OvpnParser {
 
         // 3. Scan line-by-line outside XML tags for remote, proto, and auth-user-pass directives
         boolean insideTag = false;
-        boolean protoExplicitlySet = false;
+        result.proto = "udp"; // OpenVPN default if neither proto nor remote specifies it
+        boolean remoteProto = false;
+        boolean remotePort = false;
         boolean remoteFound = false;
 
         String[] lines = ovpnText.split("\\r?\\n");
@@ -89,6 +79,7 @@ public class OvpnParser {
             if (line.isEmpty() || line.startsWith("#") || line.startsWith(";")) {
                 continue;
             }
+            if (line.equalsIgnoreCase("<connection>") || line.equalsIgnoreCase("</connection>")) continue;
             if (line.startsWith("<") && !line.startsWith("</")) {
                 if (!line.contains("</")) {
                     insideTag = true;
@@ -119,25 +110,27 @@ public class OvpnParser {
             String[] tokens = line.split("\\s+");
             String directive = tokens[0].toLowerCase(Locale.ROOT);
 
-            if ("proto".equals(directive) && tokens.length >= 2) {
+            if ("proto".equals(directive) && tokens.length >= 2 && !remoteProto) {
                 String p = tokens[1].toLowerCase(Locale.ROOT);
                 if (p.startsWith("udp")) {
                     result.proto = "udp";
-                    protoExplicitlySet = true;
                 } else if (p.startsWith("tcp")) {
                     result.proto = "tcp";
-                    protoExplicitlySet = true;
                 }
+            } else if (("port".equals(directive) || "rport".equals(directive)) && tokens.length >= 2 && !remotePort) {
+                try { result.remotePort = Integer.parseInt(tokens[1]); } catch (NumberFormatException ignored) {}
             } else if ("remote".equals(directive) && tokens.length >= 2 && !remoteFound) {
-                result.remoteHost = tokens[1];
+                result.remoteHost = tokens[1].replace("\"", "").replace("[", "").replace("]", "");
                 if (tokens.length >= 3) {
                     try {
                         result.remotePort = Integer.parseInt(tokens[2]);
+                        remotePort = true;
                     } catch (NumberFormatException ignored) {
                     }
                 }
-                if (tokens.length >= 4 && !protoExplicitlySet) {
+                if (tokens.length >= 4) {
                     String rp = tokens[3].toLowerCase(Locale.ROOT);
+                    remoteProto = rp.startsWith("udp") || rp.startsWith("tcp");
                     if (rp.startsWith("udp")) {
                         result.proto = "udp";
                     } else if (rp.startsWith("tcp")) {
@@ -191,7 +184,7 @@ public class OvpnParser {
             }
         }
         int lastColon = s.lastIndexOf(':');
-        if (lastColon > 0 && lastColon < s.length() - 1) {
+        if (lastColon > 0 && lastColon == s.indexOf(':') && lastColon < s.length() - 1) {
             res.host = s.substring(0, lastColon).trim();
             try {
                 res.port = Integer.parseInt(s.substring(lastColon + 1).trim());

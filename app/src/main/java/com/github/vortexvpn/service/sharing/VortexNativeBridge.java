@@ -383,6 +383,12 @@ public final class VortexNativeBridge {
         }
     }
 
+    // A definite invalid compiled parameter (marker, mixing constants, S-box or domain tables).
+    // Do not turn generic debugger/OS signals or the absence of a report into a sharing lockout.
+    static boolean hasConfirmedShareParameterFailure() {
+        return (latchedConstantTamperMask & 0x1f) != 0;
+    }
+
     private static int countDistinctBytes(byte[] arr) {
         if (arr == null || arr.length == 0) return 0;
         boolean[] seen = new boolean[256];

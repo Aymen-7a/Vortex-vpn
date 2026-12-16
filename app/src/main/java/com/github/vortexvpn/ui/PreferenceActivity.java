@@ -30,10 +30,12 @@ public class PreferenceActivity extends AppCompatActivity {
         });
 
         FrameLayout frameLayout = findViewById(R.id.fragment_container);
-        getSupportFragmentManager().
-                beginTransaction()
-                .replace(frameLayout.getId(), new SettingsFragment())
-                .commit();
+        if (savedInstanceState == null) {
+            getSupportFragmentManager().beginTransaction()
+                    .setReorderingAllowed(true)
+                    .replace(frameLayout.getId(), new SettingsFragment())
+                    .commit();
+        }
 
         getSupportActionBar().setDisplayHomeAsUpEnabled(true);
         getSupportActionBar().setTitle(R.string.settings);

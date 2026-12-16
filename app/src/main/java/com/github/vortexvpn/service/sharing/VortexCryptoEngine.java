@@ -1,6 +1,9 @@
 package com.github.vortexvpn.service.sharing;
 
 import android.content.Context;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
+import android.content.pm.Signature;
 import android.os.Build;
 import android.provider.Settings;
 import android.util.Base64;
@@ -9,6 +12,7 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.annotations.Expose;
 
+import java.io.File;
 import java.nio.ByteBuffer;
 import java.nio.CharBuffer;
 import java.nio.charset.StandardCharsets;
@@ -74,6 +78,53 @@ public class VortexCryptoEngine {
 
     public static Context resolveContext(Context context) {
         return context != null ? context : appContext;
+    }
+
+    /** Security gate for file/link cryptography only, never for the running VPN or local vault. */
+    public static void requireShareIntegrity(Context context) throws ShareException {
+        if (lastStartupReport == null) {
+            synchronized (VortexCryptoEngine.class) {
+                if (lastStartupReport == null) {
+                    lastStartupReport = VortexNativeBridge.verifyPolymorphicShieldStartupIntegrity();
+                }
+            }
+        }
+        if (VortexNativeBridge.hasConfirmedShareParameterFailure()
+                || hasConfirmedApkSignerMismatch(resolveContext(context))) {
+            throw new ShareException(ShareException.Code.INTEGRITY_CHECK_FAILED,
+                    "App integrity could not be verified for encrypted sharing.");
+        }
+    }
+
+    private static boolean hasConfirmedApkSignerMismatch(Context context) {
+        if (context == null) return false;
+        byte[] diskSigner = null;
+        try {
+            PackageInfo installed = context.getPackageManager().getPackageInfo(
+                    context.getPackageName(), PackageManager.GET_SIGNING_CERTIFICATES);
+            if (installed.signingInfo == null || context.getApplicationInfo().sourceDir == null) return false;
+            Signature[] activeSigners = installed.signingInfo.getApkContentsSigners();
+            if (activeSigners == null || activeSigners.length == 0) return false;
+            diskSigner = ApkSignatureVerifier.extractSignerCertFromApkFile(
+                    new File(context.getApplicationInfo().sourceDir));
+            if (diskSigner == null || !ApkSignatureVerifier.isPlausibleX509CertBytes(diskSigner)) return false;
+            for (Signature signer : activeSigners) {
+                if (signer == null) return false;
+                byte[] candidate = signer.toByteArray();
+                try {
+                    if (!ApkSignatureVerifier.isPlausibleX509CertBytes(candidate)) return false;
+                    if (Arrays.equals(diskSigner, candidate)) return false;
+                } finally {
+                    zeroize(candidate);
+                }
+            }
+            return true;
+        } catch (Exception unavailable) {
+            // Unsupported signing format, missing read or uninitialized test context is not a mismatch.
+            return false;
+        } finally {
+            zeroize(diskSigner);
+        }
     }
 
     /**
@@ -209,6 +260,7 @@ public class VortexCryptoEngine {
         if (plaintext == null || plaintext.length == 0) {
             throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Cannot encrypt empty payload");
         }
+        requireShareIntegrity(context);
         if (policy == null) {
             policy = new SecurityPolicy();
         }
@@ -389,6 +441,8 @@ public class VortexCryptoEngine {
             throw new ShareException(ShareException.Code.SCHEMA_VALIDATION_FAILED, "Invalid KDF iteration count");
         }
 
+        requireShareIntegrity(context);
+
         // 1. Check password requirement before expensive KDF
         boolean hasPasswordProvided = userPasswordChars != null && userPasswordChars.length > 0;
         if (env.requiresPassword && !hasPasswordProvided) {
@@ -413,7 +467,7 @@ public class VortexCryptoEngine {
             if (!env.boundHwidHash.trim().equalsIgnoreCase(localHash)) {
                 throw new ShareException(
                         ShareException.Code.HWID_MISMATCH,
-                        "هذا الإعداد مقفول ومرتبط بجهاز آخر (HWID لا يطابق جهازك: " + localHwid + ")."
+                        "هذا الإعداد مقفول ومرتبط بجهاز آخر."
                 );
             }
         }

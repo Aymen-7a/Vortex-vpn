@@ -13,6 +13,7 @@ import android.view.ViewGroup
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.view.doOnPreDraw
 import androidx.fragment.app.Fragment
 import com.github.vortexvpn.R
 import com.github.vortexvpn.tunnel.VortexLogManager
@@ -21,6 +22,8 @@ class LogsFragment : Fragment(), VortexLogManager.LogListener {
 
     private var scrollLogs: ScrollView? = null
     private var textLogs: TextView? = null
+    private var previousScrollY: Int? = null
+    private var needsInitialPosition = true
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -38,37 +41,62 @@ class LogsFragment : Fragment(), VortexLogManager.LogListener {
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         scrollLogs = view.findViewById(R.id.scroll_logs)
         textLogs = view.findViewById(R.id.text_logs)
-        renderAllLogs()
+        if (previousScrollY == null) {
+            previousScrollY = savedInstanceState?.getInt("logs.scrollY", -1)?.takeIf { it >= 0 }
+        }
+        needsInitialPosition = true
     }
 
     override fun onStart() {
         super.onStart()
         VortexLogManager.addListener(this)
-        renderAllLogs()
+        renderSnapshot(VortexLogManager.getLogs())
     }
 
     override fun onStop() {
-        super.onStop()
         VortexLogManager.removeListener(this)
+        super.onStop()
     }
 
-    private fun renderAllLogs() {
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        val current = scrollLogs
+        val saved = if (current != null) {
+            if (current.canScrollVertically(1)) current.scrollY else null
+        } else previousScrollY
+        outState.putInt("logs.scrollY", saved ?: -1)
+    }
+
+    override fun onDestroyView() {
+        val current = scrollLogs
+        previousScrollY = if (current?.canScrollVertically(1) == true) current.scrollY else null
+        scrollLogs = null
+        textLogs = null
+        super.onDestroyView()
+    }
+
+    private fun renderSnapshot(lines: List<String>) {
         val tv = textLogs ?: return
-        val allText = VortexLogManager.getAllLogsAsText()
-        if (allText.isEmpty()) {
-            tv.setText(R.string.no_logs_yet)
-        } else {
-            tv.text = allText
-            scrollLogs?.post { scrollLogs?.fullScroll(View.FOCUS_DOWN) }
+        val scroll = scrollLogs ?: return
+        val initialPosition = if (needsInitialPosition) previousScrollY else null
+        val followTail = initialPosition == null && !scroll.canScrollVertically(1)
+        val rendered = if (lines.isEmpty()) getString(R.string.no_logs_yet) else lines.joinToString("\n")
+        if (tv.text.toString() == rendered && !needsInitialPosition) return
+        needsInitialPosition = false
+        tv.text = rendered
+        if (followTail || initialPosition != null) {
+            scroll.doOnPreDraw {
+                if (scrollLogs === scroll) scroll.scrollTo(0, initialPosition ?: tv.height)
+            }
         }
     }
 
     override fun onNewLog(formattedLine: String?, allLogs: MutableList<String>?) {
-        renderAllLogs()
+        if (allLogs != null) renderSnapshot(allLogs)
     }
 
     override fun onLogsCleared() {
-        textLogs?.setText(R.string.no_logs_yet)
+        renderSnapshot(emptyList())
     }
 
     override fun onCreateOptionsMenu(menu: Menu, inflater: MenuInflater) {

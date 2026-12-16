@@ -18,7 +18,13 @@ concurrency:
 jobs:
   release:
     name: Build and verify permanently signed APK
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    # The integrated verification push must never enter signing-and-publication here.
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'push' && github.event.head_commit.message != '' &&
+        github.event.before != '238a733c7f402c394b7682328d8a53e8de4f14e0' &&
+        !startsWith(github.event.head_commit.message, 'artifact-only:')))
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:

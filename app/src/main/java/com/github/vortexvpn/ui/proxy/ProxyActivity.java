@@ -9,6 +9,7 @@ import android.view.View;
 import android.widget.AutoCompleteTextView;
 import android.widget.LinearLayout;
 
+import androidx.lifecycle.ViewModelProvider;
 import androidx.activity.EdgeToEdge;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -71,6 +72,8 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
 
     protected ProxyEditTextAdapter adapter;
 
+    private ProfileFormDraft formDraft;
+
     private String label;
     private String subscription;
     private boolean inline;
@@ -108,7 +111,7 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
     private String lastKnownAddress = "";
     private String initialLoadedConfig = null;
     private Proxy pendingShareProxy = null;
-    private boolean pendingShareIncludeCreds = true;
+    private boolean pendingShareIncludeCreds = false;
     private com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy pendingSharePolicy = null;
 
     @Override
@@ -157,26 +160,22 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
         recyclerView.setItemAnimator(null);
 
         // initialize inputs
-        if (!inline) {
-            adapter.addInput("PROFILE_LABEL", getString(R.string.label), label != null ? label : "");
-        }
-        adapter.addGroupTitle("GROUP_PROXY", "Proxy settings");
+        adapter.addGroupTitle("GROUP_PROXY", getString(R.string.ui_editor_proxy_settings));
         initializeInputs(adapter);
         if (hasStreamSettings()) {
-            adapter.addGroupTitle("GROUP_NETWORK", "Transport");
-            adapter.addInput("NETWORK", "Network", Arrays.asList("tcp", "ws", "httpupgrade", "xhttp", "hysteria", "grpc", "kcp"));
-            adapter.addInputAfter("NETWORK", "NETWORK_TCP_HEADER", "TCP Header", Arrays.asList("none", "http"));
-            adapter.addGroupTitle("GROUP_SECURITY", "Security");
-            adapter.addInput("SECURITY", "Security", Arrays.asList("none", "tls", "reality"));
+            adapter.addGroupTitle("GROUP_NETWORK", getString(R.string.ui_editor_transport));
+            adapter.addInput("NETWORK", getString(R.string.network), Arrays.asList("tcp", "ws", "httpupgrade", "xhttp", "hysteria", "grpc", "kcp"));
+            adapter.addInputAfter("NETWORK", "NETWORK_TCP_HEADER", getString(R.string.ui_editor_tcp_header), Arrays.asList("none", "http"));
+            adapter.addGroupTitle("GROUP_SECURITY", getString(R.string.ui_editor_security));
+            adapter.addInput("SECURITY", getString(R.string.ui_editor_security_mode), Arrays.asList("none", "tls", "reality"));
         } else {
             if (cardMethod != null) cardMethod.setVisibility(View.GONE);
             if (cardTunnel != null) cardTunnel.setVisibility(View.GONE);
         }
-        adapter.addGroupTitle("GROUP_MUX", "Multiplex");
-        adapter.addInput("MUX_ENABLED", "Multiplex", Arrays.asList("disabled", "enabled"));
 
-        adapter.addGroupTitle("GROUP_FINALMASK", "Finalmask");
-        adapter.addTextAreaInput("FINALMASK", "Finalmask JSON", "");
+        adapter.addInput("MUX_ENABLED", getString(R.string.ui_editor_multiplex), Arrays.asList("disabled", "enabled"));
+
+        adapter.addTextAreaInput("FINALMASK", getString(R.string.ui_editor_finalmask_json), "");
 
         afterInitializeInputs(adapter);
 
@@ -196,6 +195,25 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
             }
             initialLoadedConfig = new GsonBuilder().setPrettyPrinting().create().toJson(buildOutboundConfig(this.adapter));
         }
+        formDraft = new ViewModelProvider(this).get(ProfileFormDraft.class);
+        ProfileFormDraft.excludeFromViewState(editPayload, editRemoteProxy);
+    }
+
+    @Override
+    protected void onSaveInstanceState(@NonNull Bundle outState) {
+        if (adapter != null) formDraft.captureAdapter(adapter, xhttpDownload);
+        formDraft.capturePrivateFields(editPayload, editRemoteProxy);
+        super.onSaveInstanceState(outState);
+    }
+
+    @Override
+    protected void onRestoreInstanceState(@NonNull Bundle savedInstanceState) {
+        super.onRestoreInstanceState(savedInstanceState);
+        if (adapter != null && formDraft.hasAdapter()) {
+            xhttpDownload = formDraft.downloadSettings();
+            formDraft.restoreAdapter(adapter);
+        }
+        formDraft.restorePrivateFields(editPayload, editRemoteProxy);
     }
 
     private void bindTunnelViews() {
@@ -318,24 +336,6 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
     public boolean onOptionsItemSelected(@NonNull MenuItem item) {
         if (item.getItemId() == android.R.id.home) {
             finish();
-        } else if (item.getItemId() == R.id.rename_profile) {
-            if (!inline) {
-                com.github.vortexvpn.database.ProfileRenameHelper.showRenameDialog(
-                        this,
-                        label,
-                        subscription,
-                        newName -> {
-                            label = newName;
-                            if (getSupportActionBar() != null) {
-                                getSupportActionBar().setTitle(label);
-                            }
-                            if (adapter != null && adapter.exists("PROFILE_LABEL")) {
-                                adapter.setValue("PROFILE_LABEL", label);
-                            }
-                        }
-                );
-            }
-            return true;
         } else if (item.getItemId() == R.id.save) {
 
             // save
@@ -343,18 +343,8 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                 Outbound<T> outbound = buildOutboundConfig(this.adapter);
                 Gson gson = new GsonBuilder().setPrettyPrinting().create();
                 String json = gson.toJson(outbound);
-                Log.d(TAG, json);
 
                 if (!inline) {
-                    if (adapter.exists("PROFILE_LABEL")) {
-                        String editedLabel = adapter.getValue("PROFILE_LABEL").trim();
-                        if (!editedLabel.isEmpty() && !editedLabel.equals(label)) {
-                            com.github.vortexvpn.database.ProfileRenameHelper.renameProfile(
-                                    this, label, editedLabel, subscription
-                            );
-                            label = editedLabel;
-                        }
-                    }
                     ProxyDao proxyDao = AppDatabase.getInstance().proxyDao();
                     boolean configChanged = initialLoadedConfig == null || !initialLoadedConfig.trim().equals(json.trim());
                     if (proxyDao.exists(label, subscription) > 0) {
@@ -375,7 +365,6 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                         VortexVpnService.markConfigStaleIfProfileActive(this, label, subscription);
                     }
                 } else {
-                    Log.i(TAG, "inline result: " + json);
                     Intent intent = new Intent();
                     intent.putExtra("CONFIG", json);
                     setResult(RESULT_OK, intent);
@@ -418,7 +407,7 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                                 exportIntent.addCategory(Intent.CATEGORY_OPENABLE);
                                 exportIntent.setType("application/octet-stream");
                                 exportIntent.putExtra(Intent.EXTRA_TITLE,
-                                        com.github.vortexvpn.ui.ShareUiHelper.sanitizeFilename(proxyToExport.label, ".vtx"));
+                                        "vortex-config.vtx");
                                 startActivityForResult(exportIntent, 1001);
                             }
                         },
@@ -541,17 +530,6 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
     }
 
     protected boolean validateField(String key, String value) {
-        if ("PROFILE_LABEL".equals(key)) {
-            if (value == null || value.trim().isEmpty()) {
-                return false;
-            }
-            String trimmed = value.trim();
-            if (label != null && trimmed.equals(label)) {
-                return true;
-            }
-            String sub = subscription != null ? subscription : "none";
-            return AppDatabase.getInstance().proxyDao().exists(trimmed, sub) == 0;
-        }
         if (key.equals("NETWORK_XHTTP_EXTRA_DOWNLOAD_BTN") && adapter.getValue("NETWORK_XHTTP_EXTRA_SEPARATE_DOWNLOAD").equals("True")) {
             return !xhttpDownload.isEmpty();
         }
@@ -796,7 +774,8 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                 || (chipProxy != null && chipProxy.isChecked()))
                 && (chipTls == null || !chipTls.isChecked());
         String security = this.adapter.getValue("SECURITY");
-        if (tunnelPayloadOrProxyWithoutTls && "tls".equals(security)) {
+        if (tunnelPayloadOrProxyWithoutTls && "tls".equals(security)
+                && ("tcp".equals(outbound.streamSettings.network) || "raw".equals(outbound.streamSettings.network))) {
             security = "none";
         }
         if (security.equals("tls")) {
@@ -1089,22 +1068,21 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                 adapter.removeInputByPrefix("NETWORK_");
                 switch (value) {
                     case "tcp":
-                        adapter.addInputAfter("NETWORK", "NETWORK_TCP_HEADER", "TCP Header", Arrays.asList("none", "http"));
+                        adapter.addInputAfter("NETWORK", "NETWORK_TCP_HEADER", getString(R.string.ui_editor_tcp_header), Arrays.asList("none", "http"));
                         break;
                     case "ws":
-                        adapter.addInputAfter("NETWORK", "NETWORK_WS_PATH", "Websocket Path", (prevWsPath == null || prevWsPath.isEmpty()) ? "/" : prevWsPath);
-                        adapter.addInputAfter("NETWORK", "NETWORK_WS_HOST", "Websocket Host", prevWsHost != null ? prevWsHost : "");
+                        adapter.addInputAfter("NETWORK", "NETWORK_WS_PATH", getString(R.string.ui_editor_ws_path), (prevWsPath == null || prevWsPath.isEmpty()) ? "/" : prevWsPath);
+                        adapter.addInputAfter("NETWORK", "NETWORK_WS_HOST", getString(R.string.ui_editor_ws_host), prevWsHost != null ? prevWsHost : "");
                         break;
                     case "httpupgrade":
-                        adapter.addInputAfter("NETWORK", "NETWORK_HTTPUPGRADE_PATH", "HttpUpgrade Path", (prevHuPath == null || prevHuPath.isEmpty()) ? "/" : prevHuPath);
-                        adapter.addInputAfter("NETWORK", "NETWORK_HTTPUPGRADE_HOST", "HttpUpgrade Host", prevHuHost != null ? prevHuHost : "");
+                        adapter.addInputAfter("NETWORK", "NETWORK_HTTPUPGRADE_PATH", getString(R.string.ui_editor_http_upgrade_path), (prevHuPath == null || prevHuPath.isEmpty()) ? "/" : prevHuPath);
+                        adapter.addInputAfter("NETWORK", "NETWORK_HTTPUPGRADE_HOST", getString(R.string.ui_editor_http_upgrade_host), prevHuHost != null ? prevHuHost : "");
                         break;
                     case "xhttp":
-                        adapter.addInputAfter("NETWORK", "NETWORK_XHTTP_EXTRA", "XHTTP Extra", List.of("Edit JSON", "Manual Input"));
-                        adapter.addGroupTitleAfter("NETWORK", "NETWORK_XHTTP_TITLE_EXTRA", "XHTTP Extra");
-                        adapter.addInputAfter("NETWORK", "NETWORK_XHTTP_HOST", "XHTTP Host", "");
-                        adapter.addInputAfter("NETWORK", "NETWORK_XHTTP_PATH", "XHTTP Path", "/");
-                        adapter.addInputAfter("NETWORK", "NETWORK_XHTTP_MODE", "XHTTP Mode", List.of("auto", "packet-up", "stream-up", "stream-one"));
+                        adapter.addInputAfter("NETWORK", "NETWORK_XHTTP_EXTRA", getString(R.string.ui_editor_xhttp_settings_format), List.of("Edit JSON", "Manual Input"));
+                        adapter.addInputAfter("NETWORK", "NETWORK_XHTTP_HOST", getString(R.string.ui_editor_xhttp_host), "");
+                        adapter.addInputAfter("NETWORK", "NETWORK_XHTTP_PATH", getString(R.string.ui_editor_xhttp_path), "/");
+                        adapter.addInputAfter("NETWORK", "NETWORK_XHTTP_MODE", getString(R.string.ui_editor_xhttp_mode), List.of("auto", "packet-up", "stream-up", "stream-one"));
                         break;
                     case "kcp":
                         adapter.addInputAfter("NETWORK", "NETWORK_KCP_MTU", "KCP MTU", "1350");
@@ -1185,11 +1163,11 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                 String prevTlsPin = adapter.exists("SECURITY_TLS_PINNED_PEER_CERT_SHA256") ? adapter.getValue("SECURITY_TLS_PINNED_PEER_CERT_SHA256") : "";
                 adapter.removeInputByPrefix("SECURITY_");
                 if (value.equals("tls")) {
-                    adapter.addInputAfter("SECURITY", "SECURITY_TLS_SNI", "TLS Server Name", prevTlsSni);
-                    adapter.addInputAfter("SECURITY", "SECURITY_TLS_ALLOW_INSECURE", "Allow Insecure", List.of("True", "False"));
+                    adapter.addInputAfter("SECURITY", "SECURITY_TLS_SNI", getString(R.string.ui_editor_tls_server_name), prevTlsSni);
+                    adapter.addInputAfter("SECURITY", "SECURITY_TLS_ALLOW_INSECURE", getString(R.string.ui_editor_allow_insecure), List.of("True", "False"));
                     adapter.setValue("SECURITY_TLS_ALLOW_INSECURE", prevTlsAllowInsecure);
                     adapter.addInputAfter("SECURITY", "SECURITY_TLS_ALPN", "TLS ALPN", (prevTlsAlpn == null || prevTlsAlpn.isEmpty()) ? "h2,http/1.1" : prevTlsAlpn);
-                    adapter.addInputAfter("SECURITY", "SECURITY_TLS_FINGERPRINT", "TLS Fingerprint", List.of("None", "chrome", "firefox", "random", "randomized"));
+                    adapter.addInputAfter("SECURITY", "SECURITY_TLS_FINGERPRINT", getString(R.string.ui_editor_tls_fingerprint), List.of("None", "chrome", "firefox", "random", "randomized"));
                     adapter.addInputAfter("SECURITY", "SECURITY_TLS_VERIFY_PEER_CERT_BY_NAME", "TLS Verify Peer Cert By Name", prevTlsVerify);
                     adapter.addInputAfter("SECURITY", "SECURITY_TLS_PINNED_PEER_CERT_SHA256", "TLS Pinned Peer Cert SHA256", prevTlsPin);
                 } else if (value.equals("reality")) {
@@ -1246,10 +1224,10 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                         }
                     }
 
-                    adapter.addInputAfter("NETWORK_XHTTP_EXTRA", "NETWORK_XHTTP_EXTRA_SEPARATE_DOWNLOAD", "Separate Download", List.of("False", "True"));
-                    adapter.addGroupTitleAfter("NETWORK_XHTTP_EXTRA", "NETWORK_XHTTP_EXTRA_TITLE_DOWNLOAD", "XHTTP Separate Download");
+                    adapter.addInputAfter("NETWORK_XHTTP_EXTRA", "NETWORK_XHTTP_EXTRA_SEPARATE_DOWNLOAD", getString(R.string.ui_editor_separate_download), List.of("False", "True"));
 
-                    adapter.addTextAreaInputAfter("NETWORK_XHTTP_EXTRA", "NETWORK_XHTTP_EXTRA_HEADERS", "Headers", "");
+
+                    adapter.addTextAreaInputAfter("NETWORK_XHTTP_EXTRA", "NETWORK_XHTTP_EXTRA_HEADERS", getString(R.string.ui_editor_headers), "");
                     adapter.addInputAfter("NETWORK_XHTTP_EXTRA", "NETWORK_XHTTP_EXTRA_XMUX", "XMux Settings", List.of("Disable", "Enabled"));
 
                     adapter.addInputAfter("NETWORK_XHTTP_EXTRA", "NETWORK_XHTTP_EXTRA_SERVER_MAX_HEADER_BYTES", "serverMaxHeaderBytes", "8192");
@@ -1392,8 +1370,8 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                         } catch (JsonSyntaxException ignored) {}
                     }
 
-                    adapter.addTextAreaInputAfter("NETWORK_XHTTP_EXTRA", "NETWORK_XHTTP_EXTRA_JSON", "XHTTP Extra", "");
-                    adapter.addGroupTitleAfter("NETWORK_XHTTP_EXTRA", "NETWORK_XHTTP_EXTRA_TITLE", "XHTTP Extras");
+                    adapter.addTextAreaInputAfter("NETWORK_XHTTP_EXTRA", "NETWORK_XHTTP_EXTRA_JSON", getString(R.string.ui_editor_xhttp_settings_json), "");
+
                     adapter.setValue("NETWORK_XHTTP_EXTRA_JSON", new GsonBuilder().setPrettyPrinting().create().toJson(extra));
                 }
                 break;
@@ -1457,6 +1435,13 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, @Nullable Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == 1001
+                && (resultCode != RESULT_OK || data == null || data.getData() == null)) {
+            if (pendingSharePolicy != null) pendingSharePolicy.password = "";
+            pendingSharePolicy = null;
+            pendingShareProxy = null;
+            return;
+        }
 
         if (data == null) return;
 
@@ -1472,29 +1457,17 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
             final android.content.Context appCtx = getApplicationContext();
             AppDatabase.getIoExecutor().execute(() -> {
                 try {
-                    if (policy != null && (policy.expiresAtMillis > 0L || policy.presetDurationMillis > 0L)) {
-                        com.github.vortexvpn.service.sharing.SecureTimeKeeper.syncTrustedTimeBlocking(appCtx, false);
-                    }
-                    try (java.io.OutputStream os = appCtx.getContentResolver().openOutputStream(targetUri)) {
-                        if (os != null) {
-                            byte[] bytes = com.github.vortexvpn.service.sharing.ShareEngine.exportVtxBytes(
-                                    appCtx,
-                                    java.util.Collections.singletonList(proxyToExport),
-                                    includeCreds,
-                                    policy
-                            );
-                            os.write(bytes);
-                            runOnUiThread(() -> {
-                                if (!isFinishing() && !isDestroyed()) {
-                                    android.widget.Toast.makeText(this, R.string.export_vtx_success, android.widget.Toast.LENGTH_SHORT).show();
-                                }
-                            });
+                    com.github.vortexvpn.ui.ShareUiHelper.writeProtectedVtx(
+                            appCtx, targetUri, proxyToExport, includeCreds, policy);
+                    runOnUiThread(() -> {
+                        if (!isFinishing() && !isDestroyed()) {
+                            android.widget.Toast.makeText(this, R.string.export_vtx_success, Toast.LENGTH_SHORT).show();
                         }
-                    }
+                    });
                 } catch (Exception e) {
                     runOnUiThread(() -> {
                         if (!isFinishing() && !isDestroyed()) {
-                            android.widget.Toast.makeText(this, e.getMessage(), android.widget.Toast.LENGTH_LONG).show();
+                            android.widget.Toast.makeText(this, com.github.vortexvpn.ui.ShareUiHelper.shareExportFailureMessage(this, e), android.widget.Toast.LENGTH_LONG).show();
                         }
                     });
                 }

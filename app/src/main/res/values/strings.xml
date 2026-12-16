@@ -143,9 +143,11 @@
     <string name="app">Application</string>
     <string name="backup_or_restore">Backup &amp; Restore</string>
     <string name="restore">Restore</string>
-    <string name="backup_help">Includes:\n- All profiles\n- Routing rules\n- DNS settings\n- Subscriptions</string>
+    <string name="backup_help">Backups are encrypted. Keep the original encrypted files for protected profiles, which are not exported in backups.</string>
     <string name="restore_help">Select a backup file (.vtx or .zip) to restore your profiles and settings.</string>
     <string name="backup_finished">Backup saved successfully</string>
+    <string name="backup_password_title">Protect the backup</string>
+    <string name="backup_password_message">Set a password for this backup. Keep it separate from the backup file.</string>
     <string name="backup_error">"Backup error: "</string>
     <string name="restore_error">"Restore error: "</string>
     <string name="restore_finished">Restore completed successfully</string>
@@ -220,6 +222,7 @@
     <string name="ssh_account_title">SSH Account</string>
     <string name="ssh_host_port">SSH Host:Port</string>
     <string name="ssh_username">SSH Username</string>
+    <string name="ssh_host_key">SSH host key SHA256 fingerprint (optional)</string>
     <string name="ssh_password">SSH Password</string>
     <string name="ovpn_connection_title">Connection</string>
     <string name="ovpn_remote_host_port">Remote Host:Port</string>
@@ -264,6 +267,15 @@
     <string name="share_copy_vortex_link">Copy Vortex Link</string>
     <string name="share_copy_standard_link">Copy Standard Link</string>
     <string name="share_show_qr_code">QR Code</string>
+    <string name="share_vtx_via_apps">Share encrypted file</string>
+    <string name="share_file_export_failed">Could not create or share the encrypted file.</string>
+    <string name="share_file_import_failed">Could not open this settings file.</string>
+    <string name="share_file_integrity_failed">The app could not verify its integrity. Encrypted sharing is unavailable; your VPN connection was not changed.</string>
+    <string name="protected_profile_expired">The protected profile has expired. Select an active profile.</string>
+    <string name="protected_profile_unavailable">This protected profile could not be authenticated.</string>
+    <string name="share_file_protected_required">This share must contain an encrypted .vtx file.</string>
+    <string name="share_set_password_for_credentials">Set a password before sharing credentials.</string>
+    <string name="share_use_vtx_for_protection">Use the encrypted .vtx file to keep these protections.</string>
     <string name="share_via_apps">Share Link</string>
     <string name="share_export_vtx_file">Export File (.vtx)</string>
     <string name="share_export_ovpn_file">Export File (.ovpn)</string>

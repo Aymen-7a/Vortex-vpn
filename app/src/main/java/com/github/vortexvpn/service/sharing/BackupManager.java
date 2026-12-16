@@ -20,11 +20,16 @@ import com.github.vortexvpn.database.Subscription;
 public class BackupManager {
 
     public static class BackupOptions {
-        public boolean includeCredentials = true;
+        public boolean includeCredentials = false;
         public boolean includeSubscriptions = true;
         public boolean includeRules = true;
         public boolean includeDns = true;
         public VortexCryptoEngine.SecurityPolicy securityPolicy = new VortexCryptoEngine.SecurityPolicy();
+
+        // Subscriptions, DNS and rules can contain credential-bearing URLs or references.
+        public boolean needsPassword() {
+            return includeCredentials || includeSubscriptions || includeRules || includeDns;
+        }
     }
 
     public static SharePayload buildBackupPayload(
@@ -98,12 +103,46 @@ public class BackupManager {
             BackupOptions options,
             OutputStream outputStream
     ) throws ShareException {
-        SharePayload payload = buildBackupPayload(context, selectedProxies, options);
-        VortexFileCodec.encodeToStream(
-                context,
-                payload,
-                options != null ? options.securityPolicy : null,
-                outputStream
-        );
+        byte[] archive = encodeProtectedBackup(context, selectedProxies, options);
+        try {
+            outputStream.write(archive);
+        } catch (java.io.IOException writeFailed) {
+            throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Could not write settings backup.");
+        } finally {
+            VortexCryptoEngine.zeroize(archive);
+        }
+    }
+
+    /** Encrypts before the caller opens the export destination. Legacy files can still be imported. */
+    public static byte[] encodeProtectedBackup(
+            Context context, List<Proxy> selectedProxies, BackupOptions options) throws ShareException {
+        BackupOptions selected = options != null ? options : new BackupOptions();
+        VortexCryptoEngine.SecurityPolicy configured = selected.securityPolicy;
+        VortexCryptoEngine.SecurityPolicy policy = new VortexCryptoEngine.SecurityPolicy();
+        policy.encrypt = true;
+        policy.domainContext = VortexCryptoEngine.CONTEXT_FILE;
+        if (configured != null) {
+            policy.password = configured.password;
+            policy.targetHwid = configured.targetHwid;
+            policy.lockConfigReadOnly = configured.lockConfigReadOnly;
+            policy.expiresAtMillis = configured.expiresAtMillis;
+            policy.presetDurationMillis = configured.presetDurationMillis;
+            policy.envelopeVersion = configured.envelopeVersion;
+        }
+        try {
+            if (selected.needsPassword() && (policy.password == null || policy.password.trim().isEmpty())) {
+                throw new ShareException(ShareException.Code.PASSWORD_REQUIRED, "Set a password for this settings backup.");
+            }
+            SharePayload payload = buildBackupPayload(context, selectedProxies, selected);
+            byte[] archive = VortexFileCodec.encodeToBytes(context, payload, policy);
+            if (archive.length > VortexFileCodec.MAX_ARCHIVE_FILE_SIZE_BYTES) {
+                VortexCryptoEngine.zeroize(archive);
+                throw new ShareException(ShareException.Code.SIZE_LIMIT_EXCEEDED, "Settings backup exceeds the import limit.");
+            }
+            return archive;
+        } finally {
+            policy.password = "";
+            if (configured != null) configured.password = "";
+        }
     }
 }

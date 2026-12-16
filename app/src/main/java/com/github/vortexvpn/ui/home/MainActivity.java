@@ -1,6 +1,9 @@
 package com.github.vortexvpn.ui.home;
 
 import android.Manifest;
+import android.animation.ValueAnimator;
+import android.content.Intent;
+import android.net.Uri;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
@@ -12,11 +15,15 @@ import androidx.appcompat.app.ActionBar;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
+import androidx.core.content.IntentCompat;
 import androidx.fragment.app.Fragment;
+import androidx.fragment.app.FragmentManager;
+import androidx.fragment.app.FragmentTransaction;
 
 import com.google.android.material.bottomnavigation.BottomNavigationView;
 
 import com.github.vortexvpn.R;
+import com.github.vortexvpn.service.sharing.ProtectedShareFileProvider;
 import com.github.vortexvpn.ui.BlackBackground;
 
 public class MainActivity extends AppCompatActivity {
@@ -32,8 +39,6 @@ public class MainActivity extends AppCompatActivity {
         EdgeToEdge.enable(this);
         setContentView(R.layout.activity_main);
 
-        ActionBar actionBar = getSupportActionBar();
-
         // request notification permission
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -45,61 +50,69 @@ public class MainActivity extends AppCompatActivity {
             }
         }
 
-        // show home by default
-        if (savedInstanceState == null) {
-            currentNavId = R.id.home;
-            getSupportFragmentManager()
-                    .beginTransaction()
-                    .replace(R.id.nav_host_fragment, new HomeFragment())
-                    .commit();
-            if (actionBar != null) {
-                actionBar.setTitle(R.string.app_name);
-            }
-        } else {
-            currentNavId = savedInstanceState.getInt("CURRENT_NAV_ID", R.id.home);
-        }
+        int restoredTab = savedInstanceState != null
+                ? savedInstanceState.getInt("CURRENT_NAV_ID", R.id.home)
+                : R.id.home;
+        if (titleForTab(restoredTab) == 0) restoredTab = R.id.home;
 
         BottomNavigationView navigationView = findViewById(R.id.navView);
-        navigationView.setOnItemSelectedListener(item -> {
-            int itemId = item.getItemId();
-            if (itemId == currentNavId && getSupportFragmentManager().findFragmentById(R.id.nav_host_fragment) != null) {
-                return true;
-            }
-
-            Fragment fragment = null;
-            int titleRes = 0;
-            if (itemId == R.id.home) {
-                fragment = new HomeFragment();
-                titleRes = R.string.app_name;
-            } else if (itemId == R.id.proxies) {
-                fragment = new ProxiesFragment2();
-                titleRes = R.string.proxies;
-            } else if (itemId == R.id.logs) {
-                fragment = new LogsFragment();
-                titleRes = R.string.logs_tab;
-            } else if (itemId == R.id.settings) {
-                fragment = new AllSettingsFragment();
-                titleRes = R.string.settings;
-            }
-
-            if (fragment != null) {
-                currentNavId = itemId;
-                getSupportFragmentManager()
-                        .beginTransaction()
-                        .setCustomAnimations(R.anim.m3_fade_through_in, R.anim.m3_fade_through_out)
-                        .replace(R.id.nav_host_fragment, fragment)
-                        .commit();
-                if (actionBar != null && titleRes != 0) {
-                    actionBar.setTitle(titleRes);
-                }
-                return true;
-            }
-
-            return false;
-        });
+        switchTab(restoredTab, false);
+        navigationView.setSelectedItemId(restoredTab);
+        navigationView.setOnItemSelectedListener(item -> switchTab(item.getItemId(), true));
         if (savedInstanceState == null) {
             handleIncomingShareIntent(getIntent());
         }
+    }
+
+    private static int titleForTab(int tab) {
+        if (tab == R.id.home) return R.string.app_name;
+        if (tab == R.id.proxies) return R.string.proxies;
+        if (tab == R.id.logs) return R.string.logs_tab;
+        if (tab == R.id.settings) return R.string.settings;
+        return 0;
+    }
+
+    private static Fragment createTab(int tab) {
+        if (tab == R.id.proxies) return new ProxiesFragment2();
+        if (tab == R.id.logs) return new LogsFragment();
+        if (tab == R.id.settings) return new AllSettingsFragment();
+        return new HomeFragment();
+    }
+
+    private boolean switchTab(int tab, boolean animate) {
+        int titleRes = titleForTab(tab);
+        if (titleRes == 0) return false;
+        FragmentManager fm = getSupportFragmentManager();
+        if (fm.isStateSaved()) return false;
+        String tag = "vortex.tab." + tab;
+        Fragment current = fm.getPrimaryNavigationFragment();
+        if (current == null) current = fm.findFragmentById(R.id.nav_host_fragment);
+        Fragment next = fm.findFragmentByTag(tag);
+        if (current == null || current != next) {
+            FragmentTransaction update = fm.beginTransaction().setReorderingAllowed(true);
+            if (animate && current != null && ValueAnimator.areAnimatorsEnabled()) {
+                update.setCustomAnimations(R.animator.tab_fade_in, R.animator.tab_fade_out);
+            }
+            if (current != null) {
+                if (current.getTag() == null) {
+                    update.remove(current);
+                } else {
+                    // Preserve the Fragment and its saved View state, but stop off-screen work.
+                    update.detach(current);
+                }
+            }
+            if (next == null) {
+                next = createTab(tab);
+                update.add(R.id.nav_host_fragment, next, tag);
+            } else {
+                update.attach(next);
+            }
+            update.setPrimaryNavigationFragment(next).commitNow();
+        }
+        currentNavId = tab;
+        ActionBar actionBar = getSupportActionBar();
+        if (actionBar != null) actionBar.setTitle(titleRes);
+        return true;
     }
 
     @Override
@@ -125,21 +138,34 @@ public class MainActivity extends AppCompatActivity {
         handleIncomingShareIntent(intent);
     }
 
-    private void handleIncomingShareIntent(android.content.Intent intent) {
-        if (intent == null || intent.getData() == null) return;
+    private void handleIncomingShareIntent(Intent intent) {
+        if (intent == null) return;
         String action = intent.getAction();
-        if (!android.content.Intent.ACTION_VIEW.equals(action)) return;
+        boolean protectedOnly = ProtectedShareFileProvider.MIME_TYPE.equalsIgnoreCase(intent.getType());
+        Uri uri;
+        if (protectedOnly && Intent.ACTION_SEND.equals(action)) {
+            try {
+                uri = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri.class);
+            } catch (RuntimeException malformedShare) {
+                return;
+            }
+        } else if (Intent.ACTION_VIEW.equals(action)) {
+            uri = intent.getData();
+        } else {
+            return;
+        }
+        if (uri == null) return;
 
-        android.net.Uri uri = intent.getData();
         String scheme = uri.getScheme();
-        if (com.github.vortexvpn.service.sharelink.ShareLinkRegistry.isSupportedShareScheme(uri.toString())) {
+        if (!protectedOnly
+                && com.github.vortexvpn.service.sharelink.ShareLinkRegistry.isSupportedShareScheme(uri.toString())) {
             com.github.vortexvpn.ui.ShareUiHelper.inspectAndShowTextImport(
                     this,
                     uri.toString(),
                     null,
                     null
             );
-        } else if ("content".equalsIgnoreCase(scheme) || "file".equalsIgnoreCase(scheme)) {
+        } else if ("content".equalsIgnoreCase(scheme)) {
             final android.content.Context appCtx = getApplicationContext();
             com.github.vortexvpn.database.AppDatabase.getIoExecutor().execute(() -> {
                 try (java.io.InputStream is = appCtx.getContentResolver().openInputStream(uri)) {
@@ -151,8 +177,13 @@ public class MainActivity extends AppCompatActivity {
                         if (isFinishing() || isDestroyed()) {
                             return;
                         }
-                        com.github.vortexvpn.ui.ShareUiHelper.inspectAndShowFileImport(
-                                MainActivity.this, rawBytes, null, null);
+                        if (protectedOnly) {
+                            com.github.vortexvpn.ui.ShareUiHelper.inspectAndShowProtectedFileImport(
+                                    MainActivity.this, rawBytes);
+                        } else {
+                            com.github.vortexvpn.ui.ShareUiHelper.inspectAndShowFileImport(
+                                    MainActivity.this, rawBytes, null, null);
+                        }
                     });
                 } catch (Exception e) {
                     runOnUiThread(() -> {
@@ -161,7 +192,7 @@ public class MainActivity extends AppCompatActivity {
                         }
                         new androidx.appcompat.app.AlertDialog.Builder(MainActivity.this)
                                 .setTitle(R.string.error)
-                                .setMessage(e.getMessage())
+                                .setMessage(R.string.share_file_import_failed)
                                 .setPositiveButton(R.string.ok, null)
                                 .show();
                     });

@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="ui_editor_allow_insecure">السماح بشهادات غير موثّقة</string>
+    <string name="ui_editor_cipher">طريقة التشفير</string>
+    <string name="ui_editor_finalmask_json">إعدادات Finalmask بصيغة JSON</string>
+    <string name="ui_editor_flow">تدفق VLESS</string>
+    <string name="ui_editor_headers">الترويسات</string>
+    <string name="ui_editor_http_upgrade_host">مضيف HTTP Upgrade</string>
+    <string name="ui_editor_http_upgrade_path">مسار HTTP Upgrade</string>
+    <string name="ui_editor_invalid_value">قيمة غير صالحة</string>
+    <string name="ui_editor_multiplex">تعدد الإرسال</string>
+    <string name="ui_editor_proxy_settings">إعدادات الوكيل</string>
+    <string name="ui_editor_security">حماية النقل</string>
+    <string name="ui_editor_security_mode">طريقة الحماية</string>
+    <string name="ui_editor_separate_download">مسار تنزيل مستقل</string>
+    <string name="ui_editor_tcp_header">ترويسة TCP</string>
+    <string name="ui_editor_tls_fingerprint">بصمة TLS</string>
+    <string name="ui_editor_tls_server_name">اسم خادم TLS</string>
+    <string name="ui_editor_transport">النقل</string>
+    <string name="ui_editor_vless_encryption">تشفير VLESS</string>
+    <string name="ui_editor_vmess_encryption">تشفير VMess</string>
+    <string name="ui_editor_ws_host">مضيف WebSocket</string>
+    <string name="ui_editor_ws_path">مسار WebSocket</string>
+    <string name="ui_editor_xhttp_host">مضيف XHTTP</string>
+    <string name="ui_editor_xhttp_mode">وضع XHTTP</string>
+    <string name="ui_editor_xhttp_path">مسار XHTTP</string>
+    <string name="ui_editor_xhttp_settings_format">طريقة إدخال إعدادات XHTTP</string>
+    <string name="ui_editor_xhttp_settings_json">إعدادات XHTTP بصيغة JSON</string>
+</resources>

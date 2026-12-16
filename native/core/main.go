@@ -1,9 +1,6 @@
-package main
+//go:build android
 
-/*
-#include <jni.h>
-*/
-import "C"
+package main
 
 import (
 	"bufio"
@@ -56,12 +53,12 @@ var (
 	ipcWriteLock sync.Mutex
 
 	protectLock     sync.Mutex
-	protectDone     = make(chan int, 1)
+	protectDone     = make(chan bool, 1)
 	findProcessLock sync.Mutex
 	findProcessDone = make(chan int, 1) // uid
 )
 
-func protectFd(fd uintptr) {
+func protectFd(fd uintptr) bool {
 	protectLock.Lock()
 	defer protectLock.Unlock()
 
@@ -69,14 +66,17 @@ func protectFd(fd uintptr) {
 	err := sendProtectRequest(ipcConn, int(fd))
 	ipcWriteLock.Unlock()
 	if err != nil {
-		log(fmt.Sprintf("protectFd %d send error: %v", fd, err))
-		return
+		_ = ipcConn.Close()
+		return false
 	}
 
 	select {
-	case <-protectDone:
+	case ok := <-protectDone:
+		return ok
 	case <-time.After(5 * time.Second):
-		log(fmt.Sprintf("protectFd %d ack timeout", fd))
+		// A late acknowledgement must never authorize the next descriptor.
+		_ = ipcConn.Close()
+		return false
 	}
 }
 
@@ -169,9 +169,9 @@ ipcLoop:
 		case "pong":
 			// heartbeat acknowledged
 
-		case "protect_ack":
+		case "protect_ack", "protect_error":
 			select {
-			case protectDone <- 1:
+			case protectDone <- (splits[0] == "protect_ack"):
 			default:
 			}
 
@@ -192,8 +192,9 @@ ipcLoop:
 
 		case "stats":
 			up, down := vortexcoreStats()
+			checkUp, checkDown := inboundStats("verifier-in")
 			ipcWriteLock.Lock()
-			_, err := fmt.Fprintf(ipcConn, "stats_resp %d %d\n", up, down)
+			_, err := fmt.Fprintf(ipcConn, "stats_resp %d %d %d %d\n", up, down, checkUp, checkDown)
 			ipcWriteLock.Unlock()
 			if err != nil {
 				log("ipc write stats_resp error: " + err.Error())

@@ -147,19 +147,6 @@ public class ProxyChainActivity extends AppCompatActivity {
         if (item.getItemId() == android.R.id.home) {
             finish();
             return true;
-        } else if (item.getItemId() == R.id.rename_profile) {
-            com.github.vortexvpn.database.ProfileRenameHelper.showRenameDialog(
-                    this,
-                    label,
-                    subscription,
-                    newName -> {
-                        label = newName;
-                        if (getSupportActionBar() != null) {
-                            getSupportActionBar().setTitle(label);
-                        }
-                    }
-            );
-            return true;
         } else if (item.getItemId() == R.id.save) {
 
             if (proxyChains.isEmpty()) {

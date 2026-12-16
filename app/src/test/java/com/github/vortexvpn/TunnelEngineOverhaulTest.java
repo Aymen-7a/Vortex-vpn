@@ -44,7 +44,7 @@ import com.github.vortexvpn.tunnel.LocalTunnelEngine.ConnectionMode;
 import com.github.vortexvpn.tunnel.LocalTunnelEngine.PayloadFinalKind;
 import com.github.vortexvpn.tunnel.LocalTunnelEngine.TunnelException;
 import com.github.vortexvpn.tunnel.LocalTunnelEngine.TunnelLayerPlan;
-import com.github.vortexvpn.tunnel.OpenVpnTunnelEngine;
+import com.github.vortexvpn.tunnel.OpenVpnProfile;
 import com.github.vortexvpn.tunnel.VortexLogManager;
 import com.github.vortexvpn.tunnel.VortexLogManager.ErrorCode;
 import com.github.vortexvpn.tunnel.VortexTunnelSettings;
@@ -214,8 +214,8 @@ public class TunnelEngineOverhaulTest {
         plan = LocalTunnelEngine.buildLayerPlan("vless", "ws", "tls", vt);
         assertEquals(ConnectionMode.PROXY_TLS_PAYLOAD, plan.mode);
         assertTrue(plan.engineOwnsTls);
-        assertTrue(plan.engineOwnsWebSocket);
-        assertEquals("tcp", plan.effectiveXrayNetwork);
+        assertFalse(plan.engineOwnsWebSocket);
+        assertEquals("ws", plan.effectiveXrayNetwork);
         assertEquals("none", plan.effectiveXraySecurity);
     }
 
@@ -232,17 +232,13 @@ public class TunnelEngineOverhaulTest {
             assertEquals(ErrorCode.UNSUPPORTED_COMBINATION, e.errorCode);
         }
 
-        // 2. OpenVpnTunnelEngine.start() with UDP + Proxy enabled
-        OpenVpnSettings ovpnUdp = new OpenVpnSettings();
-        ovpnUdp.proto = "udp";
-        ovpnUdp.remoteHostPort = "127.0.0.1:1194";
+        // 2. The native OpenVPN UDP transport cannot use a TCP proxy.
         VortexTunnelSettings vtProxy = new VortexTunnelSettings();
         vtProxy.useProxy = true;
         vtProxy.proxyEnabled = true;
         vtProxy.remoteProxy = "127.0.0.1:8080";
-        OpenVpnTunnelEngine ovpnEngine = new OpenVpnTunnelEngine(null, ovpnUdp, vtProxy, "127.0.0.1", 1194);
         try {
-            ovpnEngine.start();
+            LocalTunnelEngine.buildLayerPlan("openvpn", "udp", "none", vtProxy);
             fail("Expected UNSUPPORTED_COMBINATION when starting OpenVPN UDP with Proxy");
         } catch (Exception e) {
             assertTrue(e instanceof TunnelException);
@@ -271,7 +267,7 @@ public class TunnelEngineOverhaulTest {
 
     @Test
     public void testStandardDirectWebSocketLinkPreservesDomainHostAndPath() throws Exception {
-        String uri = "vless://test@3smarty.uk.myclaude.co.uk:80?type=ws&host=smarty.uk&path=%2F44504%2Fntls&security=none#test";
+        String uri = "vless://test@direct.example:80?type=ws&host=t.example&path=%2F44504%2Fntls&security=none#test";
         Proxy proxy = ShareLinkRegistry.parse(uri);
         assertNotNull(proxy);
         assertEquals("vless", proxy.protocol);
@@ -280,16 +276,16 @@ public class TunnelEngineOverhaulTest {
         Gson gson = new Gson();
         @SuppressWarnings("unchecked")
         Outbound<VlessSettings> outbound = (Outbound<VlessSettings>) VortexVpnService.parseTypedOutbound(gson, proxy.protocol, proxy.config);
-        assertEquals("3smarty.uk.myclaude.co.uk", outbound.settings.vnext.get(0).address);
+        assertEquals("direct.example", outbound.settings.vnext.get(0).address);
         assertEquals(80, outbound.settings.vnext.get(0).port);
         assertEquals("ws", outbound.streamSettings.network);
-        assertEquals("smarty.uk", outbound.streamSettings.wsSettings.host);
+        assertEquals("t.example", outbound.streamSettings.wsSettings.host);
         assertEquals("/44504/ntls", outbound.streamSettings.wsSettings.path);
         assertEquals("none", outbound.streamSettings.security);
 
-        VortexVpnService.preserveHostAndSniBeforeResolve(outbound, "3smarty.uk.myclaude.co.uk");
-        assertEquals("3smarty.uk.myclaude.co.uk", outbound.settings.vnext.get(0).address);
-        assertEquals("smarty.uk", outbound.streamSettings.wsSettings.host);
+        VortexVpnService.preserveHostAndSniBeforeResolve(outbound, "direct.example");
+        assertEquals("direct.example", outbound.settings.vnext.get(0).address);
+        assertEquals("t.example", outbound.streamSettings.wsSettings.host);
         assertEquals("/44504/ntls", outbound.streamSettings.wsSettings.path);
     }
 
@@ -660,7 +656,7 @@ public class TunnelEngineOverhaulTest {
         outbound.vortexTunnel.customPayload = "GET / HTTP/1.1[crlf]Host: [host][crlf][crlf]";
         outbound.vortexTunnel.useProxy = true;
         outbound.vortexTunnel.proxyEnabled = true;
-        outbound.vortexTunnel.remoteProxy = "api.braintreegateway.com:80";
+        outbound.vortexTunnel.remoteProxy = "www.proxy.example:80";
         reparsedTrojan.config = gson.toJson(outbound);
 
         String darkTunnelUri = new com.github.vortexvpn.service.sharelink.DarkTunnelShareLinkParser().marshal(reparsedTrojan);
@@ -670,7 +666,7 @@ public class TunnelEngineOverhaulTest {
         assertEquals("trojan", restoredFromDt.protocol);
         assertEquals("TrojanTest", restoredFromDt.label);
         assertTrue(restoredFromDt.config.contains("my_secret_pass@123"));
-        assertTrue(restoredFromDt.config.contains("api.braintreegateway.com:80"));
+        assertTrue(restoredFromDt.config.contains("www.proxy.example:80"));
 
         String vortexUri = ShareLinkRegistry.marshal(reparsedTrojan);
         assertTrue("ShareLinkRegistry.marshal with active payload must marshal as vortexvpn://import/v1/",
@@ -679,7 +675,7 @@ public class TunnelEngineOverhaulTest {
         assertEquals("trojan", restoredFromVortex.protocol);
         assertEquals("TrojanTest", restoredFromVortex.label);
         assertTrue(restoredFromVortex.config.contains("my_secret_pass@123"));
-        assertTrue(restoredFromVortex.config.contains("api.braintreegateway.com:80"));
+        assertTrue(restoredFromVortex.config.contains("www.proxy.example:80"));
     }
 
     @Test
@@ -884,8 +880,8 @@ public class TunnelEngineOverhaulTest {
         vt.useProxy = true;
         vt.proxyEnabled = true;
         vt.useTls = false;
-        vt.remoteProxy = "api.braintreegateway.com:80";
-        vt.customPayload = "POST / HTTP/1.1[crlf]Host: smarty.uk[crlf][crlf]"
+        vt.remoteProxy = "www.proxy.example:80";
+        vt.customPayload = "POST / HTTP/1.1[crlf]Host: t.example[crlf][crlf]"
                 + "CF-RAY /14021/ HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf]"
                 + "Connection: Keep-Alive[crlf]User-Agent: [ua][crlf]Upgrade: websocket[crlf][crlf]";
 
@@ -1302,13 +1298,15 @@ public class TunnelEngineOverhaulTest {
                     if ((b0 & 0x0F) == 0x9) {
                         pingReceivedCount.incrementAndGet();
                         int len = b1 & 0x7F;
-                        if ((b1 & 0x80) != 0) {
-                            in.read(new byte[4 + len]);
-                        } else if (len > 0) {
-                            in.read(new byte[len]);
-                        }
-                        // Reply with unmasked RFC 6455 Pong frame (0x8A, len 0)
-                        out.write(new byte[]{(byte) 0x8A, 0x00});
+                        byte[] mask = new byte[4];
+                        byte[] body = new byte[len];
+                        java.io.DataInputStream data = new java.io.DataInputStream(in);
+                        data.readFully(mask);
+                        data.readFully(body);
+                        for (int k = 0; k < len; k++) body[k] ^= mask[k & 3];
+                        // RFC 6455 requires a Pong to echo the Ping's application data.
+                        out.write(new byte[]{(byte) 0x8A, (byte) len});
+                        out.write(body);
                         out.flush();
                     }
                 } catch (Exception ignored) {
@@ -1319,18 +1317,16 @@ public class TunnelEngineOverhaulTest {
 
             VortexTunnelSettings vt = new VortexTunnelSettings();
             vt.usePayload = true;
-            vt.useProxy = true;
-            vt.proxyEnabled = true;
-            vt.remoteProxy = "127.0.0.1:" + proxyPort;
             vt.customPayload = "GET /ws HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]";
 
-            LocalTunnelEngine engine = new LocalTunnelEngine(null, vt, "vpn.xserver.cc.cd", 443, "ws", "vpn.xserver.cc.cd", "/ws");
+            LocalTunnelEngine engine = new LocalTunnelEngine(null, vt, "127.0.0.1", proxyPort, "ws", "ws.example", "/ws");
             engine.setRelayIdleTimeoutMs(180, 2);
             int localPort = engine.start();
             engine.markTunnelVerified();
 
             try (Socket client = new Socket("127.0.0.1", localPort)) {
-                Thread.sleep(320);
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+                while (engine.getLastPongReceivedTimeMs() == 0 && System.nanoTime() < deadline) Thread.sleep(10);
                 assertTrue("Engine must send RFC 6455 Ping on idle WebSocket stream", pingReceivedCount.get() >= 1);
                 assertTrue("Engine must record RFC 6455 Pong receipt timestamp", engine.getLastPongReceivedTimeMs() > 0);
             } finally {
@@ -1386,7 +1382,7 @@ public class TunnelEngineOverhaulTest {
             });
             t.setDaemon(true);
             t.start();
-            assertTrue("Stage 2 IP literal probe must succeed when IP routing works",
+            assertFalse("A redirect is not proof of VPN connectivity, even for an IP target",
                     service.probeIpLiteralViaLocalSocks5(socksPort, "1.1.1.1", 80, 2000));
             t.join(2000);
         }
@@ -1437,33 +1433,33 @@ public class TunnelEngineOverhaulTest {
     public void testAll14UserPayloadsFormattingAndOutletRoutingAndConnectVsGetRules() throws Exception {
         String[] userPayloads = new String[]{
                 // 1. Payload WS
-                "GET / HTTP/1.1[crlf]Host: ben.northsmarty.co.uk[crlf]Upgrade: websocket[crlf][crlf]",
+                "GET / HTTP/1.1[crlf]Host: vpn.edge-test.example[crlf]Upgrade: websocket[crlf][crlf]",
                 // 2. Payload WSS
-                "GET wss://BUG/ HTTP/1.1[crlf]Host: ben.northsmarty.co.uk[crlf]Upgrade: websocket[crlf][crlf]",
+                "GET wss://BUG/ HTTP/1.1[crlf]Host: vpn.edge-test.example[crlf]Upgrade: websocket[crlf][crlf]",
                 // 3. Payload OPENVPN
                 "POST http://BUG/ HTTP/1.1[crlf]Content-Length: 10000000000000[crlf][crlf]",
                 // 4. Payload OPENVPN WS
-                "GET / HTTP/1.1[crlf]Host: ben.northsmarty.co.uk[crlf]X-Real-Host: 127.0.0.1:1194[crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]",
+                "GET / HTTP/1.1[crlf]Host: vpn.edge-test.example[crlf]X-Real-Host: 127.0.0.1:1194[crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]",
                 // 5. Payload ENHANCED (has [bug] and trailing [split]HTTP/1.1[crlf][crlf])
-                "HEAD / HTTP/1.1[crlf]Host: [bug][crlf][crlf]PATCH / HTTP/1.1[crlf]Host: ben.northsmarty.co.uk[crlf]Upgrade: websocket[crlf][crlf][split]HTTP/1.1[crlf][crlf]",
+                "HEAD / HTTP/1.1[crlf]Host: [bug][crlf][crlf]PATCH / HTTP/1.1[crlf]Host: vpn.edge-test.example[crlf]Upgrade: websocket[crlf][crlf][split]HTTP/1.1[crlf][crlf]",
                 // 6. Payload POST-CF
-                "POST / HTTP/1.1[crlf]Host: ben.northsmarty.co.uk[crlf][crlf]CF-RAY / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf]Connection: Keep-Alive[crlf]User-Agent: [ua][crlf]Upgrade: websocket[crlf][crlf]",
+                "POST / HTTP/1.1[crlf]Host: vpn.edge-test.example[crlf][crlf]CF-RAY / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf]Connection: Keep-Alive[crlf]User-Agent: [ua][crlf]Upgrade: websocket[crlf][crlf]",
                 // 7. Payload CONNECT-TRACE (CONNECT -> 200, then GET-RAY -> 101)
-                "CONNECT /cdn-cgi/trace HTTP/1.1[crlf]Host: ben.northsmarty.co.uk[crlf][crlf]GET-RAY / HTTP/1.1[crlf]Host: [host][crlf]Connection: Upgrade[crlf]User-Agent: [ua][crlf]Upgrade: websocket[crlf][crlf]",
+                "CONNECT /cdn-cgi/trace HTTP/1.1[crlf]Host: vpn.edge-test.example[crlf][crlf]GET-RAY / HTTP/1.1[crlf]Host: [host][crlf]Connection: Upgrade[crlf]User-Agent: [ua][crlf]Upgrade: websocket[crlf][crlf]",
                 // 8. Payload HEAD-CDN
-                "HEAD-CDN wss://[host]/ HTTP/1.1[crlf]Host: ben.northsmarty.co.uk[crlf]Connection: Upgrade[crlf]User-Agent: [ua][crlf]Upgrade: websocket[crlf][crlf]",
+                "HEAD-CDN wss://[host]/ HTTP/1.1[crlf]Host: vpn.edge-test.example[crlf]Connection: Upgrade[crlf]User-Agent: [ua][crlf]Upgrade: websocket[crlf][crlf]",
                 // 9. Payload PATCH-DUAL
-                "PATCH / HTTP/1.1[crlf]Host: [host][crlf]Host: ben.northsmarty.co.uk[crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf]User-Agent: [ua][crlf][crlf]",
+                "PATCH / HTTP/1.1[crlf]Host: [host][crlf]Host: vpn.edge-test.example[crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf]User-Agent: [ua][crlf][crlf]",
                 // 10. Payload CONNECT-XFH (CONNECT with Upgrade: websocket -> responds with 200)
-                "CONNECT ben.northsmarty.co.uk HTTP/1.1[crlf]Host: ben.northsmarty.co.uk[crlf]X-Forward-Host: ben.northsmarty.co.uk[crlf]Connection: upgrade[crlf]upgrade: websocket[crlf][crlf]",
+                "CONNECT vpn.edge-test.example HTTP/1.1[crlf]Host: vpn.edge-test.example[crlf]X-Forward-Host: vpn.edge-test.example[crlf]Connection: upgrade[crlf]upgrade: websocket[crlf][crlf]",
                 // 11. Payload ACL (ends with [lf][split][lf])
-                "ACL / HTTP/1.1[lf]Host: ben.northsmarty.co.uk[lf]Upgrade: Websocket[lf][split][lf]",
+                "ACL / HTTP/1.1[lf]Host: vpn.edge-test.example[lf]Upgrade: Websocket[lf][split][lf]",
                 // 12. Payload DELETE-GET (has /[split]/ and [lf] [lf] blank line with space)
-                "DELETE /[split]/ HTTP/1.1[crlf]Host: ben.northsmarty.co.uk[lf] [lf]GET / HTTP/1.1[lf]Host: ben.northsmarty.co.uk[lf]Connection: Upgrade[lf]Upgrade: websocket[lf][lf]",
+                "DELETE /[split]/ HTTP/1.1[crlf]Host: vpn.edge-test.example[lf] [lf]GET / HTTP/1.1[lf]Host: vpn.edge-test.example[lf]Connection: Upgrade[lf]Upgrade: websocket[lf][lf]",
                 // 13. Payload CONNECT-HOSTPORT
-                "CONNECT [host_port] HTTP/1.1[crlf]Host: ben.northsmarty.co.uk[crlf][crlf]",
+                "CONNECT [host_port] HTTP/1.1[crlf]Host: vpn.edge-test.example[crlf][crlf]",
                 // 14. Payload TRACE-CF
-                "GET /cdn-cgi/trace HTTP/1.1[crlf]Host: ben.northsmarty.co.uk[crlf][crlf]CF-RAY / HTTP/1.1[crlf]Host: [Host][crlf]Upgrade: Websocket[crlf]Connection: Keep-Alive[crlf]User-Agent: [ua][crlf]Upgrade: websocket[crlf][crlf]"
+                "GET /cdn-cgi/trace HTTP/1.1[crlf]Host: vpn.edge-test.example[crlf][crlf]CF-RAY / HTTP/1.1[crlf]Host: [Host][crlf]Upgrade: Websocket[crlf]Connection: Keep-Alive[crlf]User-Agent: [ua][crlf]Upgrade: websocket[crlf][crlf]"
         };
 
         int[] expectedRequestCounts = new int[]{
@@ -1490,11 +1486,11 @@ public class TunnelEngineOverhaulTest {
             VortexTunnelSettings vt = new VortexTunnelSettings();
             vt.usePayload = true;
             vt.customPayload = raw;
-            vt.sni = "sni.northsmarty.co.uk";
+            vt.sni = "sni.edge-test.example";
 
             // Test with V2Ray TCP "/outlet/" path on shared ports (80, 443, 8080)
             LocalTunnelEngine v2rayTcpEngine = new LocalTunnelEngine(
-                    null, vt, "vpn.xserver.cc.cd", 443, "tcp", "ben.northsmarty.co.uk", "/outlet/");
+                    null, vt, "vpn.xserver.cc.cd", 443, "tcp", "vpn.edge-test.example", "/outlet/");
             LocalTunnelEngine.PayloadFinalKind kind = LocalTunnelEngine.classifyFinalPayloadRequest(raw, "tcp");
             LocalTunnelEngine.FormattedPayloadResult fp = v2rayTcpEngine.buildFormattedPayload(
                     raw, "vpn.xserver.cc.cd", 443, vt.sni, null, kind);
@@ -1507,7 +1503,7 @@ public class TunnelEngineOverhaulTest {
                 assertEquals("HEAD", fp.getMethodForRequest(0));
                 assertEquals("PATCH", fp.getMethodForRequest(1));
                 assertTrue("Payload ENHANCED must replace [bug] with SNI/bug host",
-                        fp.payload.contains("Host: sni.northsmarty.co.uk"));
+                        fp.payload.contains("Host: sni.edge-test.example"));
                 assertTrue("Payload ENHANCED must inject /outlet/ into PATCH request line for V2Ray TCP",
                         fp.payload.contains("PATCH /outlet/ HTTP/1.1"));
                 assertTrue("Payload ENHANCED must preserve trailing [split]HTTP/1.1 suffix",
@@ -1520,7 +1516,7 @@ public class TunnelEngineOverhaulTest {
             } else if (i == 9) { // Payload CONNECT-XFH
                 assertEquals("CONNECT", fp.getMethodForRequest(0));
                 // CONNECT request target must NOT be rewritten to /outlet/
-                assertTrue(fp.payload.startsWith("CONNECT ben.northsmarty.co.uk HTTP/1.1"));
+                assertTrue(fp.payload.startsWith("CONNECT vpn.edge-test.example HTTP/1.1"));
             } else if (i == 10) { // Payload ACL
                 assertEquals("ACL", fp.getMethodForRequest(0));
                 assertTrue("Payload ACL must inject /outlet/ into ACL request line",
@@ -1889,8 +1885,8 @@ public class TunnelEngineOverhaulTest {
         // 1. Verify V8 Native Core LevelPolicy, Sockopt, and WsSettings heartbeatPeriod
         com.github.vortexvpn.xrayconfig.LevelPolicy level0 = new com.github.vortexvpn.xrayconfig.LevelPolicy();
         assertEquals(86400, level0.connIdle);
-        assertEquals(0, level0.uplinkOnly);
-        assertEquals(0, level0.downlinkOnly);
+        assertEquals(120, level0.uplinkOnly);
+        assertEquals(120, level0.downlinkOnly);
         assertEquals(512, level0.bufferSize);
 
         com.github.vortexvpn.xrayconfig.Sockopt v8Sockopt = com.github.vortexvpn.xrayconfig.Sockopt.createV8Default();
@@ -2016,51 +2012,51 @@ public class TunnelEngineOverhaulTest {
     public void testAll37UserProvidedLinksImportRoundTripAndConnectionPlanning() throws Exception {
         String[] allUserLinksWithCopySuffix = new String[]{
                 // ━━━━ VLESS (17 links) ━━━━
-                "vless://7b15c4ec-6795-4763-afd9-c638f418bfb1@ben.northsmarty.co.uk:443?path=%2Fvless&security=tls&host=ben.northsmarty.co.uk&type=ws&sni=ben.northsmarty.co.uk#Trial-ALL573👆 Config to copy",
-                "vless://7b15c4ec-6795-4763-afd9-c638f418bfb1@ben.northsmarty.co.uk:80?path=%2Fvless&security=none&host=ben.northsmarty.co.uk&type=ws#Trial-ALL573👆 Config to copy",
-                "vless://7b15c4ec-6795-4763-afd9-c638f418bfb1@ben.northsmarty.co.uk:443?mode=gun&security=tls&type=grpc&serviceName=vless-grpc&sni=ben.northsmarty.co.uk#Trial-ALL573-gRPC👆 Config to copy",
-                "vless://7b15c4ec-6795-4763-afd9-c638f418bfb1@ben.northsmarty.co.uk:443?encryption=none&type=xhttp&path=%2Fvless-xhttp&security=tls&sni=ben.northsmarty.co.uk&mode=auto#Trial-ALL573-XHTTP👆 Config to copy",
-                "vless://7b15c4ec-6795-4763-afd9-c638f418bfb1@ben.northsmarty.co.uk:80?encryption=none&type=xhttp&path=%2Fvless-xhttp&mode=packet-up#Trial-ALL573-XHTTP-80👆 Config to copy",
-                "vless://7b15c4ec-6795-4763-afd9-c638f418bfb1@ben.northsmarty.co.uk:443?encryption=none&type=xhttp&path=%2Fvless-xhttp&security=tls&sni=ben.northsmarty.co.uk&mode=stream-up#Trial-ALL573-XHTTP-StreamUp👆 Config to copy",
-                "vless://7b15c4ec-6795-4763-afd9-c638f418bfb1@ben.northsmarty.co.uk:443?encryption=none&type=xhttp&path=%2Fvless-xhttp&security=tls&sni=ben.northsmarty.co.uk&mode=stream-one#Trial-ALL573-XHTTP-StreamOne👆 Config to copy",
-                "vless://7b15c4ec-6795-4763-afd9-c638f418bfb1@ben.northsmarty.co.uk:80?encryption=none&type=httpupgrade&path=%2Fvless-httpupgrade&host=ben.northsmarty.co.uk#Trial-ALL573-HTTPUpgrade👆 Config to copy",
-                "vless://7b15c4ec-6795-4763-afd9-c638f418bfb1@ben.northsmarty.co.uk:443?encryption=none&type=httpupgrade&path=%2Fvless-httpupgrade&security=tls&sni=ben.northsmarty.co.uk&host=ben.northsmarty.co.uk#Trial-ALL573-HTTPUpgrade-TLS👆 Config to copy",
-                "vless://7b15c4ec-6795-4763-afd9-c638f418bfb1@ben.northsmarty.co.uk:443?security=reality&pbk=5ygLowZPo0QesRttZc74xpXsDziQdrlrFmckxbfutiQ&fp=chrome&sni=www.apple.com&sid=60d2db58441ab7ac&spx=%2F&type=tcp&flow=xtls-rprx-vision#Trial-ALL573-Reality👆 Config to copy",
-                "vless://7b15c4ec-6795-4763-afd9-c638f418bfb1@ben.northsmarty.co.uk:443?security=reality&pbk=5ygLowZPo0QesRttZc74xpXsDziQdrlrFmckxbfutiQ&fp=chrome&sni=www.google.com&sid=7e75325d13fb8261&spx=%2F&type=xhttp&path=%2Fvless-reality-xhttp&mode=auto#Trial-ALL573-Reality-XHTTP👆 Config to copy",
-                "vless://7b15c4ec-6795-4763-afd9-c638f418bfb1@ben.northsmarty.co.uk:443?security=reality&pbk=5ygLowZPo0QesRttZc74xpXsDziQdrlrFmckxbfutiQ&fp=chrome&sni=ben.northsmarty.co.uk&sid=a1b2c3d4e5f60718&spx=%2F&type=tcp&flow=xtls-rprx-vision#Trial-ALL573-Reality-Decoy👆 Config to copy",
-                "vless://7b15c4ec-6795-4763-afd9-c638f418bfb1@ben.northsmarty.co.uk:40001?encryption=none&security=none&type=kcp&headerType=wechat-video&seed=mkcp-seed#Trial-ALL573-mKCP-WeChat👆 Config to copy",
-                "vless://7b15c4ec-6795-4763-afd9-c638f418bfb1@ben.northsmarty.co.uk:40002?encryption=none&security=none&type=kcp&headerType=srtp&seed=mkcp-seed#Trial-ALL573-mKCP-SRTP👆 Config to copy",
-                "vless://7b15c4ec-6795-4763-afd9-c638f418bfb1@ben.northsmarty.co.uk:40003?encryption=none&security=none&type=kcp&headerType=utp&seed=mkcp-seed#Trial-ALL573-mKCP-uTP👆 Config to copy",
-                "vless://7b15c4ec-6795-4763-afd9-c638f418bfb1@ben.northsmarty.co.uk:40004?encryption=none&security=none&type=kcp&headerType=dtls&seed=mkcp-seed#Trial-ALL573-mKCP-DTLS👆 Config to copy",
-                "vless://7b15c4ec-6795-4763-afd9-c638f418bfb1@ben.northsmarty.co.uk:40005?encryption=none&security=none&type=kcp&headerType=wireguard&seed=mkcp-seed#Trial-ALL573-mKCP-WG👆 Config to copy",
+                "vless://00000000-0000-4000-8000-000000000001@vpn.edge-test.example:443?path=%2Fsample&security=tls&host=vpn.edge-test.example&type=ws&sni=vpn.edge-test.example#Sample-1👆 Config to copy",
+                "vless://00000000-0000-4000-8000-000000000001@vpn.edge-test.example:80?path=%2Fsample&security=none&host=vpn.edge-test.example&type=ws#Sample-2👆 Config to copy",
+                "vless://00000000-0000-4000-8000-000000000001@vpn.edge-test.example:443?mode=gun&security=tls&type=grpc&serviceName=sample&sni=vpn.edge-test.example#Sample-3👆 Config to copy",
+                "vless://00000000-0000-4000-8000-000000000001@vpn.edge-test.example:443?encryption=none&type=xhttp&path=%2Fsample&security=tls&sni=vpn.edge-test.example&mode=auto#Sample-4👆 Config to copy",
+                "vless://00000000-0000-4000-8000-000000000001@vpn.edge-test.example:80?encryption=none&type=xhttp&path=%2Fsample&mode=packet-up#Sample-5👆 Config to copy",
+                "vless://00000000-0000-4000-8000-000000000001@vpn.edge-test.example:443?encryption=none&type=xhttp&path=%2Fsample&security=tls&sni=vpn.edge-test.example&mode=stream-up#Sample-6👆 Config to copy",
+                "vless://00000000-0000-4000-8000-000000000001@vpn.edge-test.example:443?encryption=none&type=xhttp&path=%2Fsample&security=tls&sni=vpn.edge-test.example&mode=stream-one#Sample-7👆 Config to copy",
+                "vless://00000000-0000-4000-8000-000000000001@vpn.edge-test.example:80?encryption=none&type=httpupgrade&path=%2Fsample&host=vpn.edge-test.example#Sample-8👆 Config to copy",
+                "vless://00000000-0000-4000-8000-000000000001@vpn.edge-test.example:443?encryption=none&type=httpupgrade&path=%2Fsample&security=tls&sni=vpn.edge-test.example&host=vpn.edge-test.example#Sample-9👆 Config to copy",
+                "vless://00000000-0000-4000-8000-000000000001@vpn.edge-test.example:443?security=reality&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&fp=chrome&sni=vpn.edge-test.example&sid=0000000000000000&spx=%2F&type=tcp&flow=xtls-rprx-vision#Sample-10👆 Config to copy",
+                "vless://00000000-0000-4000-8000-000000000001@vpn.edge-test.example:443?security=reality&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&fp=chrome&sni=vpn.edge-test.example&sid=0000000000000000&spx=%2F&type=xhttp&path=%2Fsample&mode=auto#Sample-11👆 Config to copy",
+                "vless://00000000-0000-4000-8000-000000000001@vpn.edge-test.example:443?security=reality&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&fp=chrome&sni=vpn.edge-test.example&sid=0000000000000000&spx=%2F&type=tcp&flow=xtls-rprx-vision#Sample-12👆 Config to copy",
+                "vless://00000000-0000-4000-8000-000000000001@vpn.edge-test.example:443?encryption=none&security=none&type=kcp&headerType=wechat-video&seed=sample#Sample-13👆 Config to copy",
+                "vless://00000000-0000-4000-8000-000000000001@vpn.edge-test.example:443?encryption=none&security=none&type=kcp&headerType=srtp&seed=sample#Sample-14👆 Config to copy",
+                "vless://00000000-0000-4000-8000-000000000001@vpn.edge-test.example:443?encryption=none&security=none&type=kcp&headerType=utp&seed=sample#Sample-15👆 Config to copy",
+                "vless://00000000-0000-4000-8000-000000000001@vpn.edge-test.example:443?encryption=none&security=none&type=kcp&headerType=dtls&seed=sample#Sample-16👆 Config to copy",
+                "vless://00000000-0000-4000-8000-000000000001@vpn.edge-test.example:443?encryption=none&security=none&type=kcp&headerType=wireguard&seed=sample#Sample-17👆 Config to copy",
 
                 // ━━━━ VMESS (7 links) ━━━━
-                "vmess://eyJ2IjoiMiIsInBzIjoiVHJpYWwtQUxMNTczIiwiYWRkIjoiYmVuLm5vcnRoc21hcnR5LmNvLnVrIiwicG9ydCI6IjQ0MyIsImlkIjoiN2IxNWM0ZWMtNjc5NS00NzYzLWFmZDktYzYzOGY0MThiZmIxIiwiYWlkIjoiMCIsIm5ldCI6IndzIiwidHlwZSI6Im5vbmUiLCJob3N0IjoiYmVuLm5vcnRoc21hcnR5LmNvLnVrIiwicGF0aCI6Ii92bWVzcyIsInRscyI6InRscyJ9👆 Config to copy",
-                "vmess://eyJ2IjoiMiIsInBzIjoiVHJpYWwtQUxMNTczIiwiYWRkIjoiYmVuLm5vcnRoc21hcnR5LmNvLnVrIiwicG9ydCI6IjgwIiwiaWQiOiI3YjE1YzRlYy02Nzk1LTQ3NjMtYWZkOS1jNjM4ZjQxOGJmYjEiLCJhaWQiOiIwIiwibmV0Ijoid3MiLCJ0eXBlIjoibm9uZSIsImhvc3QiOiJiZW4ubm9ydGhzbWFydHkuY28udWsiLCJwYXRoIjoiL3ZtZXNzIiwidGxzIjoibm9uZSJ9👆 Config to copy",
-                "vmess://eyJ2IjoiMiIsInBzIjoiVHJpYWwtQUxMNTczLWdSUEMiLCJhZGQiOiJiZW4ubm9ydGhzbWFydHkuY28udWsiLCJwb3J0IjoiNDQzIiwiaWQiOiI3YjE1YzRlYy02Nzk1LTQ3NjMtYWZkOS1jNjM4ZjQxOGJmYjEiLCJhaWQiOiIwIiwibmV0IjoiZ3JwYyIsInR5cGUiOiJub25lIiwiaG9zdCI6IiIsInBhdGgiOiJ2bWVzcy1ncnBjIiwidGxzIjoidGxzIn0=👆 Config to copy",
-                "vmess://eyJ2IjoiMiIsInBzIjoiVHJpYWwtQUxMNTczLVhIVFRQIiwiYWRkIjoiYmVuLm5vcnRoc21hcnR5LmNvLnVrIiwicG9ydCI6IjQ0MyIsImlkIjoiN2IxNWM0ZWMtNjc5NS00NzYzLWFmZDktYzYzOGY0MThiZmIxIiwiYWlkIjoiMCIsIm5ldCI6InhodHRwIiwidHlwZSI6ImF1dG8iLCJob3N0IjoiYmVuLm5vcnRoc21hcnR5LmNvLnVrIiwicGF0aCI6Ii92bWVzcy14aHR0cCIsInRscyI6InRscyIsInNuaSI6ImJlbi5ub3J0aHNtYXJ0eS5jby51ayJ9👆 Config to copy",
-                "vmess://eyJ2IjoiMiIsInBzIjoiVHJpYWwtQUxMNTczLVhIVFRQLTgwIiwiYWRkIjoiYmVuLm5vcnRoc21hcnR5LmNvLnVrIiwicG9ydCI6IjgwIiwiaWQiOiI3YjE1YzRlYy02Nzk1LTQ3NjMtYWZkOS1jNjM4ZjQxOGJmYjEiLCJhaWQiOiIwIiwibmV0IjoieGh0dHAiLCJ0eXBlIjoicGFja2V0LXVwIiwiaG9zdCI6ImJlbi5ub3J0aHNtYXJ0eS5jby51ayIsInBhdGgiOiIvdnNlc3MteGh0dHAiLCJ0bHMiOiJub25lIn0=👆 Config to copy",
-                "vmess://eyJ2IjoiMiIsInBzIjoiVHJpYWwtQUxMNTczLUhUVFBVcGdyYWRlIiwiYWRkIjoiYmVuLm5vcnRoc21hcnR5LmNvLnVrIiwicG9ydCI6IjgwIiwiaWQiOiI3YjE1YzRlYy02Nzk1LTQ3NjMtYWZkOS1jNjM4ZjQxOGJmYjEiLCJhaWQiOiIwIiwibmV0IjoiaHR0cHVwZ3JhZGUiLCJ0eXBlIjoibm9uZSIsImhvc3QiOiJiZW4ubm9ydGhzbWFydHkuY28udWsiLCJwYXRoIjoiL3ZtZXNzLWh0dHB1cGdyYWRlIiwidGxzIjoibm9uZSJ9👆 Config to copy",
-                "vmess://eyJ2IjoiMiIsInBzIjoiVHJpYWwtQUxMNTczLUhUVFBVcGdyYWRlLVRMUyIsImFkZCI6ImJlbi5ub3J0aHNtYXJ0eS5jby51ayIsInBvcnQiOiI0NDMiLCJpZCI6IjdiMTVjNGVjLTY3OTUtNDc2My1hZmQ5LWM2MzhmNDE4YmZiMSIsImFpZCI6IjAiLCJuZXQiOiJodHRwdXBncmFkZSIsInR5cGUiOiJub25lIiwiaG9zdCI6ImJlbi5ub3J0aHNtYXJ0eS5jby51ayIsInBhdGgiOiIvdm1lc3MtaHR0cHVwZ3JhZGUiLCJ0bHMiOiJ0bHMiLCJzbmkiOiJiZW4ubm9ydGhzbWFydHkuY28udWsifQ==👆 Config to copy",
+                "vmess://eyJ2IjoiMiIsInBzIjoiU2FtcGxlLTIwIiwiYWRkIjoidnBuLmVkZ2UtdGVzdC5leGFtcGxlIiwicG9ydCI6IjQ0MyIsImlkIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAxIiwiYWlkIjoiMCIsIm5ldCI6IndzIiwidHlwZSI6Im5vbmUiLCJob3N0IjoidnBuLmVkZ2UtdGVzdC5leGFtcGxlIiwicGF0aCI6Ii9zYW1wbGUiLCJ0bHMiOiJ0bHMifQ==👆 Config to copy",
+                "vmess://eyJ2IjoiMiIsInBzIjoiU2FtcGxlLTIxIiwiYWRkIjoidnBuLmVkZ2UtdGVzdC5leGFtcGxlIiwicG9ydCI6IjgwIiwiaWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJhaWQiOiIwIiwibmV0Ijoid3MiLCJ0eXBlIjoibm9uZSIsImhvc3QiOiJ2cG4uZWRnZS10ZXN0LmV4YW1wbGUiLCJwYXRoIjoiL3NhbXBsZSIsInRscyI6Im5vbmUifQ==👆 Config to copy",
+                "vmess://eyJ2IjoiMiIsInBzIjoiU2FtcGxlLTIyIiwiYWRkIjoidnBuLmVkZ2UtdGVzdC5leGFtcGxlIiwicG9ydCI6IjQ0MyIsImlkIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAxIiwiYWlkIjoiMCIsIm5ldCI6ImdycGMiLCJ0eXBlIjoibm9uZSIsImhvc3QiOiIiLCJwYXRoIjoic2FtcGxlIiwidGxzIjoidGxzIn0=👆 Config to copy",
+                "vmess://eyJ2IjoiMiIsInBzIjoiU2FtcGxlLTIzIiwiYWRkIjoidnBuLmVkZ2UtdGVzdC5leGFtcGxlIiwicG9ydCI6IjQ0MyIsImlkIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAxIiwiYWlkIjoiMCIsIm5ldCI6InhodHRwIiwidHlwZSI6ImF1dG8iLCJob3N0IjoidnBuLmVkZ2UtdGVzdC5leGFtcGxlIiwicGF0aCI6Ii9zYW1wbGUiLCJ0bHMiOiJ0bHMiLCJzbmkiOiJ2cG4uZWRnZS10ZXN0LmV4YW1wbGUifQ==👆 Config to copy",
+                "vmess://eyJ2IjoiMiIsInBzIjoiU2FtcGxlLTI0IiwiYWRkIjoidnBuLmVkZ2UtdGVzdC5leGFtcGxlIiwicG9ydCI6IjgwIiwiaWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJhaWQiOiIwIiwibmV0IjoieGh0dHAiLCJ0eXBlIjoicGFja2V0LXVwIiwiaG9zdCI6InZwbi5lZGdlLXRlc3QuZXhhbXBsZSIsInBhdGgiOiIvc2FtcGxlIiwidGxzIjoibm9uZSJ9👆 Config to copy",
+                "vmess://eyJ2IjoiMiIsInBzIjoiU2FtcGxlLTI1IiwiYWRkIjoidnBuLmVkZ2UtdGVzdC5leGFtcGxlIiwicG9ydCI6IjgwIiwiaWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJhaWQiOiIwIiwibmV0IjoiaHR0cHVwZ3JhZGUiLCJ0eXBlIjoibm9uZSIsImhvc3QiOiJ2cG4uZWRnZS10ZXN0LmV4YW1wbGUiLCJwYXRoIjoiL3NhbXBsZSIsInRscyI6Im5vbmUifQ==👆 Config to copy",
+                "vmess://eyJ2IjoiMiIsInBzIjoiU2FtcGxlLTI2IiwiYWRkIjoidnBuLmVkZ2UtdGVzdC5leGFtcGxlIiwicG9ydCI6IjQ0MyIsImlkIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAxIiwiYWlkIjoiMCIsIm5ldCI6Imh0dHB1cGdyYWRlIiwidHlwZSI6Im5vbmUiLCJob3N0IjoidnBuLmVkZ2UtdGVzdC5leGFtcGxlIiwicGF0aCI6Ii9zYW1wbGUiLCJ0bHMiOiJ0bHMiLCJzbmkiOiJ2cG4uZWRnZS10ZXN0LmV4YW1wbGUifQ==👆 Config to copy",
 
                 // ━━━━ TROJAN (9 links) ━━━━
-                "trojan://Gs2Dw9QGHP@ben.northsmarty.co.uk:443?path=%2Ftrojan&security=tls&host=ben.northsmarty.co.uk&type=ws&sni=ben.northsmarty.co.uk#Trial-ALL573👆 Config to copy",
-                "trojan://Gs2Dw9QGHP@ben.northsmarty.co.uk:80?path=%2Ftrojan&security=none&host=ben.northsmarty.co.uk&type=ws#Trial-ALL573👆 Config to copy",
-                "trojan://Gs2Dw9QGHP@ben.northsmarty.co.uk:443?security=tls&sni=ben.northsmarty.co.uk&type=tcp#Trial-ALL573-TCP👆 Config to copy",
-                "trojan://Gs2Dw9QGHP@ben.northsmarty.co.uk:80?security=none&type=tcp&headerType=http&path=%2Ftrojan-tcp-http&host=ben.northsmarty.co.uk#Trial-ALL573-TCP-HTTP👆 Config to copy",
-                "trojan://Gs2Dw9QGHP@ben.northsmarty.co.uk:443?mode=gun&security=tls&type=grpc&serviceName=trojan-grpc&sni=ben.northsmarty.co.uk#Trial-ALL573-gRPC👆 Config to copy",
-                "trojan://Gs2Dw9QGHP@ben.northsmarty.co.uk:443?type=xhttp&path=%2Ftrojan-xhttp&security=tls&sni=ben.northsmarty.co.uk&mode=auto#Trial-ALL573-XHTTP👆 Config to copy",
-                "trojan://Gs2Dw9QGHP@ben.northsmarty.co.uk:80?type=xhttp&path=%2Ftrojan-xhttp&security=none&mode=packet-up#Trial-ALL573-XHTTP-80👆 Config to copy",
-                "trojan://Gs2Dw9QGHP@ben.northsmarty.co.uk:80?type=httpupgrade&path=%2Ftrojan-httpupgrade&security=none&host=ben.northsmarty.co.uk#Trial-ALL573-HTTPUpgrade👆 Config to copy",
-                "trojan://Gs2Dw9QGHP@ben.northsmarty.co.uk:443?type=httpupgrade&path=%2Ftrojan-httpupgrade&security=tls&sni=ben.northsmarty.co.uk&host=ben.northsmarty.co.uk#Trial-ALL573-HTTPUpgrade-TLS👆 Config to copy",
+                "trojan://test-only@vpn.edge-test.example:443?path=%2Fsample&security=tls&host=vpn.edge-test.example&type=ws&sni=vpn.edge-test.example#Sample-29👆 Config to copy",
+                "trojan://test-only@vpn.edge-test.example:80?path=%2Fsample&security=none&host=vpn.edge-test.example&type=ws#Sample-30👆 Config to copy",
+                "trojan://test-only@vpn.edge-test.example:443?security=tls&sni=vpn.edge-test.example&type=tcp#Sample-31👆 Config to copy",
+                "trojan://test-only@vpn.edge-test.example:80?security=none&type=tcp&headerType=http&path=%2Fsample-http&host=vpn.edge-test.example#Sample-32👆 Config to copy",
+                "trojan://test-only@vpn.edge-test.example:443?mode=gun&security=tls&type=grpc&serviceName=sample&sni=vpn.edge-test.example#Sample-33👆 Config to copy",
+                "trojan://test-only@vpn.edge-test.example:443?type=xhttp&path=%2Fsample&security=tls&sni=vpn.edge-test.example&mode=auto#Sample-34👆 Config to copy",
+                "trojan://test-only@vpn.edge-test.example:80?type=xhttp&path=%2Fsample&security=none&mode=packet-up#Sample-35👆 Config to copy",
+                "trojan://test-only@vpn.edge-test.example:80?type=httpupgrade&path=%2Fsample&security=none&host=vpn.edge-test.example#Sample-36👆 Config to copy",
+                "trojan://test-only@vpn.edge-test.example:443?type=httpupgrade&path=%2Fsample&security=tls&sni=vpn.edge-test.example&host=vpn.edge-test.example#Sample-37👆 Config to copy",
 
                 // ━━━━ SHADOWSOCKS (3 links) ━━━━
-                "ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpHczJEdzlRR0hQ@ben.northsmarty.co.uk:443?path=%2Fshadowsocks&security=tls&host=ben.northsmarty.co.uk&type=ws#Trial-ALL573👆 Config to copy",
-                "ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpHczJEdzlRR0hQ@ben.northsmarty.co.uk:80?path=%2Fshadowsocks&security=none&host=ben.northsmarty.co.uk&type=ws#Trial-ALL573👆 Config to copy",
-                "ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpHczJEdzlRR0hQ@ben.northsmarty.co.uk:443?mode=gun&security=tls&type=grpc&serviceName=shadowsocks-grpc#Trial-ALL573-gRPC👆 Config to copy",
+                "ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTp0ZXN0LW9ubHk=@vpn.edge-test.example:443?path=%2Fsample&security=tls&host=vpn.edge-test.example&type=ws#Sample-40👆 Config to copy",
+                "ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTp0ZXN0LW9ubHk=@vpn.edge-test.example:80?path=%2Fsample&security=none&host=vpn.edge-test.example&type=ws#Sample-41👆 Config to copy",
+                "ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTp0ZXN0LW9ubHk=@vpn.edge-test.example:443?mode=gun&security=tls&type=grpc&serviceName=sample#Sample-42👆 Config to copy",
 
                 // ━━━━ WIREGUARD (1 link) ━━━━
-                "wireguard://8B5i37wG-t1x7pR5jU8zV9wL0xY2kM4nN6bC8vX1zA4=@ben.northsmarty.co.uk:51820?address=10.20.0.9%2F32&publickey=o_v4qce2G1j5d4C56E1i4v3l82A9C3a2D4f6H8j0L2k%3D&privatekey=8B5i37wG-t1x7pR5jU8zV9wL0xY2kM4nN6bC8vX1zA4%3D&mtu=1420#Trial-ALL573-WireGuard👆 Config to copy"
+                "wireguard://AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=@vpn.edge-test.example:51820?address=192.0.2.1%2F32&publickey=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%3D&privatekey=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%3D&mtu=1420#Sample-45👆 Config to copy"
         };
 
         assertEquals(37, allUserLinksWithCopySuffix.length);
@@ -2085,7 +2081,7 @@ public class TunnelEngineOverhaulTest {
             // Verify endpoint extraction works for every protocol (including WireGuard)
             android.util.Pair<String, Integer> ep = VortexVpnService.extractEndpointFromOutbound(outbound, proxy.protocol);
             assertNotNull("Link #" + (i + 1) + " must extract a valid endpoint", ep);
-            assertEquals("ben.northsmarty.co.uk", ep.first);
+            assertEquals("vpn.edge-test.example", ep.first);
 
             // Verify layer planning and host/SNI/authority preservation
             String origNet = (outbound.streamSettings != null && outbound.streamSettings.network != null)
@@ -2112,7 +2108,7 @@ public class TunnelEngineOverhaulTest {
                 assertFalse("gRPC serviceName must be non-empty for link #" + (i + 1),
                         outbound.streamSettings.grpcSettings.serviceName == null || outbound.streamSettings.grpcSettings.serviceName.isEmpty());
                 assertEquals("gRPC authority must be preserved before IP resolution for link #" + (i + 1),
-                        "ben.northsmarty.co.uk", outbound.streamSettings.grpcSettings.authority);
+                        "vpn.edge-test.example", outbound.streamSettings.grpcSettings.authority);
             } else if ("xhttp".equals(origNet)) {
                 assertNotNull(outbound.streamSettings.xHttpSettings);
                 assertFalse("XHTTP path must be non-empty for link #" + (i + 1),
@@ -2141,21 +2137,21 @@ public class TunnelEngineOverhaulTest {
                 Outbound<com.github.vortexvpn.xrayconfig.ShadowsocksSettings> ssOb =
                         (Outbound<com.github.vortexvpn.xrayconfig.ShadowsocksSettings>) outbound;
                 assertEquals("chacha20-ietf-poly1305", ssOb.settings.servers.get(0).method);
-                assertEquals("Gs2Dw9QGHP", ssOb.settings.servers.get(0).password);
+                assertEquals("test-only", ssOb.settings.servers.get(0).password);
                 assertTrue("Shadowsocks streamSettings must be ws or grpc",
                         "ws".equals(origNet) || "grpc".equals(origNet));
                 if ("tls".equals(origSec)) {
                     assertNotNull(outbound.streamSettings.tlsSettings);
-                    assertEquals("ben.northsmarty.co.uk", outbound.streamSettings.tlsSettings.serverName);
+                    assertEquals("vpn.edge-test.example", outbound.streamSettings.tlsSettings.serverName);
                 }
             } else if ("wireguard".equals(proxy.protocol)) {
                 @SuppressWarnings("unchecked")
                 Outbound<com.github.vortexvpn.xrayconfig.WireguardSettings> wgOb =
                         (Outbound<com.github.vortexvpn.xrayconfig.WireguardSettings>) outbound;
                 assertEquals(1420, wgOb.settings.mtu);
-                assertTrue(wgOb.settings.address.contains("10.20.0.9/32"));
+                assertTrue(wgOb.settings.address.contains("192.0.2.1/32"));
                 assertEquals(1, wgOb.settings.peers.size());
-                assertEquals("ben.northsmarty.co.uk:51820", wgOb.settings.peers.get(0).endpoint);
+                assertEquals("vpn.edge-test.example:51820", wgOb.settings.peers.get(0).endpoint);
                 // Verify both private and public keys are normalized so com.wireguard.crypto.Key.fromBase64 accepts them
                 com.wireguard.crypto.Key privKey = com.wireguard.crypto.Key.fromBase64(wgOb.settings.secretKey);
                 com.wireguard.crypto.Key pubKey = com.wireguard.crypto.Key.fromBase64(wgOb.settings.peers.get(0).publicKey);
@@ -2169,8 +2165,8 @@ public class TunnelEngineOverhaulTest {
                 assertNotNull(outbound.streamSettings.rawSettings.header);
                 assertEquals("http", outbound.streamSettings.rawSettings.header.type);
                 assertNotNull(outbound.streamSettings.rawSettings.header.request);
-                assertEquals("/trojan-tcp-http", outbound.streamSettings.rawSettings.header.request.path.get(0));
-                assertEquals("ben.northsmarty.co.uk", outbound.streamSettings.rawSettings.header.request.headers.get("Host"));
+                assertEquals("/sample-http", outbound.streamSettings.rawSettings.header.request.path.get(0));
+                assertEquals("vpn.edge-test.example", outbound.streamSettings.rawSettings.header.request.headers.get("Host"));
             }
 
             // Verify lossless round-trip marshaling and re-parsing
@@ -2184,9 +2180,9 @@ public class TunnelEngineOverhaulTest {
 
         // Append OpenClash https:// links at the bottom of the block (just like the user's message)
         fullFormattedBlock.append("━━━━ OpenClash Links ━━━━\n\n")
-                .append("📁 VLESS OpenClash :\nhttps://ben.northsmarty.co.uk:81/vless-Trial-ALL573.txt👆 Config to copy\n\n")
-                .append("📁 VMESS OpenClash :\nhttps://ben.northsmarty.co.uk:81/vmess-Trial-ALL573.txt👆 Config to copy\n\n")
-                .append("📁 TROJAN OpenClash :\nhttps://ben.northsmarty.co.uk:81/trojan-Trial-ALL573.txt👆 Config to copy\n");
+                .append("📁 VLESS OpenClash :\nhttps://vpn.edge-test.example/sample1.txt👆 Config to copy\n\n")
+                .append("📁 VMESS OpenClash :\nhttps://vpn.edge-test.example/sample2.txt👆 Config to copy\n\n")
+                .append("📁 TROJAN OpenClash :\nhttps://vpn.edge-test.example/sample3.txt👆 Config to copy\n");
 
         // 2. Parse the entire multi-line block at once via ShareEngine.parseAnyText
         com.github.vortexvpn.service.sharing.SharePayload batchPayload =
@@ -2198,29 +2194,29 @@ public class TunnelEngineOverhaulTest {
 
     @Test
     public void testCarrierBugHostTrojanGrpcAllowInsecureAndSslipInstantResolution() throws Exception {
-        String userLink = "trojan://7b15c4ec-6795-4763-afd9-c638f418bfb1@eapi.stc.com.sa.172.239.124.4.sslip.io:443"
-                + "?type=grpc&serviceName=trojan-grpc&mode=gun&security=tls&sni=eapi.stc.com.sa"
-                + "&fp=chrome&alpn=h2%2Chttp%2F1.1&allowInsecure=1#Trial-ALL573";
+        String userLink = "trojan://00000000-0000-4000-8000-000000000001@carrier.example.192.0.2.42.sslip.io:443"
+                + "?type=grpc&serviceName=sample&mode=gun&security=tls&sni=carrier.example"
+                + "&fp=chrome&alpn=h2%2Chttp%2F1.1&allowInsecure=1#Sample-gRPC";
 
         // 1. Verify instant 0ms zero-DNS extraction for *.sslip.io / *.nip.io / *.xip.io / *.traefik.me
-        InetAddress extracted = LocalTunnelEngine.extractEmbeddedWildcardIp("eapi.stc.com.sa.172.239.124.4.sslip.io");
+        InetAddress extracted = LocalTunnelEngine.extractEmbeddedWildcardIp("carrier.example.192.0.2.42.sslip.io");
         assertNotNull("Wildcard sslip.io domain must extract embedded IPv4 with zero DNS delay", extracted);
-        assertEquals("172.239.124.4", extracted.getHostAddress());
+        assertEquals("192.0.2.42", extracted.getHostAddress());
 
-        InetAddress dashedExtracted = LocalTunnelEngine.extractEmbeddedWildcardIp("eapi.stc.com.sa.172-239-124-4.nip.io");
+        InetAddress dashedExtracted = LocalTunnelEngine.extractEmbeddedWildcardIp("carrier.example.192-0-2-42.nip.io");
         assertNotNull(dashedExtracted);
-        assertEquals("172.239.124.4", dashedExtracted.getHostAddress());
+        assertEquals("192.0.2.42", dashedExtracted.getHostAddress());
 
-        InetAddress resolved = LocalTunnelEngine.resolveHostAddress("eapi.stc.com.sa.172.239.124.4.sslip.io");
+        InetAddress resolved = LocalTunnelEngine.resolveHostAddress("carrier.example.192.0.2.42.sslip.io");
         assertNotNull(resolved);
-        assertEquals("172.239.124.4", resolved.getHostAddress());
+        assertEquals("192.0.2.42", resolved.getHostAddress());
 
         // 2. Parse the user's Trojan gRPC carrier bug-host link with allowInsecure=1
         com.github.vortexvpn.database.Proxy proxy =
                 com.github.vortexvpn.service.sharelink.ShareLinkRegistry.parse(userLink);
         assertNotNull(proxy);
         assertEquals("trojan", proxy.protocol);
-        assertEquals("Trial-ALL573", proxy.label);
+        assertEquals("Sample-gRPC", proxy.label);
 
         // Verify raw parsed JSON outbound streamSettings.tlsSettings has removed 'allowInsecure'
         // and replaced it with 'pinnedPeerCertSha256' (pcs) and 'verifyPeerCertByName' (vcn)
@@ -2233,18 +2229,18 @@ public class TunnelEngineOverhaulTest {
         assertEquals("", parsedTlsJson.get("pinnedPeerCertSha256").getAsString());
         assertTrue("Parsed JSON tlsSettings must contain verifyPeerCertByName (vcn)",
                 parsedTlsJson.has("verifyPeerCertByName"));
-        assertEquals("eapi.stc.com.sa", parsedTlsJson.get("verifyPeerCertByName").getAsString());
+        assertEquals("carrier.example", parsedTlsJson.get("verifyPeerCertByName").getAsString());
 
         // Also verify VLESS URI with allowInsecure=1 applies pinnedPeerCertSha256 (pcs) and verifyPeerCertByName (vcn)
-        String vlessInsecureLink = "vless://7b15c4ec-6795-4763-afd9-c638f418bfb1@eapi.stc.com.sa.172.239.124.4.sslip.io:443"
-                + "?type=grpc&serviceName=vless-grpc&mode=gun&security=tls&sni=eapi.stc.com.sa&allowInsecure=1#VLESS-STC";
+        String vlessInsecureLink = "vless://00000000-0000-4000-8000-000000000001@carrier.example.192.0.2.42.sslip.io:443"
+                + "?type=grpc&serviceName=sample&mode=gun&security=tls&sni=carrier.example&allowInsecure=1#Sample";
         com.github.vortexvpn.database.Proxy vlessProxy =
                 com.github.vortexvpn.service.sharelink.ShareLinkRegistry.parse(vlessInsecureLink);
         com.google.gson.JsonObject vlessTlsJson = com.google.gson.JsonParser.parseString(vlessProxy.config)
                 .getAsJsonObject().getAsJsonObject("streamSettings").getAsJsonObject("tlsSettings");
         assertFalse("VLESS JSON tlsSettings must not contain deprecated allowInsecure", vlessTlsJson.has("allowInsecure"));
         assertEquals("", vlessTlsJson.get("pinnedPeerCertSha256").getAsString());
-        assertEquals("eapi.stc.com.sa", vlessTlsJson.get("verifyPeerCertByName").getAsString());
+        assertEquals("carrier.example", vlessTlsJson.get("verifyPeerCertByName").getAsString());
 
         Gson gson = new Gson();
         Outbound<?> outbound = VortexVpnService.parseTypedOutbound(gson, proxy.protocol, proxy.config);
@@ -2253,17 +2249,17 @@ public class TunnelEngineOverhaulTest {
         assertEquals("grpc", outbound.streamSettings.network);
         assertEquals("tls", outbound.streamSettings.security);
         assertNotNull(outbound.streamSettings.tlsSettings);
-        assertEquals("eapi.stc.com.sa", outbound.streamSettings.tlsSettings.serverName);
+        assertEquals("carrier.example", outbound.streamSettings.tlsSettings.serverName);
         assertEquals("chrome", outbound.streamSettings.tlsSettings.fingerprint);
         assertNull("allowInsecure must be null when allowInsecure=1 is migrated to pcs and vcn",
                 outbound.streamSettings.tlsSettings.allowInsecure);
         assertEquals("", outbound.streamSettings.tlsSettings.pinnedPeerCertSha256);
-        assertEquals("eapi.stc.com.sa", outbound.streamSettings.tlsSettings.verifyPeerCertByName);
+        assertEquals("carrier.example", outbound.streamSettings.tlsSettings.verifyPeerCertByName);
 
-        // 3. Preserve Host/SNI/gRPC authority and redirect endpoint to resolved IP (172.239.124.4)
+        // 3. Preserve Host/SNI/gRPC authority and redirect endpoint to resolved IP (192.0.2.42)
         android.util.Pair<String, Integer> ep = VortexVpnService.extractEndpointFromOutbound(outbound, proxy.protocol);
         assertNotNull(ep);
-        assertEquals("eapi.stc.com.sa.172.239.124.4.sslip.io", ep.first);
+        assertEquals("carrier.example.192.0.2.42.sslip.io", ep.first);
         assertEquals(Integer.valueOf(443), ep.second);
 
         VortexVpnService.preserveHostAndSniBeforeResolve(outbound, ep.first);
@@ -2271,11 +2267,11 @@ public class TunnelEngineOverhaulTest {
 
         // Even though the URL had alpn=h2,http/1.1, runtime preparation for gRPC strictly enforces alpn=["h2"]
         assertArrayEquals(new String[]{"h2"}, outbound.streamSettings.tlsSettings.alpn);
-        assertEquals("eapi.stc.com.sa", outbound.streamSettings.tlsSettings.serverName);
-        assertEquals("eapi.stc.com.sa", outbound.streamSettings.tlsSettings.verifyPeerCertByName);
+        assertEquals("carrier.example", outbound.streamSettings.tlsSettings.serverName);
+        assertEquals("carrier.example", outbound.streamSettings.tlsSettings.verifyPeerCertByName);
         assertEquals("", outbound.streamSettings.tlsSettings.pinnedPeerCertSha256);
-        assertEquals("eapi.stc.com.sa", outbound.streamSettings.grpcSettings.authority);
-        assertEquals("trojan-grpc", outbound.streamSettings.grpcSettings.serviceName);
+        assertEquals("carrier.example", outbound.streamSettings.grpcSettings.authority);
+        assertEquals("sample", outbound.streamSettings.grpcSettings.serviceName);
         assertNull("allowInsecure must be stripped before Xray v26 JSON serialization",
                 outbound.streamSettings.tlsSettings.allowInsecure);
 
@@ -2301,7 +2297,7 @@ public class TunnelEngineOverhaulTest {
         assertEquals("", sanitizedTls.get("pinnedPeerCertSha256").getAsString());
         assertTrue("sanitizeXrayV26RemovedFields must populate verifyPeerCertByName",
                 sanitizedTls.has("verifyPeerCertByName"));
-        assertEquals("eapi.stc.com.sa", sanitizedTls.get("verifyPeerCertByName").getAsString());
+        assertEquals("carrier.example", sanitizedTls.get("verifyPeerCertByName").getAsString());
         assertFalse("sanitizeXrayV26RemovedFields must remove flow from Trojan server settings",
                 rawOb.getAsJsonObject("settings").getAsJsonArray("servers").get(0).getAsJsonObject().has("flow"));
 
@@ -2670,7 +2666,7 @@ public class TunnelEngineOverhaulTest {
         vtTurbo.usePayload = true;
         vtTurbo.useProxy = true;
         vtTurbo.proxyEnabled = true;
-        vtTurbo.remoteProxy = "104.18.32.137:80";
+        vtTurbo.remoteProxy = "198.51.100.15:80";
         vtTurbo.customPayload = "POST / HTTP/1.1[crlf]Host: [host][crlf][crlf]CF-RAY / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]";
         vtTurbo.mux = true;
 
@@ -2749,23 +2745,21 @@ public class TunnelEngineOverhaulTest {
         assertFalse("When zero-downtime soft-heal succeeds, tunnel must stay connected without reconnecting",
                 VortexVpnService.isNearTotalDisconnection(2, 512L, 0L, 3, true));
 
-        // 3. Near-total disconnections (انقطاع شبه كلي) must immediately trigger reconnection:
-        // - Consecutive failed probes (>= 2) where in-place soft-heal also failed
-        assertTrue("Consecutive failed probes with failed soft-heal is a near-total disconnection and must reconnect immediately",
-                VortexVpnService.isNearTotalDisconnection(2, 0L, 0L, 0, false));
-        // - One-way traffic blackhole (uplink bytes sent >= 16, 0 downlink bytes, and soft-heal failed)
-        assertTrue("One-way blackhole with failed soft-heal is a near-total disconnection and must reconnect immediately",
-                VortexVpnService.isNearTotalDisconnection(1, 128L, 0L, 0, false));
-        // - Multiple stalled key-exchange streams (>= 2) with 0 downlink bytes and failed soft-heal
-        assertTrue("Multiple stalled key-exchange streams with failed soft-heal must reconnect immediately",
-                VortexVpnService.isNearTotalDisconnection(1, 0L, 0L, 2, false));
+        // A single lost probe, even alongside upload traffic, cannot prove failure.
+        assertFalse(VortexVpnService.isNearTotalDisconnection(1, 128L, 0L, 0, false));
+        assertFalse(VortexVpnService.isNearTotalDisconnection(1, 0L, 0L, 2, false));
+        assertFalse(VortexVpnService.isNearTotalDisconnection(2, 0L, 0L, 0, false));
+        assertTrue(VortexVpnService.isNearTotalDisconnection(2, 128L, 0L, 0, false));
+        assertTrue(VortexVpnService.isNearTotalDisconnection(2, 0L, 0L, 2, false));
+        assertTrue(VortexVpnService.isNearTotalDisconnection(4, 0L, 0L, 0, false));
+        assertFalse(VortexVpnService.isNearTotalDisconnection(5, 0L, 1L, 2, false));
     }
 
     @Test
     public void testWebSocketRejects403AndSshRejectsHtmlChallenge() throws Exception {
         // 1. Reproduce exact user log payload:
-        // POST / HTTP/1.1[crlf]Host: api.braintreegateway.com [crlf][crlf]CF-RAY / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf]Connection: Keep-Alive[crlf]User-Agent: [ua][crlf]Upgrade: websocket[crlf][crlf]
-        String userPayload = "POST / HTTP/1.1[crlf]Host: api.braintreegateway.com [crlf][crlf]"
+        // POST / HTTP/1.1[crlf]Host: www.proxy.example [crlf][crlf]CF-RAY / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf]Connection: Keep-Alive[crlf]User-Agent: [ua][crlf]Upgrade: websocket[crlf][crlf]
+        String userPayload = "POST / HTTP/1.1[crlf]Host: www.proxy.example [crlf][crlf]"
                 + "CF-RAY / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf]Connection: Keep-Alive[crlf]"
                 + "User-Agent: [ua][crlf]Upgrade: websocket[crlf][crlf]";
 
@@ -2773,7 +2767,7 @@ public class TunnelEngineOverhaulTest {
         vt.usePayload = true;
         vt.useProxy = true;
         vt.proxyEnabled = true;
-        vt.remoteProxy = "api.braintreegateway.com:80";
+        vt.remoteProxy = "www.proxy.example:80";
         vt.customPayload = userPayload;
 
         LocalTunnelEngine engine = new LocalTunnelEngine(
@@ -2787,9 +2781,9 @@ public class TunnelEngineOverhaulTest {
         // Exact Cloudflare JSD challenge script from user's log (plus embedded fake "HTTP/1.1" literal inside JS string to test strict status-line scanner)
         String cfJsdChallengeBody = "<html><head></head><body><script>"
                 + "(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');"
-                + "d.innerHTML=\"window.__CF$cv$params={r:'a597a3fd1ae2ced6',t:'MTc5NDUwODU2OQ=='};var proto='HTTP/1.1 fake';var l=window.parent.location,o;"
+                + "d.innerHTML=\"window.__CF$cv$params={r:'0000000000000000',t:'AA=='};var proto='HTTP/1.1 fake';var l=window.parent.location,o;"
                 + "try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}"
-                + "var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a597a3fd1ae2ced6',a=document.createElement('script');"
+                + "var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=0000000000000000',a=document.createElement('script');"
                 + "a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);\";b.getElementsByTagName('head')[0].appendChild(d)}}"
                 + "if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;"
                 + "a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();"
@@ -2841,7 +2835,7 @@ public class TunnelEngineOverhaulTest {
 
     @Test
     public void testAllHttpResponseStatusCodesBefore101WebSocketAnd200TcpTunnel() throws Exception {
-        String twoStagePayload = "POST / HTTP/1.1[crlf]Host: api.braintreegateway.com [crlf][crlf]"
+        String twoStagePayload = "POST / HTTP/1.1[crlf]Host: www.proxy.example [crlf][crlf]"
                 + "CF-RAY / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf]Connection: Keep-Alive[crlf]"
                 + "User-Agent: [ua][crlf]Upgrade: websocket[crlf][crlf]";
 
@@ -2849,7 +2843,7 @@ public class TunnelEngineOverhaulTest {
         vt.usePayload = true;
         vt.useProxy = true;
         vt.proxyEnabled = true;
-        vt.remoteProxy = "api.braintreegateway.com:80";
+        vt.remoteProxy = "www.proxy.example:80";
         vt.customPayload = twoStagePayload;
 
         LocalTunnelEngine wsEngine = new LocalTunnelEngine(
@@ -2925,21 +2919,7 @@ public class TunnelEngineOverhaulTest {
             assertEquals(trailingPayload, new String(buf200, StandardCharsets.ISO_8859_1));
         }
 
-        // Verify OpenVPN TCP control frame validation & rejection of leaked Cloudflare/HTML challenges
-        byte[] validOvpnServerReset = new byte[]{
-                0x00, 0x1A, // 2-byte big-endian length = 26 bytes
-                0x40,       // P_CONTROL_HARD_RESET_SERVER_V2 (8 << 3 = 0x40)
-                0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, // server session id
-                0x01, 0x00, 0x00, 0x00, 0x00
-        };
-        assertTrue("Valid OpenVPN TCP P_CONTROL_HARD_RESET_SERVER_V2 frame must be accepted",
-                com.github.vortexvpn.tunnel.OpenVpnTunnelEngine.isValidOpenVpnTcpServerControlPacket(
-                        validOvpnServerReset, 0, validOvpnServerReset.length));
-
-        byte[] leakedHtmlIntoOvpn = "<html><body>403 Forbidden</body></html>".getBytes(StandardCharsets.ISO_8859_1);
-        assertFalse("Leaked HTML/Cloudflare challenge must NEVER be mistaken for an OpenVPN TCP control frame",
-                com.github.vortexvpn.tunnel.OpenVpnTunnelEngine.isValidOpenVpnTcpServerControlPacket(
-                        leakedHtmlIntoOvpn, 0, leakedHtmlIntoOvpn.length));
+        // Native OpenVPN negative and cancellation cases live in openvpn/interop_test.go.
     }
 
     @Test
@@ -2951,7 +2931,7 @@ public class TunnelEngineOverhaulTest {
         VortexTunnelSettings vtNorm = new VortexTunnelSettings();
         vtNorm.usePayload = false;
         vtNorm.useTls = true;
-        vtNorm.sni = "smarty.uk";
+        vtNorm.sni = "t.example";
         vtNorm.fragmentEnabled = true;
         vtNorm.fragmentPackets = "   ";
         vtNorm.payloadFragmentation = true;
@@ -2963,15 +2943,15 @@ public class TunnelEngineOverhaulTest {
         vtNorm.normalizeAndMigrate();
         assertEquals("Custom fragmentPackets range 1-3 must be preserved", "1-3", vtNorm.fragmentPackets);
 
-        // 2. Verify SNI-Only Mode (useTls=true, usePayload=false) with spoofed bug-host SNI ("smarty.uk")
+        // 2. Verify SNI-Only Mode (useTls=true, usePayload=false) with spoofed bug-host SNI ("t.example")
         //    even if allowInsecure=false or remoteProxy was stale/equal to serverHost:serverPort
         VortexTunnelSettings sniOnlyVt = new VortexTunnelSettings();
         sniOnlyVt.useTls = true;
         sniOnlyVt.usePayload = false;
         sniOnlyVt.useProxy = true;
         sniOnlyVt.proxyEnabled = true;
-        sniOnlyVt.remoteProxy = "1smarty.uk.myclaude.co.uk:443";
-        sniOnlyVt.sni = "smarty.uk";
+        sniOnlyVt.remoteProxy = "relay.example:443";
+        sniOnlyVt.sni = "t.example";
         sniOnlyVt.allowInsecure = false;
 
         LocalTunnelEngine.TunnelLayerPlan sniPlan = LocalTunnelEngine.buildLayerPlan(
@@ -2984,12 +2964,12 @@ public class TunnelEngineOverhaulTest {
                 new com.github.vortexvpn.xrayconfig.Outbound<>();
         sshOutbound.protocol = "ssh";
         sshOutbound.settings = new com.github.vortexvpn.xrayconfig.SshSettings();
-        sshOutbound.settings.hostPort = "1smarty.uk.myclaude.co.uk:443";
+        sshOutbound.settings.hostPort = "relay.example:443";
         sshOutbound.vortexTunnel = sniOnlyVt;
         VortexTunnelSettings effectiveSshVt = VortexVpnService.prepareEffectiveTunnelSettings(sshOutbound, sniPlan);
         assertTrue(effectiveSshVt.useTls);
         assertFalse(effectiveSshVt.usePayload);
-        assertEquals("smarty.uk", effectiveSshVt.sni);
+        assertEquals("t.example", effectiveSshVt.sni);
 
         // 3. Verify Standard V2Ray Fragmentation WITHOUT requiring top TLS/SNI chip:
         //    When fragmentEnabled=true and useTls=false, usePayload=false, useProxy=false on a VLESS/VMess/Trojan TLS or REALITY profile:
@@ -3067,7 +3047,7 @@ public class TunnelEngineOverhaulTest {
 
     @Test
     public void testClientSpeaksFirstLazySshBannerStreamAndNonBlockingPushback() throws Exception {
-        // Simulate a client-speaks-first SSH/TLS server (like 1smarty.uk.myclaude.co.uk:443 / SSH-2.0-Go):
+        // Simulate a client-speaks-first SSH/TLS server (like relay.example:443 / SSH-2.0-Go):
         // The server does NOT send "SSH-2.0-Go\r\n" until the client first writes "SSH-2.0-JSCH_0.2.21\r\n".
         // JSch's Session.connect() calls SocketFactory.getInputStream(socket) BEFORE writing its client banner.
         // Verify that SshTunnelEngine.createLazySshBannerStream(in) returns immediately without blocking on
@@ -3130,8 +3110,8 @@ public class TunnelEngineOverhaulTest {
 
     @Test
     public void testTlsClientHelloSniMidpointFragmentationSplitAndOvpnAutoExtraction() throws Exception {
-        // 1. Build a valid RFC 5246 / 8446 TLS ClientHello containing SNI "smarty.uk"
-        String sni = "smarty.uk";
+        // 1. Build a valid RFC 5246 / 8446 TLS ClientHello containing SNI "t.example"
+        String sni = "t.example";
         byte[] sniBytes = sni.getBytes(StandardCharsets.US_ASCII);
         ByteArrayOutputStream extBody = new ByteArrayOutputStream();
         // ServerNameList length = sniBytes.length + 3
@@ -3187,7 +3167,7 @@ public class TunnelEngineOverhaulTest {
         assertTrue("SNI split offset must be detected inside TLS ClientHello", splitOffset > 44 && splitOffset < fullClientHello.length);
 
         // Verify that even with a large fragmentLength ("100-200") that would normally swallow the entire record,
-        // sendFragmented splits the write right at the SNI midpoint so no single chunk contains "smarty.uk".
+        // sendFragmented splits the write right at the SNI midpoint so no single chunk contains "t.example".
         java.util.List<byte[]> writtenChunks = new java.util.ArrayList<>();
         ByteArrayOutputStream reassembled = new ByteArrayOutputStream();
         OutputStream chunkRecorder = new OutputStream() {
@@ -3218,28 +3198,26 @@ public class TunnelEngineOverhaulTest {
         for (byte[] chunk : writtenChunks) {
             String chunkStr = new String(chunk, StandardCharsets.ISO_8859_1);
             assertFalse("No single fragmented TCP chunk may contain the complete unsplit SNI hostname",
-                    chunkStr.contains("smarty.uk"));
+                    chunkStr.contains("t.example"));
         }
 
-        // 2. Verify OpenVpnTunnelEngine auto-extracts remoteHostPort, proto, and inline credentials from ovpnConfig
-        com.github.vortexvpn.xrayconfig.OpenVpnSettings ovpnSettings = new com.github.vortexvpn.xrayconfig.OpenVpnSettings();
-        ovpnSettings.remoteHostPort = "";
-        ovpnSettings.username = "";
-        ovpnSettings.password = "";
-        ovpnSettings.ovpnConfig = "client\nproto tcp-client\nremote 1smarty.uk.myclaude.co.uk 443\n<auth-user-pass>\nay\nsecret123\n</auth-user-pass>\n";
-
-        com.github.vortexvpn.tunnel.OpenVpnTunnelEngine ovpnEngine =
-                new com.github.vortexvpn.tunnel.OpenVpnTunnelEngine(null, ovpnSettings, fragSettings, "127.0.0.1", 443);
-        assertEquals("1smarty.uk.myclaude.co.uk:443", ovpnSettings.remoteHostPort);
-        assertEquals("tcp", ovpnSettings.proto);
-        assertEquals("ay", ovpnSettings.username);
-        assertEquals("secret123", ovpnSettings.password);
-        assertEquals(0L, ovpnEngine.getTotalBytesDownlink());
-        assertEquals(0L, ovpnEngine.getTotalBytesUplink());
+        // A self-contained profile is passed to the native client in memory.
+        OpenVpnSettings settings = new OpenVpnSettings();
+        settings.ovpnConfig = "client\nproto tcp-client\nremote vpn.example 443\n"
+                + "<ca>\nfixture\n</ca>\n<auth-user-pass>\nfixture\n#synthetic\n</auth-user-pass>\n";
+        OpenVpnProfile profile = OpenVpnProfile.prepare(settings);
+        assertEquals("vpn.example", profile.host);
+        assertEquals(443, profile.port);
+        assertEquals("tcp", profile.proto);
+        assertEquals("fixture", profile.username);
+        assertEquals("#synthetic", profile.password);
+        assertFalse(profile.profile.contains("#synthetic"));
+        assertTrue(profile.profile.contains("ping-restart 40"));
+        assertEquals("openvpn", profile.outbound("test").protocol);
     }
 
     @Test
-    public void testIncompleteDirectSshAndOpenVpnTcpInstantStopWithoutDeadlock() throws Exception {
+    public void testIncompleteDirectSshInstantStopWithoutDeadlock() throws Exception {
         // Simulate a blackhole / incomplete server that accepts TCP connections and hangs forever without sending bytes
         try (ServerSocket hangingServer = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))) {
             int hangingPort = hangingServer.getLocalPort();
@@ -3280,27 +3258,6 @@ public class TunnelEngineOverhaulTest {
                 assertTrue("Stopping an incomplete Direct SSH connection must complete in < 500ms (took " + sshStopElapsedMs + "ms)",
                         sshStopElapsedMs < 500L);
 
-                // 2. Direct OpenVPN TCP incomplete connection -> abortInFlightHandshake() + stop() must finish in < 500ms
-                com.github.vortexvpn.xrayconfig.OpenVpnSettings ovpnSettings = new com.github.vortexvpn.xrayconfig.OpenVpnSettings();
-                ovpnSettings.remoteHostPort = "127.0.0.1:" + hangingPort;
-                ovpnSettings.proto = "tcp";
-                ovpnSettings.username = "ay";
-                ovpnSettings.password = "pass";
-
-                com.github.vortexvpn.tunnel.OpenVpnTunnelEngine ovpnEngine =
-                        new com.github.vortexvpn.tunnel.OpenVpnTunnelEngine(null, ovpnSettings, directSettings, "127.0.0.1", hangingPort);
-                ovpnEngine.start();
-                Thread.sleep(120); // Let background handshake thread enter initiateOpenVpnSession()
-
-                long t1 = System.currentTimeMillis();
-                ovpnEngine.abortInFlightHandshake();
-                boolean ovpnWaitResult = ovpnEngine.waitForInitialHandshake(8000L);
-                ovpnEngine.stop();
-                long ovpnStopElapsedMs = System.currentTimeMillis() - t1;
-
-                assertFalse("Incomplete OpenVPN TCP session must not report connected", ovpnWaitResult);
-                assertTrue("Stopping an incomplete Direct OpenVPN TCP connection must complete in < 500ms (took " + ovpnStopElapsedMs + "ms)",
-                        ovpnStopElapsedMs < 500L);
             } finally {
                 for (Socket s : accepted) {
                     try {

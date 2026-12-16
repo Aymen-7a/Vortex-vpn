@@ -1,0 +1,121 @@
+--- a/transport/internet/httpupgrade/dialer.go
++++ b/transport/internet/httpupgrade/dialer.go
+@@ -3,9 +3,12 @@
+ import (
+ 	"bufio"
+ 	"context"
++	"io"
+ 	"net/http"
+ 	"net/url"
+ 	"strings"
++	"sync"
++	"time"
+ 
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/errors"
+@@ -16,29 +19,66 @@
+ 	"github.com/xtls/xray-core/transport/internet/tls"
+ )
+ 
++func hasToken(values []string, token string) bool {
++	for _, line := range values {
++		for _, value := range strings.Split(line, ",") {
++			if strings.EqualFold(strings.TrimSpace(value), token) {
++				return true
++			}
++		}
++	}
++	return false
++}
++
+ type ConnRF struct {
+ 	net.Conn
+-	Req   *http.Request
+-	First bool
++	Req      *http.Request
++	First    bool
++	readMu   sync.Mutex
++	buffered *bufio.Reader
+ }
+ 
+ func (c *ConnRF) Read(b []byte) (int, error) {
++	// net.Conn permits concurrent reads. Keep the handshake and its buffered
++	// payload in front of every read from the underlying connection.
++	c.readMu.Lock()
++	defer c.readMu.Unlock()
+ 	if c.First {
+ 		c.First = false
+-		// create reader capped to size of `b`, so it can be fully drained into
+-		// `b` later with a single Read call
+-		reader := bufio.NewReaderSize(c.Conn, len(b))
+-		resp, err := http.ReadResponse(reader, c.Req) // nolint:bodyclose
+-		if err != nil {
+-			return 0, err
++		// A zero-length first read validates the handshake. Preserve all
++		// coalesced bytes, even if they exceed the caller's first buffer.
++		reader := bufio.NewReader(io.LimitReader(c.Conn, 65536))
++		for interim := 0; ; interim++ {
++			resp, err := http.ReadResponse(reader, c.Req) // nolint:bodyclose
++			if err != nil {
++				_ = c.Conn.Close()
++				return 0, err
++			}
++			if resp.StatusCode >= 100 && resp.StatusCode < 200 && resp.StatusCode != 101 && interim < 8 {
++				continue
++			}
++			if resp.ProtoMajor != 1 || resp.ProtoMinor != 1 || resp.StatusCode != http.StatusSwitchingProtocols ||
++				!hasToken(resp.Header.Values("Upgrade"), "websocket") ||
++				!hasToken(resp.Header.Values("Connection"), "upgrade") || resp.Close {
++				_ = c.Conn.Close()
++				return 0, errors.New("invalid HTTP Upgrade response")
++			}
++			break
+ 		}
+-		if resp.Status != "101 Switching Protocols" ||
+-			strings.ToLower(resp.Header.Get("Upgrade")) != "websocket" ||
+-			strings.ToLower(resp.Header.Get("Connection")) != "upgrade" {
+-			return 0, errors.New("unrecognized reply")
++		if reader.Buffered() > 0 {
++			c.buffered = reader
+ 		}
+-		// drain remaining bufreader
+-		return reader.Read(b[:reader.Buffered()])
++		_ = c.Conn.SetReadDeadline(time.Time{})
++	}
++	if len(b) == 0 {
++		return 0, nil
++	}
++	if c.buffered != nil {
++		n, err := c.buffered.Read(b)
++		if c.buffered.Buffered() == 0 {
++			c.buffered = nil
++		}
++		return n, err
+ 	}
+ 	return c.Conn.Read(b)
+ }
+@@ -87,7 +127,12 @@
+ 	if requestURL.Host == "" {
+ 		requestURL.Host = dest.Address.String()
+ 	}
+-	requestURL.Path = transportConfiguration.GetNormalizedPath()
++	path, err := url.ParseRequestURI(transportConfiguration.GetNormalizedPath())
++	if err != nil {
++		_ = conn.Close()
++		return nil, errors.New("invalid HTTP Upgrade path")
++	}
++	requestURL.Path, requestURL.RawPath, requestURL.RawQuery = path.Path, path.RawPath, path.RawQuery
+ 	req := &http.Request{
+ 		Method: http.MethodGet,
+ 		URL:    &requestURL,
+@@ -100,8 +145,10 @@
+ 	req.Header.Set("Connection", "Upgrade")
+ 	req.Header.Set("Upgrade", "websocket")
+ 
++	_ = conn.SetReadDeadline(time.Now().Add(20 * time.Second))
+ 	err = req.Write(conn)
+ 	if err != nil {
++		_ = conn.Close()
+ 		return nil, err
+ 	}
+ 

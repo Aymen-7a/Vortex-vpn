@@ -25,8 +25,7 @@ func log(msg string) {
 	fmt.Fprintln(os.Stderr, "VortexCore", time.Now().Format(time.DateTime), msg)
 }
 
-func protectFd(fd uintptr) {
-}
+func protectFd(fd uintptr) bool { return true }
 
 func TestVortexCoreVersionAndLogPrefix(t *testing.T) {
 	ver := vortexcoreVersion()

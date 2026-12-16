@@ -9,12 +9,14 @@ import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.inputmethod.EditorInfo;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.CheckBox;
@@ -34,10 +36,13 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.android.material.snackbar.Snackbar;
 
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.OutputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.Calendar;
+import java.util.Collections;
 import java.util.Date;
 import java.util.Locale;
 
@@ -49,6 +54,7 @@ import com.github.vortexvpn.service.sharing.ImportPreview;
 import com.github.vortexvpn.service.sharing.LockedProfileVault;
 import com.github.vortexvpn.service.sharing.SecureTimeKeeper;
 import com.github.vortexvpn.service.sharing.ProfileImportFile;
+import com.github.vortexvpn.service.sharing.ProtectedShareFileProvider;
 import com.github.vortexvpn.service.sharing.ShareEngine;
 import com.github.vortexvpn.service.sharing.ShareException;
 import com.github.vortexvpn.service.sharing.ShareFormatDetector;
@@ -64,13 +70,11 @@ public class ShareUiHelper {
     public interface VtxExportHandler {
         void onRequestExportVtx(Proxy proxy, boolean includeCredentials);
 
-        default void onRequestExportVtxWithPolicy(
+        void onRequestExportVtxWithPolicy(
                 Proxy proxy,
                 boolean includeCredentials,
                 VortexCryptoEngine.SecurityPolicy policy
-        ) {
-            onRequestExportVtx(proxy, includeCredentials);
-        }
+        );
     }
 
     public interface OvpnExportHandler {
@@ -130,16 +134,12 @@ public class ShareUiHelper {
 
         final CheckBox includeCredentialsCheck = new CheckBox(context);
         includeCredentialsCheck.setText(R.string.share_include_credentials);
-        includeCredentialsCheck.setChecked(true);
-
-        boolean hasSecrets = SharePayload.hasSensitiveCredentials(proxy);
-        if (hasSecrets) {
-            LinearLayout.LayoutParams checkLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            checkLp.topMargin = spacing;
-            includeCredentialsCheck.setLayoutParams(checkLp);
-            container.addView(includeCredentialsCheck);
-        }
+        includeCredentialsCheck.setChecked(false);
+        LinearLayout.LayoutParams checkLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        checkLp.topMargin = spacing;
+        includeCredentialsCheck.setLayoutParams(checkLp);
+        container.addView(includeCredentialsCheck);
 
         // Concise Lock Configuration Toggle & Options
         final CheckBox lockConfigCheck = new CheckBox(context);
@@ -166,6 +166,8 @@ public class ShareUiHelper {
         final EditText passwordInput = new EditText(context);
         passwordInput.setHint(R.string.share_password_hint);
         passwordInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        passwordInput.setSaveEnabled(false);
+        passwordInput.setImeOptions(passwordInput.getImeOptions() | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
         passwordInput.setSingleLine(true);
         passwordInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
         lockPanel.addView(passwordInput);
@@ -271,10 +273,18 @@ public class ShareUiHelper {
                     policy.expiresAtMillis = now + policy.presetDurationMillis;
                 } else if (expId == ID_EXP_CUSTOM) {
                     if (customExpiryMillis[0] <= now) {
+                        Toast.makeText(context, R.string.share_expiry_custom_date, Toast.LENGTH_SHORT).show();
                         return null;
                     }
                     policy.expiresAtMillis = customExpiryMillis[0];
                 }
+            }
+            if (includeCredentialsCheck.isChecked()
+                    && (policy.password == null || policy.password.trim().isEmpty())) {
+                lockConfigCheck.setChecked(true);
+                passwordInput.requestFocus();
+                Toast.makeText(context, R.string.share_set_password_for_credentials, Toast.LENGTH_LONG).show();
+                return null;
             }
             return policy;
         };
@@ -284,7 +294,7 @@ public class ShareUiHelper {
         final MaterialButton btnExportVtx = vtxExportHandler != null
                 ? createActionButton(context, context.getString(R.string.share_export_vtx_file))
                 : null;
-        final MaterialButton btnShareSheet = createActionButton(context, context.getString(R.string.share_via_apps));
+        final MaterialButton btnShareSheet = createActionButton(context, context.getString(R.string.share_vtx_via_apps));
 
         Runnable disableActions = () -> {
             btnSmartLink.setEnabled(false);
@@ -303,10 +313,9 @@ public class ShareUiHelper {
         btnSmartLink.setOnClickListener(v -> {
             VortexCryptoEngine.SecurityPolicy policy = buildPolicy.get();
             if (policy == null) {
-                Toast.makeText(context, R.string.share_expiry_custom_date, Toast.LENGTH_SHORT).show();
                 return;
             }
-            boolean inc = !hasSecrets || includeCredentialsCheck.isChecked();
+            boolean inc = includeCredentialsCheck.isChecked();
             disableActions.run();
             runSmartExportAsync(context, dialog, enableActions, proxy, inc, policy, res -> {
                 copyToClipboard(context, "Vortex Share Link", res.link);
@@ -320,10 +329,9 @@ public class ShareUiHelper {
         btnQr.setOnClickListener(v -> {
             VortexCryptoEngine.SecurityPolicy policy = buildPolicy.get();
             if (policy == null) {
-                Toast.makeText(context, R.string.share_expiry_custom_date, Toast.LENGTH_SHORT).show();
                 return;
             }
-            boolean inc = !hasSecrets || includeCredentialsCheck.isChecked();
+            boolean inc = includeCredentialsCheck.isChecked();
             disableActions.run();
             runSmartExportAsync(context, dialog, enableActions, proxy, inc, policy, res -> {
                 if (!res.fitsInQrCode) {
@@ -333,7 +341,8 @@ public class ShareUiHelper {
                             .setMessage(context.getString(R.string.share_qr_too_large, res.encodedLength))
                             .setPositiveButton(R.string.share_export_vtx_file, (d, w) -> {
                                 if (vtxExportHandler != null) {
-                                    vtxExportHandler.onRequestExportVtxWithPolicy(proxy, inc, policy);
+                                    policy.encrypt = true;
+                                    requestVtxExportAsync(context, null, null, vtxExportHandler, proxy, inc, policy);
                                 }
                             })
                             .setNegativeButton(R.string.cancel, null)
@@ -351,33 +360,25 @@ public class ShareUiHelper {
             btnExportVtx.setOnClickListener(v -> {
                 VortexCryptoEngine.SecurityPolicy policy = buildPolicy.get();
                 if (policy == null) {
-                    Toast.makeText(context, R.string.share_expiry_custom_date, Toast.LENGTH_SHORT).show();
                     return;
                 }
-                boolean inc = !hasSecrets || includeCredentialsCheck.isChecked();
-                dialog.dismiss();
-                vtxExportHandler.onRequestExportVtxWithPolicy(proxy, inc, policy);
+                boolean inc = includeCredentialsCheck.isChecked();
+                policy.encrypt = true;
+                disableActions.run();
+                requestVtxExportAsync(context, dialog, enableActions, vtxExportHandler, proxy, inc, policy);
             });
             container.addView(btnExportVtx);
         }
 
-        // 4. Share Link via Apps
+        // 4. Reuse Android share entry for a protected attachment (no password or label in intent).
         btnShareSheet.setOnClickListener(v -> {
             VortexCryptoEngine.SecurityPolicy policy = buildPolicy.get();
             if (policy == null) {
-                Toast.makeText(context, R.string.share_expiry_custom_date, Toast.LENGTH_SHORT).show();
                 return;
             }
-            boolean inc = !hasSecrets || includeCredentialsCheck.isChecked();
+            boolean inc = includeCredentialsCheck.isChecked();
             disableActions.run();
-            runSmartExportAsync(context, dialog, enableActions, proxy, inc, policy, res -> {
-                Intent sendIntent = new Intent(Intent.ACTION_SEND);
-                sendIntent.setType("text/plain");
-                sendIntent.putExtra(Intent.EXTRA_SUBJECT, proxy.label);
-                sendIntent.putExtra(Intent.EXTRA_TEXT, res.link);
-                context.startActivity(Intent.createChooser(sendIntent, context.getString(R.string.share_profile)));
-                dialog.dismiss();
-            });
+            shareProtectedArchiveAsync(context, dialog, enableActions, proxy, inc, policy);
         });
         container.addView(btnShareSheet);
 
@@ -385,14 +386,130 @@ public class ShareUiHelper {
         if ("openvpn".equalsIgnoreCase(proxy.protocol) && ovpnExportHandler != null) {
             MaterialButton btnExportOvpn = createActionButton(context, context.getString(R.string.share_export_ovpn_file));
             btnExportOvpn.setOnClickListener(v -> {
-                boolean inc = !hasSecrets || includeCredentialsCheck.isChecked();
+                if (lockConfigCheck.isChecked() || includeCredentialsCheck.isChecked()) {
+                    Toast.makeText(context, R.string.share_use_vtx_for_protection, Toast.LENGTH_LONG).show();
+                    return;
+                }
                 dialog.dismiss();
-                ovpnExportHandler.onRequestExportOvpn(proxy, inc);
+                ovpnExportHandler.onRequestExportOvpn(proxy, false);
             });
             container.addView(btnExportOvpn);
         }
 
         dialog.show();
+    }
+
+    private static void requestVtxExportAsync(
+            Context context, AlertDialog dialog, Runnable enableActions, VtxExportHandler handler, Proxy proxy,
+            boolean includeCredentials, VortexCryptoEngine.SecurityPolicy policy) {
+        Context app = context.getApplicationContext();
+        Handler main = new Handler(Looper.getMainLooper());
+        AppDatabase.getIoExecutor().execute(() -> {
+            try {
+                VortexCryptoEngine.requireShareIntegrity(app);
+                main.post(() -> {
+                    if (!isUiContextAlive(context) || (dialog != null && !dialog.isShowing())) {
+                        policy.password = "";
+                        return;
+                    }
+                    if (dialog != null) dialog.dismiss();
+                    handler.onRequestExportVtxWithPolicy(proxy, includeCredentials, policy);
+                });
+            } catch (ShareException failure) {
+                policy.password = "";
+                main.post(() -> {
+                    if (!isUiContextAlive(context)) return;
+                    if (enableActions != null) enableActions.run();
+                    Toast.makeText(context, shareErrorMessage(context, failure), Toast.LENGTH_LONG).show();
+                });
+            }
+        });
+    }
+
+    private static void shareProtectedArchiveAsync(
+            Context context, AlertDialog dialog, Runnable enableActions, Proxy proxy,
+            boolean includeCredentials, VortexCryptoEngine.SecurityPolicy policy) {
+        Context app = context.getApplicationContext();
+        Handler main = new Handler(Looper.getMainLooper());
+        AppDatabase.getIoExecutor().execute(() -> {
+            byte[] archive = null;
+            try {
+                if (policy.expiresAtMillis > 0L || policy.presetDurationMillis > 0L) {
+                    SecureTimeKeeper.syncTrustedTimeBlocking(app, false);
+                }
+                archive = ShareEngine.exportProtectedVtxBytes(app, Collections.singletonList(proxy),
+                        includeCredentials, policy);
+                Intent send = ProtectedShareFileProvider.createSendIntent(app, archive);
+                main.post(() -> {
+                    if (!isUiContextAlive(context) || !dialog.isShowing()) return;
+                    enableActions.run();
+                    try {
+                        context.startActivity(Intent.createChooser(send, context.getString(R.string.share_vtx_via_apps)));
+                        dialog.dismiss();
+                    } catch (RuntimeException failure) {
+                        Toast.makeText(context, R.string.share_file_export_failed, Toast.LENGTH_LONG).show();
+                    }
+                });
+            } catch (Exception failure) {
+                main.post(() -> {
+                    if (!isUiContextAlive(context) || !dialog.isShowing()) return;
+                    enableActions.run();
+                    Toast.makeText(context, shareExportFailureMessage(context, failure), Toast.LENGTH_LONG).show();
+                });
+            } finally {
+                VortexCryptoEngine.zeroize(archive);
+                policy.password = "";
+            }
+        });
+    }
+
+    /** Called off the main thread. Encryption completes before opening the destination stream. */
+    public static void writeProtectedVtx(Context context, Uri destination, Proxy proxy,
+                                         boolean includeCredentials, VortexCryptoEngine.SecurityPolicy policy)
+            throws ShareException, IOException {
+        byte[] archive = null;
+        try {
+            if (policy != null && (policy.expiresAtMillis > 0L || policy.presetDurationMillis > 0L)) {
+                SecureTimeKeeper.syncTrustedTimeBlocking(context, false);
+            }
+            archive = ShareEngine.exportProtectedVtxBytes(context, Collections.singletonList(proxy),
+                    includeCredentials, policy);
+            try (OutputStream out = context.getContentResolver().openOutputStream(destination)) {
+                if (out == null) throw new IOException("Destination unavailable");
+                out.write(archive);
+            }
+        } finally {
+            VortexCryptoEngine.zeroize(archive);
+            if (policy != null) policy.password = "";
+        }
+    }
+
+    public static CharSequence shareExportFailureMessage(Context context, Exception failure) {
+        if (failure instanceof ShareException) {
+            ShareException.Code code = ((ShareException) failure).getCode();
+            if (code == ShareException.Code.INTEGRITY_CHECK_FAILED) {
+                return context.getText(R.string.share_file_integrity_failed);
+            }
+            if (code == ShareException.Code.PASSWORD_REQUIRED) {
+                return context.getText(R.string.share_set_password_for_credentials);
+            }
+        }
+        return context.getText(R.string.share_file_export_failed);
+    }
+
+    private static CharSequence shareErrorMessage(Context context, ShareException failure) {
+        if (failure.getCode() == ShareException.Code.INTEGRITY_CHECK_FAILED) {
+            return context.getText(R.string.share_file_integrity_failed);
+        }
+        if (failure.getCode() == ShareException.Code.PROTECTED_FILE_REQUIRED) {
+            return context.getText(R.string.share_file_protected_required);
+        }
+        if (failure.getCode() == ShareException.Code.PROFILE_EXPIRED
+                || failure.getCode() == ShareException.Code.HWID_MISMATCH
+                || failure.getCode() == ShareException.Code.INVALID_PASSWORD) {
+            return failure.getMessage();
+        }
+        return context.getText(R.string.share_file_import_failed);
     }
 
     private interface SmartExportCallback {
@@ -420,10 +537,8 @@ public class ShareUiHelper {
                         appCtx, proxy, includeCredentials, policy
                 );
                 mainHandler.post(() -> {
-                    if (!isUiContextAlive(context)) return;
-                    if (dialog.isShowing()) {
-                        reEnableButtons.run();
-                    }
+                    if (!isUiContextAlive(context) || !dialog.isShowing()) return;
+                    reEnableButtons.run();
                     callback.onExported(res);
                 });
             } catch (ShareException e) {
@@ -432,7 +547,7 @@ public class ShareUiHelper {
                     if (dialog.isShowing()) {
                         reEnableButtons.run();
                     }
-                    Toast.makeText(context, e.getMessage(), Toast.LENGTH_LONG).show();
+                    Toast.makeText(context, shareExportFailureMessage(context, e), Toast.LENGTH_LONG).show();
                 });
             } catch (Throwable t) {
                 mainHandler.post(() -> {
@@ -440,7 +555,7 @@ public class ShareUiHelper {
                     if (dialog.isShowing()) {
                         reEnableButtons.run();
                     }
-                    Toast.makeText(context, String.valueOf(t.getMessage()), Toast.LENGTH_LONG).show();
+                    Toast.makeText(context, R.string.share_file_export_failed, Toast.LENGTH_LONG).show();
                 });
             }
         });
@@ -538,7 +653,7 @@ public class ShareUiHelper {
                     } else {
                         new MaterialAlertDialogBuilder(context)
                                 .setTitle(R.string.error)
-                                .setMessage(e.getMessage())
+                                .setMessage(shareErrorMessage(context, e))
                                 .setPositiveButton(R.string.ok, (d, w) -> {
                                     if (onCancelled != null) onCancelled.run();
                                 })
@@ -558,13 +673,18 @@ public class ShareUiHelper {
             Runnable onImportCommitted,
             Runnable onCancelled
     ) {
-        inspectAndShowArchiveImportWithPassword(context, archiveBytes, null, onImportCommitted, onCancelled);
+        inspectAndShowArchiveImportWithPassword(context, archiveBytes, null, false, onImportCommitted, onCancelled);
+    }
+
+    public static void inspectAndShowProtectedFileImport(Context context, byte[] archiveBytes) {
+        inspectAndShowArchiveImportWithPassword(context, archiveBytes, null, true, null, null);
     }
 
     private static void inspectAndShowArchiveImportWithPassword(
             Context context,
             byte[] archiveBytes,
             String password,
+            boolean protectedOnly,
             Runnable onImportCommitted,
             Runnable onCancelled
     ) {
@@ -577,7 +697,8 @@ public class ShareUiHelper {
                 ImportPreview preview = ShareEngine.inspectArchiveStreamAgainstDatabase(
                         appCtx,
                         new ByteArrayInputStream(archiveBytes),
-                        password
+                        password,
+                        protectedOnly
                 );
                 mainHandler.post(() -> {
                     if (!isUiContextAlive(context)) return;
@@ -592,14 +713,14 @@ public class ShareUiHelper {
                                 context,
                                 e.getCode() == ShareException.Code.INVALID_PASSWORD ? e.getMessage() : null,
                                 enteredPassword -> inspectAndShowArchiveImportWithPassword(
-                                        context, archiveBytes, enteredPassword, onImportCommitted, onCancelled
+                                        context, archiveBytes, enteredPassword, protectedOnly, onImportCommitted, onCancelled
                                 ),
                                 onCancelled
                         );
                     } else {
                         new MaterialAlertDialogBuilder(context)
                                 .setTitle(R.string.error)
-                                .setMessage(e.getMessage())
+                                .setMessage(shareErrorMessage(context, e))
                                 .setPositiveButton(R.string.ok, (d, w) -> {
                                     if (onCancelled != null) onCancelled.run();
                                 })
@@ -623,6 +744,24 @@ public class ShareUiHelper {
             PasswordCallback callback,
             Runnable onCancelled
     ) {
+        showPasswordPromptDialog(context, R.string.unlock_protected_profile_title,
+                R.string.unlock_protected_profile_message, errorMessage, callback, onCancelled);
+    }
+
+    public static void promptForBackupPassword(Context context, java.util.function.Consumer<String> callback) {
+        showPasswordPromptDialog(context, R.string.backup_password_title, R.string.backup_password_message,
+                null, password -> {
+                    if (password.trim().isEmpty()) {
+                        Toast.makeText(context, R.string.backup_password_message, Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    callback.accept(password);
+                }, null);
+    }
+
+    private static void showPasswordPromptDialog(
+            Context context, int title, int message, String errorMessage,
+            PasswordCallback callback, Runnable onCancelled) {
         int pad = dp(context, 16);
         LinearLayout layout = new LinearLayout(context);
         layout.setOrientation(LinearLayout.VERTICAL);
@@ -630,21 +769,24 @@ public class ShareUiHelper {
 
         TextView msgTv = new TextView(context);
         msgTv.setText(errorMessage != null
-                ? errorMessage + "\n\n" + context.getString(R.string.unlock_protected_profile_message)
-                : context.getString(R.string.unlock_protected_profile_message));
+                ? errorMessage + "\n\n" + context.getString(message)
+                : context.getString(message));
         msgTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
         layout.addView(msgTv);
 
         final EditText input = new EditText(context);
         input.setHint(R.string.password_label);
         input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        input.setSaveEnabled(false);
+        input.setImeOptions(input.getImeOptions() | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
         layout.addView(input);
 
         new MaterialAlertDialogBuilder(context)
-                .setTitle(R.string.unlock_protected_profile_title)
+                .setTitle(title)
                 .setView(layout)
                 .setPositiveButton(R.string.ok, (d, w) -> {
                     String pwd = input.getText() != null ? input.getText().toString() : "";
+                    if (input.getText() != null) input.getText().clear();
                     callback.onPasswordEntered(pwd);
                 })
                 .setNegativeButton(R.string.cancel, (d, w) -> {
@@ -868,7 +1010,7 @@ public class ShareUiHelper {
                     } catch (ShareException e) {
                         new MaterialAlertDialogBuilder(context)
                                 .setTitle(R.string.error)
-                                .setMessage(e.getMessage())
+                                .setMessage(shareErrorMessage(context, e))
                                 .setPositiveButton(R.string.ok, (d2, w2) -> {
                                     if (onCancelled != null) onCancelled.run();
                                 })

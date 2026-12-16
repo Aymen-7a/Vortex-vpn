@@ -1,5 +1,6 @@
 package com.github.vortexvpn.ui.proxy;
 
+import com.github.vortexvpn.R;
 import com.google.common.reflect.TypeToken;
 
 import java.lang.reflect.Type;
@@ -68,9 +69,9 @@ public class VmessActivity extends ProxyActivity<VmessSettings> {
 
     @Override
     protected void initializeInputs(IProxyEditor adapter) {
-        adapter.addInput("ADDRESS", "Address");
-        adapter.addInput("PORT", "Port");
-        adapter.addInput("VMESS_SECURITY", "VMESS Security", List.of("auto", "aes-128-gcm", "chacha20-poly1305", "none", "zero"));
+        adapter.addInput("ADDRESS", getString(R.string.address));
+        adapter.addInput("PORT", getString(R.string.port));
+        adapter.addInput("VMESS_SECURITY", getString(R.string.ui_editor_vmess_encryption), List.of("auto", "aes-128-gcm", "chacha20-poly1305", "none", "zero"));
         adapter.addInput("UUID", "UUID");
     }
 }

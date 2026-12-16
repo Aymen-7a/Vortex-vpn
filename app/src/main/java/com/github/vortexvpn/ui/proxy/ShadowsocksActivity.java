@@ -1,5 +1,6 @@
 package com.github.vortexvpn.ui.proxy;
 
+import com.github.vortexvpn.R;
 import com.google.common.reflect.TypeToken;
 
 import java.lang.reflect.Type;
@@ -73,10 +74,10 @@ public class ShadowsocksActivity extends ProxyActivity<ShadowsocksSettings> {
 
     @Override
     protected void initializeInputs(IProxyEditor adapter) {
-        adapter.addInput("ADDRESS", "Address");
-        adapter.addInput("PORT", "Port");
-        adapter.addInput("PASSWORD", "Password");
-        adapter.addInput("METHOD", "Method", Arrays.asList("2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305", "aes-256-gcm", "aes-128-gcm", "chacha20-ietf-poly1305", "chacha20-poly1305", "xchacha20-ietf-poly1305", "xchacha20-poly1305", "none"));
+        adapter.addInput("ADDRESS", getString(R.string.address));
+        adapter.addInput("PORT", getString(R.string.port));
+        adapter.addInput("PASSWORD", getString(R.string.password_label));
+        adapter.addInput("METHOD", getString(R.string.ui_editor_cipher), Arrays.asList("2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305", "aes-256-gcm", "aes-128-gcm", "chacha20-ietf-poly1305", "chacha20-poly1305", "xchacha20-ietf-poly1305", "xchacha20-poly1305", "none"));
         adapter.addInput("UDP_OVER_TCP", "UDP over TCP", Arrays.asList("Disabled", "Version 1", "Version 2"));
     }
 

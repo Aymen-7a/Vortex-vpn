@@ -244,7 +244,7 @@ public final class SecureTimeKeeper {
         }
 
         long trustedNow = getTrustedCurrentTimeMillis(context);
-        if (trustedNow > expiresAtMillis) {
+        if (trustedNow >= expiresAtMillis) {
             return true;
         }
 

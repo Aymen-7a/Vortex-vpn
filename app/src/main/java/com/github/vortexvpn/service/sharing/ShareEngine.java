@@ -233,6 +233,32 @@ public class ShareEngine {
         return VortexFileCodec.encodeToBytes(context, payload, policy);
     }
 
+    /** Entry point for the Android Sharesheet; never exports a plaintext attachment. */
+    public static byte[] exportProtectedVtxBytes(
+            Context context, List<Proxy> proxies, boolean includeCredentials,
+            VortexCryptoEngine.SecurityPolicy policy) throws ShareException {
+        if (includeCredentials && (policy == null || policy.password == null || policy.password.trim().isEmpty())) {
+            throw new ShareException(ShareException.Code.PASSWORD_REQUIRED,
+                    "Set a password before sharing credentials.");
+        }
+        VortexCryptoEngine.SecurityPolicy filePolicy = new VortexCryptoEngine.SecurityPolicy();
+        filePolicy.encrypt = true;
+        if (policy != null) {
+            filePolicy.password = policy.password;
+            filePolicy.lockConfigReadOnly = policy.lockConfigReadOnly;
+            filePolicy.expiresAtMillis = policy.expiresAtMillis;
+            filePolicy.presetDurationMillis = policy.presetDurationMillis;
+            filePolicy.targetHwid = policy.targetHwid;
+            filePolicy.envelopeVersion = policy.envelopeVersion;
+        }
+        filePolicy.domainContext = VortexCryptoEngine.CONTEXT_FILE;
+        try {
+            return exportVtxBytes(context, proxies, includeCredentials, filePolicy);
+        } finally {
+            filePolicy.password = "";
+        }
+    }
+
     /**
      * Parses any supported URL or raw text (vortexvpn://, vless://, vmess://, trojan://, ss://, darktunnel://,
      * multi-line share links, or raw .ovpn config) into a validated {@link SharePayload}.
@@ -404,7 +430,12 @@ public class ShareEngine {
             InputStream inputStream,
             String password
     ) throws ShareException {
-        SharePayload payload = VortexFileCodec.decodeFromStream(context, inputStream, password);
+        return inspectArchiveStreamAgainstDatabase(context, inputStream, password, false);
+    }
+
+    public static ImportPreview inspectArchiveStreamAgainstDatabase(
+            Context context, InputStream inputStream, String password, boolean protectedOnly) throws ShareException {
+        SharePayload payload = VortexFileCodec.decodeFromStream(context, inputStream, password, protectedOnly);
         return ImportManager.buildPreviewFromDatabase(context, payload, ShareFormatDetector.FormatType.VORTEX_FILE_VTX);
     }
 

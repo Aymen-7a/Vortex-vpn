@@ -1,5 +1,6 @@
 package com.github.vortexvpn.ui.proxy;
 
+import com.github.vortexvpn.R;
 import com.google.common.reflect.TypeToken;
 
 import java.lang.reflect.Type;
@@ -81,10 +82,10 @@ public class VlessActivity extends ProxyActivity<VlessSettings> {
 
     @Override
     protected void initializeInputs(IProxyEditor adapter) {
-        adapter.addInput("ADDRESS", "Address");
-        adapter.addInput("PORT", "Port");
-        adapter.addInput("FLOW", "Flow", List.of("none", "xtls-rprx-vision", "xtls-rprx-vision-udp443"));
+        adapter.addInput("ADDRESS", getString(R.string.address));
+        adapter.addInput("PORT", getString(R.string.port));
+        adapter.addInput("FLOW", getString(R.string.ui_editor_flow), List.of("none", "xtls-rprx-vision", "xtls-rprx-vision-udp443"));
         adapter.addInput("UUID", "UUID");
-        adapter.addInput("VLESS_ENCRYPTION", "VLESS Encryption");
+        adapter.addInput("VLESS_ENCRYPTION", getString(R.string.ui_editor_vless_encryption));
     }
 }

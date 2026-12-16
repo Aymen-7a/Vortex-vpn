@@ -332,7 +332,7 @@ public final class HevSocks5Pipeline {
 
     /**
      * Handles a SOCKS5 {@code UDP ASSOCIATE} (cmd = 0x03) session on a local SOCKS5 server
-     * (`SshTunnelEngine` or `OpenVpnTunnelEngine`), binding an ephemeral local UDP relay socket
+     * (`SshTunnelEngine`), binding an ephemeral local UDP relay socket
      * and bridging datagrams over the tunnel until the TCP control connection closes.
      */
     public static void handleSocks5UdpAssociate(

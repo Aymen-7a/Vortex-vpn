@@ -190,6 +190,7 @@ public class RuleActivity extends AppCompatActivity {
     @Override
     public boolean onCreateOptionsMenu(Menu menu) {
         getMenuInflater().inflate(R.menu.proxy_activity, menu);
+        menu.removeItem(R.id.share_profile); // Routing rules are not shareable profiles.
         return super.onCreateOptionsMenu(menu);
     }
 

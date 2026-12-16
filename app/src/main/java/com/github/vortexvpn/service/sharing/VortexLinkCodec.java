@@ -270,7 +270,9 @@ public class VortexLinkCodec {
                 if (payload != null) {
                     payload.lockedReadOnly = env.lockedReadOnly || payload.lockedReadOnly;
                     if (env.expiresAtMillis > 0L) {
-                        payload.expiresAtMillis = env.expiresAtMillis;
+                        payload.expiresAtMillis = payload.expiresAtMillis > 0L
+                                ? Math.min(env.expiresAtMillis, payload.expiresAtMillis)
+                                : env.expiresAtMillis;
                     }
                     SecureTimeKeeper.observeAuthenticatedTimestamp(context, payload.createdAt);
                 }
@@ -294,6 +296,9 @@ public class VortexLinkCodec {
         }
 
         ShareValidator.validatePayload(payload);
+        if (payload.lockedReadOnly || payload.expiresAtMillis != 0L) {
+            throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Protection requires an encrypted Vortex link");
+        }
         return payload;
     }
 

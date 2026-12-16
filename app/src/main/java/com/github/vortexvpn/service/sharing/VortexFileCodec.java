@@ -288,6 +288,11 @@ public class VortexFileCodec {
     }
 
     public static SharePayload decodeFromStream(Context context, InputStream rawInputStream, String password) throws ShareException {
+        return decodeFromStream(context, rawInputStream, password, false);
+    }
+
+    public static SharePayload decodeFromStream(Context context, InputStream rawInputStream, String password,
+                                                boolean protectedOnly) throws ShareException {
         if (rawInputStream == null) {
             throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Input stream is null");
         }
@@ -342,7 +347,9 @@ public class VortexFileCodec {
         }
 
         if (extractedEntries.containsKey("manifest.json")) {
-            return parseVtxEntries(context, extractedEntries, password);
+            return parseVtxEntries(context, extractedEntries, password, protectedOnly);
+        } else if (protectedOnly) {
+            throw new ShareException(ShareException.Code.PROTECTED_FILE_REQUIRED, "Expected an encrypted .vtx file");
         } else if (extractedEntries.containsKey("proxies.json") || extractedEntries.containsKey("version.txt")) {
             return parseLegacyZipEntries(extractedEntries);
         } else {
@@ -403,7 +410,8 @@ public class VortexFileCodec {
         return baos.toByteArray();
     }
 
-    private static SharePayload parseVtxEntries(Context context, Map<String, byte[]> entries, String password) throws ShareException {
+    private static SharePayload parseVtxEntries(Context context, Map<String, byte[]> entries,
+                                              String password, boolean protectedOnly) throws ShareException {
         Gson gson = new GsonBuilder().excludeFieldsWithoutExposeAnnotation().create();
         String manifestJson = new String(entries.get("manifest.json"), StandardCharsets.UTF_8);
         VtxManifest manifest;
@@ -468,10 +476,18 @@ public class VortexFileCodec {
             }
         }
 
-        if (VortexCryptoEngine.ENCRYPTION_SHIELD_V5.equalsIgnoreCase(manifest.encryption)
+        boolean encrypted = VortexCryptoEngine.ENCRYPTION_SHIELD_V5.equalsIgnoreCase(manifest.encryption)
                 || VortexCryptoEngine.ENCRYPTION_SHIELD_V4.equalsIgnoreCase(manifest.encryption)
                 || VortexCryptoEngine.ENCRYPTION_SHIELD_V3.equalsIgnoreCase(manifest.encryption)
-                || VortexCryptoEngine.ENCRYPTION_SHIELD_V2.equalsIgnoreCase(manifest.encryption)) {
+                || VortexCryptoEngine.ENCRYPTION_SHIELD_V2.equalsIgnoreCase(manifest.encryption);
+        if (encrypted != entries.containsKey("envelope.json")
+                || (encrypted && (entries.size() != 2 || manifest.files.size() != 1))) {
+            throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Inconsistent .vtx protection");
+        }
+        if (protectedOnly && !encrypted) {
+            throw new ShareException(ShareException.Code.PROTECTED_FILE_REQUIRED, "Expected an encrypted .vtx file");
+        }
+        if (encrypted) {
             byte[] rawEnvBytes = entries.get("envelope.json");
             if (rawEnvBytes == null) {
                 throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Missing envelope.json in encrypted .vtx archive");
@@ -482,6 +498,9 @@ public class VortexFileCodec {
             }
             String envJson = new String(envBytes, StandardCharsets.UTF_8);
             VortexCryptoEngine.EncryptedEnvelope env = VortexCryptoEngine.envelopeFromJson(envJson);
+            if (!manifest.encryption.equalsIgnoreCase(env.cipherSuite)) {
+                throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Inconsistent .vtx encryption scheme");
+            }
             byte[] decryptedCompressed = null;
             byte[] plainUtf8 = null;
             try {
@@ -496,7 +515,9 @@ public class VortexFileCodec {
                 if (decryptedPayload != null) {
                     decryptedPayload.lockedReadOnly = env.lockedReadOnly || decryptedPayload.lockedReadOnly;
                     if (env.expiresAtMillis > 0L) {
-                        decryptedPayload.expiresAtMillis = env.expiresAtMillis;
+                        decryptedPayload.expiresAtMillis = decryptedPayload.expiresAtMillis > 0L
+                                ? Math.min(env.expiresAtMillis, decryptedPayload.expiresAtMillis)
+                                : env.expiresAtMillis;
                     }
                     SecureTimeKeeper.observeAuthenticatedTimestamp(context, decryptedPayload.createdAt);
                 }
@@ -509,7 +530,10 @@ public class VortexFileCodec {
         } else if (manifest.encryption != null
                 && !manifest.encryption.isEmpty()
                 && !VortexCryptoEngine.ENCRYPTION_NONE.equalsIgnoreCase(manifest.encryption)) {
-            throw new ShareException(ShareException.Code.UNSUPPORTED_VERSION, "Unsupported .vtx encryption scheme: " + manifest.encryption);
+            throw new ShareException(ShareException.Code.UNSUPPORTED_VERSION, "Unsupported .vtx encryption scheme");
+        }
+        if (manifest.lockedReadOnly || manifest.requiresPassword || manifest.expiresAtMillis != 0L) {
+            throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Protection requires an encrypted .vtx file");
         }
 
         SharePayload payload = new SharePayload();

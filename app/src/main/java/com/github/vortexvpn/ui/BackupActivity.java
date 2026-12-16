@@ -3,7 +3,6 @@ package com.github.vortexvpn.ui;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
-import android.util.Log;
 import android.view.MenuItem;
 import android.widget.CheckBox;
 import android.widget.Toast;
@@ -33,13 +32,13 @@ import com.github.vortexvpn.R;
 import com.github.vortexvpn.database.AppDatabase;
 import com.github.vortexvpn.database.Proxy;
 import com.github.vortexvpn.service.sharing.BackupManager;
-import com.github.vortexvpn.service.sharing.ImportPreview;
-import com.github.vortexvpn.service.sharing.ShareEngine;
+import com.github.vortexvpn.service.sharing.LockedProfileVault;
+import com.github.vortexvpn.service.sharing.ProfileImportFile;
+import com.github.vortexvpn.service.sharing.VortexCryptoEngine;
 import com.github.vortexvpn.service.sharing.SharePayload;
 
 public class BackupActivity extends AppCompatActivity {
 
-    private static final String TAG = "BackupActivity";
     private static final int REQ_EXPORT_VTX = 1;
     private static final int REQ_IMPORT_ARCHIVE = 2;
 
@@ -49,7 +48,7 @@ public class BackupActivity extends AppCompatActivity {
     private CheckBox checkIncludeDns;
 
     private List<Proxy> pendingProxiesToExport = new ArrayList<>();
-    private BackupManager.BackupOptions pendingBackupOptions = new BackupManager.BackupOptions();
+    private BackupManager.BackupOptions pendingBackupOptions;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -79,10 +78,7 @@ public class BackupActivity extends AppCompatActivity {
         MaterialButton restoreButton = findViewById(R.id.restore);
 
         backupAllButton.setOnClickListener(view -> {
-            List<Proxy> allProxies = getUserProxies();
-            pendingProxiesToExport = allProxies;
-            pendingBackupOptions = readBackupOptions(true);
-            launchSaveVtxDocument("vortex_backup_");
+            prepareBackup(getUserProxies(), readBackupOptions(true), "vortex_backup_");
         });
 
         if (backupSelectedButton != null) {
@@ -101,7 +97,7 @@ public class BackupActivity extends AppCompatActivity {
         List<Proxy> result = new ArrayList<>();
         if (AppDatabase.getInstance() != null) {
             for (Proxy p : AppDatabase.getInstance().proxyDao().findAll()) {
-                if (p != null && !SharePayload.isInternalOutbound(p)) {
+                if (p != null && !SharePayload.isInternalOutbound(p) && !LockedProfileVault.isLockedConfig(p.config)) {
                     result.add(p);
                 }
             }
@@ -111,7 +107,7 @@ public class BackupActivity extends AppCompatActivity {
 
     private BackupManager.BackupOptions readBackupOptions(boolean allowAppWideSettings) {
         BackupManager.BackupOptions opts = new BackupManager.BackupOptions();
-        opts.includeCredentials = checkIncludeCredentials == null || checkIncludeCredentials.isChecked();
+        opts.includeCredentials = checkIncludeCredentials != null && checkIncludeCredentials.isChecked();
         opts.includeSubscriptions = allowAppWideSettings && (checkIncludeSubscriptions == null || checkIncludeSubscriptions.isChecked());
         opts.includeRules = allowAppWideSettings && (checkIncludeRules == null || checkIncludeRules.isChecked());
         opts.includeDns = allowAppWideSettings && (checkIncludeDns == null || checkIncludeDns.isChecked());
@@ -147,14 +143,25 @@ public class BackupActivity extends AppCompatActivity {
                     if (selected.isEmpty()) {
                         return;
                     }
-                    pendingProxiesToExport = selected;
-                    pendingBackupOptions = readBackupOptions(false);
-                    launchSaveVtxDocument(selected.size() == 1
-                            ? ShareUiHelper.sanitizeFilename(selected.get(0).label, "") + "_"
-                            : "vortex_profiles_");
+                    prepareBackup(selected, readBackupOptions(false), "vortex_profiles_");
                 })
                 .setNegativeButton(R.string.cancel, null)
                 .show();
+    }
+
+    private void prepareBackup(List<Proxy> profiles, BackupManager.BackupOptions options, String prefix) {
+        if (options.needsPassword()) {
+            ShareUiHelper.promptForBackupPassword(this, password -> {
+                options.securityPolicy.password = password;
+                pendingProxiesToExport = profiles;
+                pendingBackupOptions = options;
+                launchSaveVtxDocument(prefix);
+            });
+        } else {
+            pendingProxiesToExport = profiles;
+            pendingBackupOptions = options;
+            launchSaveVtxDocument(prefix);
+        }
     }
 
     private void launchSaveVtxDocument(String prefix) {
@@ -173,46 +180,64 @@ public class BackupActivity extends AppCompatActivity {
     protected void onActivityResult(int requestCode, int resultCode, @Nullable Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
 
-        if (data == null || resultCode != RESULT_OK) return;
-        Uri uri = data.getData();
-        if (uri == null) return;
-
+        Uri uri = data != null && resultCode == RESULT_OK ? data.getData() : null;
         if (requestCode == REQ_EXPORT_VTX) {
-            Log.d(TAG, "Exporting .vtx backup to " + uri);
-            try (OutputStream out = getContentResolver().openOutputStream(uri)) {
-                if (out == null) {
-                    throw new IllegalStateException("Could not open output stream");
-                }
-                BackupManager.writeVtxBackupToStream(
-                        this,
-                        pendingProxiesToExport,
-                        pendingBackupOptions,
-                        out
-                );
-                Toast.makeText(this, R.string.backup_finished, Toast.LENGTH_SHORT).show();
-            } catch (Exception e) {
-                Log.e(TAG, "backup error", e);
-                new AlertDialog.Builder(this)
-                        .setTitle(R.string.error)
-                        .setMessage(getString(R.string.backup_error) + e.getMessage())
-                        .setPositiveButton(R.string.ok, null)
-                        .show();
+            List<Proxy> profiles = pendingProxiesToExport;
+            BackupManager.BackupOptions options = pendingBackupOptions;
+            pendingProxiesToExport = new ArrayList<>();
+            pendingBackupOptions = null;
+            if (options == null) return;
+            if (uri == null) {
+                options.securityPolicy.password = "";
+                return;
             }
-        } else if (requestCode == REQ_IMPORT_ARCHIVE) {
-            try (InputStream inputStream = getContentResolver().openInputStream(uri)) {
-                if (inputStream == null) {
-                    throw new IllegalStateException("Could not open archive stream");
+            android.content.Context app = getApplicationContext();
+            AppDatabase.getIoExecutor().execute(() -> {
+                byte[] archive = null;
+                try {
+                    archive = BackupManager.encodeProtectedBackup(app, profiles, options);
+                    try (OutputStream out = app.getContentResolver().openOutputStream(uri)) {
+                        if (out == null) throw new java.io.IOException("Destination unavailable");
+                        out.write(archive);
+                    }
+                    runOnUiThread(() -> {
+                        if (!isFinishing() && !isDestroyed()) {
+                            Toast.makeText(this, R.string.backup_finished, Toast.LENGTH_SHORT).show();
+                        }
+                    });
+                } catch (Exception problem) {
+                    runOnUiThread(() -> {
+                        if (!isFinishing() && !isDestroyed()) {
+                            new AlertDialog.Builder(this).setTitle(R.string.error)
+                                    .setMessage(ShareUiHelper.shareExportFailureMessage(this, problem))
+                                    .setPositiveButton(R.string.ok, null).show();
+                        }
+                    });
+                } finally {
+                    VortexCryptoEngine.zeroize(archive);
                 }
-                byte[] archiveBytes = org.apache.commons.io.IOUtils.toByteArray(inputStream);
-                ShareUiHelper.inspectAndShowArchiveImport(this, archiveBytes, null, null);
-            } catch (Exception e) {
-                Log.e(TAG, "restore error", e);
-                new AlertDialog.Builder(this)
-                        .setTitle(R.string.error)
-                        .setMessage(getString(R.string.restore_error) + e.getMessage())
-                        .setPositiveButton(R.string.ok, null)
-                        .show();
-            }
+            });
+        } else if (requestCode == REQ_IMPORT_ARCHIVE && uri != null) {
+            android.content.Context app = getApplicationContext();
+            AppDatabase.getIoExecutor().execute(() -> {
+                try (InputStream input = app.getContentResolver().openInputStream(uri)) {
+                    if (input == null) throw new java.io.IOException("Could not open settings backup");
+                    byte[] archive = ProfileImportFile.read(input);
+                    runOnUiThread(() -> {
+                        if (!isFinishing() && !isDestroyed()) {
+                            ShareUiHelper.inspectAndShowArchiveImport(this, archive, null, null);
+                        }
+                    });
+                } catch (Exception problem) {
+                    runOnUiThread(() -> {
+                        if (!isFinishing() && !isDestroyed()) {
+                            new AlertDialog.Builder(this).setTitle(R.string.error)
+                                    .setMessage(R.string.share_file_import_failed)
+                                    .setPositiveButton(R.string.ok, null).show();
+                        }
+                    });
+                }
+            });
         }
     }
 

@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="ui_editor_allow_insecure">Allow unverified certificates</string>
+    <string name="ui_editor_cipher">Encryption method</string>
+    <string name="ui_editor_finalmask_json">Finalmask JSON</string>
+    <string name="ui_editor_flow">Flow</string>
+    <string name="ui_editor_headers">Headers</string>
+    <string name="ui_editor_http_upgrade_host">HTTP Upgrade host</string>
+    <string name="ui_editor_http_upgrade_path">HTTP Upgrade path</string>
+    <string name="ui_editor_invalid_value">Invalid value</string>
+    <string name="ui_editor_multiplex">Multiplex</string>
+    <string name="ui_editor_proxy_settings">Proxy settings</string>
+    <string name="ui_editor_security">Transport security</string>
+    <string name="ui_editor_security_mode">Security mode</string>
+    <string name="ui_editor_separate_download">Separate download</string>
+    <string name="ui_editor_tcp_header">TCP header</string>
+    <string name="ui_editor_tls_fingerprint">TLS fingerprint</string>
+    <string name="ui_editor_tls_server_name">TLS server name</string>
+    <string name="ui_editor_transport">Transport</string>
+    <string name="ui_editor_vless_encryption">VLESS encryption</string>
+    <string name="ui_editor_vmess_encryption">VMess encryption</string>
+    <string name="ui_editor_ws_host">WebSocket host</string>
+    <string name="ui_editor_ws_path">WebSocket path</string>
+    <string name="ui_editor_xhttp_host">XHTTP host</string>
+    <string name="ui_editor_xhttp_mode">XHTTP mode</string>
+    <string name="ui_editor_xhttp_path">XHTTP path</string>
+    <string name="ui_editor_xhttp_settings_format">XHTTP settings format</string>
+    <string name="ui_editor_xhttp_settings_json">XHTTP JSON settings</string>
+</resources>

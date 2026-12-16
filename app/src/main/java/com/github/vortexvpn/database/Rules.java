@@ -1,6 +1,7 @@
 package com.github.vortexvpn.database;
 
 import android.content.SharedPreferences;
+import android.util.AtomicFile;
 import android.util.Log;
 
 import com.google.common.reflect.TypeToken;
@@ -10,6 +11,7 @@ import com.google.gson.GsonBuilder;
 import org.apache.commons.io.FileUtils;
 
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.lang.reflect.Type;
 import java.nio.charset.StandardCharsets;
@@ -34,7 +36,15 @@ public class Rules {
         File file = new File(filesDir, "rules.json");
         Gson gson = new GsonBuilder().setPrettyPrinting().create();
         String json = gson.toJson(rules);
-        FileUtils.writeStringToFile(file, json, StandardCharsets.UTF_8);
+        AtomicFile replacement = new AtomicFile(file);
+        FileOutputStream out = replacement.startWrite();
+        try {
+            out.write(json.getBytes(StandardCharsets.UTF_8));
+            replacement.finishWrite(out);
+        } catch (IOException | RuntimeException e) {
+            replacement.failWrite(out);
+            throw e;
+        }
         com.github.vortexvpn.MyApplication.enforceOwnerOnlyPermissions(file);
     }
 

@@ -18,7 +18,7 @@ import com.github.vortexvpn.xrayconfig.WireguardSettings;
 
 /**
  * Parses and marshals WireGuard share links (wireguard:// and wg://):
- * wireguard://<privateKey>@<host>:<port>?address=10.20.0.9%2F32&publickey=<pubKey>&privatekey=<privKey>&mtu=1420#Label
+ * wireguard://<privateKey>@<host>:<port>?address=192.0.2.1%2F32&publickey=<pubKey>&privatekey=<privKey>&mtu=1420#Label
  */
 public class WireguardShareLinkParser extends BaseVMessVLessParser {
 

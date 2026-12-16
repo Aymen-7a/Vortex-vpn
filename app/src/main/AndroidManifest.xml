@@ -140,6 +140,15 @@
 
         <!-- FilesProvider (DOCUMENTS_PROVIDER) intentionally omitted so private internal storage
              (/data/data/com.github.vortexvpn/files) is never exposed to external file managers. -->
+        <provider
+            android:name=".service.sharing.ProtectedShareFileProvider"
+            android:authorities="${applicationId}.vtx-share"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/protected_share_paths" />
+        </provider>
 
         <service
             android:name=".service.VortexVpnService"
@@ -199,6 +208,16 @@
                 <data android:scheme="hy2" />
                 <data android:scheme="wireguard" />
                 <data android:scheme="wg" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/vnd.vortexvpn.vtx" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/vnd.vortexvpn.vtx" android:scheme="content" />
             </intent-filter>
         </activity>
         <activity

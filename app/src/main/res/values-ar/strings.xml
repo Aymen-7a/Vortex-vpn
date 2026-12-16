@@ -140,9 +140,11 @@
     <string name="app">التطبيق</string>
     <string name="backup_or_restore">النسخ الاحتياطي والاستعادة</string>
     <string name="restore">استعادة</string>
-    <string name="backup_help">يتضمن النسخ الاحتياطي:\n- جميع الإعدادات\n- قواعد التوجيه\n- إعدادات DNS\n- روابط الاشتراكات</string>
+    <string name="backup_help">النسخ الاحتياطية مشفّرة. احتفظ بالملفات الأصلية للإعدادات المقفولة، لأنها لا تُصدّر في النسخ الاحتياطية.</string>
     <string name="restore_help">اختر ملف نسخة احتياطية (.vtx أو .zip) لاستعادة الإعدادات.</string>
     <string name="backup_finished">تم حفظ النسخة الاحتياطية بنجاح</string>
+    <string name="backup_password_title">حماية النسخة الاحتياطية</string>
+    <string name="backup_password_message">عيّن كلمة مرور للنسخة الاحتياطية واحتفظ بها بعيدًا عن الملف.</string>
     <string name="backup_error">"خطأ أثناء النسخ الاحتياطي: "</string>
     <string name="restore_error">"خطأ أثناء الاستعادة: "</string>
     <string name="restore_finished">تمت الاستعادة بنجاح</string>
@@ -217,6 +219,7 @@
     <string name="ssh_account_title">حساب SSH</string>
     <string name="ssh_host_port">مضيف SSH:المنفذ</string>
     <string name="ssh_username">اسم مستخدم SSH</string>
+    <string name="ssh_host_key">بصمة مفتاح خادم SSH بصيغة SHA256 (اختيارية)</string>
     <string name="ssh_password">كلمة مرور SSH</string>
     <string name="ovpn_connection_title">إعدادات OpenVPN</string>
     <string name="ovpn_remote_host_port">المضيف البعيد:المنفذ</string>
@@ -261,6 +264,15 @@
     <string name="share_copy_vortex_link">نسخ رابط Vortex</string>
     <string name="share_copy_standard_link">نسخ الرابط القياسي</string>
     <string name="share_show_qr_code">رمز QR</string>
+    <string name="share_vtx_via_apps">مشاركة ملف مشفّر</string>
+    <string name="share_file_export_failed">تعذّر إنشاء الملف المشفّر أو مشاركته.</string>
+    <string name="share_file_import_failed">تعذّر فتح ملف الإعدادات.</string>
+    <string name="share_file_integrity_failed">تعذّر التحقق من سلامة التطبيق. المشاركة المشفّرة غير متاحة، ولم يتغير اتصال VPN.</string>
+    <string name="protected_profile_expired">انتهت صلاحية الإعداد المحمي. اختر إعدادًا ساريًا.</string>
+    <string name="protected_profile_unavailable">تعذّر التحقق من الإعداد المحمي.</string>
+    <string name="share_file_protected_required">يجب أن تحتوي المشاركة على ملف .vtx مشفّر.</string>
+    <string name="share_set_password_for_credentials">عيّن كلمة مرور قبل مشاركة بيانات الدخول.</string>
+    <string name="share_use_vtx_for_protection">استخدم ملف .vtx المشفّر للحفاظ على هذه الحماية.</string>
     <string name="share_via_apps">مشاركة الرابط</string>
     <string name="share_export_vtx_file">تصدير كملف (.vtx)</string>
     <string name="share_export_ovpn_file">تصدير كملف (.ovpn)</string>

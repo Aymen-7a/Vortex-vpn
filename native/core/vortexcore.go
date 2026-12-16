@@ -171,13 +171,25 @@ func resolveDnsServers() []bootstrapDNSServer {
 	return result
 }
 
+func protectSocket(network string, conn syscall.RawConn) error {
+	var ok bool
+	err := conn.Control(func(fd uintptr) {
+		tuneVortexSocket(int(fd), network)
+		ok = protectFd(fd)
+	})
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("VPN socket protection failed")
+	}
+	return nil
+}
+
 func newBootstrapResolver(servers []bootstrapDNSServer) *net.Resolver {
 	dialer := &net.Dialer{
 		Control: func(network, address string, conn syscall.RawConn) error {
-			return conn.Control(func(fd uintptr) {
-				tuneVortexSocket(int(fd), network)
-				protectFd(fd)
-			})
+			return protectSocket(network, conn)
 		},
 	}
 	return &net.Resolver{
@@ -275,20 +287,14 @@ func vortexcoreStart(config io.Reader, tunFd int) error {
 		log("register vortex socket controllers")
 
 		err := internet.RegisterDialerController(func(network, address string, conn syscall.RawConn) error {
-			return conn.Control(func(fd uintptr) {
-				tuneVortexSocket(int(fd), network)
-				protectFd(fd)
-			})
+			return protectSocket(network, conn)
 		})
 		if err != nil {
 			log("failed to register dialer controller: " + err.Error())
 		}
 
 		err = internet.RegisterListenerController(func(network, address string, conn syscall.RawConn) error {
-			return conn.Control(func(fd uintptr) {
-				tuneVortexSocket(int(fd), network)
-				protectFd(fd)
-			})
+			return protectSocket(network, conn)
 		})
 		if err != nil {
 			log("failed to register listener controller: " + err.Error())
@@ -302,7 +308,7 @@ func vortexcoreStart(config io.Reader, tunFd int) error {
 
 	_ = os.Setenv("XRAY_TUN_FD", strconv.Itoa(tunFd))
 
-	xrayConfig, err := core.LoadConfig("json", config)
+	xrayConfig, err := loadVortexConfig(config)
 	if err != nil {
 		log("Failed to start: config parse error")
 		return err
@@ -358,7 +364,10 @@ func vortexcoreStop() {
 	}
 }
 
-func vortexcoreStats() (int64, int64) {
+// Do not let verification traffic mask a stalled user data plane.
+func vortexcoreStats() (int64, int64) { return inboundStats("tun-in") }
+
+func inboundStats(tag string) (int64, int64) {
 	xrayMu.Lock()
 	s := xrayStats
 	running := xrayServer != nil
@@ -371,14 +380,11 @@ func vortexcoreStats() (int64, int64) {
 	var up int64
 	var down int64
 
-	// Aggregate traffic across primary TUN inbound ("tun-in") and Vortex verification SOCKS5 inbound ("verifier-in")
-	for _, tag := range []string{"tun-in", "verifier-in"} {
-		if c := s.GetCounter("inbound>>>" + tag + ">>>traffic>>>uplink"); c != nil {
-			up += c.Value()
-		}
-		if c := s.GetCounter("inbound>>>" + tag + ">>>traffic>>>downlink"); c != nil {
-			down += c.Value()
-		}
+	if c := s.GetCounter("inbound>>>" + tag + ">>>traffic>>>uplink"); c != nil {
+		up = c.Value()
+	}
+	if c := s.GetCounter("inbound>>>" + tag + ">>>traffic>>>downlink"); c != nil {
+		down = c.Value()
 	}
 
 	return up, down

@@ -5,6 +5,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.text.Editable;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.util.Log;
 import android.view.LayoutInflater;
@@ -222,23 +223,33 @@ public class ProxyEditTextAdapter extends RecyclerView.Adapter<RecyclerView.View
             EditTextViewHolder holder = (EditTextViewHolder) h;
 
             holder.onTextChanged = null;
-            holder.editText.setText(input.value);
+            if (!TextUtils.equals(holder.editText.getText(), input.value)) holder.editText.setText(input.value);
             holder.layout.setHint(input.title);
             holder.layout.setHelperText(null); // Clean interface: no helper text
             if (input.validated) {
                 holder.layout.setError(null);
             } else {
-                holder.layout.setError("Invalid value");
+                holder.layout.setError(holder.itemView.getResources().getString(R.string.ui_editor_invalid_value));
             }
 
             if (input.readonly) {
-                holder.editText.setInputType(InputType.TYPE_NULL);
+                if (holder.editText.getInputType() != InputType.TYPE_NULL) {
+                    holder.editText.setInputType(InputType.TYPE_NULL);
+                }
                 holder.editText.setFocusable(false);
                 holder.editText.setOnClickListener((view) -> {
                     ClipboardManager clipman = (ClipboardManager) view.getContext().getSystemService(Context.CLIPBOARD_SERVICE);
                     ClipData clip = ClipData.newPlainText("", input.value);
-                    clipman.setPrimaryClip(clip);
+                    if (clipman != null) clipman.setPrimaryClip(clip);
                 });
+            } else {
+                if (holder.editText.getInputType() != holder.initialInputType) {
+                    holder.editText.setInputType(holder.initialInputType);
+                }
+                holder.editText.setFocusable(holder.initialFocusable);
+                holder.editText.setFocusableInTouchMode(holder.initialFocusableInTouchMode);
+                holder.editText.setOnClickListener(null);
+                holder.editText.setClickable(holder.initialClickable);
             }
 
             holder.onTextChanged = () -> {
@@ -264,13 +275,13 @@ public class ProxyEditTextAdapter extends RecyclerView.Adapter<RecyclerView.View
             EditTextMultilineViewHolder holder = (EditTextMultilineViewHolder) h;
 
             holder.onTextChanged = null;
-            holder.editText.setText(input.value);
+            if (!TextUtils.equals(holder.editText.getText(), input.value)) holder.editText.setText(input.value);
             holder.layout.setHint(input.title);
             holder.layout.setHelperText(null); // Clean interface: no helper text
             if (input.validated) {
                 holder.layout.setError(null);
             } else {
-                holder.layout.setError("Invalid value");
+                holder.layout.setError(holder.itemView.getResources().getString(R.string.ui_editor_invalid_value));
             }
 
             holder.onTextChanged = () -> {
@@ -446,10 +457,19 @@ public class ProxyEditTextAdapter extends RecyclerView.Adapter<RecyclerView.View
         private final TextInputEditText editText;
         private Runnable onTextChanged;
 
+        final int initialInputType;
+        final boolean initialFocusable;
+        final boolean initialFocusableInTouchMode;
+        final boolean initialClickable;
+
         public EditTextViewHolder(@NonNull View itemView) {
             super(itemView);
             layout = itemView.findViewById(R.id.layout);
             editText = itemView.findViewById(R.id.edittext);
+            initialInputType = editText.getInputType();
+            initialFocusable = editText.isFocusable();
+            initialFocusableInTouchMode = editText.isFocusableInTouchMode();
+            initialClickable = editText.isClickable();
             editText.addTextChangedListener(this);
         }
 

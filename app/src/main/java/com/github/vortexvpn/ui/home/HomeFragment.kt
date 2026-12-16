@@ -165,7 +165,7 @@ class HomeFragment : Fragment() {
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         viewModel.refreshGroups()
         val composeView = view.findViewById<ComposeView>(R.id.compose_view)
-        composeView.setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnLifecycleDestroyed(this))
+        composeView.setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
         composeView.setContent {
             VortexVpnTheme {
                 HomeScreen()
@@ -596,16 +596,18 @@ class HomeFragment : Fragment() {
         val isConnecting = vpnState == VortexVpnService.VPNState.ESTABLISHING_VPN ||
             vpnState == VortexVpnService.VPNState.STARTING_LIBXI
 
-        val infiniteTransition = rememberInfiniteTransition(label = "ConnectPulse")
-        val pulseScale by infiniteTransition.animateFloat(
-            initialValue = 1.0f,
-            targetValue = if (isConnecting) 1.08f else 1.0f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 750, easing = FastOutSlowInEasing),
-                repeatMode = RepeatMode.Reverse
-            ),
-            label = "PulseScale"
-        )
+        val pulseScale = if (isConnecting) {
+            val scale by rememberInfiniteTransition(label = "ConnectPulse").animateFloat(
+                initialValue = 1.0f,
+                targetValue = 1.08f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 750, easing = FastOutSlowInEasing),
+                    repeatMode = RepeatMode.Reverse
+                ),
+                label = "PulseScale"
+            )
+            scale
+        } else 1.0f
 
         val switchScale by animateFloatAsState(
             targetValue = if (checked) 2.08f else 1.95f,

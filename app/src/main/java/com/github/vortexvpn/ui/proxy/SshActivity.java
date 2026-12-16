@@ -9,6 +9,7 @@ import android.widget.AutoCompleteTextView;
 import android.widget.LinearLayout;
 import android.widget.Toast;
 
+import androidx.lifecycle.ViewModelProvider;
 import androidx.activity.EdgeToEdge;
 import androidx.annotation.NonNull;
 import androidx.appcompat.app.AppCompatActivity;
@@ -40,6 +41,8 @@ import com.github.vortexvpn.xrayconfig.SshSettings;
 
 public class SshActivity extends AppCompatActivity {
 
+    private ProfileFormDraft formDraft;
+
     private String label;
     private String subscription;
     private boolean inline;
@@ -65,10 +68,10 @@ public class SshActivity extends AppCompatActivity {
     private TextInputEditText editFragInterval;
     private MaterialSwitch switchFragPayload;
 
-    private TextInputEditText editProfileLabel;
     private TextInputEditText editSshHostPort;
     private TextInputEditText editSshUsername;
     private TextInputEditText editSshPassword;
+    private TextInputEditText editSshHostKey;
     private String initialLoadedConfig = null;
 
     @Override
@@ -149,18 +152,10 @@ public class SshActivity extends AppCompatActivity {
             });
         }
 
-        editProfileLabel = findViewById(R.id.edit_profile_label);
-        if (editProfileLabel != null) {
-            if (inline) {
-                View layoutLabel = findViewById(R.id.layout_profile_label);
-                if (layoutLabel != null) layoutLabel.setVisibility(View.GONE);
-            } else {
-                editProfileLabel.setText(label != null ? label : "SSH");
-            }
-        }
         editSshHostPort = findViewById(R.id.edit_ssh_host_port);
         editSshUsername = findViewById(R.id.edit_ssh_username);
         editSshPassword = findViewById(R.id.edit_ssh_password);
+        editSshHostKey = findViewById(R.id.edit_ssh_host_key);
 
         spinnerTlsVersion.setAdapter(new NonFilterableArrayAdapter(this, R.layout.list_item, List.of("Default", "TLSv1.2", "TLSv1.3")));
         spinnerTlsVersion.setText("Default", false);
@@ -181,6 +176,7 @@ public class SshActivity extends AppCompatActivity {
                     editSshHostPort.setText(outbound.settings.hostPort);
                     editSshUsername.setText(outbound.settings.username);
                     editSshPassword.setText(outbound.settings.password);
+                    editSshHostKey.setText(outbound.settings.hostKeySha256);
                 }
                 if (outbound.vortexTunnel != null) {
                     outbound.vortexTunnel.normalizeAndMigrate();
@@ -219,6 +215,20 @@ public class SshActivity extends AppCompatActivity {
                 }
             }
         }
+        formDraft = new ViewModelProvider(this).get(ProfileFormDraft.class);
+        ProfileFormDraft.excludeFromViewState(editPayload, editRemoteProxy, editSshUsername, editSshPassword);
+    }
+
+    @Override
+    protected void onSaveInstanceState(@NonNull Bundle outState) {
+        formDraft.capturePrivateFields(editPayload, editRemoteProxy, editSshUsername, editSshPassword);
+        super.onSaveInstanceState(outState);
+    }
+
+    @Override
+    protected void onRestoreInstanceState(@NonNull Bundle savedInstanceState) {
+        super.onRestoreInstanceState(savedInstanceState);
+        formDraft.restorePrivateFields(editPayload, editRemoteProxy, editSshUsername, editSshPassword);
     }
 
     private void updateTunnelCardVisibility() {
@@ -239,7 +249,7 @@ public class SshActivity extends AppCompatActivity {
     }
 
     private Proxy pendingShareProxy = null;
-    private boolean pendingShareIncludeCreds = true;
+    private boolean pendingShareIncludeCreds = false;
     private com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy pendingSharePolicy = null;
 
     @Override
@@ -252,24 +262,6 @@ public class SshActivity extends AppCompatActivity {
     public boolean onOptionsItemSelected(@NonNull MenuItem item) {
         if (item.getItemId() == android.R.id.home) {
             finish();
-            return true;
-        } else if (item.getItemId() == R.id.rename_profile) {
-            if (!inline) {
-                com.github.vortexvpn.database.ProfileRenameHelper.showRenameDialog(
-                        this,
-                        label,
-                        subscription,
-                        newName -> {
-                            label = newName;
-                            if (getSupportActionBar() != null) {
-                                getSupportActionBar().setTitle(label);
-                            }
-                            if (editProfileLabel != null) {
-                                editProfileLabel.setText(label);
-                            }
-                        }
-                );
-            }
             return true;
         } else if (item.getItemId() == R.id.save) {
             saveConfig();
@@ -299,7 +291,7 @@ public class SshActivity extends AppCompatActivity {
                                 exportIntent.addCategory(Intent.CATEGORY_OPENABLE);
                                 exportIntent.setType("application/octet-stream");
                                 exportIntent.putExtra(Intent.EXTRA_TITLE,
-                                        com.github.vortexvpn.ui.ShareUiHelper.sanitizeFilename(proxyToExport.label, ".vtx"));
+                                        "vortex-config.vtx");
                                 startActivityForResult(exportIntent, 1001);
                             }
                         },
@@ -314,6 +306,13 @@ public class SshActivity extends AppCompatActivity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == 1001
+                && (resultCode != RESULT_OK || data == null || data.getData() == null)) {
+            if (pendingSharePolicy != null) pendingSharePolicy.password = "";
+            pendingSharePolicy = null;
+            pendingShareProxy = null;
+            return;
+        }
         if (resultCode == RESULT_OK && requestCode == 1001 && data != null && data.getData() != null && pendingShareProxy != null) {
             final android.net.Uri targetUri = data.getData();
             final Proxy proxyToExport = pendingShareProxy;
@@ -324,29 +323,17 @@ public class SshActivity extends AppCompatActivity {
             final android.content.Context appCtx = getApplicationContext();
             AppDatabase.getIoExecutor().execute(() -> {
                 try {
-                    if (policy != null && (policy.expiresAtMillis > 0L || policy.presetDurationMillis > 0L)) {
-                        com.github.vortexvpn.service.sharing.SecureTimeKeeper.syncTrustedTimeBlocking(appCtx, false);
-                    }
-                    try (java.io.OutputStream os = appCtx.getContentResolver().openOutputStream(targetUri)) {
-                        if (os != null) {
-                            byte[] bytes = com.github.vortexvpn.service.sharing.ShareEngine.exportVtxBytes(
-                                    appCtx,
-                                    java.util.Collections.singletonList(proxyToExport),
-                                    includeCreds,
-                                    policy
-                            );
-                            os.write(bytes);
-                            runOnUiThread(() -> {
-                                if (!isFinishing() && !isDestroyed()) {
-                                    Toast.makeText(this, R.string.export_vtx_success, Toast.LENGTH_SHORT).show();
-                                }
-                            });
+                    com.github.vortexvpn.ui.ShareUiHelper.writeProtectedVtx(
+                            appCtx, targetUri, proxyToExport, includeCreds, policy);
+                    runOnUiThread(() -> {
+                        if (!isFinishing() && !isDestroyed()) {
+                            Toast.makeText(this, R.string.export_vtx_success, Toast.LENGTH_SHORT).show();
                         }
-                    }
+                    });
                 } catch (Exception e) {
                     runOnUiThread(() -> {
                         if (!isFinishing() && !isDestroyed()) {
-                            Toast.makeText(this, e.getMessage(), Toast.LENGTH_LONG).show();
+                            Toast.makeText(this, com.github.vortexvpn.ui.ShareUiHelper.shareExportFailureMessage(this, e), Toast.LENGTH_LONG).show();
                         }
                     });
                 }
@@ -398,6 +385,16 @@ public class SshActivity extends AppCompatActivity {
         outbound.settings = new SshSettings();
         outbound.settings.hostPort = hostPort;
         outbound.settings.username = editSshUsername.getText() != null ? editSshUsername.getText().toString().trim() : "";
+        if (outbound.settings.username.isEmpty()) {
+            editSshUsername.setError(getString(R.string.ssh_username));
+            return null;
+        }
+        outbound.settings.hostKeySha256 = editSshHostKey.getText() == null ? "" : editSshHostKey.getText().toString().trim();
+        if (!outbound.settings.hostKeySha256.isEmpty()
+                && !outbound.settings.hostKeySha256.matches("(?:SHA256:)?[A-Za-z0-9+/]{43}=?")) {
+            editSshHostKey.setError(getString(R.string.ssh_host_key));
+            return null;
+        }
         outbound.settings.password = editSshPassword.getText() != null ? editSshPassword.getText().toString() : "";
 
         VortexTunnelSettings vt = new VortexTunnelSettings();
@@ -436,26 +433,6 @@ public class SshActivity extends AppCompatActivity {
     }
 
     private void saveConfig() {
-        if (!inline && editProfileLabel != null && editProfileLabel.getText() != null) {
-            String newLabel = editProfileLabel.getText().toString().trim();
-            if (newLabel.isEmpty()) {
-                editProfileLabel.setError(getString(R.string.conflict_label));
-                return;
-            }
-            if (!newLabel.equals(label)) {
-                boolean ok = com.github.vortexvpn.database.ProfileRenameHelper.renameProfile(
-                        this, label, newLabel, subscription
-                );
-                if (!ok) {
-                    editProfileLabel.setError(getString(R.string.conflict_label));
-                    Toast.makeText(this, R.string.conflict_label, Toast.LENGTH_SHORT).show();
-                    return;
-                }
-                label = newLabel;
-            }
-            editProfileLabel.setError(null);
-        }
-
         Proxy snapshot = buildSshProxySnapshot();
         if (snapshot == null) return;
         String json = snapshot.config;

@@ -40,9 +40,9 @@ android {
     }
     create("debugConfig") {
       storeFile = file("${rootDir}/debug.keystore")
-      storePassword = "android"
+      storePassword = "__LOCAL_DEBUG_PASSWORD__"
       keyAlias = "androiddebugkey"
-      keyPassword = "android"
+      keyPassword = "__LOCAL_DEBUG_PASSWORD__"
     }
   }
 
@@ -764,13 +764,11 @@ val buildVortexCore by tasks.registering {
   val cppSourceFile = layout.projectDirectory.file("src/main/cpp/vortex_shield_jni.cpp").asFile
   val cppHeaderFile = layout.projectDirectory.file("src/main/cpp/vortex_generated_polymorphic.h").asFile
   inputs.dir(File(srcDir, "overlays"))
+  val coreSources = fileTree(srcDir) {
+    include("build.sh", "go.mod", "go.sum", "*.go", "overlays/**", "openvpn/**", "goruntime-boottime-over-monotonic.diff")
+  }
   inputs.files(
-    File(srcDir, "build.sh"),
-    File(srcDir, "go.mod"),
-    File(srcDir, "go.sum"),
-    File(srcDir, "main.go"),
-    File(srcDir, "vortexcore.go"),
-    File(srcDir, "goruntime-boottime-over-monotonic.diff"),
+    coreSources,
     cppSourceFile,
     cppHeaderFile
   )
@@ -812,7 +810,7 @@ val buildVortexCore by tasks.registering {
       list
     }
 
-    var ndkToolchain = collectNdkCandidates().firstOrNull { File(it, "bin/aarch64-linux-android21-clang").canExecute() }
+    var ndkToolchain = collectNdkCandidates().firstOrNull { File(it, "bin/aarch64-linux-android28-clang").canExecute() }
     if (ndkToolchain == null) {
       val sdkManager = File(sdkRoot, "cmdline-tools/latest/bin/sdkmanager")
       if (sdkManager.canExecute()) {
@@ -820,7 +818,7 @@ val buildVortexCore by tasks.registering {
           .redirectErrorStream(true)
           .start()
         installProc.waitFor()
-        ndkToolchain = collectNdkCandidates().firstOrNull { File(it, "bin/aarch64-linux-android21-clang").canExecute() }
+        ndkToolchain = collectNdkCandidates().firstOrNull { File(it, "bin/aarch64-linux-android28-clang").canExecute() }
       }
     }
     if (ndkToolchain == null) {
@@ -839,20 +837,11 @@ val buildVortexCore by tasks.registering {
     if (!buildScript.isFile) {
       throw GradleException("VortexCore build script missing at: ${buildScript.absolutePath}")
     }
-    buildScript.setExecutable(true, false)
-
-    val goSrcStamp = maxOf(
-      File(srcDir, "vortexcore.go").lastModified(),
-      File(srcDir, "main.go").lastModified(),
-      File(srcDir, "go.mod").lastModified(),
-      File(srcDir, "go.sum").lastModified(),
-      buildScript.lastModified(),
-      File(srcDir, "overlays").walkTopDown().filter { it.isFile }.maxOf { it.lastModified() }
-    )
+    val goSrcStamp = coreSources.files.maxOf { it.lastModified() }
 
     for ((abiName, goArch, targetTriple) in requiredAbis) {
-      val ccBin = File(ndkToolchain, "bin/${targetTriple}21-clang")
-      val cxxBin = File(ndkToolchain, "bin/${targetTriple}21-clang++")
+      val ccBin = File(ndkToolchain, "bin/${targetTriple}28-clang")
+      val cxxBin = File(ndkToolchain, "bin/${targetTriple}28-clang++")
       if (!ccBin.canExecute() || !cxxBin.canExecute()) {
         throw GradleException("Missing NDK clang compiler for ABI $abiName at: ${ccBin.absolutePath}")
       }

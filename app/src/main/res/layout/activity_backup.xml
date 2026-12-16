@@ -17,7 +17,7 @@
             android:id="@+id/check_include_credentials"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:checked="true"
+            android:checked="false"
             android:text="@string/share_include_credentials" />
 
         <CheckBox

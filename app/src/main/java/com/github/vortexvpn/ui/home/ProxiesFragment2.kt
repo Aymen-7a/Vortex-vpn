@@ -61,7 +61,6 @@ import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -80,6 +79,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
 import com.github.vortexvpn.MyApplication
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.github.vortexvpn.R
@@ -133,8 +133,10 @@ class ProxiesFragment2 : Fragment() {
         ViewModelProvider(this)[ProxiesViewModel::class.java]
     }
 
+    private var refreshJob: Job? = null
+
     private var pendingExportProxy: Proxy? = null
-    private var pendingExportIncludeCredentials: Boolean = true
+    private var pendingExportIncludeCredentials: Boolean = false
     private var pendingExportPolicy: VortexCryptoEngine.SecurityPolicy? = null
 
     private val exportVtxLauncher = registerForActivityResult(
@@ -145,23 +147,16 @@ class ProxiesFragment2 : Fragment() {
         val policy = pendingExportPolicy
         pendingExportProxy = null
         pendingExportPolicy = null
+        if (uri == null || proxy == null) policy?.password = ""
         if (uri != null && proxy != null) {
-            val hostCtx = context ?: return@registerForActivityResult
+            val hostCtx = context ?: run {
+                policy?.password = ""
+                return@registerForActivityResult
+            }
             val appCtx = hostCtx.applicationContext ?: hostCtx
             viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
                 try {
-                    if (policy != null && (policy.expiresAtMillis > 0L || policy.presetDurationMillis > 0L)) {
-                        SecureTimeKeeper.syncTrustedTimeBlocking(appCtx, false)
-                    }
-                    val bytes = ShareEngine.exportVtxBytes(
-                        appCtx,
-                        Collections.singletonList(proxy),
-                        includeCreds,
-                        policy
-                    )
-                    appCtx.contentResolver.openOutputStream(uri)?.use { out ->
-                        out.write(bytes)
-                    }
+                    ShareUiHelper.writeProtectedVtx(appCtx, uri, proxy, includeCreds, policy)
                     withContext(Dispatchers.Main.immediate) {
                         if (isAdded) {
                             Toast.makeText(requireContext(), R.string.export_vtx_success, Toast.LENGTH_SHORT).show()
@@ -170,7 +165,9 @@ class ProxiesFragment2 : Fragment() {
                 } catch (e: Exception) {
                     withContext(Dispatchers.Main.immediate) {
                         if (isAdded) {
-                            Toast.makeText(requireContext(), e.message ?: "Export error", Toast.LENGTH_LONG).show()
+                            Toast.makeText(
+                                requireContext(), ShareUiHelper.shareExportFailureMessage(requireContext(), e), Toast.LENGTH_LONG
+                            ).show()
                         }
                     }
                 }
@@ -240,64 +237,48 @@ class ProxiesFragment2 : Fragment() {
     @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         val sp = MyApplication.getSecureSharedPreferences(requireContext())
-        refresh()
 
         val composeView = view.findViewById<ComposeView>(R.id.compose_view)
-        composeView.setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnLifecycleDestroyed(this))
+        composeView.setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
         composeView.setContent {
             VortexVpnTheme {
                 val darkTheme = isSystemInDarkTheme()
                 val ctx = requireContext()
-                var selectedSubTabIndex by rememberSaveable { mutableIntStateOf(0) }
+                var selectedSubscription by rememberSaveable { mutableStateOf("") }
                 var searchQuery by rememberSaveable { mutableStateOf("") }
                 var selectedCategoryKey by rememberSaveable { mutableStateOf("ALL") }
-                var timeSyncVersion by remember { mutableIntStateOf(0) }
 
                 LaunchedEffect(Unit) {
                     val synced = withContext(Dispatchers.IO) {
                         SecureTimeKeeper.syncTrustedTimeBlocking(ctx.applicationContext, false)
                     }
-                    if (synced) {
-                        timeSyncVersion++
-                    }
+                    // If the trusted clock changed, refresh badges derived from profile expiry.
+                    if (synced && viewModel.allProxies.isNotEmpty()) refresh()
                 }
 
-                val userProxies = viewModel.allProxies.filter { p ->
-                    val proto = (p.protocol ?: "").lowercase()
-                    proto != "dns" && proto != "freedom" && proto != "blackhole"
+                val userProxies = viewModel.allProxies
+                val subscriptions = remember(userProxies) {
+                    userProxies.map { it.subscription }.filter { it != "none" && it.isNotEmpty() }.distinct()
                 }
-
-                val subscriptions = userProxies
-                    .map { p -> p.subscription ?: "none" }
-                    .filter { sub -> sub != "none" && sub.isNotEmpty() }
-                    .distinct()
-
-                LaunchedEffect(subscriptions.size) {
-                    if (selectedSubTabIndex > subscriptions.size + 1) {
-                        selectedSubTabIndex = 0
-                    }
+                val selectedSubTabIndex = when {
+                    subscriptions.isEmpty() -> 0
+                    selectedSubscription == "none" -> 1
+                    selectedSubscription in subscriptions -> subscriptions.indexOf(selectedSubscription) + 2
+                    else -> 0
                 }
-
-                var selectedSub = ""
-                if (subscriptions.isNotEmpty()) {
-                    if (selectedSubTabIndex == 1) {
-                        selectedSub = "none"
-                    } else if (selectedSubTabIndex >= 2 && selectedSubTabIndex - 2 < subscriptions.size) {
-                        selectedSub = subscriptions[selectedSubTabIndex - 2]
-                    }
+                val activeSubscription = when (selectedSubTabIndex) {
+                    0 -> ""
+                    1 -> "none"
+                    else -> selectedSubscription
                 }
-
-                val subFilteredProxies = userProxies.filter { p ->
-                    selectedSub.isEmpty() || selectedSub == (p.subscription ?: "none")
+                val subFilteredProxies = remember(userProxies, activeSubscription) {
+                    if (activeSubscription.isEmpty()) userProxies
+                    else userProxies.filter { it.subscription == activeSubscription }
                 }
-
-                val expiredCount = remember(subFilteredProxies, timeSyncVersion) {
-                    subFilteredProxies.count { p ->
-                        LockedProfileVault.isExpired(ctx, p.config)
-                    }
-                }
-                val lockedCount = subFilteredProxies.count { p ->
-                    LockedProfileVault.isLockedConfig(p.config)
+                val expiredCount = remember(subFilteredProxies) { subFilteredProxies.count { it.expired } }
+                val lockedCount = remember(subFilteredProxies) { subFilteredProxies.count { it.locked } }
+                val protocolCounts = remember(subFilteredProxies) {
+                    subFilteredProxies.groupingBy { it.protocol }.eachCount()
                 }
 
                 val protocolSpecs = listOf(
@@ -316,13 +297,8 @@ class ProxiesFragment2 : Fragment() {
 
                 val protocolChips = protocolSpecs.map { (protoKey, displayTitle) ->
                     val count = if (protoKey == "groups") {
-                        subFilteredProxies.count {
-                            val pr = (it.protocol ?: "").lowercase()
-                            pr == "proxy-group" || pr == "proxy-chain"
-                        }
-                    } else {
-                        subFilteredProxies.count { (it.protocol ?: "").lowercase() == protoKey }
-                    }
+                        (protocolCounts["proxy-group"] ?: 0) + (protocolCounts["proxy-chain"] ?: 0)
+                    } else protocolCounts[protoKey] ?: 0
                     ProfileCategoryChip(
                         key = "PROTO:$protoKey",
                         label = if (count > 0) "$displayTitle ($count)" else displayTitle,
@@ -367,21 +343,23 @@ class ProxiesFragment2 : Fragment() {
                 }
 
                 val trimmedQuery = searchQuery.trim().lowercase()
-                val filteredProxies = subFilteredProxies.filter { p ->
-                    val protoLower = (p.protocol ?: "").lowercase()
-                    val matchesCategory = when {
-                        selectedCategoryKey == "ALL" -> true
-                        selectedCategoryKey == "EXPIRED" -> timeSyncVersion >= 0 && LockedProfileVault.isExpired(ctx, p.config)
-                        selectedCategoryKey == "LOCKED" -> LockedProfileVault.isLockedConfig(p.config)
-                        selectedCategoryKey == "PROTO:groups" -> protoLower == "proxy-group" || protoLower == "proxy-chain"
-                        selectedCategoryKey.startsWith("PROTO:") -> protoLower == selectedCategoryKey.removePrefix("PROTO:")
-                        else -> true
+                val filteredProxies = remember(subFilteredProxies, selectedCategoryKey, trimmedQuery) {
+                    subFilteredProxies.filter { row ->
+                        val matchesCategory = when {
+                            selectedCategoryKey == "ALL" -> true
+                            selectedCategoryKey == "EXPIRED" -> row.expired
+                            selectedCategoryKey == "LOCKED" -> row.locked
+                            selectedCategoryKey == "PROTO:groups" ->
+                                row.protocol == "proxy-group" || row.protocol == "proxy-chain"
+                            selectedCategoryKey.startsWith("PROTO:") ->
+                                row.protocol == selectedCategoryKey.removePrefix("PROTO:")
+                            else -> true
+                        }
+                        matchesCategory && (trimmedQuery.isEmpty() ||
+                            row.labelForSearch.contains(trimmedQuery) ||
+                            row.protocol.contains(trimmedQuery) ||
+                            row.subscriptionForSearch.contains(trimmedQuery))
                     }
-                    val matchesQuery = trimmedQuery.isEmpty() ||
-                            (p.label ?: "").lowercase().contains(trimmedQuery) ||
-                            protoLower.contains(trimmedQuery) ||
-                            (p.subscription ?: "").lowercase().contains(trimmedQuery)
-                    matchesCategory && matchesQuery
                 }
 
                 val expiredTextColor = if (darkTheme) ExpiredRedTextDark else ExpiredRedTextLight
@@ -399,18 +377,18 @@ class ProxiesFragment2 : Fragment() {
                         ) {
                             Tab(
                                 selected = selectedSubTabIndex == 0,
-                                onClick = { selectedSubTabIndex = 0 },
+                                onClick = { selectedSubscription = "" },
                                 text = { Text(getString(R.string.all)) }
                             )
                             Tab(
                                 selected = selectedSubTabIndex == 1,
-                                onClick = { selectedSubTabIndex = 1 },
+                                onClick = { selectedSubscription = "none" },
                                 text = { Text(getString(R.string.default_)) }
                             )
                             for ((idx, s) in subscriptions.withIndex()) {
                                 Tab(
                                     selected = selectedSubTabIndex == idx + 2,
-                                    onClick = { selectedSubTabIndex = idx + 2 },
+                                    onClick = { selectedSubscription = s },
                                     text = { Text(s) }
                                 )
                             }
@@ -582,14 +560,13 @@ class ProxiesFragment2 : Fragment() {
                         ) {
                             items(
                                 count = filteredProxies.size,
-                                key = { i -> "${filteredProxies[i].id}_${filteredProxies[i].label}_${filteredProxies[i].subscription}_${filteredProxies[i].config.hashCode()}" }
+                                key = { i -> filteredProxies[i].profile.id }
                             ) { i ->
-                                val p = filteredProxies[i]
-                                val highlighted = p.subscription == viewModel.currentSub && p.label == viewModel.currentLabel
-                                val isLocked = LockedProfileVault.isLockedConfig(p.config)
-                                val isExpired = remember(p.config, timeSyncVersion) {
-                                    LockedProfileVault.isExpired(ctx, p.config)
-                                }
+                                val row = filteredProxies[i]
+                                val p = row.profile
+                                val highlighted = row.subscription == viewModel.currentSub && p.label == viewModel.currentLabel
+                                val isLocked = row.locked
+                                val isExpired = row.expired
                                 var menuExpanded by remember { mutableStateOf(false) }
 
                                 val cardContainerColor = when {
@@ -752,40 +729,44 @@ class ProxiesFragment2 : Fragment() {
     }
 
     private fun refresh() {
-        val ctx = context ?: return
-        lifecycleScope.launch(Dispatchers.IO) {
-            val all = AppDatabase.getInstance()?.proxyDao()?.findAll() ?: emptyList()
-            val sp = MyApplication.getSecureSharedPreferences(ctx)
-            val rawLabel = sp?.getString("SELECTED_LABEL", "") ?: ""
-            val rawSub = sp?.getString("SELECTED_SUBSCRIPTION", "none") ?: "none"
-            val clearedSelection = rawLabel == "No Proxy (Bypass Mode)" || rawLabel == "Direct" || rawLabel == "Block"
-            if (clearedSelection && sp != null) {
-                Rules.setCatchAll(sp, "", "none")
-            }
-            withContext(Dispatchers.Main.immediate) {
-                if (!isAdded) return@withContext
-                viewModel.setProxies(all)
-                if (clearedSelection) {
-                    viewModel.setSelection("", "none")
-                } else {
-                    viewModel.setSelection(rawLabel, rawSub)
+        val ctx = context?.applicationContext ?: return
+        val owner = viewLifecycleOwnerLiveData.value ?: return
+        refreshJob?.cancel()
+        refreshJob = owner.lifecycleScope.launch {
+            val (profiles, preferences) = withContext(Dispatchers.IO) {
+                val sp = MyApplication.getSecureSharedPreferences(ctx)
+                if (sp != null && isBuiltInSelection(sp.getString("SELECTED_LABEL", ""))) {
+                    Rules.setCatchAll(sp, "", "none")
                 }
+                val all = AppDatabase.getInstance()?.proxyDao()?.findAll() ?: emptyList()
+                ProfileListEntry.build(ctx, all) to sp
             }
+            viewModel.setProxies(profiles)
+            viewModel.setSelection(
+                preferences?.getString("SELECTED_LABEL", "") ?: "",
+                preferences?.getString("SELECTED_SUBSCRIPTION", "none") ?: "none",
+            )
         }
     }
 
+    private fun isBuiltInSelection(label: String?): Boolean =
+        label == "No Proxy (Bypass Mode)" || label == "Direct" || label == "Block"
+
     private fun onRenameProxy(p: Proxy) {
-        lifecycleScope.launch(Dispatchers.IO) {
-            val fresh = AppDatabase.getInstance()?.proxyDao()?.find(p.label, p.subscription) ?: p
-            withContext(Dispatchers.Main.immediate) {
-                if (!isAdded) return@withContext
-                if (LockedProfileVault.isLockedConfig(fresh.config)) {
-                    ShareUiHelper.showLockedProfileSnackbar(requireView(), requireContext())
-                    return@withContext
-                }
-                ProfileRenameHelper.showRenameDialog(requireContext(), fresh.label, fresh.subscription) {
-                    refresh()
-                }
+        viewLifecycleOwner.lifecycleScope.launch {
+            val fresh = withContext(Dispatchers.IO) { AppDatabase.getInstance()?.proxyDao()?.findById(p.id) }
+            val host = context ?: return@launch
+            val root = view ?: return@launch
+            if (fresh == null) {
+                refresh()
+                return@launch
+            }
+            if (LockedProfileVault.isLockedConfig(fresh.config)) {
+                ShareUiHelper.showLockedProfileSnackbar(root, host)
+                return@launch
+            }
+            ProfileRenameHelper.showRenameDialog(host, fresh.label, fresh.subscription) {
+                refresh()
             }
         }
     }
@@ -878,7 +859,7 @@ class ProxiesFragment2 : Fragment() {
                             pendingExportProxy = proxyToExport
                             pendingExportIncludeCredentials = includeCreds
                             pendingExportPolicy = policy
-                            exportVtxLauncher.launch(ShareUiHelper.sanitizeFilename(proxyToExport.label, ".vtx"))
+                            exportVtxLauncher.launch("vortex-config.vtx")
                         }
                     },
                     { ovpnProxy, includeCreds ->

@@ -136,6 +136,7 @@
 
                         <com.google.android.material.textfield.TextInputEditText
                             android:id="@+id/edit_remote_proxy"
+                            android:textDirection="ltr"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:inputType="text|textNoSuggestions"
@@ -163,6 +164,7 @@
 
                         <com.google.android.material.textfield.TextInputEditText
                             android:id="@+id/edit_sni"
+                            android:textDirection="ltr"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:inputType="text|textNoSuggestions"
@@ -308,23 +310,6 @@
                     android:text="@string/ovpn_connection_title" />
 
                 <com.google.android.material.textfield.TextInputLayout
-                    android:id="@+id/layout_profile_label"
-                    style="?attr/textInputOutlinedStyle"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="12dp"
-                    android:hint="@string/label">
-
-                    <com.google.android.material.textfield.TextInputEditText
-                        android:id="@+id/edit_profile_label"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:inputType="text"
-                        android:singleLine="true" />
-
-                </com.google.android.material.textfield.TextInputLayout>
-
-                <com.google.android.material.textfield.TextInputLayout
                     android:id="@+id/layout_ovpn_proto"
                     style="?attr/textInputOutlinedExposedDropdownMenuStyle"
                     android:layout_width="match_parent"
@@ -350,6 +335,7 @@
 
                     <com.google.android.material.textfield.TextInputEditText
                         android:id="@+id/edit_ovpn_remote"
+                        android:textDirection="ltr"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:inputType="text|textNoSuggestions"

@@ -17,13 +17,14 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -47,8 +48,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.Fragment
 import com.github.vortexvpn.BuildConfig
@@ -75,7 +76,7 @@ fun MyListItem(icon: Int, text: String, supportingText: String? = null, onClick:
             Icon(
                 painter = painterResource(icon),
                 tint = MaterialTheme.colorScheme.primary,
-                contentDescription = text,
+                contentDescription = null,
                 modifier = Modifier.size(24.dp)
             )
         },
@@ -120,18 +121,18 @@ fun DnsSettingsSectionCard(
             ),
             modifier = Modifier
                 .weight(1.35f)
-                .height(52.dp),
-            onClick = { onCheckedChange(!checked) }
+                .heightIn(min = 52.dp)
+                .toggleable(value = checked, role = Role.Checkbox, onValueChange = onCheckedChange)
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 8.dp)
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
             ) {
                 Checkbox(
                     checked = checked,
-                    onCheckedChange = onCheckedChange
+                    onCheckedChange = null
                 )
                 AnimatedContent(
                     targetState = checkboxLabel,
@@ -144,8 +145,6 @@ fun DnsSettingsSectionCard(
                         text = targetLabel,
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
                         color = if (checked) {
                             MaterialTheme.colorScheme.onSecondaryContainer
                         } else {
@@ -163,29 +162,27 @@ fun DnsSettingsSectionCard(
             ),
             modifier = Modifier
                 .weight(1f)
-                .height(52.dp),
+                .heightIn(min = 52.dp),
             onClick = onOpenDnsSettings
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.Center,
                 modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 10.dp)
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 8.dp)
             ) {
                 Icon(
                     painter = painterResource(R.drawable.baseline_settings_24),
                     tint = MaterialTheme.colorScheme.primary,
-                    contentDescription = setDnsLabel,
+                    contentDescription = null,
                     modifier = Modifier.size(18.dp)
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
                     text = setDnsLabel,
                     style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    fontWeight = FontWeight.SemiBold
                 )
             }
         }
@@ -247,9 +244,11 @@ class AllSettingsFragment : Fragment() {
             .setSingleChoiceItems(options, checkedItem) { dialog, which ->
                 dialog.dismiss()
                 val chosenTag = tags.getOrElse(which) { "" }
-                com.github.vortexvpn.MyApplication.setAppLanguage(ctx, chosenTag)
-                refreshLanguageSummary()
-                activity?.recreate()
+                if (!chosenTag.equals(saved, ignoreCase = true)) {
+                    // AppCompat applies the locale and recreates the host when needed.
+                    com.github.vortexvpn.MyApplication.setAppLanguage(ctx, chosenTag)
+                    refreshLanguageSummary()
+                }
             }
             .setNegativeButton(R.string.cancel, null)
             .show()
@@ -257,7 +256,7 @@ class AllSettingsFragment : Fragment() {
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         val composeView = view.findViewById<ComposeView>(R.id.compose_view)
-        composeView.setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnLifecycleDestroyed(this))
+        composeView.setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
 
         val deviceHwid = VortexCryptoEngine.getDeviceHwid(requireContext())
         refreshDnsState()

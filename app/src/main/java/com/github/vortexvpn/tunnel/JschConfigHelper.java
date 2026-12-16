@@ -55,7 +55,7 @@ public final class JschConfigHelper {
         session.setPassword(safePass);
 
         Properties config = new Properties();
-        config.put("StrictHostKeyChecking", "no");
+        config.put("StrictHostKeyChecking", "yes");
         config.put("PreferredAuthentications", "password,publickey,keyboard-interactive");
         config.put("MaxAuthTries", "2");
         config.put("Compression", "none");
@@ -119,7 +119,7 @@ public final class JschConfigHelper {
 
         @Override
         public boolean promptYesNo(String message) {
-            return true;
+            return false;
         }
 
         @Override
@@ -131,14 +131,11 @@ public final class JschConfigHelper {
 
         @Override
         public String[] promptKeyboardInteractive(String destination, String name, String instruction, String[] prompt, boolean[] echo) {
-            if (prompt == null) {
-                return null;
-            }
-            String[] responses = new String[prompt.length];
-            for (int i = 0; i < prompt.length; i++) {
-                responses[i] = password;
-            }
-            return responses;
+            if (prompt == null || echo == null || prompt.length != echo.length) return null;
+            if (prompt.length == 0) return new String[0];
+            // Never disclose a password to an echoed prompt or a multi-factor challenge.
+            if (prompt.length != 1 || echo[0]) return null;
+            return new String[]{password};
         }
     }
 }
