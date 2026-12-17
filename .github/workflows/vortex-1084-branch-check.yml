@@ -28,7 +28,7 @@ jobs:
       github.ref == 'refs/heads/vortex-1084-connection-check' &&
       github.event_name == 'push' &&
       !github.event.deleted && !github.event.created && !github.event.forced &&
-      github.event.before == 'db2ad5dea60566c338ca59bca5dcd81db1b6e4bc' &&
+      github.event.before == '97a425058e6bad22d58197053719f4717d506402' &&
       github.event.after == github.sha &&
       github.event.head_commit.id == github.sha
     runs-on: ubuntu-24.04
@@ -262,7 +262,7 @@ jobs:
             exit 1
           fi
           echo "::warning::Dependency resolution failed; retrying the same Gradle configuration once with unchanged repositories and TLS"
-          if ! bash gradlew "${opts[@]}" --refresh-dependencies help >"$preflight" 2>&1; then
+          if ! bash gradlew "${opts[@]}" help >"$preflight" 2>&1; then
             tail -80 "$preflight"
             exit 1
           fi
@@ -459,7 +459,7 @@ jobs:
       github.event.sender.login == 'Aymen-7a' &&
       github.ref == 'refs/heads/vortex-1084-connection-check' && github.event_name == 'push' &&
       !github.event.deleted && !github.event.created && !github.event.forced &&
-      github.event.before == 'db2ad5dea60566c338ca59bca5dcd81db1b6e4bc' && github.event.after == github.sha &&
+      github.event.before == '97a425058e6bad22d58197053719f4717d506402' && github.event.after == github.sha &&
       github.event.head_commit.id == github.sha
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -473,7 +473,7 @@ jobs:
       - name: Verify one owner push and no project change from the already-reviewed branch head
         shell: bash
         env:
-          EXPECTED_PARENT: db2ad5dea60566c338ca59bca5dcd81db1b6e4bc
+          EXPECTED_PARENT: 97a425058e6bad22d58197053719f4717d506402
         run: |
           set -euo pipefail
           [[ "$GITHUB_REPOSITORY" == "Aymen-7a/Vortex-vpn" && "$GITHUB_REPOSITORY_ID" == 1439484310 ]]
@@ -617,7 +617,7 @@ jobs:
       success() && needs.signed.result == 'success' &&
       github.repository == 'Aymen-7a/Vortex-vpn' &&
       github.ref == 'refs/heads/vortex-1084-connection-check' && github.event_name == 'push' &&
-      github.event.before == 'db2ad5dea60566c338ca59bca5dcd81db1b6e4bc' && github.event.after == github.sha &&
+      github.event.before == '97a425058e6bad22d58197053719f4717d506402' && github.event.after == github.sha &&
       needs.signed.outputs.artifact_id != ''
     permissions:
       actions: read
