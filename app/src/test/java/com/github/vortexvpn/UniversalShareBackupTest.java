@@ -1060,8 +1060,8 @@ public class UniversalShareBackupTest {
                         null, GSON, timeSealedVault, com.google.gson.JsonObject.class
                 );
                 fail("Expected LockedProfileVault expiration rejection when system clock was rolled back");
-            } catch (IllegalStateException expectedVaultExpired) {
-                assertTrue(expectedVaultExpired.getMessage().contains("Expired"));
+            } catch (LockedProfileVault.ProtectedProfileUnavailable expectedVaultExpired) {
+                assertTrue(expectedVaultExpired.expired);
             }
         } finally {
             com.github.vortexvpn.service.sharing.SecureTimeKeeper.resetForTest(null);

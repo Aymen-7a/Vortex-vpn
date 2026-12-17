@@ -22,7 +22,7 @@ jobs:
     name: Linux engine and local protocol peers
     if: &only-candidate >-
       github.repository == 'Aymen-7a/Vortex-vpn' && github.ref == 'refs/heads/main' &&
-      github.event_name == 'push' && github.event.before == 'dc53a50cc4de1e66e052b74d506adea81a33addc' &&
+      github.event_name == 'push' && github.event.before == '937eedb0c85e41af8f3915a8a9e45d559bc8d831' &&
       github.event.after == github.sha && github.event.head_commit.id == github.sha &&
       startsWith(github.event.head_commit.message, 'artifact-only:')
     runs-on: ubuntu-24.04
