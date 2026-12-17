@@ -10,6 +10,7 @@ import android.os.Bundle
 import android.text.TextUtils
 import android.view.View
 import android.widget.EditText
+import androidx.compose.ui.test.ComposeTimeoutException
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasSetTextAction
@@ -18,6 +19,8 @@ import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.test.core.app.ActivityScenario
 import androidx.test.espresso.Espresso.closeSoftKeyboard
 import androidx.test.espresso.Espresso.onView
@@ -120,6 +123,7 @@ class UiLanguageLifecycleTest {
             compose.onNode(hasSetTextAction()).performTextInput("ui-retained-query")
             compose.onNode(hasSetTextAction()).assertTextEquals("ui-retained-query")
             closeSoftKeyboard()
+            waitForSearchKeyboardToClose(scenario)
 
             onView(withId(R.id.settings)).perform(click())
             selectLanguage(scenario, tracker, R.string.language_arabic, "ar", View.LAYOUT_DIRECTION_RTL)
@@ -236,10 +240,73 @@ class UiLanguageLifecycleTest {
         onView(withText(optionLabel)).inRoot(isDialog()).perform(click())
     }
 
+    private fun waitForSearchKeyboardToClose(scenario: ActivityScenario<MainActivity>) {
+        var imeVisible: Boolean? = null
+        try {
+            compose.waitUntil(5_000) {
+                scenario.onActivity { imeVisible = readImeVisibility(it) }
+                imeVisible == false
+            }
+        } catch (failure: ComposeTimeoutException) {
+            throw AssertionError("VTX_UI_DIAG stage=hide_ime ime=$imeVisible", failure)
+        }
+    }
+
+    private fun readImeVisibility(activity: Activity): Boolean? =
+        ViewCompat.getRootWindowInsets(activity.window.decorView)
+            ?.isVisible(WindowInsetsCompat.Type.ime())
+
     private fun clickSettingsRow(scenario: ActivityScenario<MainActivity>, title: Int) {
         var label = ""
         scenario.onActivity { label = it.getString(title) }
-        compose.onNode(hasText(label) and hasClickAction()).performScrollTo().performClick()
+        val matchingRow = hasText(label, substring = false) and hasClickAction()
+        val row = when (title) {
+            R.string.app_language -> "language"
+            R.string.preferences -> "preferences"
+            else -> "other"
+        }
+
+        var settingsSelected = false
+        var settingsResumed = false
+        var windowFocused = false
+        var imeVisible: Boolean? = null
+        var matches = -1
+        fun diagnostic(stage: String) =
+            "VTX_UI_DIAG row=$row stage=$stage tab=$settingsSelected " +
+                "resumed=$settingsResumed focus=$windowFocused ime=$imeVisible nodes=$matches"
+
+        try {
+            // Fragment completion and IME animation can outlive the Espresso tab click.
+            // Wait for the new settings surface, not a timed sleep or repeated taps.
+            compose.waitUntil(5_000) {
+                scenario.onActivity { activity ->
+                    settingsSelected =
+                        activity.findViewById<BottomNavigationView>(R.id.navView).selectedItemId == R.id.settings
+                    val settings = activity.supportFragmentManager.primaryNavigationFragment as? AllSettingsFragment
+                    settingsResumed = settings?.isResumed == true && settings.view?.isLaidOut == true
+                    windowFocused = activity.window.decorView.hasWindowFocus()
+                    imeVisible = readImeVisibility(activity)
+                }
+                val ready = settingsSelected && settingsResumed && windowFocused && imeVisible != true
+                matches = if (ready) compose.onAllNodes(matchingRow)
+                    .fetchSemanticsNodes(atLeastOneRootRequired = false).size else -1
+                ready && matches == 1
+            }
+        } catch (failure: ComposeTimeoutException) {
+            throw AssertionError(diagnostic("await_row"), failure)
+        }
+
+        val target = compose.onNode(matchingRow)
+        try {
+            target.performScrollTo()
+        } catch (failure: AssertionError) {
+            throw AssertionError(diagnostic("scroll_row"), failure)
+        }
+        try {
+            target.performClick()
+        } catch (failure: AssertionError) {
+            throw AssertionError(diagnostic("tap_row"), failure)
+        }
     }
 
     private fun assertSettings(

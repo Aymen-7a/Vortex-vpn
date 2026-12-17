@@ -1,0 +1,257 @@
+name: Vortex targeted language regression and KSP check
+
+on:
+  push:
+    branches: [vortex-1084-connection-check]
+    paths:
+      - '.github/workflows/vortex-1085-targeted-language.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vortex-1085-targeted-language-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CI: 'true'
+  GOMAXPROCS: '3'
+  VORTEX_JOBS: '3'
+
+jobs:
+  instrumentation:
+    name: Android 35 targeted language and KSP diagnostic
+    if: >-
+      github.repository == 'Aymen-7a/Vortex-vpn' &&
+      github.repository_id == '1439484310' &&
+      github.repository_owner_id == '136937600' &&
+      github.actor == 'Aymen-7a' && github.triggering_actor == 'Aymen-7a' &&
+      github.event.sender.login == 'Aymen-7a' &&
+      github.ref == 'refs/heads/vortex-1084-connection-check' &&
+      github.event_name == 'push' &&
+      !github.event.deleted && !github.event.created && !github.event.forced &&
+      github.event.before == '834fb23f05121d6196d188fe79e35e0686bccb9f' &&
+      github.event.after == github.sha &&
+      github.event.head_commit.id == github.sha
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      -
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      -
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      -
+        name: Prepare Android SDK and NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          java -version
+          javac -version | grep -E '^javac 21([.]|$)'
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            'platforms;android-36.1' 'build-tools;36.0.0' 'ndk;27.0.12077973' 'platform-tools'
+          ndk="$ANDROID_HOME/ndk/27.0.12077973"
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ndk" >> "$GITHUB_ENV"
+          echo "NDK=$ndk/toolchains/llvm/prebuilt/linux-x86_64" >> "$GITHUB_ENV"
+
+      -
+        name: Resolve Gradle plugins without secrets; retry once for dependency download errors
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -z "${VORTEX_BUILD_SECRET_HEX:-}${KEYSTORE_PATH:-}${STORE_PASSWORD:-}${KEY_PASSWORD:-}"
+          opts=(--no-daemon --no-configuration-cache --no-build-cache --console=plain --max-workers=3)
+          preflight="$RUNNER_TEMP/gradle-plugin-preflight.log"
+          if bash gradlew "${opts[@]}" help >"$preflight" 2>&1; then
+            echo "Gradle plugin resolution ready"
+            exit 0
+          fi
+          # Never retry Android tests or generation failures here: this step only resolves Gradle configuration.
+          if ! grep -Eq 'could not resolve plugin artifact|Could not (GET|HEAD|download|resolve [^ ]+:[^ ]+:[^ ]+)|HTTP (429|502|503|504)' "$preflight"; then
+            tail -80 "$preflight"
+            exit 1
+          fi
+          echo "::warning::Dependency resolution failed; retrying the same Gradle configuration once with unchanged repositories and TLS"
+          if ! bash gradlew "${opts[@]}" --refresh-dependencies help >"$preflight" 2>&1; then
+            tail -80 "$preflight"
+            exit 1
+          fi
+          echo "Gradle plugin resolution ready after one retry"
+
+
+      -
+        name: Boot and verify the Android 35 emulator before compiling
+        shell: bash
+        timeout-minutes: 18
+        run: |
+          set -euo pipefail
+          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          image='system-images;android-35;google_apis;x86_64'
+          sdkmanager --install emulator "$image"
+          if [[ ! -w /dev/kvm ]]; then
+            sudo chgrp "$(id -gn)" /dev/kvm
+            sudo chmod g+rw /dev/kvm
+          fi
+          test -w /dev/kvm
+          emulator -accel-check
+          df -h "$RUNNER_TEMP" /mnt
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          avdmanager create avd --name verify35 --path "$ANDROID_AVD_HOME/verify35.avd" --package "$image" --device pixel_6 <<<no
+          emulator -list-avds | grep -Fx verify35
+          config="$ANDROID_AVD_HOME/verify35.avd/config.ini"
+          test -s "$config"
+          # Bound the guest's data disk without pruning anything on the runner.
+          if grep -q '^disk.dataPartition.size *=' "$config"; then
+            sed -i 's/^disk.dataPartition.size *=.*/disk.dataPartition.size=2048M/' "$config"
+          else
+            echo 'disk.dataPartition.size=2048M' >> "$config"
+          fi
+          export ANDROID_SERIAL=emulator-5554
+          echo "ANDROID_SERIAL=$ANDROID_SERIAL" >> "$GITHUB_ENV"
+          adb start-server
+          log="$RUNNER_TEMP/emulator.log"
+          emulator -avd verify35 -port 5554 -no-window -noaudio -no-snapshot -no-boot-anim \
+            -gpu software -no-metrics -camera-back none -accel on -cores 2 -memory 3072 \
+            > "$log" 2>&1 < /dev/null &
+          pid=$!
+          boot_failure() {
+            echo "::error::$1"
+            adb devices
+            df -h "$RUNNER_TEMP"
+            grep -Ei 'emulator version|KVM|accel|disk space|fatal|error|failed|panic|unknown option|warning|missing|cannot' "$log" \
+              | grep -Eiv 'https?://|pass(word)?|token|key|secret|cert|credential|auth|grpc' | tail -40 || :
+            exit 1
+          }
+          deadline=$((SECONDS+420))
+          while :; do
+            kill -0 "$pid" 2>/dev/null || boot_failure 'Emulator exited before Android was ready'
+            if [[ "$(timeout 10 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]] &&
+               timeout 10 adb shell pm path android | grep -q '^package:'; then
+              break
+            fi
+            (( SECONDS < deadline )) || boot_failure 'Timed out waiting for Android and the package manager'
+            sleep 3
+          done
+          test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = 35
+          echo "Android 35 booted and package manager available"
+          adb shell svc power stayon true
+
+      -
+        name: Prepare the pinned Go toolchain and transport overlays
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd native/core
+          grep -Fx 'go 1.26.4' go.mod
+          curl --retry 3 -fsSL https://go.dev/dl/go1.26.4.linux-amd64.tar.gz -o "$RUNNER_TEMP/go.tar.gz"
+          echo "1153d3d50e0ac764b447adfe05c2bcf08e889d42a02e0fe0259bd47f6733ad7f  $RUNNER_TEMP/go.tar.gz" | sha256sum -c -
+          mkdir .go
+          tar -xzf "$RUNNER_TEMP/go.tar.gz" -C .go --strip-components=1
+          patch -d .go -p1 < goruntime-boottime-over-monotonic.diff
+          echo "$PWD/.go/bin" >> "$GITHUB_PATH"
+          export GOMODCACHE="$RUNNER_TEMP/go-modules"
+          echo "GOMODCACHE=$GOMODCACHE" >> "$GITHUB_ENV"
+          bash build.sh prepare patch
+      - name: Create single-run Debug credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test ! -e debug.keystore
+          export VORTEX_LOCAL_DEBUG_PASSWORD="$(openssl rand -hex 24)"
+          echo "::add-mask::$VORTEX_LOCAL_DEBUG_PASSWORD"
+          material="$(openssl rand -hex 32)"
+          echo "::add-mask::$material"
+          echo "VORTEX_LOCAL_DEBUG_PASSWORD=$VORTEX_LOCAL_DEBUG_PASSWORD" >> "$GITHUB_ENV"
+          echo "VORTEX_BUILD_SECRET_HEX=$material" >> "$GITHUB_ENV"
+          keytool -genkeypair -keystore debug.keystore -storetype PKCS12 \
+            -storepass:env VORTEX_LOCAL_DEBUG_PASSWORD -keypass:env VORTEX_LOCAL_DEBUG_PASSWORD \
+            -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 30 -dname "CN=Vortex CI Debug"
+          # Bind only the two redacted Debug fields in this disposable checkout.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("app/build.gradle.kts")
+          data = p.read_text()
+          placeholder = '"__LOCAL_DEBUG_PASSWORD__"'
+          assert data.count(placeholder) == 2
+          assert data.split('create("debugConfig") {', 1)[1].split('\n    }', 1)[0].count(placeholder) == 2
+          p.write_text(data.replace(placeholder, 'System.getenv("VORTEX_LOCAL_DEBUG_PASSWORD")'))
+          PY
+
+      - name: Compile the isolated test app and instrumentation APK
+        id: compile
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash gradlew --no-daemon --no-configuration-cache --no-build-cache --max-workers=3 \
+            --console=plain --no-parallel --continue :app:assembleDebug :app:assembleDebugAndroidTest \
+            |& tee "$RUNNER_TEMP/android-compile.log"
+
+      - name: Run only the previously failing language test on Android 35
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          set -euo pipefail
+          tests=app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          test -s "$tests"
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1
+          test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = 35
+          adb shell wm dismiss-keyguard
+          adb shell input keyevent 82
+          for setting in window_animation_scale transition_animation_scale animator_duration_scale; do
+            adb shell settings put global "$setting" 0
+          done
+          adb install -t app/build/outputs/apk/debug/app-debug.apk
+          adb install -t "$tests"
+          echo "Starting the targeted language test on API 35"
+          timeout 600 adb shell am instrument -w -r \
+            -e class 'com.github.vortexvpn.ui.UiLanguageLifecycleTest#profileSearchSurvivesTabSwitchAndLocaleRecreation' \
+            com.github.vortexvpn.debug.test/androidx.test.runner.AndroidJUnitRunner > "$RUNNER_TEMP/instrumentation.txt"
+          python3 - "$RUNNER_TEMP/instrumentation.txt" <<'PY'
+          import sys, re
+          data = open(sys.argv[1]).read()
+          for line in data.splitlines():
+              if line.startswith(("INSTRUMENTATION_STATUS: test=", "INSTRUMENTATION_STATUS_CODE:", "INSTRUMENTATION_CODE:", "OK (")):
+                  print(line)
+              diagnostic = re.search(r"\bVTX_UI_DIAG [A-Za-z0-9_=, -]{1,140}$", line)
+              if diagnostic:
+                  print(diagnostic.group(0))
+              if re.match(r"\s*at com\.github\.vortexvpn\..*\.(kt|java):\d+\)", line):
+                  print(line.strip())
+              if re.match(r"(?:INSTRUMENTATION_STATUS: stack=)?[\w.$]+(?:Error|Exception):", line):
+                  print(line.split(":", 2)[0:2] if line.startswith("INSTRUMENTATION") else line.split(":")[0])
+          codes = re.findall(r"^INSTRUMENTATION_STATUS_CODE: (-?\d+)\s*$",data,re.M)
+          name = "profileSearchSurvivesTabSwitchAndLocaleRecreation"
+          clazz = "com.github.vortexvpn.ui.UiLanguageLifecycleTest"
+          tests = re.findall(r"^INSTRUMENTATION_STATUS: test=(.+)$",data,re.M)
+          classes = re.findall(r"^INSTRUMENTATION_STATUS: class=(.+)$",data,re.M)
+          final = re.findall(r"^INSTRUMENTATION_CODE: (-?\d+)\s*$",data,re.M)
+          if (codes != ["1","0"] or tests != [name,name] or classes != [clazz,clazz]
+              or "OK (1 test)" not in data.splitlines() or final != ["-1"]):
+              sys.exit("Targeted Android test failed, skipped or incomplete")
+          PY
+
+      - name: Check for uncaught KSP worker exceptions
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s "$RUNNER_TEMP/android-compile.log"
+          grep -Fx 'googleDevtoolsKsp = "2.3.6"' gradle/libs.versions.toml
+          grep -Eq '^> Task :app:kspDebugKotlin$' "$RUNNER_TEMP/android-compile.log"
+          find app/build/generated/ksp/debug -type f -name '*_Impl.*' -size +0c -print -quit | grep -q .
+          echo "KSP 2.3.6 ran and generated Room implementations"
+          if grep -E 'Exception in thread .*ksp\.com\.intellij' "$RUNNER_TEMP/android-compile.log"; then
+            echo "::error::Uncaught KSP exception during compilation"
+            exit 1
+          fi
