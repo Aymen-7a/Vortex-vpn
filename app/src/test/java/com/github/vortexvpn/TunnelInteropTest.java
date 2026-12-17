@@ -3,6 +3,9 @@ package com.github.vortexvpn;
 import static org.junit.Assert.*;
 import static org.junit.Assume.assumeTrue;
 
+import com.github.vortexvpn.service.ConnectionFailurePolicy;
+import com.github.vortexvpn.service.SocketProtect;
+import com.github.vortexvpn.tunnel.VortexLogManager.ErrorCode;
 import com.github.vortexvpn.tunnel.LocalTunnelEngine;
 import com.github.vortexvpn.tunnel.SshTunnelEngine;
 import com.github.vortexvpn.tunnel.VortexTunnelSettings;
@@ -100,10 +103,66 @@ public class TunnelInteropTest {
         }
     }
 
+    private static void verifySshAddressFailover(Peer peer, String nonce) throws Exception {
+        for (int attempt = 0; attempt < 3; attempt++) {
+            boolean offlineFirst = attempt == 0;
+            String host = "ssh-failover-" + attempt + ".test";
+            AtomicInteger sockets = new AtomicInteger();
+            InetAddress healthy = InetAddress.getByName("127.0.0.1");
+            InetAddress offline = InetAddress.getByName("127.0.0.2");
+            SocketProtect network = new SocketProtect() {
+                @Override public void protectFd(int fd) {}
+                @Override public void protectSocket(Socket socket) { sockets.incrementAndGet(); }
+                @Override public InetAddress[] resolveOnUnderlyingNetwork(String name) {
+                    assertEquals(host, name);
+                    return offlineFirst ? new InetAddress[]{offline, healthy} : new InetAddress[]{healthy, offline};
+                }
+            };
+            SshSettings settings = new SshSettings();
+            settings.hostPort = host + ":" + peer.port;
+            settings.username = "fixture";
+            settings.password = attempt == 1 ? nonce + "incorrect" : nonce;
+            settings.hostKeySha256 = attempt == 2 ? "SHA256:" + "A".repeat(43) : peer.key;
+            LocalTunnelEngine.invalidateHostCache(host);
+            SshTunnelEngine engine = new SshTunnelEngine(network, settings, null, host, peer.port);
+            try {
+                int localPort = engine.start();
+                assertEquals(offlineFirst, engine.waitForInitialHandshake(8000));
+                if (offlineFirst) {
+                    assertNull(engine.getStartupFailure());
+                    assertEquals(2, sockets.get());
+                    sshEcho(engine, localPort);
+                    // The shared resolver's primary address must not be changed by SSH.
+                    assertEquals(offline, LocalTunnelEngine.resolveHostAddress(host, network));
+                } else {
+                    assertEquals(attempt == 1 ? ErrorCode.PROTOCOL_AUTH_FAILED : ErrorCode.SSH_HOST_KEY_MISMATCH,
+                            engine.getStartupFailure());
+                    assertEquals("Do not replay after authentication or key failure", 1, sockets.get());
+                }
+            } finally {
+                engine.stop();
+                LocalTunnelEngine.invalidateHostCache(host);
+            }
+        }
+    }
+
     @Test
     public void actualSshAuthenticationKeepAliveAndHalfClose() throws Exception {
+        ErrorCode fallback = ErrorCode.TUNNEL_VERIFICATION_FAILED;
+        assertEquals(fallback, ConnectionFailurePolicy.select(false, null, null, null, fallback));
+        assertEquals(ErrorCode.CORE_START_FAILED, ConnectionFailurePolicy.select(
+                false, null, null, null, ErrorCode.CORE_START_FAILED));
+        assertEquals(ErrorCode.REMOTE_TIMEOUT, ConnectionFailurePolicy.select(
+                false, null, ErrorCode.REMOTE_TIMEOUT, ErrorCode.SSH_HANDSHAKE_FAILED, fallback));
+        assertEquals(ErrorCode.SSH_HOST_KEY_MISMATCH, ConnectionFailurePolicy.select(
+                false, null, ErrorCode.REMOTE_TIMEOUT, ErrorCode.SSH_HOST_KEY_MISMATCH, fallback));
+        assertEquals(ErrorCode.PROTOCOL_AUTH_FAILED, ConnectionFailurePolicy.select(
+                false, ErrorCode.PROTOCOL_AUTH_FAILED, null, null, fallback));
+        assertEquals(ErrorCode.PROTECTED_PROFILE_EXPIRED, ConnectionFailurePolicy.select(
+                true, ErrorCode.PROTOCOL_AUTH_FAILED, null, null, fallback));
         String nonce = UUID.randomUUID().toString();
         try (Peer peer = new Peer("ssh", nonce)) {
+            verifySshAddressFailover(peer, nonce);
             for (int pass = 0; pass < 3; pass++) {
                 SshSettings settings = new SshSettings();
                 settings.hostPort = "127.0.0.1:" + peer.port;
@@ -122,6 +181,8 @@ public class TunnelInteropTest {
                         assertEquals(16384L, engine.getTotalBytesDownlink());
                     } else {
                         assertTrue(engine.isAuthenticationRejected());
+                        assertEquals(pass == 1 ? ErrorCode.PROTOCOL_AUTH_FAILED : ErrorCode.SSH_HOST_KEY_MISMATCH,
+                                engine.getStartupFailure());
                         assertFalse(engine.sendAntiIdlePulse());
                     }
                 } finally {

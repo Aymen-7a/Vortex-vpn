@@ -26,4 +26,8 @@
     <string name="ui_editor_xhttp_path">XHTTP path</string>
     <string name="ui_editor_xhttp_settings_format">XHTTP settings format</string>
     <string name="ui_editor_xhttp_settings_json">XHTTP JSON settings</string>
+    <string name="ui_editor_payload_required">Enter a payload or turn off Payload mode.</string>
+    <string name="ui_editor_proxy_required">Enter the proxy as host:port or turn off Proxy mode.</string>
+    <string name="ui_editor_length_range">Enter a valid length range, e.g. 50-100.</string>
+    <string name="ui_editor_interval_range">Enter a valid interval in milliseconds, e.g. 10-20.</string>
 </resources>

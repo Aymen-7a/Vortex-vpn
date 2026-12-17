@@ -22,10 +22,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func runNative(c *Client, cfg Config) {
+func runNative(c *Client, resolved string) {
+	cfg := c.config
 	h := cgo.NewHandle(c)
 	defer h.Delete()
-	profile, host, proto := C.CString(cfg.Profile), C.CString(cfg.Host), C.CString(cfg.Proto)
+	profile, host, proto := C.CString(cfg.Profile), C.CString(resolved), C.CString(cfg.Proto)
 	user, pass := C.CString(cfg.Username), C.CString(cfg.Password)
 	defer C.free(unsafe.Pointer(profile))
 	defer C.free(unsafe.Pointer(host))
@@ -61,6 +62,11 @@ func vortexAttach(h C.uintptr_t, ips, resolvers *C.char, mtu C.int) C.int {
 		return -1
 	}
 	return C.int(fd)
+}
+
+//export vortexAuthRejected
+func vortexAuthRejected(h C.uintptr_t) {
+	client(h).authRejected.Store(true)
 }
 
 //export vortexConnected

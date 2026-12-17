@@ -70,6 +70,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -588,9 +590,16 @@ class ProxiesFragment2 : Fragment() {
                                             containerColor = cardContainerColor
                                         ),
                                         modifier = Modifier
+                                            .semantics { selected = highlighted }
                                             .combinedClickable(
+                                                onLongClickLabel = getString(R.string.home_profile_actions),
                                                 onClick = {
-                                                    if (p.label == viewModel.currentLabel && p.subscription == viewModel.currentSub) {
+                                                    if (isExpired) {
+                                                        Toast.makeText(ctx, R.string.home_expired_profile, Toast.LENGTH_SHORT).show()
+                                                        return@combinedClickable
+                                                    }
+                                                    if (highlighted) {
+                                                        (activity as? MainActivity)?.finishHomeSelection()
                                                         return@combinedClickable
                                                     }
                                                     if (VortexVpnService.isVpnActive()) {
@@ -601,12 +610,14 @@ class ProxiesFragment2 : Fragment() {
                                                                 Rules.setCatchAll(sp, p.label, p.subscription)
                                                                 viewModel.setSelection(p.label, p.subscription)
                                                                 VortexVpnService.markConfigStale(ctx)
+                                                                (activity as? MainActivity)?.finishHomeSelection()
                                                             }
                                                             .setNegativeButton(R.string.no_action, null)
                                                             .show()
                                                     } else {
                                                         Rules.setCatchAll(sp, p.label, p.subscription)
                                                         viewModel.setSelection(p.label, p.subscription)
+                                                        (activity as? MainActivity)?.finishHomeSelection()
                                                     }
                                                 },
                                                 onLongClick = { menuExpanded = true }
@@ -668,7 +679,7 @@ class ProxiesFragment2 : Fragment() {
 
                                             Spacer(modifier = Modifier.height(6.dp))
                                             Text(
-                                                text = (p.protocol ?: "").uppercase(),
+                                                text = profileProtocolTitle(p.protocol),
                                                 style = MaterialTheme.typography.labelMedium,
                                                 fontWeight = FontWeight.Medium,
                                                 color = when {

@@ -248,6 +248,9 @@ func TestOpenVPNInterop(t *testing.T) {
 			exchange(t, c, "tcp")
 			time.Sleep(3 * time.Second) // longer than server's ping interval
 			exchange(t, c, "udp")
+			if c.AuthenticationRejected() {
+				t.Fatal("successful OpenVPN session reported rejected credentials")
+			}
 			if protections.Load() != 1 {
 				t.Fatalf("expected one protected outer socket, got %d", protections.Load())
 			}
@@ -265,6 +268,9 @@ func TestOpenVPNInterop(t *testing.T) {
 			defer cancel()
 			if _, err = refused.wait(ctx); err == nil || ctx.Err() != nil {
 				t.Fatal("did not reject invalid credentials")
+			}
+			if !refused.AuthenticationRejected() {
+				t.Fatal("missing explicit OpenVPN AUTH_FAILED event")
 			}
 		})
 	}
@@ -315,6 +321,9 @@ func TestResetAndHTTPAreNotAuthentication(t *testing.T) {
 			}
 		}
 		c.Close()
+		if c.AuthenticationRejected() {
+			t.Error("transport failure was incorrectly labelled as rejected credentials")
+		}
 		cancel()
 		peer.Close()
 		listener.Close()

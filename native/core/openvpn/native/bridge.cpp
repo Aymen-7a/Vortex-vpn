@@ -1,5 +1,7 @@
 // The profile and credentials live only inside the core. Never forward library
 // diagnostics (which can include certificates, user names and remote addresses).
+#include <sstream>
+#include <vector>
 #include <openvpn/io/io.hpp>
 #include <client/ovpncli.hpp>
 #include "../bridge.h"
@@ -8,6 +10,7 @@ extern "C" {
 int vortexProtect(uintptr_t, int);
 int vortexAttach(uintptr_t, const char *, const char *, int);
 void vortexConnected(uintptr_t, int);
+void vortexAuthRejected(uintptr_t);
 int vortexStopped(uintptr_t);
 }
 
@@ -19,9 +22,35 @@ class Client final : public OpenVPNClient {
     std::string addresses;
     std::string resolvers;
     int mtu = 1500;
+    // Only numeric addresses returned for the requested host. These fields
+    // are used exclusively by the OpenVPN session's own callback thread.
+    std::vector<std::string> endpoints;
+    std::string endpoint_port, endpoint_proto;
+    std::size_t endpoint_index = 0;
+    bool endpoint_chosen = false, received_packet = false;
 
 public:
-    explicit Client(uintptr_t handle) : handle(handle) {}
+    Client(uintptr_t handle, const char *resolved, int port, const char *proto)
+        : handle(handle), endpoint_port(std::to_string(port)), endpoint_proto(proto) {
+        std::istringstream input(resolved);
+        for (std::string ip; input >> ip;)
+            endpoints.push_back(ip);
+    }
+    bool remote_override_enabled() override { return endpoints.size() > 1; }
+    void remote_override(RemoteOverride &remote) override {
+        // The first CONNECTING event is raised on the first received VPN
+        // packet. From then on retain the selected IP, including on reconnect:
+        // certificate and authentication errors never select a different peer.
+        if (endpoint_chosen && !received_packet)
+            endpoint_index = (endpoint_index + 1) % endpoints.size();
+        endpoint_chosen = true;
+        remote.ip = endpoints.at(endpoint_index);
+        // Use a numeric transport host even if the core clears its IP cache
+        // on reconnect. The original profile controls certificate identity.
+        remote.host = remote.ip;
+        remote.port = endpoint_port;
+        remote.proto = endpoint_proto;
+    }
 
     bool socket_protect(openvpn_io::detail::socket_type fd, std::string, bool) override {
         return vortexProtect(handle, fd);
@@ -64,10 +93,15 @@ public:
     void tun_builder_teardown(bool) override { vortexConnected(handle, false); }
 
     void event(const Event &ev) override {
+        // Keep server text, profiles and credentials out of the service IPC.
+        if (ev.fatal && ev.error && ev.name == "AUTH_FAILED")
+            vortexAuthRejected(handle);
         if (ev.name == "CONNECTED" && !ev.error)
             vortexConnected(handle, true);
         else if (ev.fatal || ev.name == "RECONNECTING" || ev.name == "DISCONNECTED")
             vortexConnected(handle, false);
+        if (ev.name == "CONNECTING" || ev.name == "CONNECTED" || ev.fatal)
+            received_packet = true;
     }
     void clock_tick() override {
         if (vortexStopped(handle))
@@ -84,12 +118,14 @@ public:
 extern "C" void vortex_ovpn_run(uintptr_t handle, const char *profile, const char *host, int port,
                                 const char *proto, const char *user, const char *password, int client_cert) {
     try {
-        Client client(handle);
+        Client client(handle, host, port, proto);
         Config config;
         config.content = profile;
-        config.serverOverride = host;
-        config.portOverride = std::to_string(port);
-        config.protoOverride = proto;
+        if (!client.remote_override_enabled()) {
+            config.serverOverride = host;
+            config.portOverride = std::to_string(port);
+            config.protoOverride = proto;
+        }
         config.disableClientCert = !client_cert;
         config.connTimeout = 25;
         config.clockTickMS = 200;

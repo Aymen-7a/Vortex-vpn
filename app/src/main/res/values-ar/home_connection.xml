@@ -1,0 +1,13 @@
+<resources>
+    <string name="home_checking">جارٍ التحقق من حالة الاتصال…</string>
+    <string name="home_disconnected">غير متصل</string>
+    <string name="home_choose">اختيار ملف اتصال</string>
+    <string name="home_connect">اتصال</string>
+    <string name="home_cancel_attempt">إلغاء المحاولة</string>
+    <string name="home_disconnect">قطع الاتصال</string>
+    <string name="home_stopping">جارٍ قطع الاتصال…</string>
+    <string name="home_permission_needed">وافق على طلب إذن VPN لبدء الاتصال.</string>
+    <string name="home_profile_actions">خيارات الملف</string>
+    <string name="home_expired_profile">انتهت صلاحية هذا الملف. اختر ملفًا آخر.</string>
+    <string name="home_core_config_failed">تعذّر تجهيز ملف الاتصال.</string>
+</resources>

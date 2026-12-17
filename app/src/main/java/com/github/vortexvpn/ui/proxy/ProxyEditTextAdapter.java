@@ -59,42 +59,27 @@ public class ProxyEditTextAdapter extends RecyclerView.Adapter<RecyclerView.View
 
     @Override
     public void addInput(Input input) {
-        boolean found = false;
-        for (int i = 0; i < inputs.size(); i++) {
-            if (inputs.get(i).key.equals(input.key)) {
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            int size = this.inputs.size();
-            inputs.add(input);
-            this.notifyItemInserted(size);
-        }
-        if (onInputChanged != null) {
-            if (input instanceof SelectInput) {
-                onInputChanged.accept(input.key, ((SelectInput) input).value);
-            }
-        }
+        insertInput(inputs.size(), input);
     }
 
     @Override
     public void addInputAfter(String key, Input input) {
         for (int i = 0; i < inputs.size(); i++) {
             if (inputs.get(i).key.equals(key)) {
-                inputs.add(i + 1, input);
-                this.notifyItemInserted(i + 1);
+                insertInput(i + 1, input);
+                return;
+            }
+        }
+    }
 
-                if (onInputChanged != null) {
-                    if (input instanceof SelectInput) {
-                        onInputChanged.accept(input.key, ((SelectInput) input).value);
-                    }
-                }
-                break;
-            }
-            if (inputs.get(i).key.equals(input.key)) {
-                break;
-            }
+    private void insertInput(int position, Input input) {
+        // A selector may request a dependent field already present after its anchor.
+        // Preserve the draft and never notify listeners for a discarded default.
+        if (exists(input.key)) return;
+        inputs.add(position, input);
+        notifyItemInserted(position);
+        if (onInputChanged != null && input instanceof SelectInput) {
+            onInputChanged.accept(input.key, ((SelectInput) input).value);
         }
     }
 
@@ -306,6 +291,9 @@ public class ProxyEditTextAdapter extends RecyclerView.Adapter<RecyclerView.View
             holder.layout.setHelperText(null); // Clean interface: no helper text
             holder.layout.setContentDescription(input.title);
 
+            holder.layout.setError(input.validated ? null
+                    : holder.itemView.getResources().getString(R.string.ui_editor_invalid_value));
+
             holder.onTextChanged = () -> {
                 String newValue = holder.editText.getText() != null ? holder.editText.getText().toString() : "";
                 if (!Objects.equals(input.value, newValue)) {
@@ -326,7 +314,7 @@ public class ProxyEditTextAdapter extends RecyclerView.Adapter<RecyclerView.View
             holder.btn.setText(input.title);
             holder.btn.setError(null);
             if (!input.validated) {
-                holder.btn.setError("Invalid input");
+                holder.btn.setError(holder.itemView.getResources().getString(R.string.ui_editor_invalid_value));
             }
         }
 

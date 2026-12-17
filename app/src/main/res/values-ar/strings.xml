@@ -3,15 +3,15 @@
     <string name="home">الرئيسية</string>
     <string name="subscriptions">الاشتراكات</string>
     <string name="subscription">الاشتراك</string>
-    <string name="proxies">الإعدادات</string>
-    <string name="logs_tab">السجلات</string>
+    <string name="proxies">الملفات</string>
+    <string name="logs_tab">السجل</string>
     <string name="timeout">المهلة الزمنية</string>
     <string name="add">إضافة</string>
     <string name="save">حفظ</string>
     <string name="label">اسم الإعداد</string>
     <string name="rename">إعادة التسمية</string>
-    <string name="rename_profile">تعديل اسم الإعداد</string>
-    <string name="profile_renamed">تم تعديل اسم الإعداد بنجاح</string>
+    <string name="rename_profile">إعادة تسمية ملف الاتصال</string>
+    <string name="profile_renamed">تم تغيير اسم الملف</string>
     <string name="ok">موافق</string>
     <string name="edit">تعديل</string>
     <string name="delete">حذف</string>
@@ -82,9 +82,9 @@
     <string name="proxy_chain_empty">لا يمكن أن تكون سلسلة Proxy فارغة</string>
     <string name="proxy_chain_not_found" formatted="false">سلسلة Proxy \"%s\": الإعداد \"%s\" غير موجود</string>
     <string name="proxy_chain_nesting_error">سلسلة Proxy \"%s\": لا يُسمح بتداخل سلاسل Proxy</string>
-    <string name="import_form_clipboard">إضافة من الحافظة</string>
-    <string name="import_from_file">استرداد من ملف</string>
-    <string name="add_manual_config">إضافة إعداد يدوي</string>
+    <string name="import_form_clipboard">استيراد من الحافظة</string>
+    <string name="import_from_file">استيراد من ملف</string>
+    <string name="add_manual_config">إضافة ملف يدويًا</string>
     <string name="copy_share_link">نسخ رابط المشاركة</string>
     <string name="share_link_example">vless://</string>
     <string name="invalid_link">رابط الإعداد غير صالح</string>
@@ -148,7 +148,7 @@
     <string name="backup_error">"خطأ أثناء النسخ الاحتياطي: "</string>
     <string name="restore_error">"خطأ أثناء الاستعادة: "</string>
     <string name="restore_finished">تمت الاستعادة بنجاح</string>
-    <string name="proxies_help">اضغط على أي بطاقة لاختيارها للاتصال، أو اضغط مطولاً لتعديل الإعداد أو إعادة تسميته أو مشاركته أو حذفه.</string>
+    <string name="proxies_help">اضغط على الملف لاختياره، أو اضغط مطولًا لتعديله أو تغيير اسمه أو مشاركته أو حذفه.</string>
     <string name="unsaved_changes">لديك تعديلات غير محفوظة</string>
     <string name="cancel">إلغاء</string>
     <string name="discard_changes">تجاهل التعديلات</string>
@@ -244,7 +244,7 @@
     <string name="profile_locked_badge">مقفل</string>
     <string name="profile_expired_badge">منتهي الصلاحية</string>
     <string name="locked_profile_edit_denied">هذا الإعداد مقفل ولا يمكن تعديله</string>
-    <string name="profile_renamed_success">تم تعديل اسم الإعداد</string>
+    <string name="profile_renamed_success">تم تغيير اسم الملف</string>
     <string name="direct_bypass_label">اتصال مباشر</string>
 
     <!-- Device ID & Concise Share Sheet -->
@@ -331,17 +331,17 @@
     <string name="language_system_default">تلقائي (حسب لغة الجهاز)</string>
 
     <!-- Default None Profile & Proxies Search/Categories -->
-    <string name="no_proxy_selected">لا يوجد</string>
-    <string name="no_proxy_selected_subtitle">اضغط لاختيار أو إضافة إعداد اتصال</string>
-    <string name="select_profile_first_toast">يرجى اختيار إعداد اتصال أولاً</string>
-    <string name="search_proxies_hint">ابحث في الإعدادات (الاسم أو البروتوكول)…</string>
+    <string name="no_proxy_selected">لم تختر ملف اتصال</string>
+    <string name="no_proxy_selected_subtitle">اختر ملفًا محفوظًا أو أضف ملفًا جديدًا من علامة +.</string>
+    <string name="select_profile_first_toast">اختر ملف اتصال أولًا</string>
+    <string name="search_proxies_hint">ابحث بالاسم أو البروتوكول…</string>
     <string name="clear_search">مسح البحث</string>
     <string name="category_all">الكل</string>
     <string name="category_expired">منتهي</string>
     <string name="category_locked">مقفل</string>
     <string name="category_groups">مجموعات وسلاسل</string>
-    <string name="no_proxies_empty_title">لا توجد إعدادات مضافة</string>
-    <string name="no_proxies_empty_subtitle">اضغط على زر (+) في الأعلى لإضافة إعداد جديد أو استيراده من الحافظة أو ملف</string>
+    <string name="no_proxies_empty_title">لا توجد ملفات اتصال</string>
+    <string name="no_proxies_empty_subtitle">اضغط على علامة + لإضافة ملف يدويًا أو استيراده من ملف أو من الحافظة.</string>
     <string name="no_matching_proxies_title">لا توجد نتائج مطابقة</string>
     <string name="no_matching_proxies_subtitle">جرّب البحث بكلمة أخرى أو تغيير التصنيف المحدد</string>
 
@@ -349,10 +349,10 @@
     <string name="quick_popup_connected_title">تم الاتصال بنجاح</string>
     <string name="quick_popup_connected_subtitle">النفق نشط وجاهز لتمرير البيانات</string>
     <string name="quick_popup_failed_retrying_title">فشل الاتصال — جارٍ إعادة المحاولة…</string>
-    <string name="quick_popup_failed_retrying_subtitle">لم تتم المصادقة، تتم إعادة المحاولة تلقائياً</string>
+    <string name="quick_popup_failed_retrying_subtitle">تعذّر الاتصال. سنحاول مجددًا تلقائيًا.</string>
     <string name="quick_popup_airplane_paused_title">تم انقطاع الشبكة — في انتظار الاتصال</string>
     <string name="quick_popup_airplane_paused_subtitle">سيعاود الاتصال تلقائياً فور عودة الشبكة</string>
-    <string name="quick_popup_network_restored_title">تم إعادة الاتصال</string>
+    <string name="quick_popup_network_restored_title">عادت الشبكة، جارٍ الاتصال…</string>
     <string name="quick_popup_network_restored_subtitle">جارٍ الاتصال التلقائي بعنوان IP الجديد</string>
 
     <string name="status_airplane_mode_paused">وضع الطيران مفعّل — متوقف مؤقتاً بانتظار عودة الشبكة</string>
@@ -370,7 +370,7 @@
 
     <!-- Switch Active Profile Confirmation -->
     <string name="switch_profile_confirm_title">تغيير ملف الاتصال</string>
-    <string name="switch_profile_confirm_message">هل تريد تغيير ملف الاتصال؟</string>
+    <string name="switch_profile_confirm_message">سيُعاد الاتصال بالملف الجديد. هل تريد المتابعة؟</string>
     <string name="yes_action">نعم</string>
     <string name="no_action">لا</string>
     <string name="wireguard_interface_import_notice">يستخدم WireGuard إعدادات DNS الخاصة بالتطبيق، ويُعيّن منفذ الاستماع المحلي تلقائيًا.</string>

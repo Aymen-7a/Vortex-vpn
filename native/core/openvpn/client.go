@@ -6,6 +6,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // Config is delivered over the same private stdin pipe as Xray's configuration.
@@ -22,6 +23,8 @@ type Config struct {
 // Client owns one authenticated session. Concurrent Xray flows wait on the same
 // state change, including during OpenVPN's own ping-restart/reconnect cycle.
 type Client struct {
+	authRejected atomic.Bool
+
 	config    Config
 	protect   func(uintptr) bool
 	ctx       context.Context
@@ -32,6 +35,10 @@ type Client struct {
 	connected bool
 	changed   chan struct{}
 }
+
+// AuthenticationRejected is set only by a fatal OpenVPN AUTH_FAILED event.
+// A socket error, invalid profile or failed connectivity check is not a rejection.
+func (c *Client) AuthenticationRejected() bool { return c.authRejected.Load() }
 
 func New(config Config, protect func(uintptr) bool) (*Client, error) {
 	if config.Port == 0 || config.Host == "" || config.Profile == "" ||
@@ -53,8 +60,19 @@ func (c *Client) run() {
 	if err != nil || len(ips) == 0 || c.ctx.Err() != nil {
 		return
 	}
-	cfg.Host = ips[0].Unmap().String()
-	runNative(c, cfg)
+	// Keep the resolver's ordering. Pass only numeric addresses from this
+	// endpoint as connection targets, independently of the original host
+	// and of any server identity restrictions in the unmodified profile.
+	endpoints := make([]string, 0, len(ips))
+	seen := make(map[string]bool)
+	for _, ip := range ips {
+		host := ip.Unmap().String()
+		if !seen[host] {
+			seen[host] = true
+			endpoints = append(endpoints, host)
+		}
+	}
+	runNative(c, strings.Join(endpoints, " "))
 }
 
 func (c *Client) setConnected(ready bool) {

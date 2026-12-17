@@ -128,6 +128,12 @@ func main() {
 	tunFd := recvFd()
 	log(fmt.Sprintf("tun fd %d", tunFd))
 
+	reportOpenVPNAuthFailure = func() {
+		ipcWriteLock.Lock()
+		defer ipcWriteLock.Unlock()
+		_, _ = ipcConn.Write([]byte("openvpn_auth_failed\n"))
+	}
+
 	go func() {
 		log("xray starting")
 		err := vortexcoreStart(os.Stdin, tunFd)

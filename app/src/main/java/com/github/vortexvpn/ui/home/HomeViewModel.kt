@@ -22,6 +22,7 @@ import com.google.common.reflect.TypeToken
 import com.google.gson.Gson
 import com.google.gson.GsonBuilder
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okio.IOException
@@ -45,10 +46,12 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     var quickPopup by mutableStateOf<QuickStatusPopupData?>(null)
         private set
 
-    /**
-     * Currently selected catch-all profile displayed directly below the Connect switch on Home.
-     */
-    var selectedProxy by mutableStateOf<Proxy?>(null)
+    private var refreshJob: Job? = null
+
+    internal var profilesReady by mutableStateOf(false)
+        private set
+
+    internal var selectedEntry by mutableStateOf<ProfileListEntry?>(null)
         private set
 
     /**
@@ -63,9 +66,12 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateVpnState(state: VortexVpnService.VPNState) {
         vpnState = state
-        if (state == VortexVpnService.VPNState.DISCONNECTED) {
-            quickPopup = null
-        }
+        if (quickPopup?.event?.matchesState(state) != true) quickPopup = null
+        if (state == VortexVpnService.VPNState.CONNECTED ||
+            state == VortexVpnService.VPNState.ESTABLISHING_VPN ||
+            state == VortexVpnService.VPNState.STOPPING_VPN ||
+            state == VortexVpnService.VPNState.STOPPING_LIBXI
+        ) message = ""
     }
 
     fun updateMessage(msg: String) {
@@ -106,10 +112,12 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             return null
         }
 
+        val database = AppDatabase.getInstance() ?: return null
         val found = try {
-            AppDatabase.getInstance()?.proxyDao()?.find(selectedLabel, selectedSubscription)
-        } catch (e: Exception) {
-            null
+            database.proxyDao().find(selectedLabel, selectedSubscription)
+        } catch (_: Exception) {
+            // A transient read error is not proof the profile was deleted.
+            return null
         }
 
         val proto = (found?.protocol ?: "").lowercase()
@@ -121,19 +129,13 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun refreshSelectedProxy() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val proxy = resolveSelectedProxyBlocking()
-            withContext(Dispatchers.Main.immediate) {
-                selectedProxy = proxy
-            }
-        }
-    }
-
     fun refreshGroups() {
-        viewModelScope.launch(Dispatchers.IO) {
+        refreshJob?.cancel()
+        profilesReady = false
+        refreshJob = viewModelScope.launch(Dispatchers.IO) {
             val proxy = resolveSelectedProxyBlocking()
-            val map = HashMap<LabelSubscription, Pair<List<LabelSubscription>, LabelSubscription>>()
+            val entry = proxy?.let { ProfileListEntry.build(getApplication(), listOf(it)).firstOrNull() }
+            val map = linkedMapOf<LabelSubscription, Pair<List<LabelSubscription>, LabelSubscription>>()
             for (groupProxy in findUsedProxyGroups()) {
                 val key = LabelSubscription(groupProxy.label, groupProxy.subscription)
 
@@ -149,11 +151,14 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                     map[key] = Pair(proxyGroupSettings.settings.proxies, proxyGroupSettings.settings.selected)
                 }
             }
-            val firstTab = map.keys.firstOrNull()
             withContext(Dispatchers.Main.immediate) {
-                selectedProxy = proxy
+                if (selectedEntry?.profile != proxy && vpnState == VortexVpnService.VPNState.DISCONNECTED) {
+                    message = ""
+                }
+                selectedEntry = entry
                 groups = map
-                activeTab = firstTab
+                activeTab = activeTab?.takeIf { it in map } ?: map.keys.firstOrNull()
+                profilesReady = true
             }
         }
     }

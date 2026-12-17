@@ -3,4 +3,4 @@
 package openvpn
 
 // Host-only smoke tests without the native library must fail closed.
-func runNative(*Client, Config) {}
+func runNative(*Client, string) {}

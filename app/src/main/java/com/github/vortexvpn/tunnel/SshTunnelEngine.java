@@ -30,6 +30,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import com.github.vortexvpn.service.SocketProtect;
+import com.github.vortexvpn.tunnel.VortexLogManager.ErrorCode;
 import com.github.vortexvpn.xrayconfig.SshSettings;
 
 public class SshTunnelEngine {
@@ -74,7 +75,8 @@ public class SshTunnelEngine {
     private FutureTask<Session> pendingDial;
     private final AtomicBoolean recoveryScheduled = new AtomicBoolean();
     private final SshHostKeys hostKeys;
-    private volatile boolean authenticationRejected;
+    private volatile ErrorCode primaryFailure;
+    private volatile InetAddress verifiedPeer;
     private final String localToken = java.util.UUID.randomUUID().toString();
     private final java.util.concurrent.ScheduledExecutorService dnsTimeouts =
             java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
@@ -239,7 +241,38 @@ public class SshTunnelEngine {
 
     public String getLocalToken() { return localToken; }
 
-    public boolean isAuthenticationRejected() { return authenticationRejected || hostKeys.mismatch(); }
+    /** Historical stop/retry predicate. The specific public diagnostic is getStartupFailure(). */
+    public boolean isAuthenticationRejected() {
+        ErrorCode code = getStartupFailure();
+        return code != null && !code.isRetryable();
+    }
+
+    public ErrorCode getStartupFailure() {
+        return hostKeys.mismatch() ? ErrorCode.SSH_HOST_KEY_MISMATCH : primaryFailure;
+    }
+
+    private static ErrorCode primaryFailureCode(Exception failure) {
+        // JSch 0.2.21 exposes only the final method outcome in this exception.
+        // Never forward its text or infer a credential failure from a socket error.
+        String reason = failure.getMessage();
+        if (failure instanceof com.jcraft.jsch.JSchException && reason != null) {
+            if ("Auth cancel".equals(reason) || reason.startsWith("Auth cancel for methods '")) {
+                return ErrorCode.SSH_AUTH_CANCELLED;
+            }
+            if ("Auth fail".equals(reason) || reason.startsWith("Auth fail for methods '")) {
+                return ErrorCode.PROTOCOL_AUTH_FAILED;
+            }
+        }
+        Throwable cause = failure;
+        for (int depth = 0; cause != null && depth < 8; depth++, cause = cause.getCause()) {
+            if (cause instanceof java.net.UnknownHostException) return ErrorCode.DNS_RESOLUTION_FAILED;
+            if (cause instanceof java.net.SocketTimeoutException) return ErrorCode.REMOTE_TIMEOUT;
+            if (cause instanceof java.net.ConnectException || cause instanceof java.net.NoRouteToHostException) {
+                return ErrorCode.TCP_CONNECT_FAILED;
+            }
+        }
+        return ErrorCode.SSH_HANDSHAKE_FAILED;
+    }
 
     public boolean isAnySessionConnected() {
         if (!isRunning) return false;
@@ -400,10 +433,8 @@ public class SshTunnelEngine {
             throw new IOException("SSH engine stopped");
         }
         String user = sshSettings.username != null ? sshSettings.username.trim() : "";
-        if (user.isEmpty() || isAuthenticationRejected()) {
-            authenticationRejected = true;
-            throw new IOException("SSH authentication unavailable");
-        }
+        if (user.isEmpty()) primaryFailure = ErrorCode.PROFILE_INVALID;
+        if (isAuthenticationRejected()) throw new IOException("SSH profile unavailable");
         String pass = sshSettings.password != null ? sshSettings.password : "";
 
         if (logPrimaryBanner) {
@@ -415,44 +446,58 @@ public class SshTunnelEngine {
         Session session = jsch.getSession(user, connectHost, connectPort);
         JschConfigHelper.configureSession(session, pass);
 
+        java.util.concurrent.atomic.AtomicReference<InetAddress> peerAddress =
+                new java.util.concurrent.atomic.AtomicReference<>();
         session.setSocketFactory(new SocketFactory() {
             @Override
             public Socket createSocket(String host, int port) throws IOException {
-                if (!isRunning) {
-                    throw new IOException("SSH engine stopped");
-                }
-                Socket socket = new Socket();
-                // Register in activeSockets BEFORE DNS & connect() so abortInFlightHandshake()/stop()
-                // can close the socket mid-SYN immediately if the user cancels an incomplete connection.
-                activeSockets.add(socket);
-                try {
-                    InetAddress addr = ("127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host))
-                            ? InetAddress.getByName("127.0.0.1")
-                            : LocalTunnelEngine.resolveHostAddress(host, socketProtect);
-                    if (!isRunning) {
-                        throw new IOException("SSH engine stopped");
-                    }
-                    if (addr instanceof java.net.Inet4Address) {
-                        socket.bind(new InetSocketAddress(InetAddress.getByAddress(new byte[]{0, 0, 0, 0}), 0));
-                    } else {
-                        socket.bind(new InetSocketAddress(0));
-                    }
-                    if (!"127.0.0.1".equals(host) && !"localhost".equalsIgnoreCase(host) && socketProtect != null) {
-                        socketProtect.protectSocket(socket);
-                    }
-                    socket.connect(new InetSocketAddress(addr, port), 10000);
-                    LocalTunnelEngine.configureHighSpeedSocket(socket);
+                if (!isRunning) throw new IOException("SSH engine stopped");
+                boolean local = "127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host);
+                InetAddress[] candidates = local ? new InetAddress[]{InetAddress.getByName("127.0.0.1")}
+                        : LocalTunnelEngine.sshCandidates(host,
+                                LocalTunnelEngine.resolveHostAddress(host, socketProtect), verifiedPeer);
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                for (int i = 0; i < candidates.length; i++) {
+                    if (!isRunning) throw new IOException("SSH engine stopped");
+                    InetAddress addr = candidates[i];
+                    Socket socket = new Socket();
+                    activeSockets.add(socket);
+                    boolean retained = false;
                     try {
-                        socket.setSendBufferSize(SSH_SEND_BUFFER_BYTES);
-                        socket.setReceiveBufferSize(SSH_RECV_BUFFER_BYTES);
-                    } catch (Exception ignored) {
+                        if (!isRunning) throw new IOException("SSH engine stopped");
+                        if (addr instanceof java.net.Inet4Address) {
+                            socket.bind(new InetSocketAddress(InetAddress.getByAddress(new byte[]{0, 0, 0, 0}), 0));
+                        } else {
+                            socket.bind(new InetSocketAddress(0));
+                        }
+                        if (!local && socketProtect != null) socketProtect.protectSocket(socket);
+                        long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+                        if (remainingMs <= 0) throw new java.net.SocketTimeoutException("SSH connect timeout");
+                        int budget = (int) Math.max(1L, remainingMs / (candidates.length - i));
+                        try {
+                            socket.connect(new InetSocketAddress(addr, port), budget);
+                        } catch (java.net.SocketException | java.net.SocketTimeoutException unavailable) {
+                            if (!isRunning || i + 1 == candidates.length) throw unavailable;
+                            continue;
+                        }
+                        if (!isRunning) throw new IOException("SSH engine stopped");
+                        LocalTunnelEngine.configureHighSpeedSocket(socket);
+                        try {
+                            socket.setSendBufferSize(SSH_SEND_BUFFER_BYTES);
+                            socket.setReceiveBufferSize(SSH_RECV_BUFFER_BYTES);
+                        } catch (Exception ignored) {
+                        }
+                        peerAddress.set(addr);
+                        retained = true;
+                        return socket;
+                    } finally {
+                        if (!retained) {
+                            activeSockets.remove(socket);
+                            closeQuietly(socket);
+                        }
                     }
-                    return socket;
-                } catch (IOException e) {
-                    activeSockets.remove(socket);
-                    closeQuietly(socket);
-                    throw e;
                 }
+                throw new IOException("No SSH endpoint");
             }
 
             @Override
@@ -474,11 +519,7 @@ public class SshTunnelEngine {
             if (!isRunning || !session.isConnected()) throw new IOException("SSH connection cancelled");
         } catch (Exception failure) {
             session.disconnect();
-            String reason = failure.getMessage();
-            if (logPrimaryBanner && (hostKeys.mismatch() || (failure instanceof com.jcraft.jsch.JSchException
-                    && reason != null && (reason.startsWith("Auth fail") || reason.startsWith("Auth cancel"))))) {
-                authenticationRejected = true;
-            }
+            if (logPrimaryBanner && isRunning) primaryFailure = primaryFailureCode(failure);
             throw new IOException("SSH authentication or connection failed");
         } finally {
             if (connectingSession == session) {
@@ -486,10 +527,11 @@ public class SshTunnelEngine {
             }
         }
         if (!"127.0.0.1".equals(connectHost) && !"localhost".equalsIgnoreCase(connectHost)) {
-            LocalTunnelEngine.pinVerifiedHostAddress(connectHost);
+            verifiedPeer = peerAddress.get();
         }
 
         if (logPrimaryBanner) {
+            primaryFailure = null;
             VortexLogManager.log("SSH", "SSH authentication succeeded");
         }
         return session;
@@ -580,8 +622,10 @@ public class SshTunnelEngine {
             throw new IOException("SSH stopped");
         } catch (Exception e) {
             synchronized (sessionLock) { lastFailureTimeMs = android.os.SystemClock.elapsedRealtime(); }
-            if (isRunning) VortexLogManager.log("SSH", isAuthenticationRejected()
-                    ? "SSH authentication rejected" : "SSH connection failed");
+            if (isRunning) {
+                ErrorCode reason = getStartupFailure();
+                VortexLogManager.logError("SSH", reason != null ? reason : ErrorCode.SSH_HANDSHAKE_FAILED, "");
+            }
             throw e;
         }
     }

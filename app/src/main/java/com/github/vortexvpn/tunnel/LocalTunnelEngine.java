@@ -470,6 +470,9 @@ public class LocalTunnelEngine {
     private final AtomicLong lastPongReceivedTimeMs = new AtomicLong(0L);
     private final AtomicLong lastPingSentTimeMs = new AtomicLong(0L);
     private final AtomicLong lastErrorLogTime = new AtomicLong(0L);
+    // Per engine, never inferred from a process-wide log or an unrelated outbound.
+    private volatile ErrorCode startupFailure;
+    public ErrorCode getStartupFailure() { return startupFailure; }
     private final AtomicInteger consecutiveFailures = new AtomicInteger(0);
     private final ConcurrentLinkedQueue<WarmUpstreamConnection> warmConnectionPool = new ConcurrentLinkedQueue<>();
     private final AtomicInteger warmPoolCount = new AtomicInteger(0);
@@ -1280,6 +1283,7 @@ public class LocalTunnelEngine {
                 BACKPRESSURE_QUEUE_CAPACITY,
                 rejectedConnections
         );
+        startupFailure = null;
         isRunning = true;
         firstHandshakeCompleted.set(false);
         tunnelVerified.set(false);
@@ -1544,6 +1548,7 @@ public class LocalTunnelEngine {
             HandshakeResult hsResult) {
         // This is transport readiness only. Authentication and the failure
         // counters are committed after the verifier has traversed the core.
+        startupFailure = null;
         boolean wasFirst = firstHandshakeCompleted.compareAndSet(false, true);
         if (wasFirst || shouldLogVerbose) {
             VortexLogManager.DiagnosticRecord rec = new VortexLogManager.DiagnosticRecord();
@@ -1613,6 +1618,7 @@ public class LocalTunnelEngine {
             return;
         }
 
+        startupFailure = code;
         Log.e(TAG, "Tunnel session failed [" + code + "]");
         long prevLog = lastErrorLogTime.get();
         if (now - prevLog > ERROR_LOG_COOLDOWN_MS && lastErrorLogTime.compareAndSet(prevLog, now)) {
@@ -1682,7 +1688,15 @@ public class LocalTunnelEngine {
         Socket tls = null;
         try {
             transitionState(TunnelState.TCP_CONNECTING);
-            raw = connectRemoteSocket(connectHost, connectPort);
+            // For a standard HTTP proxy Payload before a native Xray transport,
+            // let this method alone rotate DNS on failure. Two rotations skip
+            // the alternate address when DNS returned exactly two endpoints.
+            boolean rotateOnlyInCaller = httpProxy && plan.usePayload
+                    && plan.payloadKind == PayloadFinalKind.HTTP_CONNECT
+                    && ("ws".equals(plan.effectiveXrayNetwork)
+                        || "httpupgrade".equals(plan.effectiveXrayNetwork)
+                        || "xhttp".equals(plan.effectiveXrayNetwork));
+            raw = connectRemoteSocket(connectHost, connectPort, rotateOnlyInCaller);
             transitionState(TunnelState.TCP_CONNECTED);
             String auth = httpProxy ? proxy.authHeader : null;
             String payload = plan.usePayload ? settings.customPayload : "";
@@ -1767,7 +1781,7 @@ public class LocalTunnelEngine {
         }
     }
 
-    private Socket connectRemoteSocket(String host, int port) throws IOException {
+    private Socket connectRemoteSocket(String host, int port, boolean rotateOnlyInCaller) throws IOException {
         if (!isRunning || reconnectingPaused.get()) {
             throw new IOException("Tunnel engine stopped or paused");
         }
@@ -1797,12 +1811,12 @@ public class LocalTunnelEngine {
         } catch (SocketTimeoutException ste) {
             activeSockets.remove(socket);
             closeQuietly(socket);
-            rotateOrInvalidateHostCache(host);
+            if (!rotateOnlyInCaller) rotateOrInvalidateHostCache(host);
             throw new TunnelException(ErrorCode.REMOTE_TIMEOUT, "Connection timed out", ste);
         } catch (IOException ioe) {
             activeSockets.remove(socket);
             closeQuietly(socket);
-            rotateOrInvalidateHostCache(host);
+            if (!rotateOnlyInCaller) rotateOrInvalidateHostCache(host);
             throw new TunnelException(ErrorCode.PROXY_CONNECT_REJECTED, "Connection failed", ioe);
         }
         configureTcpKeepAlive(socket);
@@ -2101,6 +2115,30 @@ public class LocalTunnelEngine {
             cleanHost = cleanHost.substring(1, cleanHost.length() - 1);
         }
         return cleanHost;
+    }
+
+    // Take one snapshot of this lookup only. A second SSH address is eligible only
+    // after a TCP connect failure, never after host-key or credential rejection.
+    static InetAddress[] sshCandidates(String host, InetAddress first, InetAddress verified) {
+        CachedDnsEntry entry = dnsCache.get(normalizeCacheHost(host));
+        if (entry == null || !first.equals(entry.currentAddress())) return new InetAddress[]{first};
+        List<InetAddress> result = new ArrayList<>();
+        // Prefer a previously authenticated peer only while it is in the current
+        // answer. Never change the global preferred address for other protocols.
+        if (verified != null && !verified.equals(first)) {
+            for (InetAddress other : entry.candidates) {
+                if (verified.equals(other)) {
+                    result.add(other);
+                    break;
+                }
+            }
+        }
+        result.add(first);
+        for (InetAddress other : entry.candidates) {
+            if (other != null && !result.contains(other)) result.add(other);
+            if (result.size() == 4) break;
+        }
+        return result.toArray(new InetAddress[0]);
     }
 
     public static void pinVerifiedHostAddress(String host) {

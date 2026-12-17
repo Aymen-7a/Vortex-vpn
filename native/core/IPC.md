@@ -33,6 +33,12 @@ stop\n
 ```
 Instructs `libvortexcore.so` to cleanly stop the Xray core instance and exit.
 
+### OpenVPN authentication rejection (Serverbound)
+The fixed line `openvpn_auth_failed\n` is sent only for a verifier flow whose
+OpenVPN client reported a fatal `AUTH_FAILED` event. There are no arguments,
+server messages or profile details. The Android service only accepts this
+during startup of the current OpenVPN session and never as a success signal.
+
 ### Protect (Serverbound)
 ```text
 protect\n

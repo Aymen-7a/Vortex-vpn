@@ -123,9 +123,22 @@ class UiLanguageLifecycleTest {
 
             onView(withId(R.id.settings)).perform(click())
             selectLanguage(scenario, tracker, R.string.language_arabic, "ar", View.LAYOUT_DIRECTION_RTL)
+            scenario.onActivity { activity ->
+                val labels = listOf(R.string.home, R.string.proxies, R.string.logs_tab, R.string.settings)
+                    .map { activity.getString(it) }
+                assertEquals("All Arabic tab labels must be distinct", 4, labels.distinct().size)
+            }
             onView(withId(R.id.proxies)).perform(click())
             compose.onNode(hasSetTextAction()).assertTextEquals("ui-retained-query")
 
+            // System Back from any root tab must return to Home rather than close Vortex.
+            pressBack()
+            scenario.onActivity { activity ->
+                assertEquals(R.id.home, activity.findViewById<BottomNavigationView>(R.id.navView).selectedItemId)
+                assertEquals(View.LAYOUT_DIRECTION_RTL, activity.resources.configuration.layoutDirection)
+            }
+            onView(withId(R.id.proxies)).perform(click())
+            compose.onNode(hasSetTextAction()).assertTextEquals("ui-retained-query")
             scenario.recreate()
             compose.onNode(hasSetTextAction()).assertTextEquals("ui-retained-query")
             scenario.onActivity { activity ->

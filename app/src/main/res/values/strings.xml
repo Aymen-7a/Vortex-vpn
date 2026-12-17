@@ -337,8 +337,8 @@
     <string name="language_english" translatable="false">English (الإنجليزية)</string>
 
     <!-- Default None Profile & Proxies Search/Categories -->
-    <string name="no_proxy_selected">None</string>
-    <string name="no_proxy_selected_subtitle">Tap to select or add a connection profile</string>
+    <string name="no_proxy_selected">No profile selected</string>
+    <string name="no_proxy_selected_subtitle">Choose a saved profile or add one with the + button.</string>
     <string name="select_profile_first_toast">Please select a connection profile first</string>
     <string name="search_proxies_hint">Search profiles by name or protocol…</string>
     <string name="clear_search">Clear search</string>
@@ -355,7 +355,7 @@
     <string name="quick_popup_connected_title">Connected Successfully</string>
     <string name="quick_popup_connected_subtitle">VPN tunnel is active and ready</string>
     <string name="quick_popup_failed_retrying_title">Connection Failed — Retrying…</string>
-    <string name="quick_popup_failed_retrying_subtitle">Authentication not completed, retrying automatically</string>
+    <string name="quick_popup_failed_retrying_subtitle">The connection failed. Retrying automatically.</string>
     <string name="quick_popup_airplane_paused_title">Network Disconnected — Waiting to Connect</string>
     <string name="quick_popup_airplane_paused_subtitle">Will resume automatically when network returns</string>
     <string name="quick_popup_network_restored_title">Reconnecting…</string>

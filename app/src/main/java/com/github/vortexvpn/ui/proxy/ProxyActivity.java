@@ -454,7 +454,7 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
             if (chipPayload != null && chipPayload.isChecked()) {
                 String payloadText = editPayload.getText() != null ? editPayload.getText().toString().trim() : "";
                 if (payloadText.isEmpty()) {
-                    editPayload.setError("Payload cannot be empty when Payload mode is enabled");
+                    editPayload.setError(getString(R.string.ui_editor_payload_required));
                     valid = false;
                 } else {
                     editPayload.setError(null);
@@ -463,7 +463,7 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
             if (chipProxy != null && chipProxy.isChecked()) {
                 String proxyText = editRemoteProxy.getText() != null ? editRemoteProxy.getText().toString().trim() : "";
                 if (! isValidHostPortSpec(proxyText)) {
-                    editRemoteProxy.setError("Valid Host:Port is required when Proxy mode is enabled");
+                    editRemoteProxy.setError(getString(R.string.ui_editor_proxy_required));
                     valid = false;
                 } else {
                     editRemoteProxy.setError(null);
@@ -473,13 +473,13 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                 String fragLen = editFragLength.getText() != null ? editFragLength.getText().toString().trim() : "";
                 String fragInt = editFragInterval.getText() != null ? editFragInterval.getText().toString().trim() : "";
                 if (!isValidNumericRange(fragLen, 1, 16384)) {
-                    editFragLength.setError("Invalid range (e.g. 50-100)");
+                    editFragLength.setError(getString(R.string.ui_editor_length_range));
                     valid = false;
                 } else {
                     editFragLength.setError(null);
                 }
                 if (!isValidNumericRange(fragInt, 0, 5000)) {
-                    editFragInterval.setError("Invalid interval in ms (e.g. 10-20)");
+                    editFragInterval.setError(getString(R.string.ui_editor_interval_range));
                     valid = false;
                 } else {
                     editFragInterval.setError(null);

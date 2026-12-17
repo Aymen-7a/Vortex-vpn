@@ -26,4 +26,8 @@
     <string name="ui_editor_xhttp_path">مسار XHTTP</string>
     <string name="ui_editor_xhttp_settings_format">طريقة إدخال إعدادات XHTTP</string>
     <string name="ui_editor_xhttp_settings_json">إعدادات XHTTP بصيغة JSON</string>
+    <string name="ui_editor_payload_required">أدخل محتوى Payload أو أوقف هذا الخيار.</string>
+    <string name="ui_editor_proxy_required">أدخل عنوان الوكيل بالصيغة \u2066host:port\u2069 أو أوقف خيار الوكيل.</string>
+    <string name="ui_editor_length_range">أدخل نطاقًا صالحًا للطول، مثل \u206650-100\u2069.</string>
+    <string name="ui_editor_interval_range">أدخل الفاصل الزمني بالملي ثانية، مثل \u206610-20\u2069.</string>
 </resources>

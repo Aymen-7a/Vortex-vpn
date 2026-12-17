@@ -74,6 +74,18 @@ func loadVortexConfig(r io.Reader) (*core.Config, error) {
 
 type openVPNOutbound struct{ *openvpn.Client }
 
+// Installed once by the Android IPC owner, before the core starts.
+var reportOpenVPNAuthFailure func()
+
+func reportVerifierRejection(ctx context.Context, rejected bool, report func()) {
+	if !rejected || report == nil {
+		return
+	}
+	if in := session.InboundFromContext(ctx); in != nil && in.Tag == "verifier-in" {
+		report()
+	}
+}
+
 func (h *openVPNOutbound) Process(ctx context.Context, link *transport.Link, _ internet.Dialer) error {
 	outbounds := session.OutboundsFromContext(ctx)
 	if len(outbounds) == 0 {
@@ -97,6 +109,7 @@ func (h *openVPNOutbound) Process(ctx context.Context, link *transport.Link, _ i
 	conn, err := h.Dial(dialCtx, network, target.Address.String(), target.Port.Value())
 	stop()
 	if err != nil {
+		reportVerifierRejection(ctx, h.AuthenticationRejected(), reportOpenVPNAuthFailure)
 		return err
 	}
 	defer conn.Close()

@@ -1,0 +1,13 @@
+<resources>
+    <string name="home_checking">Checking connection…</string>
+    <string name="home_disconnected">Not connected</string>
+    <string name="home_choose">Choose a profile</string>
+    <string name="home_connect">Connect</string>
+    <string name="home_cancel_attempt">Cancel connection</string>
+    <string name="home_disconnect">Disconnect</string>
+    <string name="home_stopping">Disconnecting…</string>
+    <string name="home_permission_needed">Allow the VPN request to connect.</string>
+    <string name="home_profile_actions">Profile actions</string>
+    <string name="home_expired_profile">This profile has expired. Choose another profile.</string>
+    <string name="home_core_config_failed">Could not prepare the connection profile.</string>
+</resources>

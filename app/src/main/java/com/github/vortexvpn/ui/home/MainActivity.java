@@ -10,6 +10,7 @@ import android.os.Bundle;
 import android.view.MenuItem;
 
 import androidx.activity.EdgeToEdge;
+import androidx.activity.OnBackPressedCallback;
 import androidx.annotation.NonNull;
 import androidx.appcompat.app.ActionBar;
 import androidx.appcompat.app.AppCompatActivity;
@@ -29,6 +30,13 @@ import com.github.vortexvpn.ui.BlackBackground;
 public class MainActivity extends AppCompatActivity {
 
     private int currentNavId = R.id.home;
+    private boolean selectingFromHome;
+    private final OnBackPressedCallback backToHome = new OnBackPressedCallback(false) {
+        @Override public void handleOnBackPressed() {
+            BottomNavigationView navigation = findViewById(R.id.navView);
+            navigation.setSelectedItemId(R.id.home);
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -56,6 +64,9 @@ public class MainActivity extends AppCompatActivity {
         if (titleForTab(restoredTab) == 0) restoredTab = R.id.home;
 
         BottomNavigationView navigationView = findViewById(R.id.navView);
+        getOnBackPressedDispatcher().addCallback(this, backToHome);
+        selectingFromHome = restoredTab == R.id.proxies && savedInstanceState != null
+                && savedInstanceState.getBoolean("SELECTING_FROM_HOME", false);
         switchTab(restoredTab, false);
         navigationView.setSelectedItemId(restoredTab);
         navigationView.setOnItemSelectedListener(item -> switchTab(item.getItemId(), true));
@@ -110,6 +121,8 @@ public class MainActivity extends AppCompatActivity {
             update.setPrimaryNavigationFragment(next).commitNow();
         }
         currentNavId = tab;
+        if (tab != R.id.proxies) selectingFromHome = false;
+        backToHome.setEnabled(tab != R.id.home);
         ActionBar actionBar = getSupportActionBar();
         if (actionBar != null) actionBar.setTitle(titleRes);
         return true;
@@ -119,6 +132,7 @@ public class MainActivity extends AppCompatActivity {
     protected void onSaveInstanceState(@NonNull Bundle outState) {
         super.onSaveInstanceState(outState);
         outState.putInt("CURRENT_NAV_ID", currentNavId);
+        outState.putBoolean("SELECTING_FROM_HOME", selectingFromHome);
     }
 
     /**
@@ -128,6 +142,15 @@ public class MainActivity extends AppCompatActivity {
         BottomNavigationView navigationView = findViewById(R.id.navView);
         if (navigationView != null) {
             navigationView.setSelectedItemId(R.id.proxies);
+            selectingFromHome = currentNavId == R.id.proxies;
+        }
+    }
+
+    /** Browsing Profiles directly does not redirect after selecting a profile. */
+    public void finishHomeSelection() {
+        if (selectingFromHome && currentNavId == R.id.proxies) {
+            BottomNavigationView navigationView = findViewById(R.id.navView);
+            navigationView.setSelectedItemId(R.id.home);
         }
     }
 

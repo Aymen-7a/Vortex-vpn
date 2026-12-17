@@ -1826,7 +1826,8 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                                 if (!startVortexCore()) {
                                     Log.e(TAG, "start VortexCore failed");
                                     if (!userRequestedDisconnect) {
-                                        handleAuthOrVerificationFailure("Core start failed");
+                                        handleConnectionFailure("Core start failed",
+                                                VortexLogManager.ErrorCode.CORE_START_FAILED);
                                         return;
                                     }
                                     stopVPN();
@@ -1844,7 +1845,8 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                                         if (userRequestedDisconnect) {
                                             return;
                                         }
-                                        handleAuthOrVerificationFailure("Tunnel verification failed");
+                                        handleConnectionFailure("Tunnel verification failed",
+                                                VortexLogManager.ErrorCode.TUNNEL_VERIFICATION_FAILED);
                                         return;
                                     }
                                 }
@@ -1888,7 +1890,8 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                                 setState(VPNState.STARTING_LIBXI);
                                 if (!startVortexCore()) {
                                     if (!userRequestedDisconnect) {
-                                        handleAuthOrVerificationFailure("Core reload failed");
+                                        handleConnectionFailure("Core reload failed",
+                                                VortexLogManager.ErrorCode.CORE_START_FAILED);
                                         return;
                                     }
                                     stopVPN();
@@ -1906,7 +1909,8 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                                         if (userRequestedDisconnect) {
                                             return;
                                         }
-                                        handleAuthOrVerificationFailure("Tunnel verification failed");
+                                        handleConnectionFailure("Tunnel verification failed",
+                                                VortexLogManager.ErrorCode.TUNNEL_VERIFICATION_FAILED);
                                         return;
                                     }
                                 }
@@ -2190,27 +2194,30 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         return new File(nativeLibraryDir, VORTEX_CORE_BINARY_NAME).getAbsolutePath();
     }
 
-    private void handleAuthOrVerificationFailure(String detail) {
+    private void handleConnectionFailure(String detail, VortexLogManager.ErrorCode fallback) {
         if (userRequestedDisconnect) return;
+        // stopVortexCore clears the selected transports. Snapshot their typed
+        // outcomes first, without logging server messages or profile values.
         SshTunnelEngine ssh = selectedSsh;
-        VortexLogManager.ErrorCode rejected = activeProtectedProfileExpired()
-                ? VortexLogManager.ErrorCode.PROTECTED_PROFILE_EXPIRED
-                : terminalFailure != null ? terminalFailure
-                : ssh != null && ssh.isAuthenticationRejected()
-                        ? VortexLogManager.ErrorCode.PROTOCOL_AUTH_FAILED : null;
+        LocalTunnelEngine transport = selectedTransport;
+        VortexLogManager.ErrorCode terminal = terminalFailure;
+        VortexLogManager.ErrorCode reason = ConnectionFailurePolicy.select(
+                activeProtectedProfileExpired(), terminal,
+                transport != null ? transport.getStartupFailure() : null,
+                ssh != null ? ssh.getStartupFailure() : null, fallback);
         stopVortexCore();
-        if (rejected != null && !userRequestedDisconnect) {
+        if ((terminal != null || !reason.isRetryable()) && !userRequestedDisconnect) {
             cancelAutoReconnect();
             stopVPN();
             setConnectionPhase(ConnectionPhase.FAILED);
             setState(VPNState.DISCONNECTED);
-            VortexLogManager.logError("VPN", rejected, "Check the selected profile before reconnecting");
-            if (rejected == VortexLogManager.ErrorCode.PROTECTED_PROFILE_EXPIRED) {
+            VortexLogManager.logError("VPN", reason, "Check the selected profile before reconnecting");
+            if (reason == VortexLogManager.ErrorCode.PROTECTED_PROFILE_EXPIRED) {
                 sendMessage(MyApplication.getLocalizedString(this, R.string.protected_profile_expired));
-            } else if (rejected == VortexLogManager.ErrorCode.PROTECTED_PROFILE_UNAVAILABLE) {
+            } else if (reason == VortexLogManager.ErrorCode.PROTECTED_PROFILE_UNAVAILABLE) {
                 sendMessage(MyApplication.getLocalizedString(this, R.string.protected_profile_unavailable));
             } else {
-                sendMessage(rejected.name());
+                sendMessage(reason.name());
             }
             return;
         }
@@ -2224,10 +2231,9 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         setState(VPNState.STARTING_LIBXI);
         String retryMsg = MyApplication.getLocalizedString(this, R.string.status_auth_failed_auto_retrying);
         sendMessage(retryMsg);
-        VortexLogManager.logError("VPN", VortexLogManager.ErrorCode.PROTOCOL_AUTH_FAILED,
-                MyApplication.getLocalizedString(this, R.string.log_auth_failed_auto_retrying));
+        VortexLogManager.logError("VPN", reason, retryMsg);
         dispatchQuickPopupEvent(QuickPopupEvent.CONNECTION_FAILED_RETRYING, reconnectAttempts.get() + 1);
-        scheduleAutoReconnect(VortexLogManager.ErrorCode.PROTOCOL_AUTH_FAILED, detail, 0L);
+        scheduleAutoReconnect(reason, detail, 0L);
     }
 
     @SuppressWarnings("BooleanMethodIsAlwaysInverted")
@@ -2245,8 +2251,8 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                         : VortexLogManager.ErrorCode.PROTECTED_PROFILE_UNAVAILABLE;
             } else if (e instanceof LocalTunnelEngine.TunnelException) {
                 terminalFailure = ((LocalTunnelEngine.TunnelException) e).errorCode;
-            } else if (e instanceof IllegalArgumentException || "openvpn".equals(currentCatchAllProtocol)) {
-                terminalFailure = VortexLogManager.ErrorCode.PAYLOAD_INVALID;
+            } else if (e instanceof IllegalArgumentException) {
+                terminalFailure = VortexLogManager.ErrorCode.PROFILE_INVALID;
             }
             stopAllTunnelEngines();
             if (userRequestedDisconnect) {
@@ -2363,6 +2369,15 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 String[] splits = line.split(" ");
 
                 switch (splits[0]) {
+                    case "openvpn_auth_failed":
+                        // Only the verifier's own core may report a fatal AUTH_FAILED.
+                        // Ignore unrelated traffic and previous or stopping sessions.
+                        if ("openvpn_auth_failed".equals(line) && "openvpn".equals(currentCatchAllProtocol)
+                                && vpnState == VPNState.STARTING_LIBXI && canVerify(generation)) {
+                            terminalFailure = VortexLogManager.ErrorCode.PROTOCOL_AUTH_FAILED;
+                            closeSocketQuietly(activeVerifierSocket.getAndSet(null));
+                        }
+                        break;
                     case "ping":
                     case "pong":
                         break;
@@ -3308,7 +3323,13 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     }
 
     private Outbound<OpenVpnProfile> buildOpenVpnOutbound(Outbound<?> rawOutbound, String tag) throws IOException {
-        OpenVpnProfile profile = OpenVpnProfile.prepare((OpenVpnSettings) rawOutbound.settings);
+        OpenVpnProfile profile;
+        try {
+            profile = OpenVpnProfile.prepare((OpenVpnSettings) rawOutbound.settings);
+        } catch (IOException invalidProfile) {
+            throw new LocalTunnelEngine.TunnelException(
+                    VortexLogManager.ErrorCode.PROFILE_INVALID, "Invalid OpenVPN profile");
+        }
         boolean udp = "udp".equals(profile.proto);
         LocalTunnelEngine.TunnelLayerPlan plan = LocalTunnelEngine.buildLayerPlan(
                 "openvpn", udp ? "udp" : "openvpn", "none", rawOutbound.vortexTunnel);
