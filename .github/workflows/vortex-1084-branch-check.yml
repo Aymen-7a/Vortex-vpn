@@ -28,7 +28,7 @@ jobs:
       github.ref == 'refs/heads/vortex-1084-connection-check' &&
       github.event_name == 'push' &&
       !github.event.deleted && !github.event.created && !github.event.forced &&
-      github.event.before == 'fca0d6c1c3cdffbf5a13cc47bad923fa91b4493e' &&
+      github.event.before == '863d8156d81189fce8adf8d230be7cd87cffd2e8' &&
       github.event.after == github.sha &&
       github.event.head_commit.id == github.sha
     runs-on: ubuntu-24.04
@@ -463,7 +463,7 @@ jobs:
       github.event.sender.login == 'Aymen-7a' &&
       github.ref == 'refs/heads/vortex-1084-connection-check' && github.event_name == 'push' &&
       !github.event.deleted && !github.event.created && !github.event.forced &&
-      github.event.before == 'fca0d6c1c3cdffbf5a13cc47bad923fa91b4493e' && github.event.after == github.sha &&
+      github.event.before == '863d8156d81189fce8adf8d230be7cd87cffd2e8' && github.event.after == github.sha &&
       github.event.head_commit.id == github.sha
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -477,7 +477,7 @@ jobs:
       - name: Verify one owner push and no project change from the already-reviewed branch head
         shell: bash
         env:
-          EXPECTED_PARENT: fca0d6c1c3cdffbf5a13cc47bad923fa91b4493e
+          EXPECTED_PARENT: 863d8156d81189fce8adf8d230be7cd87cffd2e8
         run: |
           set -euo pipefail
           [[ "$GITHUB_REPOSITORY" == "Aymen-7a/Vortex-vpn" && "$GITHUB_REPOSITORY_ID" == 1439484310 ]]
@@ -621,7 +621,7 @@ jobs:
       success() && needs.signed.result == 'success' &&
       github.repository == 'Aymen-7a/Vortex-vpn' &&
       github.ref == 'refs/heads/vortex-1084-connection-check' && github.event_name == 'push' &&
-      github.event.before == 'fca0d6c1c3cdffbf5a13cc47bad923fa91b4493e' && github.event.after == github.sha &&
+      github.event.before == '863d8156d81189fce8adf8d230be7cd87cffd2e8' && github.event.after == github.sha &&
       needs.signed.outputs.artifact_id != ''
     permissions:
       actions: read
