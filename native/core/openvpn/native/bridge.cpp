@@ -10,7 +10,7 @@ extern "C" {
 int vortexProtect(uintptr_t, int);
 int vortexAttach(uintptr_t, const char *, const char *, int);
 void vortexConnected(uintptr_t, int);
-void vortexAuthRejected(uintptr_t);
+void vortexFailure(uintptr_t, int);
 int vortexStopped(uintptr_t);
 }
 
@@ -93,9 +93,18 @@ public:
     void tun_builder_teardown(bool) override { vortexConnected(handle, false); }
 
     void event(const Event &ev) override {
-        // Keep server text, profiles and credentials out of the service IPC.
-        if (ev.fatal && ev.error && ev.name == "AUTH_FAILED")
-            vortexAuthRejected(handle);
+        // Forward only precise, terminal event categories, never ev.info.
+        if (ev.fatal && ev.error) {
+            if (ev.name == "AUTH_FAILED")
+                vortexFailure(handle, VORTEX_OVPN_AUTH_REJECTED);
+            else if (ev.name == "NEED_CREDS")
+                vortexFailure(handle, VORTEX_OVPN_LOCAL_CREDENTIALS);
+            else if (ev.name == "CERT_VERIFY_FAIL" || ev.name == "TLS_VERSION_MIN"
+                     || ev.name == "SSL_CA_MD_TOO_WEAK" || ev.name == "SSL_CA_KEY_TOO_SMALL")
+                vortexFailure(handle, VORTEX_OVPN_TLS_VERIFICATION);
+            else if (ev.name == "CONNECTION_TIMEOUT")
+                vortexFailure(handle, VORTEX_OVPN_CONNECT_TIMEOUT);
+        }
         if (ev.name == "CONNECTED" && !ev.error)
             vortexConnected(handle, true);
         else if (ev.fatal || ev.name == "RECONNECTING" || ev.name == "DISCONNECTED")
@@ -132,18 +141,23 @@ extern "C" void vortex_ovpn_run(uintptr_t handle, const char *profile, const cha
         config.tlsVersionMinOverride = "tls_1_2";
         config.retryOnAuthFailed = false;
         config.enableNonPreferredDCAlgorithms = true; // Allow negotiated AES-CBC on older servers.
-        if (client.eval_config(config).error)
+        if (client.eval_config(config).error) {
+            vortexFailure(handle, VORTEX_OVPN_INVALID_PROFILE);
             return;
+        }
         if (*user) {
             ProvideCreds creds;
             creds.username = user;
             creds.password = password;
-            if (client.provide_creds(creds).error)
+            if (client.provide_creds(creds).error) {
+                vortexFailure(handle, VORTEX_OVPN_LOCAL_CREDENTIALS);
                 return;
+            }
         }
-        if (!vortexStopped(handle))
-            client.connect();
+        if (!vortexStopped(handle) && client.connect().error)
+            vortexFailure(handle, VORTEX_OVPN_NATIVE_SESSION);
     } catch (...) {
         // No C++ exception or server-supplied error may cross the C interface.
+        vortexFailure(handle, VORTEX_OVPN_NATIVE_SESSION);
     }
 }

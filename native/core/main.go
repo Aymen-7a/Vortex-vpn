@@ -128,11 +128,7 @@ func main() {
 	tunFd := recvFd()
 	log(fmt.Sprintf("tun fd %d", tunFd))
 
-	reportOpenVPNAuthFailure = func() {
-		ipcWriteLock.Lock()
-		defer ipcWriteLock.Unlock()
-		_, _ = ipcConn.Write([]byte("openvpn_auth_failed\n"))
-	}
+	reportOpenVPNVerifierFailure = openVPNVerifierIPCReporter(ipcConn, &ipcWriteLock)
 
 	go func() {
 		log("xray starting")

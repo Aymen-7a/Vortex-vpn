@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/xtls/xray-core/common"
@@ -75,14 +76,50 @@ func loadVortexConfig(r io.Reader) (*core.Config, error) {
 type openVPNOutbound struct{ *openvpn.Client }
 
 // Installed once by the Android IPC owner, before the core starts.
-var reportOpenVPNAuthFailure func()
+var reportOpenVPNVerifierFailure func(openvpn.SessionFailure)
 
-func reportVerifierRejection(ctx context.Context, rejected bool, report func()) {
-	if !rejected || report == nil {
+func openVPNVerifierFailureLine(stage openvpn.SessionFailure) string {
+	switch stage {
+	case openvpn.FailureInvalidProfile:
+		return "openvpn_profile_invalid\n"
+	case openvpn.FailureLocalCredentials:
+		return "openvpn_local_credentials\n"
+	case openvpn.FailureAuthenticationRejected:
+		return "openvpn_auth_failed\n"
+	case openvpn.FailureTLSVerification:
+		return "openvpn_tls_verify_failed\n"
+	case openvpn.FailureEndpointDNS:
+		return "openvpn_endpoint_dns_failed\n"
+	case openvpn.FailureConnectTimeout:
+		return "openvpn_connect_timeout\n"
+	default:
+		return ""
+	}
+}
+
+func openVPNVerifierIPCReporter(w io.Writer, lock *sync.Mutex) func(openvpn.SessionFailure) {
+	return func(stage openvpn.SessionFailure) {
+		line := openVPNVerifierFailureLine(stage)
+		if line == "" {
+			return
+		}
+		lock.Lock()
+		defer lock.Unlock()
+		_, _ = io.WriteString(w, line)
+	}
+}
+
+func reportVerifierFailure(ctx context.Context, err error, report func(openvpn.SessionFailure)) {
+	if report == nil {
 		return
 	}
-	if in := session.InboundFromContext(ctx); in != nil && in.Tag == "verifier-in" {
-		report()
+	in := session.InboundFromContext(ctx)
+	if in == nil || in.Tag != "verifier-in" {
+		return
+	}
+	var stage openvpn.SessionFailure
+	if errors.As(err, &stage) && openVPNVerifierFailureLine(stage) != "" {
+		report(stage)
 	}
 }
 
@@ -109,7 +146,7 @@ func (h *openVPNOutbound) Process(ctx context.Context, link *transport.Link, _ i
 	conn, err := h.Dial(dialCtx, network, target.Address.String(), target.Port.Value())
 	stop()
 	if err != nil {
-		reportVerifierRejection(ctx, h.AuthenticationRejected(), reportOpenVPNAuthFailure)
+		reportVerifierFailure(ctx, err, reportOpenVPNVerifierFailure)
 		return err
 	}
 	defer conn.Close()

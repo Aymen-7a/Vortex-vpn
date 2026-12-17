@@ -3196,6 +3196,10 @@ public class LocalTunnelEngine {
     private static TunnelException responseError(int status, String headers) {
         ErrorCode code;
         if (status == 401 || status == 407) code = ErrorCode.PROXY_AUTH_REQUIRED;
+        // This helper is called only after the stage rejects its response.
+        // An unexpected 101 is not a transient TCP/EOF failure or protocol auth result.
+        else if (status == 101) code = ErrorCode.PROXY_RESPONSE_MISMATCH;
+        else if (status == 403) code = ErrorCode.HTTP_TUNNEL_FORBIDDEN;
         else if (status / 100 == 3) code = ErrorCode.HTTP_REDIRECT_UNSUPPORTED;
         else if (status == 429) code = ErrorCode.RATE_LIMITED;
         else if (status / 100 == 5) code = ErrorCode.SERVER_ERROR;

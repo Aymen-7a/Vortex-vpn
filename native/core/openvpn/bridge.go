@@ -64,9 +64,26 @@ func vortexAttach(h C.uintptr_t, ips, resolvers *C.char, mtu C.int) C.int {
 	return C.int(fd)
 }
 
-//export vortexAuthRejected
-func vortexAuthRejected(h C.uintptr_t) {
-	client(h).authRejected.Store(true)
+//export vortexFailure
+func vortexFailure(h C.uintptr_t, code C.int) {
+	client(h).fail(nativeFailure(code))
+}
+
+func nativeFailure(code C.int) SessionFailure {
+	switch code {
+	case C.VORTEX_OVPN_INVALID_PROFILE:
+		return FailureInvalidProfile
+	case C.VORTEX_OVPN_LOCAL_CREDENTIALS:
+		return FailureLocalCredentials
+	case C.VORTEX_OVPN_AUTH_REJECTED:
+		return FailureAuthenticationRejected
+	case C.VORTEX_OVPN_TLS_VERIFICATION:
+		return FailureTLSVerification
+	case C.VORTEX_OVPN_CONNECT_TIMEOUT:
+		return FailureConnectTimeout
+	default:
+		return FailureNativeSession
+	}
 }
 
 //export vortexConnected

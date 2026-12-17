@@ -2808,7 +2808,8 @@ public class TunnelEngineOverhaulTest {
         TunnelException denied = org.junit.Assert.assertThrows(TunnelException.class,
                 () -> engine.consumeHttpHandshakeResponses(pIn, formatted, false));
         assertEquals(403, denied.httpStatusCode);
-        assertEquals(ErrorCode.PROXY_CONNECT_REJECTED, denied.errorCode);
+        assertEquals(ErrorCode.HTTP_TUNNEL_FORBIDDEN, denied.errorCode);
+        assertFalse(denied.errorCode.isRetryable());
 
         // 3. Test RFC 4253 Pre-Flight SSH Banner Gate rejecting a stream where proxy returned 200 OK + raw Cloudflare JSD challenge instead of SSH-2.0-
         ByteArrayInputStream poisonedSshStream = new ByteArrayInputStream(cfBytes);

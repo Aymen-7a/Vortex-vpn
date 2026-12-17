@@ -4,6 +4,7 @@ import static org.junit.Assert.*;
 
 import com.github.vortexvpn.service.VortexVpnService;
 import com.github.vortexvpn.tunnel.LocalTunnelEngine;
+import com.github.vortexvpn.tunnel.VortexLogManager.ErrorCode;
 import com.github.vortexvpn.tunnel.OpenVpnProfile;
 import com.github.vortexvpn.tunnel.TunnelVerifier;
 import com.github.vortexvpn.tunnel.VortexTunnelSettings;
@@ -218,6 +219,258 @@ public class TunnelStabilityTest {
         long generation = sessionGeneration(service).get();
         assertFalse((Boolean) verifyTunnelMethod().invoke(service, 0, generation));
         assertStaleVerifierIsRejected();
+    }
+
+    @Test
+    public void selectedProxyMismatchIsTerminalButOuterReadinessIsNotConnected() throws Exception {
+        VortexVpnService service = new VortexVpnService();
+        LocalTunnelEngine selected = new LocalTunnelEngine(null, settings(19080), "origin.example", 22, "ssh", "", "/");
+        LocalTunnelEngine auxiliary = new LocalTunnelEngine(null, settings(19081), "aux.example", 22, "ssh", "", "/");
+        setVerifierFixtureField(service, "selectedTransport", selected);
+        setVerifierFixtureField(service, "currentCatchAllProtocol", "ssh");
+        setVerifierFixtureField(service, "vpnState", VortexVpnService.VPNState.STARTING_LIBXI);
+        java.lang.reflect.Method events = VortexVpnService.class.getDeclaredMethod("tunnelEventsFor", LocalTunnelEngine.class);
+        events.setAccessible(true);
+        LocalTunnelEngine.TunnelEventListener observer =
+                (LocalTunnelEngine.TunnelEventListener) events.invoke(service, selected);
+        LocalTunnelEngine.TunnelEventListener other =
+                (LocalTunnelEngine.TunnelEventListener) events.invoke(service, auxiliary);
+        observer.onPhaseChanged("PROXY_HANDSHAKE");
+        observer.onRetryAfter(250);
+        long retryWindow = (Long) getFixtureField(service, "retryNotBeforeMs");
+        assertTrue(retryWindow > 0L);
+
+        setVerifierFixtureField(service, "selectedTransport", auxiliary);
+        observer.onPhaseChanged("TLS_HANDSHAKE");
+        observer.onRetryAfter(120_000L);
+        assertEquals(VortexVpnService.ConnectionPhase.PROXY_HANDSHAKE, service.getConnectionPhase());
+        assertEquals(retryWindow, getFixtureField(service, "retryNotBeforeMs"));
+        setVerifierFixtureField(service, "selectedTransport", selected);
+
+        setVerifierFixtureField(service, "vpnState", VortexVpnService.VPNState.CONNECTED);
+        observer.onPhaseChanged("TLS_HANDSHAKE");
+        observer.onRetryAfter(120_000L);
+        assertEquals(VortexVpnService.ConnectionPhase.PROXY_HANDSHAKE, service.getConnectionPhase());
+        assertEquals(retryWindow, getFixtureField(service, "retryNotBeforeMs"));
+        setVerifierFixtureField(service, "vpnState", VortexVpnService.VPNState.STARTING_LIBXI);
+
+        observer.onHandshakeSuccess(LocalTunnelEngine.ConnectionMode.PROXY_PAYLOAD, false);
+        observer.onPhaseChanged("CONNECTED");
+        assertEquals(VortexVpnService.ConnectionPhase.PROXY_HANDSHAKE, service.getConnectionPhase());
+        assertNull(service.getTransitionNotificationService().getLastRecord());
+
+        java.lang.reflect.Method blocked = VortexVpnService.class.getDeclaredMethod("automaticReconnectBlocked");
+        blocked.setAccessible(true);
+        other.onHandshakeFailure(com.github.vortexvpn.tunnel.VortexLogManager.ErrorCode.HTTP_REDIRECT_UNSUPPORTED, "");
+        observer.onHandshakeFailure(com.github.vortexvpn.tunnel.VortexLogManager.ErrorCode.PROXY_CONNECT_REJECTED, "");
+        assertFalse((Boolean) blocked.invoke(service));
+
+        observer.onHandshakeFailure(com.github.vortexvpn.tunnel.VortexLogManager.ErrorCode.PROXY_RESPONSE_MISMATCH, "");
+        assertTrue((Boolean) blocked.invoke(service));
+        long starts = service.getWatchdogAutoReconnectTriggers();
+        service.runWatchdogValidationCycle();
+        service.onAirplaneModeEvent(true);
+        java.lang.reflect.Method retry = VortexVpnService.class.getDeclaredMethod("scheduleAutoReconnect",
+                com.github.vortexvpn.tunnel.VortexLogManager.ErrorCode.class, String.class, long.class);
+        retry.setAccessible(true);
+        retry.invoke(service, com.github.vortexvpn.tunnel.VortexLogManager.ErrorCode.CORE_EXITED, "test", 0L);
+        assertEquals(starts, service.getWatchdogAutoReconnectTriggers());
+        assertFalse(service.hasPendingReconnectAttempt());
+        assertEquals(VortexVpnService.ConnectionPhase.PROXY_HANDSHAKE, service.getConnectionPhase());
+        assertNull(service.getTransitionNotificationService().getLastRecord());
+    }
+
+    @Test
+    public void rejectedProxyStatusesKeepTheirOwnEvidenceAndTheWorkingTcpPath() throws Exception {
+        VortexTunnelSettings vt = settings(19080);
+        vt.customPayload = "POST / HTTP/1.1[crlf]Host: proxy.example[crlf][crlf]" + OUTER;
+        LocalTunnelEngine engine = new LocalTunnelEngine(null, vt, "origin.example", 22, "ssh", "", "/");
+        LocalTunnelEngine.TunnelLayerPlan plan = LocalTunnelEngine.buildLayerPlan("ssh", "ssh", "none", vt);
+        assertEquals(LocalTunnelEngine.PayloadFinalKind.PROXY_PAYLOAD, plan.payloadKind);
+        LocalTunnelEngine.FormattedPayloadResult fp = engine.buildFormattedPayload(
+                vt.customPayload, "origin.example", 22, "", null, plan.payloadKind);
+        assertEquals(2, fp.expectedResponses);
+        String miss = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+        String upgrade = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+        String forbidden = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
+        String redirect = "HTTP/1.1 301 Moved Permanently\r\nLocation: https://unrelated.example/\r\nContent-Length: 0\r\n\r\n";
+        assertProxyRejects(engine, fp, miss + upgrade, 101,
+                com.github.vortexvpn.tunnel.VortexLogManager.ErrorCode.PROXY_RESPONSE_MISMATCH, false);
+        assertProxyRejects(engine, fp, forbidden + upgrade, 403,
+                com.github.vortexvpn.tunnel.VortexLogManager.ErrorCode.HTTP_TUNNEL_FORBIDDEN, false);
+        assertProxyRejects(engine, fp, redirect, 301,
+                com.github.vortexvpn.tunnel.VortexLogManager.ErrorCode.HTTP_REDIRECT_UNSUPPORTED, false);
+        assertProxyRejects(engine, fp, "", -1,
+                com.github.vortexvpn.tunnel.VortexLogManager.ErrorCode.PROXY_CONNECT_REJECTED, true);
+
+        // A 403 consumed as an intermediate response by the established RAW TCP
+        // upgrade path must not be reclassified as its final outcome.
+        LocalTunnelEngine tcp = new LocalTunnelEngine(null, vt, "origin.example", 443, "tcp", "", "/");
+        LocalTunnelEngine.FormattedPayloadResult legacy = tcp.buildFormattedPayload(
+                vt.customPayload, "origin.example", 443, "", null, LocalTunnelEngine.PayloadFinalKind.WEBSOCKET_UPGRADE);
+        assertEquals(101, tcp.consumeHttpHandshakeResponses(new PushbackInputStream(
+                new ByteArrayInputStream(ascii(forbidden + upgrade)), 65536), legacy, false).finalStatusCode);
+        assertFalse(tcp.isTunnelVerified());
+    }
+
+    private static void assertProxyRejects(LocalTunnelEngine engine, LocalTunnelEngine.FormattedPayloadResult fp,
+                                          String response, int status,
+                                          com.github.vortexvpn.tunnel.VortexLogManager.ErrorCode code,
+                                          boolean retryable) {
+        LocalTunnelEngine.TunnelException failure = assertThrows(LocalTunnelEngine.TunnelException.class,
+                () -> engine.consumeHttpHandshakeResponses(new PushbackInputStream(
+                        new ByteArrayInputStream(ascii(response)), 65536), fp, false));
+        assertEquals(status, failure.httpStatusCode);
+        assertEquals(code, failure.errorCode);
+        assertEquals(retryable, failure.errorCode.isRetryable());
+        assertFalse(engine.isTunnelVerified());
+        assertFalse(engine.isKeyExchangeVerified());
+    }
+
+    @Test
+    public void nativeOpenVpnVerifierTokensAreExactTypedAndRespectRecoveryPolicy() throws Exception {
+        String[] tokens = {"openvpn_profile_invalid", "openvpn_local_credentials", "openvpn_auth_failed",
+                "openvpn_tls_verify_failed", "openvpn_endpoint_dns_failed", "openvpn_connect_timeout"};
+        ErrorCode[] codes = {ErrorCode.PROFILE_INVALID, ErrorCode.OPENVPN_LOCAL_CREDENTIALS_UNAVAILABLE,
+                ErrorCode.PROTOCOL_AUTH_FAILED, ErrorCode.OPENVPN_TLS_VERIFICATION_FAILED,
+                ErrorCode.DNS_RESOLUTION_FAILED, ErrorCode.REMOTE_TIMEOUT};
+
+        for (int i = 0; i < tokens.length; i++) {
+            VortexVpnService service = openVpnVerifierFixture();
+            long generation = sessionGeneration(service).get();
+            acceptOpenVpnFixtureSignal(service, tokens[i], generation);
+            assertEquals(tokens[i], codes[i], getFixtureField(service,
+                    codes[i].isRetryable() ? "retryableOpenVpnVerifierFailure" : "terminalFailure"));
+            assertNull(getFixtureField(service,
+                    codes[i].isRetryable() ? "terminalFailure" : "retryableOpenVpnVerifierFailure"));
+            assertNull("A failure never announces success", service.getTransitionNotificationService().getLastRecord());
+        }
+    }
+
+    @Test
+    public void nativeOpenVpnVerifierIgnoresUnscopedUnknownAndStaleSignals() throws Exception {
+        VortexVpnService service = openVpnVerifierFixture();
+        long stale = sessionGeneration(service).get();
+        long active = sessionGeneration(service).incrementAndGet();
+        java.net.Socket liveVerifier = new java.net.Socket();
+        setActiveVerifierFixture(service, liveVerifier);
+        acceptOpenVpnFixtureSignal(service, "openvpn_auth_failed", stale);
+        assertFalse("A stale core cannot close the selected generation's verifier", liveVerifier.isClosed());
+        setVerifierFixtureField(service, "isXrayConfigStale", true);
+        acceptOpenVpnFixtureSignal(service, "openvpn_auth_failed", active);
+        assertFalse("A superseded verifier is not closed by an IPC event", liveVerifier.isClosed());
+        setVerifierFixtureField(service, "isXrayConfigStale", false);
+        acceptOpenVpnFixtureSignal(service, "openvpn_auth_failed extra", active);
+        acceptOpenVpnFixtureSignal(service, "openvpn_auth_failed ", active);
+        acceptOpenVpnFixtureSignal(service, " openvpn_auth_failed", active);
+        acceptOpenVpnFixtureSignal(service, "openvpn_unclassified", active);
+        setVerifierFixtureField(service, "currentCatchAllProtocol", "vless");
+        acceptOpenVpnFixtureSignal(service, "openvpn_auth_failed", active);
+        setVerifierFixtureField(service, "currentCatchAllProtocol", "openvpn");
+        setVerifierFixtureField(service, "currentVerifierPort", 0);
+        acceptOpenVpnFixtureSignal(service, "openvpn_auth_failed", active);
+        setVerifierFixtureField(service, "currentVerifierPort", 1);
+        setVerifierFixtureField(service, "vpnState", VortexVpnService.VPNState.CONNECTED);
+        acceptOpenVpnFixtureSignal(service, "openvpn_auth_failed", active);
+        assertNull(getFixtureField(service, "terminalFailure"));
+        assertNull(getFixtureField(service, "retryableOpenVpnVerifierFailure"));
+        assertFalse(liveVerifier.isClosed());
+        setVerifierFixtureField(service, "vpnState", VortexVpnService.VPNState.STARTING_LIBXI);
+        acceptOpenVpnFixtureSignal(service, "openvpn_tls_verify_failed", active);
+        assertTrue("A terminal signal closes exactly the captured current verifier", liveVerifier.isClosed());
+        assertEquals(ErrorCode.OPENVPN_TLS_VERIFICATION_FAILED, getFixtureField(service, "terminalFailure"));
+    }
+
+    private static void setActiveVerifierFixture(VortexVpnService service, java.net.Socket socket) throws Exception {
+        @SuppressWarnings("unchecked")
+        java.util.concurrent.atomic.AtomicReference<java.net.Socket> slot =
+                (java.util.concurrent.atomic.AtomicReference<java.net.Socket>) getFixtureField(service, "activeVerifierSocket");
+        slot.set(socket);
+    }
+
+    @Test
+    public void terminalEvidenceAfterPositiveVerifyCleansUpOnlyTheCurrentAttempt() throws Exception {
+        VortexVpnService service = org.robolectric.Robolectric.buildService(VortexVpnService.class).get();
+        configureOpenVpnVerifierFixture(service);
+        long old = sessionGeneration(service).get();
+        long current = sessionGeneration(service).incrementAndGet();
+        acceptOpenVpnFixtureSignal(service, "openvpn_profile_invalid", current);
+        java.lang.reflect.Method finish = VortexVpnService.class.getDeclaredMethod(
+                "finishStartupVerification", long.class, long.class, boolean.class);
+        finish.setAccessible(true);
+
+        finish.invoke(service, 0L, old, true);
+        assertEquals("Stale completion must not tear down the new generation",
+                VortexVpnService.VPNState.STARTING_LIBXI, getFixtureField(service, "vpnState"));
+
+        finish.invoke(service, 0L, current, true);
+        assertEquals(VortexVpnService.VPNState.DISCONNECTED, getFixtureField(service, "vpnState"));
+        assertEquals(VortexVpnService.ConnectionPhase.FAILED, service.getConnectionPhase());
+        assertEquals(ErrorCode.PROFILE_INVALID, getFixtureField(service, "terminalFailure"));
+        assertNull(service.getTransitionNotificationService().getLastRecord());
+        assertFalse(service.hasPendingReconnectAttempt());
+        service.onDestroy();
+
+        VortexVpnService expired = org.robolectric.Robolectric.buildService(VortexVpnService.class).get();
+        configureOpenVpnVerifierFixture(expired);
+        setVerifierFixtureField(expired, "activeProtectedExpiryMillis", 1L);
+        finish.invoke(expired, 0L, sessionGeneration(expired).get(), true);
+        assertEquals(VortexVpnService.VPNState.DISCONNECTED, getFixtureField(expired, "vpnState"));
+        assertEquals(VortexVpnService.ConnectionPhase.FAILED, expired.getConnectionPhase());
+        assertEquals(ErrorCode.PROTECTED_PROFILE_EXPIRED, getFixtureField(expired, "terminalFailure"));
+        assertNull(expired.getTransitionNotificationService().getLastRecord());
+        expired.onDestroy();
+    }
+
+    @Test
+    public void obsoleteScheduledReconnectCannotQueueWorkForNewerCore() throws Exception {
+        VortexVpnService service = openVpnVerifierFixture();
+        long stale = sessionGeneration(service).get();
+        long active = sessionGeneration(service).incrementAndGet();
+        java.lang.reflect.Method enqueue = VortexVpnService.class.getDeclaredMethod(
+                "enqueueReconnectIfCurrent", long.class);
+        enqueue.setAccessible(true);
+
+        enqueue.invoke(service, stale);
+        assertEquals(false, getFixtureField(service, "isXrayConfigStale"));
+        enqueue.invoke(service, active);
+        assertEquals(true, getFixtureField(service, "isXrayConfigStale"));
+    }
+
+    private static VortexVpnService openVpnVerifierFixture() throws Exception {
+        VortexVpnService service = new VortexVpnService();
+        configureOpenVpnVerifierFixture(service);
+        return service;
+    }
+
+    private static void configureOpenVpnVerifierFixture(VortexVpnService service) throws Exception {
+        setVerifierFixtureField(service, "currentCatchAllProtocol", "openvpn");
+        setVerifierFixtureField(service, "vpnState", VortexVpnService.VPNState.STARTING_LIBXI);
+        setVerifierFixtureField(service, "verifierToken", "isolated-local-test");
+        setVerifierFixtureField(service, "currentVerifierPort", 1);
+        setVerifierFixtureField(service, "vortexCoreProcess", new Process() {
+            @Override public boolean isAlive() { return true; }
+            @Override public java.io.OutputStream getOutputStream() { return java.io.OutputStream.nullOutputStream(); }
+            @Override public java.io.InputStream getInputStream() { return java.io.InputStream.nullInputStream(); }
+            @Override public java.io.InputStream getErrorStream() { return java.io.InputStream.nullInputStream(); }
+            @Override public int waitFor() { throw new AssertionError("Fixture must not wait indefinitely"); }
+            @Override public boolean waitFor(long timeout, java.util.concurrent.TimeUnit unit) { return true; }
+            @Override public int exitValue() { throw new IllegalThreadStateException("Fixture is live"); }
+            @Override public void destroy() { }
+        });
+    }
+
+    private static void acceptOpenVpnFixtureSignal(VortexVpnService service, String line, long generation) throws Exception {
+        java.lang.reflect.Method method = VortexVpnService.class.getDeclaredMethod(
+                "recordOpenVpnVerifierFailure", String.class, long.class);
+        method.setAccessible(true);
+        method.invoke(service, line, generation);
+    }
+
+    private static Object getFixtureField(VortexVpnService service, String name) throws Exception {
+        java.lang.reflect.Field field = VortexVpnService.class.getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(service);
     }
 
     private static void assertStaleVerifierIsRejected() throws Exception {

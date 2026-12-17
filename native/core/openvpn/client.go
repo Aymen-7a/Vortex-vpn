@@ -20,10 +20,43 @@ type Config struct {
 	ClientCert bool
 }
 
+// SessionFailure reports a known terminal stage without profile, certificate,
+// credential or upstream diagnostics. A missing credential is not a rejection.
+type SessionFailure uint32
+
+const (
+	FailureInvalidProfile SessionFailure = iota + 1
+	FailureLocalCredentials
+	FailureAuthenticationRejected
+	FailureTLSVerification
+	FailureEndpointDNS
+	FailureConnectTimeout
+	FailureNativeSession
+)
+
+func (f SessionFailure) Error() string {
+	switch f {
+	case FailureInvalidProfile:
+		return "invalid OpenVPN configuration"
+	case FailureLocalCredentials:
+		return "OpenVPN credentials could not be prepared"
+	case FailureAuthenticationRejected:
+		return "OpenVPN authentication rejected"
+	case FailureTLSVerification:
+		return "OpenVPN TLS verification failed"
+	case FailureEndpointDNS:
+		return "OpenVPN endpoint resolution failed"
+	case FailureConnectTimeout:
+		return "OpenVPN session timed out"
+	default:
+		return "OpenVPN session unavailable"
+	}
+}
+
 // Client owns one authenticated session. Concurrent Xray flows wait on the same
 // state change, including during OpenVPN's own ping-restart/reconnect cycle.
 type Client struct {
-	authRejected atomic.Bool
+	failure atomic.Uint32
 
 	config    Config
 	protect   func(uintptr) bool
@@ -38,14 +71,25 @@ type Client struct {
 
 // AuthenticationRejected is set only by a fatal OpenVPN AUTH_FAILED event.
 // A socket error, invalid profile or failed connectivity check is not a rejection.
-func (c *Client) AuthenticationRejected() bool { return c.authRejected.Load() }
+func (c *Client) AuthenticationRejected() bool {
+	return SessionFailure(c.failure.Load()) == FailureAuthenticationRejected
+}
+
+func (c *Client) fail(stage SessionFailure) { c.failure.CompareAndSwap(0, uint32(stage)) }
+
+func (c *Client) failureOr(fallback error) error {
+	if stage := SessionFailure(c.failure.Load()); stage != 0 {
+		return stage
+	}
+	return fallback
+}
 
 func New(config Config, protect func(uintptr) bool) (*Client, error) {
 	if config.Port == 0 || config.Host == "" || config.Profile == "" ||
 		(config.Proto != "tcp" && config.Proto != "udp") || protect == nil ||
 		strings.ContainsAny(config.Host, "\x00\r\n ") || strings.ContainsRune(config.Profile, 0) ||
 		strings.ContainsRune(config.Username, 0) || strings.ContainsRune(config.Password, 0) {
-		return nil, errors.New("invalid OpenVPN configuration")
+		return nil, FailureInvalidProfile
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Client{config: config, protect: protect, ctx: ctx, cancel: cancel, changed: make(chan struct{})}, nil
@@ -57,7 +101,11 @@ func (c *Client) run() {
 	// OpenVPN client starts. All user destinations use tunnelNet.resolve.
 	cfg := c.config
 	ips, err := net.DefaultResolver.LookupNetIP(c.ctx, "ip", cfg.Host)
-	if err != nil || len(ips) == 0 || c.ctx.Err() != nil {
+	if c.ctx.Err() != nil {
+		return
+	}
+	if err != nil || len(ips) == 0 {
+		c.fail(FailureEndpointDNS)
 		return
 	}
 	// Keep the resolver's ordering. Pass only numeric addresses from this
@@ -106,17 +154,20 @@ func (c *Client) wait(ctx context.Context) (*tunnelNet, error) {
 		c.mu.Lock()
 		n, ready, changed := c.network, c.connected, c.changed
 		c.mu.Unlock()
+		if stage := c.failureOr(nil); stage != nil {
+			return nil, stage
+		}
 		if c.ctx.Err() != nil {
-			return nil, errors.New("OpenVPN session unavailable")
+			return nil, c.failureOr(errors.New("OpenVPN session unavailable"))
 		}
 		if ready && n != nil {
 			return n, nil
 		}
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, c.failureOr(ctx.Err())
 		case <-c.ctx.Done():
-			return nil, errors.New("OpenVPN session closed")
+			return nil, c.failureOr(errors.New("OpenVPN session closed"))
 		case <-changed:
 		}
 	}

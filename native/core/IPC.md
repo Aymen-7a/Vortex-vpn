@@ -33,11 +33,23 @@ stop\n
 ```
 Instructs `libvortexcore.so` to cleanly stop the Xray core instance and exit.
 
-### OpenVPN authentication rejection (Serverbound)
-The fixed line `openvpn_auth_failed\n` is sent only for a verifier flow whose
-OpenVPN client reported a fatal `AUTH_FAILED` event. There are no arguments,
-server messages or profile details. The Android service only accepts this
-during startup of the current OpenVPN session and never as a success signal.
+### OpenVPN verifier startup outcome (Serverbound)
+These fixed, argument-free lines report evidence from the selected OpenVPN
+`verifier-in` flow only. They are never emitted for ordinary traffic or an
+unknown native failure. The service accepts only a line from the current
+startup generation of an OpenVPN profile, before connectivity is verified.
+
+| Line (each ends in LF) | Meaning | Automatic retry |
+| --- | --- | --- |
+| `openvpn_profile_invalid` | The OpenVPN verifier's profile could not be prepared | No |
+| `openvpn_local_credentials` | Local credentials could not be prepared, not a peer rejection | No |
+| `openvpn_auth_failed` | The peer reported fatal `AUTH_FAILED` | No |
+| `openvpn_tls_verify_failed` | OpenVPN TLS verification or TLS policy failed | No |
+| `openvpn_endpoint_dns_failed` | OpenVPN endpoint resolution failed | Existing backoff |
+| `openvpn_connect_timeout` | The native connection attempt timed out | Existing backoff |
+
+No credentials, profile contents, peer values, or native library diagnostics
+are sent. The messages cannot set the VPN's verified/connected state.
 
 ### Protect (Serverbound)
 ```text
