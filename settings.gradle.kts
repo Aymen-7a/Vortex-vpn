@@ -12,11 +12,20 @@ pluginManagement {
     }
   }
   repositories {
-    // These plugin coordinates are published to Central, not the Android/Google repository.
+    // Reproducible, publisher-byte seed for the exact Compose plugin used by CI.
+    exclusiveContent {
+      forRepository {
+        maven {
+          name = "PinnedComposeCompilerPlugin"
+          url = uri(settingsDir.resolve("gradle/ci-maven"))
+        }
+      }
+      filter { includeVersion("org.jetbrains.kotlin", "compose-compiler-gradle-plugin", "2.2.10") }
+    }
+    // KSP is published to Central, not the Android/Google repository.
     exclusiveContent {
       forRepository { mavenCentral() }
       filter {
-        includeModule("org.jetbrains.kotlin", "compose-compiler-gradle-plugin")
         includeGroup("com.google.devtools.ksp")
       }
     }
@@ -45,3 +54,4 @@ dependencyResolutionManagement {
 rootProject.name = "Vortex VPN"
 
 include(":app")
+
