@@ -189,6 +189,7 @@ public class SharePayload {
             }
         }
 
+        failClosedStrictProxy(configObj);
         if (!includeCredentials) {
             stripCredentialsFromConfig(entry.protocol, configObj);
         }
@@ -210,6 +211,7 @@ public class SharePayload {
         if (!cfg.has("protocol") || cfg.get("protocol").isJsonNull()) {
             cfg.addProperty("protocol", proxy.protocol);
         }
+        failClosedStrictProxy(cfg);
         proxy.config = gson.toJson(cfg);
         return proxy;
     }
@@ -253,7 +255,22 @@ public class SharePayload {
      * Preserves structured connection fields. Free-form payload/options are omitted because they
      * can contain secrets in arbitrary headers, URLs or directives.
      */
+    private static void failClosedStrictProxy(JsonObject config) {
+        JsonObject tunnel = childObject(config, "vortexTunnel");
+        if (tunnel == null) return;
+        String proxy = getStr(tunnel, "remoteProxy").trim();
+        if (!proxy.regionMatches(true, 0, "http-connect://", 0, "http-connect://".length())) return;
+        com.github.vortexvpn.tunnel.LocalTunnelEngine.RemoteProxyInfo parsed =
+                com.github.vortexvpn.tunnel.LocalTunnelEngine.parseRemoteProxy(proxy);
+        if (parsed == null || parsed.port < 1 || parsed.port > 65535) {
+            // Keep the opt-in invalid instead of stripping its unsupported
+            // credentials and accidentally activating a different profile.
+            tunnel.addProperty("remoteProxy", "http-connect://");
+        }
+    }
+
     public static void stripCredentialsFromConfig(String protocol, JsonObject configObj) {
+        if (configObj != null) failClosedStrictProxy(configObj);
         if (configObj == null) return;
         String proto = protocol != null ? protocol.toLowerCase(Locale.ROOT) : "";
 

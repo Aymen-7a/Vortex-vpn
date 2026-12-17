@@ -494,6 +494,11 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
         if (hostPort == null) return false;
         String trimmed = hostPort.trim();
         if (trimmed.isEmpty()) return false;
+        if (trimmed.regionMatches(true, 0, "http-connect://", 0, "http-connect://".length())) {
+            com.github.vortexvpn.tunnel.LocalTunnelEngine.RemoteProxyInfo proxy =
+                    com.github.vortexvpn.tunnel.LocalTunnelEngine.parseRemoteProxy(trimmed);
+            return proxy != null && proxy.requireHttpConnect && proxy.port >= 1 && proxy.port <= 65535;
+        }
         // Strip optional scheme like socks5:// or http://
         int schemeIdx = trimmed.indexOf("://");
         if (schemeIdx > 0) {

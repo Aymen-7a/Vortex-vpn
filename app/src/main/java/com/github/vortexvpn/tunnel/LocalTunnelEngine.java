@@ -508,6 +508,7 @@ public class LocalTunnelEngine {
         public String password;
         public String authHeader;
         public boolean isSocks5;
+        public boolean requireHttpConnect;
     }
 
     public static class HandshakeResult {
@@ -1059,6 +1060,10 @@ public class LocalTunnelEngine {
         }
         if (useProxy) {
             RemoteProxyInfo pInfo = parseRemoteProxy(vt.remoteProxy);
+            if (pInfo != null && pInfo.requireHttpConnect && usePayload) {
+                throw new TunnelException(ErrorCode.UNSUPPORTED_COMBINATION,
+                        "HTTP CONNECT required is supported only without Payload");
+            }
             if (pInfo == null || pInfo.host == null || pInfo.host.isEmpty() || pInfo.port <= 0 || pInfo.port > 65535) {
                 throw new TunnelException(ErrorCode.PROXY_CONNECT_REJECTED,
                         "Invalid proxy endpoint");
@@ -1669,7 +1674,7 @@ public class LocalTunnelEngine {
     private boolean useSeparateProxy(TunnelLayerPlan plan, RemoteProxyInfo info) {
         if (!plan.useProxy || info == null) return false;
         // A TLS front end at the very same endpoint needs no CONNECT.
-        return plan.usePayload || !plan.useTls || info.isSocks5 || info.authHeader != null
+        return info.requireHttpConnect || plan.usePayload || !plan.useTls || info.isSocks5 || info.authHeader != null
                 || !serverHost.equalsIgnoreCase(info.host) || serverPort != info.port;
     }
 
@@ -2175,6 +2180,10 @@ public class LocalTunnelEngine {
     private void performHttpProxyConnect(Socket socket, RemoteProxyInfo proxyInfo, String targetHost, int targetPort, boolean shouldLogVerbose) throws IOException {
         StringBuilder req = new StringBuilder();
         String hostPort = formatHostPort(targetHost, targetPort);
+        if (proxyInfo.requireHttpConnect && (!isStrictConnectAuthority(hostPort)
+                || targetPort < 1 || targetPort > 65535)) {
+            throw new TunnelException(ErrorCode.PROFILE_INVALID, "Invalid HTTP CONNECT target");
+        }
         req.append("CONNECT ").append(hostPort).append(" HTTP/1.1\r\n");
         req.append("Host: ").append(hostPort).append("\r\n");
         req.append("User-Agent: ").append(DEFAULT_USER_AGENT).append("\r\n");
@@ -2189,7 +2198,13 @@ public class LocalTunnelEngine {
 
         FormattedPayloadResult fp = new FormattedPayloadResult(connectStr, 1, PayloadFinalKind.HTTP_CONNECT, null);
         // The socket may send a banner immediately. No disposable buffered reader here.
-        readPayloadResponses(socket.getInputStream(), fp, shouldLogVerbose);
+        HandshakeResult result = readPayloadResponses(socket.getInputStream(), fp, shouldLogVerbose);
+        // Existing legacy response parsing is unchanged. The explicit CONNECT
+        // option never treats a protocol switch as a successful proxy tunnel.
+        if (proxyInfo.requireHttpConnect && (result.finalStatusCode < 200 || result.finalStatusCode >= 300)) {
+            throw new TunnelException(ErrorCode.PROXY_RESPONSE_MISMATCH,
+                    "Expected successful HTTP CONNECT response", result.finalStatusCode, 0L);
+        }
     }
 
     private void performSocks5Handshake(Socket socket, RemoteProxyInfo proxyInfo, String targetHost, int targetPort, boolean shouldLogVerbose) throws IOException {
@@ -4394,6 +4409,10 @@ public class LocalTunnelEngine {
         }
     }
 
+    private static boolean isStrictConnectAuthority(String value) {
+        return value.matches("(?:[A-Za-z0-9._-]+|\\[[0-9A-Fa-f:.]+\\]):[0-9]{1,5}");
+    }
+
     public static RemoteProxyInfo parseRemoteProxy(String proxyStr) {
         if (proxyStr == null || proxyStr.trim().isEmpty()) {
             return null;
@@ -4402,7 +4421,13 @@ public class LocalTunnelEngine {
         RemoteProxyInfo info = new RemoteProxyInfo();
 
         String lower = raw.toLowerCase(Locale.ROOT);
-        if (lower.startsWith("socks5://") || lower.startsWith("socks://")) {
+        if (lower.startsWith("http-connect://")) {
+            raw = raw.substring("http-connect://".length());
+            // Explicit standard HTTP CONNECT; this does not add TLS to the proxy.
+            // Avoid inviting plaintext Basic credentials in this new opt-in.
+            if (!isStrictConnectAuthority(raw)) return null;
+            info.requireHttpConnect = true;
+        } else if (lower.startsWith("socks5://") || lower.startsWith("socks://")) {
             info.isSocks5 = true;
             raw = raw.substring(raw.indexOf("://") + 3);
         } else if (lower.startsWith("http://") || lower.startsWith("https://")) {

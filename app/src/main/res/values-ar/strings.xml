@@ -203,7 +203,7 @@
     <string name="proxy_method">Proxy</string>
     <string name="tls">TLS</string>
     <string name="custom_payload">Payload مخصص</string>
-    <string name="remote_proxy">Proxy بعيد (Host:Port)</string>
+    <string name="remote_proxy">البروكسي البعيد (Host:Port). لفرض HTTP CONNECT: ‏http-connect://host:port (بدون Payload، والوصلة إلى البروكسي غير مشفّرة)</string>
     <string name="sni">SNI</string>
     <string name="tls_version">إصدار TLS</string>
     <string name="allow_insecure">السماح بالشهادات غير الموثوقة</string>

@@ -206,7 +206,7 @@
     <string name="proxy_method">Proxy</string>
     <string name="tls">TLS</string>
     <string name="custom_payload">Custom Payload</string>
-    <string name="remote_proxy">Remote Proxy (Host:Port)</string>
+    <string name="remote_proxy">Remote proxy (Host:Port). HTTP CONNECT required: http-connect://host:port (no Payload, unencrypted proxy link)</string>
     <string name="sni">SNI (Server Name Indication)</string>
     <string name="tls_version">TLS Version</string>
     <string name="allow_insecure">Allow Insecure</string>
