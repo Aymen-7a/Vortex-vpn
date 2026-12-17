@@ -22,7 +22,7 @@ jobs:
     name: Linux engine and local protocol peers
     if: &only-candidate >-
       github.repository == 'Aymen-7a/Vortex-vpn' && github.ref == 'refs/heads/main' &&
-      github.event_name == 'push' && github.event.before == '937eedb0c85e41af8f3915a8a9e45d559bc8d831' &&
+      github.event_name == 'push' && github.event.before == '17e139aa2745a90f7f30f1fcd49a9f4679b8df8e' &&
       github.event.after == github.sha && github.event.head_commit.id == github.sha &&
       startsWith(github.event.head_commit.message, 'artifact-only:')
     runs-on: ubuntu-24.04
@@ -325,6 +325,45 @@ jobs:
       - *checkout
       - *java
       - *sdk
+      - &robolectric
+        name: Verify the two large Robolectric test dependencies before Gradle
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Identical Maven Central artifacts. Check the pinned bytes even on a cache hit.
+          fetch_test_file() {
+            local path="org/robolectric/$1/$2/$1-$2.$3" digest="$4"
+            local dest="$HOME/.m2/repository/$path"
+            if [[ ! -e "$dest" ]]; then
+              mkdir -p "$(dirname "$dest")"
+              local tmp
+              tmp="$(mktemp "$RUNNER_TEMP/robolectric.XXXXXXXX")"
+              if ! curl --proto '=https' --retry 2 --connect-timeout 15 --max-time 240 -fsSL \
+                "https://maven-central.storage-download.googleapis.com/maven2/$path" -o "$tmp"; then
+                echo "::warning::Maven Central mirror unavailable for $path; retrying on the primary"
+                curl --proto '=https' --retry 3 --connect-timeout 15 --max-time 240 -fsSL \
+                  "https://repo.maven.apache.org/maven2/$path" -o "$tmp"
+              fi
+              echo "$digest  $tmp" | sha256sum --check --status
+              mv "$tmp" "$dest"
+            fi
+            echo "$digest  $dest" | sha256sum --check
+          }
+          fetch_test_file nativeruntime-dist-compat 1.0.18 pom fca7dfc0e6a41dde9a3e835218c98628c0a8d4909679eda790ac684354fdfd70
+          fetch_test_file nativeruntime-dist-compat 1.0.18 jar a6c34d92c990754e5aee076032a36f8e38fcacb5eb878ebe0a324509f3864eef
+          fetch_test_file android-all-instrumented 13-robolectric-9030017-i7 pom cc3ee7cd344a048a93ca0e288a64933453fd17e0b4af157bc547b06d5878e7e0
+          fetch_test_file android-all-instrumented 13-robolectric-9030017-i7 jar 1c3fd182c03d47626686ca3b39c4ec5bdb0898b1056f4eb8f96f32c6209a5c04
+          # Robolectric resolves the API 33 platform from ~/.m2 itself. Limit Gradle
+          # to the verified native test artifact, only for the two JVM invocations.
+          cat > "$RUNNER_TEMP/verified-tests.gradle" <<'GRADLE'
+          gradle.beforeSettings { settings ->
+              settings.dependencyResolutionManagement.repositories.maven {
+                  name = 'VerifiedRobolectricNative'
+                  url = new File(System.getProperty('user.home'), '.m2/repository').toURI()
+                  content { includeVersion('org.robolectric', 'nativeruntime-dist-compat', '1.0.18') }
+              }
+          }
+          GRADLE
       - *go
       - &peers
         name: Compile local Xray and SSH test peers for JVM integration
@@ -345,7 +384,7 @@ jobs:
           export VORTEX_BUILD_SECRET_HEX
           echo "::add-mask::$VORTEX_BUILD_SECRET_HEX"
           bash gradlew --no-daemon --no-configuration-cache --no-build-cache --max-workers=3 \
-            --console=plain :app:testDebugUnitTest
+            --console=plain --init-script "$RUNNER_TEMP/verified-tests.gradle" :app:testDebugUnitTest
 
       - &results
         name: Require complete JVM results including the two integration tests
@@ -396,6 +435,7 @@ jobs:
 
       - *java
       - *sdk
+      - *robolectric
       - *go
       - *peers
       - name: Build all native core targets before using production credentials
@@ -417,7 +457,7 @@ jobs:
           export VORTEX_BUILD_TIMESTAMP_MS="$(($(date +%s) * 1000))"
           echo "VORTEX_BUILD_TIMESTAMP_MS=$VORTEX_BUILD_TIMESTAMP_MS" >> "$GITHUB_ENV"
           bash gradlew --no-daemon --no-configuration-cache --no-build-cache --max-workers=3 \
-            --console=plain :app:testDebugUnitTest
+            --console=plain --init-script "$RUNNER_TEMP/verified-tests.gradle" :app:testDebugUnitTest
 
       - *results
       - name: Validate the permanent signing key and assemble Release
