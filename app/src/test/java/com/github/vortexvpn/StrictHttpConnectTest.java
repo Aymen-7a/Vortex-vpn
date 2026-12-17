@@ -9,7 +9,12 @@ import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.*;
 import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.annotation.Config;
 
+@RunWith(RobolectricTestRunner.class)
+@Config(sdk = 33, manifest = Config.NONE)
 public class StrictHttpConnectTest {
     private static ServerSocket listener() throws IOException {
         ServerSocket server = new ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"));
