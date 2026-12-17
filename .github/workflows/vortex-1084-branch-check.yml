@@ -1,4 +1,4 @@
-name: Vortex 1086 trusted branch build and upgrade verification
+name: Vortex 1087 trusted branch build and upgrade verification
 
 on:
   push:
@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: vortex-1086-trusted-branch-${{ github.ref }}
+  group: vortex-1087-trusted-branch-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -28,7 +28,7 @@ jobs:
       github.ref == 'refs/heads/vortex-1084-connection-check' &&
       github.event_name == 'push' &&
       !github.event.deleted && !github.event.created && !github.event.forced &&
-      github.event.before == '2716fb5a9b45ff945d0f994b6e24866b897f10a3' &&
+      github.event.before == 'fca0d6c1c3cdffbf5a13cc47bad923fa91b4493e' &&
       github.event.after == github.sha &&
       github.event.head_commit.id == github.sha
     runs-on: ubuntu-24.04
@@ -442,13 +442,17 @@ jobs:
                           for frame in re.findall(r"at com\.github\.vortexvpn\.[\w.$]+\([\w.]+:\d+\)", node.text or "")[:6]:
                               print(frame)
           print("JVM tests, failures, errors, skipped", totals)
-          if (totals != [105,0,0,0] or len(results) != 11
+          if (totals != [112,0,0,0] or len(results) != 12
               or not any(p.name == "TEST-com.github.vortexvpn.PayloadConnectBoundaryTest.xml"
-                         and int(ET.parse(p).getroot().get('tests', '0')) == 4 for p in results)):
+                         and int(ET.parse(p).getroot().get('tests', '0')) == 4 for p in results)
+              or not any(p.name == "TEST-com.github.vortexvpn.StrictHttpConnectTest.xml"
+                         and tuple(int(ET.parse(p).getroot().get(key, '0'))
+                                   for key in ('tests', 'failures', 'errors', 'skipped')) == (7,0,0,0)
+                         for p in results)):
               sys.exit("JVM suite incomplete or unsuccessful")
 
   signed:
-    name: Owner-signed 1086 APK retained only in Actions
+    name: Owner-signed 1087 APK retained only in Actions
     needs: [engine, jvm, instrumentation]
     if: >-
       success() &&
@@ -459,12 +463,12 @@ jobs:
       github.event.sender.login == 'Aymen-7a' &&
       github.ref == 'refs/heads/vortex-1084-connection-check' && github.event_name == 'push' &&
       !github.event.deleted && !github.event.created && !github.event.forced &&
-      github.event.before == '2716fb5a9b45ff945d0f994b6e24866b897f10a3' && github.event.after == github.sha &&
+      github.event.before == 'fca0d6c1c3cdffbf5a13cc47bad923fa91b4493e' && github.event.after == github.sha &&
       github.event.head_commit.id == github.sha
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
-      VORTEX_VERSION_CODE: '1086'
+      VORTEX_VERSION_CODE: '1087'
       SIGNER_SHA256: '9b875f193f521cc06cb0fa72d74c853f11086a911dfcb5150de03c19a6f20778'
     outputs:
       artifact_id: ${{ steps.official_artifact.outputs.artifact-id }}
@@ -473,7 +477,7 @@ jobs:
       - name: Verify one owner push and no project change from the already-reviewed branch head
         shell: bash
         env:
-          EXPECTED_PARENT: 2716fb5a9b45ff945d0f994b6e24866b897f10a3
+          EXPECTED_PARENT: fca0d6c1c3cdffbf5a13cc47bad923fa91b4493e
         run: |
           set -euo pipefail
           [[ "$GITHUB_REPOSITORY" == "Aymen-7a/Vortex-vpn" && "$GITHUB_REPOSITORY_ID" == 1439484310 ]]
@@ -483,7 +487,7 @@ jobs:
           [[ "$(git log -1 --format=%P HEAD)" == "$EXPECTED_PARENT" ]]
           [[ "$(git diff --name-only --no-renames "$EXPECTED_PARENT" HEAD)" == '.github/workflows/vortex-1084-branch-check.yml' ]]
           git diff --exit-code --quiet HEAD --
-          [[ "$VORTEX_VERSION_CODE" == 1086 ]]
+          [[ "$VORTEX_VERSION_CODE" == 1087 ]]
           printf 'Verified reviewed parent %s and exact signing candidate %s\n' "$EXPECTED_PARENT" "$GITHUB_SHA"
 
       - *java
@@ -611,13 +615,13 @@ jobs:
           retention-days: 7
 
   upgrade:
-    name: Android 35 in-place upgrade from verified 1085 to 1086
+    name: Android 35 in-place upgrade from verified 1086 to 1087
     needs: [signed]
     if: >-
       success() && needs.signed.result == 'success' &&
       github.repository == 'Aymen-7a/Vortex-vpn' &&
       github.ref == 'refs/heads/vortex-1084-connection-check' && github.event_name == 'push' &&
-      github.event.before == '2716fb5a9b45ff945d0f994b6e24866b897f10a3' && github.event.after == github.sha &&
+      github.event.before == 'fca0d6c1c3cdffbf5a13cc47bad923fa91b4493e' && github.event.after == github.sha &&
       needs.signed.outputs.artifact_id != ''
     permissions:
       actions: read
@@ -626,24 +630,24 @@ jobs:
     env:
       SIGNER_SHA256: '9b875f193f521cc06cb0fa72d74c853f11086a911dfcb5150de03c19a6f20778'
     steps:
-      - name: Fetch the exact existing owner-signed 1085 Actions artifact
+      - name: Fetch the exact existing owner-signed 1086 Actions artifact
         id: baseline
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           github-token: ${{ github.token }}
           repository: Aymen-7a/Vortex-vpn
-          run-id: '50014850000'
-          artifact-ids: '17097804145'
-          path: ${{ runner.temp }}/vortex-baseline-1085
+          run-id: '50039257167'
+          artifact-ids: '17110286095'
+          path: ${{ runner.temp }}/vortex-baseline-1086
           digest-mismatch: error
 
-      - name: Report when the 1085 source artifact is unavailable
+      - name: Report when the 1086 source artifact is unavailable
         if: steps.baseline.outcome != 'success'
         shell: bash
         run: |
-          echo "::error::Upgrade not verified: could not retrieve the pinned baseline 1085 artifact. The signed 1086 artifact, if verified by the signing job, remains in Actions."
-          printf '%s\n' '1086 build/signing completed. Android upgrade was not verified: retrieval of the prior 1085 artifact failed.' >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::Upgrade not verified: could not retrieve the pinned baseline 1086 artifact. The signed 1087 artifact, if verified by the signing job, remains in Actions."
+          printf '%s\n' '1087 build/signing completed. Android upgrade was not verified: retrieval of the prior 1086 artifact failed.' >> "$GITHUB_STEP_SUMMARY"
           exit 1
 
       - name: Fetch the exact newly signed artifact from this run only
@@ -653,7 +657,7 @@ jobs:
           repository: Aymen-7a/Vortex-vpn
           run-id: ${{ github.run_id }}
           artifact-ids: ${{ needs.signed.outputs.artifact_id }}
-          path: ${{ runner.temp }}/vortex-candidate-1086
+          path: ${{ runner.temp }}/vortex-candidate-1087
           digest-mismatch: error
 
       - *java
@@ -668,10 +672,10 @@ jobs:
         run: |
           set -euo pipefail
           # Never needs a checkout or any signing/encryption secret.
-          old="$RUNNER_TEMP/vortex-baseline-1085/Vortex-VPN.apk"
-          new="$RUNNER_TEMP/vortex-candidate-1086/Vortex-VPN.apk"
-          list="$RUNNER_TEMP/vortex-candidate-1086/SHA256SUMS.txt"
-          printf '%s  %s\n' '12eddafc7bbec6169e76ac8b123abc88140c03b71916f126cb8e61999c185f30' "$old" | sha256sum --check
+          old="$RUNNER_TEMP/vortex-baseline-1086/Vortex-VPN.apk"
+          new="$RUNNER_TEMP/vortex-candidate-1087/Vortex-VPN.apk"
+          list="$RUNNER_TEMP/vortex-candidate-1087/SHA256SUMS.txt"
+          printf '%s  %s\n' '782bd3025cb5083df22966d928ed3564520c55ae5ee18cc79fe0c6f06c80b23a' "$old" | sha256sum --check
           python3 - "$new" "$list" <<'PY'
           import hashlib, pathlib, re, sys
           apk, manifest = map(pathlib.Path, sys.argv[1:])
@@ -692,18 +696,18 @@ jobs:
             grep -F "package: name='com.github.vortexvpn' versionCode='$code' " "$RUNNER_TEMP/apk-badging-$code"
             ! grep -Fxq 'application-debuggable' "$RUNNER_TEMP/apk-badging-$code"
           }
-          checks "$old" 1085
-          checks "$new" 1086
+          checks "$old" 1086
+          checks "$new" 1087
 
       - *emulator
-      - name: Install 1085 and replace it in place with 1086
+      - name: Install 1086 and replace it in place with 1087
         shell: bash
         run: |
           set -euo pipefail
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
           pkg=com.github.vortexvpn
-          old="$RUNNER_TEMP/vortex-baseline-1085/Vortex-VPN.apk"
-          new="$RUNNER_TEMP/vortex-candidate-1086/Vortex-VPN.apk"
+          old="$RUNNER_TEMP/vortex-baseline-1086/Vortex-VPN.apk"
+          new="$RUNNER_TEMP/vortex-candidate-1087/Vortex-VPN.apk"
           test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = 35
           if adb shell pm path "$pkg" | grep -q '^package:'; then
             echo "::error::Baseline app is already installed on this device"; exit 1
@@ -717,10 +721,10 @@ jobs:
             printf '%s\n' "${BASH_REMATCH[2]}"
           }
           timeout 240 adb install "$old"
-          before="$(get_identity 1085)"
+          before="$(get_identity 1086)"
           timeout 240 adb install -r "$new"
-          after="$(get_identity 1086)"
+          after="$(get_identity 1087)"
           [[ "$before" =~ ^[0-9]+$ && "$after" == "$before" ]]
-          printf 'Update accepted in place on Android 35: 1085 -> 1086, same UID %s\n' "$after"
-          printf '%s\n' 'Android API 35 accepted the official 1085 → 1086 replacement via adb install -r, with unchanged package UID and without uninstall. This does not test production profile contents or a physical phone.' >> "$GITHUB_STEP_SUMMARY"
+          printf 'Update accepted in place on Android 35: 1086 -> 1087, same UID %s\n' "$after"
+          printf '%s\n' 'Android API 35 accepted the official 1086 → 1087 replacement via adb install -r, with unchanged package UID and without uninstall. This does not test production profile contents or a physical phone.' >> "$GITHUB_STEP_SUMMARY"
 
