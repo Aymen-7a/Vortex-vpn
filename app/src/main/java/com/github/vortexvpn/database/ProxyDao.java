@@ -6,15 +6,17 @@ import androidx.room.Query;
 import androidx.room.RawQuery;
 import androidx.room.RoomRawQuery;
 
+import org.jspecify.annotations.NonNull;
+
 import java.util.List;
 
 @Dao
 public abstract class ProxyDao {
     @Query("SELECT * FROM proxy ORDER BY id ASC")
-    public abstract List<Proxy> findAll();
+    public abstract @NonNull List<@NonNull Proxy> findAll();
 
     @Query("SELECT * FROM proxy WHERE subscription = :subscription")
-    public abstract List<Proxy> findBySubscription(String subscription);
+    public abstract @NonNull List<@NonNull Proxy> findBySubscription(String subscription);
 
     @Query("SELECT * FROM proxy WHERE subscription = :subscription AND label = :label LIMIT 1")
     public abstract Proxy find(String label, String subscription);
@@ -53,7 +55,7 @@ public abstract class ProxyDao {
     public abstract Proxy findById(long id);
 
     @Query("SELECT * FROM proxy WHERE protocol = :protocol")
-    public abstract List<Proxy> findByProtocol(String protocol);
+    public abstract @NonNull List<@NonNull Proxy> findByProtocol(String protocol);
 
     @Query("DELETE FROM proxy")
     public abstract void deleteAll();

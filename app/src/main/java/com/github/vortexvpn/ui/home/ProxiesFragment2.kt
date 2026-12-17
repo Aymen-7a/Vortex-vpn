@@ -74,7 +74,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.view.MenuHost
+import androidx.core.view.MenuProvider
 import androidx.fragment.app.Fragment
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
 import com.github.vortexvpn.MyApplication
@@ -222,11 +225,6 @@ class ProxiesFragment2 : Fragment() {
         }
     }
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        setHasOptionsMenu(true)
-    }
-
     override fun onCreateView(
         inflater: LayoutInflater, container: ViewGroup?,
         savedInstanceState: Bundle?
@@ -236,6 +234,7 @@ class ProxiesFragment2 : Fragment() {
 
     @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+        registerViewMenu()
         val sp = MyApplication.getSecureSharedPreferences(requireContext())
 
         val composeView = view.findViewById<ComposeView>(R.id.compose_view)
@@ -872,12 +871,19 @@ class ProxiesFragment2 : Fragment() {
         }
     }
 
-    override fun onCreateOptionsMenu(menu: Menu, inflater: MenuInflater) {
-        inflater.inflate(R.menu.proxies_activity, menu)
-        super.onCreateOptionsMenu(menu, inflater)
+    private fun registerViewMenu() {
+        val host: MenuHost = requireActivity()
+        host.addMenuProvider(object : MenuProvider {
+            override fun onCreateMenu(menu: Menu, menuInflater: MenuInflater) {
+                menuInflater.inflate(R.menu.proxies_activity, menu)
+            }
+
+            override fun onMenuItemSelected(menuItem: MenuItem): Boolean =
+                handleMenuSelection(menuItem)
+        }, viewLifecycleOwner, Lifecycle.State.STARTED)
     }
 
-    override fun onOptionsItemSelected(item: MenuItem): Boolean {
+    private fun handleMenuSelection(item: MenuItem): Boolean {
         return when (item.itemId) {
             R.id.add -> {
                 showModernAddBottomSheet()
@@ -891,7 +897,7 @@ class ProxiesFragment2 : Fragment() {
                     .show()
                 true
             }
-            else -> super.onOptionsItemSelected(item)
+            else -> false
         }
     }
 

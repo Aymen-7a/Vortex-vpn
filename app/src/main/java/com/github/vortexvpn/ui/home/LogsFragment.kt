@@ -14,7 +14,10 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.view.doOnPreDraw
+import androidx.core.view.MenuHost
+import androidx.core.view.MenuProvider
 import androidx.fragment.app.Fragment
+import androidx.lifecycle.Lifecycle
 import com.github.vortexvpn.R
 import com.github.vortexvpn.tunnel.VortexLogManager
 
@@ -25,11 +28,6 @@ class LogsFragment : Fragment(), VortexLogManager.LogListener {
     private var previousScrollY: Int? = null
     private var needsInitialPosition = true
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        setHasOptionsMenu(true)
-    }
-
     override fun onCreateView(
         inflater: LayoutInflater,
         container: ViewGroup?,
@@ -39,6 +37,7 @@ class LogsFragment : Fragment(), VortexLogManager.LogListener {
     }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+        registerViewMenu()
         scrollLogs = view.findViewById(R.id.scroll_logs)
         textLogs = view.findViewById(R.id.text_logs)
         if (previousScrollY == null) {
@@ -99,12 +98,19 @@ class LogsFragment : Fragment(), VortexLogManager.LogListener {
         renderSnapshot(emptyList())
     }
 
-    override fun onCreateOptionsMenu(menu: Menu, inflater: MenuInflater) {
-        inflater.inflate(R.menu.log_activity, menu)
-        super.onCreateOptionsMenu(menu, inflater)
+    private fun registerViewMenu() {
+        val host: MenuHost = requireActivity()
+        host.addMenuProvider(object : MenuProvider {
+            override fun onCreateMenu(menu: Menu, menuInflater: MenuInflater) {
+                menuInflater.inflate(R.menu.log_activity, menu)
+            }
+
+            override fun onMenuItemSelected(menuItem: MenuItem): Boolean =
+                handleMenuSelection(menuItem)
+        }, viewLifecycleOwner, Lifecycle.State.STARTED)
     }
 
-    override fun onOptionsItemSelected(item: MenuItem): Boolean {
+    private fun handleMenuSelection(item: MenuItem): Boolean {
         return when (item.itemId) {
             R.id.copy_logs -> {
                 val content = VortexLogManager.getAllLogsAsText()
@@ -119,7 +125,7 @@ class LogsFragment : Fragment(), VortexLogManager.LogListener {
                 VortexLogManager.clear()
                 true
             }
-            else -> super.onOptionsItemSelected(item)
+            else -> false
         }
     }
 }

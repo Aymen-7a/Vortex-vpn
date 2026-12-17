@@ -1461,7 +1461,7 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                             appCtx, targetUri, proxyToExport, includeCreds, policy);
                     runOnUiThread(() -> {
                         if (!isFinishing() && !isDestroyed()) {
-                            android.widget.Toast.makeText(this, R.string.export_vtx_success, Toast.LENGTH_SHORT).show();
+                            android.widget.Toast.makeText(this, R.string.export_vtx_success, android.widget.Toast.LENGTH_SHORT).show();
                         }
                     });
                 } catch (Exception e) {

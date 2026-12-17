@@ -18,7 +18,8 @@ jobs:
     name: Linux engine and local protocol peers
     if: &only-candidate >-
       github.repository == 'Aymen-7a/Vortex-vpn' && github.ref == 'refs/heads/main' &&
-      github.event_name == 'push' && github.event.before == '238a733c7f402c394b7682328d8a53e8de4f14e0' &&
+      github.event_name == 'push' && github.event.before == '33ffd01101998c4c290fa99e561ae1c09542d240' &&
+      github.event.after == github.sha && github.event.head_commit.id == github.sha &&
       startsWith(github.event.head_commit.message, 'artifact-only:')
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -26,6 +27,7 @@ jobs:
       - &checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - &go
@@ -46,25 +48,70 @@ jobs:
           bash build.sh prepare patch
 
       - name: Build OpenVPN 3 client and the isolated OpenVPN 2.7 test server
+        id: server
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get -q update
-          sudo apt-get install -y --no-install-recommends libcap-ng-dev libssl-dev
+          sudo apt-get install -y --no-install-recommends libcap-ng-dev libssl-dev libcmocka-dev \
+            pkg-config libpam0g-dev liblz4-dev liblzo2-dev
+          pkg-config --exists cmocka
+          pkg-config --modversion cmocka
           bash native/core/openvpn/build.sh host
           cd "$RUNNER_TEMP"
           curl --retry 3 -fsSL https://github.com/OpenVPN/openvpn/releases/download/v2.7.10/openvpn-2.7.10.tar.gz -o server.tar.gz
           echo '0584613ade97a5ab67bf3e7b99feaaf6a70d50f8a2600a66cc32ed2458d64d63  server.tar.gz' | sha256sum -c -
           tar xzf server.tar.gz
           cd openvpn-2.7.10
-          ./configure --quiet --disable-dco --disable-debug --disable-dependency-tracking \
-            --disable-plugin-down-root --disable-plugin-auth-pam --disable-unit-tests \
-            --disable-plugins --disable-lz4 --disable-lzo --enable-comp-stub --disable-dns-updown-by-default
+          ./configure --quiet --disable-dco --disable-dependency-tracking --disable-dns-updown-by-default \
+            --enable-unit-tests --enable-plugin-auth-pam
+          grep -E '^SUBDIRS *=.*openvpn' tests/unit_tests/Makefile
           make -s -j3
           test -x src/openvpn/openvpn
           echo "OPENVPN_TEST_SERVER=$PWD/src/openvpn/openvpn" >> "$GITHUB_ENV"
 
+      - name: Run upstream OpenVPN C unit tests and count cmocka cases
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/openvpn-2.7.10/tests/unit_tests"
+          # The upstream BF-CBC test needs the OpenSSL legacy provider, only in this test process.
+          cat > "$RUNNER_TEMP/openssl-unit.cnf" <<'CONF'
+          openssl_conf = init
+          [init]
+          providers = providers
+          [providers]
+          default = activate_provider
+          legacy = activate_provider
+          [activate_provider]
+          activate = 1
+          CONF
+          rc=0
+          OPENSSL_CONF="$RUNNER_TEMP/openssl-unit.cnf" make -s -k -j3 check || rc=$?
+          python3 - <<'PY'
+          from pathlib import Path
+          import re, sys
+          drivers = cases = 0
+          errors = []
+          for result in sorted(Path(".").rglob("*_testdriver.trs")):
+              log = result.with_suffix(".log").read_text(errors="replace")
+              passed = len(re.findall(r"^\[\s*OK\s*\]", log, re.M))
+              skipped = len(re.findall(r"^\[\s*SKIPPED\s*\]", log, re.M))
+              started = len(re.findall(r"^\[\s*RUN\s*\]", log, re.M))
+              print(result.stem, "started", started, "passed", passed, "skipped records", skipped)
+              if (not re.search(r"^:test-result:\s+PASS\s*$", result.read_text(), re.M)
+                  or not passed or passed != started or skipped):
+                  errors.append(result.stem)
+              drivers += 1
+              cases += passed
+          print("OpenVPN C unit drivers", drivers, "cmocka cases passed", cases)
+          if drivers < 20 or errors:
+              sys.exit(f"Incomplete or unsuccessful C suite: {errors}")
+          PY
+          exit "$rc"
+
       - name: Run all native tests including both OpenVPN transports
+        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
         working-directory: native/core
         shell: bash
         run: |
@@ -118,6 +165,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          java -version
+          javac -version | grep -E '^javac 21([.]|$)'
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
             'platforms;android-36.1' 'build-tools;36.0.0' 'ndk;27.0.12077973' 'platform-tools'
           ndk="$ANDROID_HOME/ndk/27.0.12077973"
@@ -160,7 +209,6 @@ jobs:
             --console=plain --continue :app:assembleDebug :app:assembleDebugAndroidTest
 
       - name: Run the entire instrumented suite on Android 35
-
         timeout-minutes: 30
         shell: bash
         run: |
@@ -176,7 +224,7 @@ jobs:
           fi
           test -w /dev/kvm
           avdmanager create avd --name verify35 --package "$image" --device pixel_6 <<<no
-          emulator -avd verify35 -no-window -noaudio -no-snapshot -no-boot-anim \
+          emulator -avd verify35 -no-window -no-audio -no-snapshot -no-boot-anim \
             -gpu swiftshader -accel on -cores 2 -memory 3072 > "$RUNNER_TEMP/emulator.log" 2>&1 &
           pid=$!
           trap 'kill "$pid" 2>/dev/null || true' EXIT
@@ -206,9 +254,68 @@ jobs:
               sys.exit("Android tests failed, skipped or incomplete")
           PY
 
+  jvm:
+    name: JVM unit and integration tests (isolated test material)
+    if: *only-candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - *checkout
+      - *java
+      - *sdk
+      - *go
+      - &peers
+        name: Compile local Xray and SSH test peers for JVM integration
+        working-directory: native/core
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -mod=readonly -c -o "$RUNNER_TEMP/peer.test" .
+          test -x "$RUNNER_TEMP/peer.test"
+          echo "VORTEX_TEST_PEER=$RUNNER_TEMP/peer.test" >> "$GITHUB_ENV"
+
+      - name: Compile and run all JVM tests without production credentials
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+          VORTEX_BUILD_SECRET_HEX="$(openssl rand -hex 32)"
+          export VORTEX_BUILD_SECRET_HEX
+          echo "::add-mask::$VORTEX_BUILD_SECRET_HEX"
+          bash gradlew --no-daemon --no-configuration-cache --no-build-cache --max-workers=3 \
+            --console=plain :app:testDebugUnitTest
+
+      - &results
+        name: Require complete JVM results including the two integration tests
+        if: ${{ !cancelled() && (steps.build.outcome == 'success' || hashFiles('app/build/test-results/testDebugUnitTest/TEST-*.xml') != '') }}
+        shell: python
+        run: |
+          import re, sys, pathlib, xml.etree.ElementTree as ET
+          results = list(pathlib.Path("app/build/test-results/testDebugUnitTest").glob("TEST-*.xml"))
+          totals = [0,0,0,0]
+          for path in sorted(results):
+              suite = ET.parse(path).getroot()
+              row = [int(suite.get(name, "0")) for name in ("tests","failures","errors","skipped")]
+              print(suite.get("name"), row)
+              totals = [a+b for a,b in zip(totals,row)]
+              for case in suite.findall("testcase"):
+                  for tag in ("failure","error","skipped"):
+                      node = case.find(tag)
+                      if node is not None:
+                          print(tag, case.get("name"), node.get("type"))
+                          for frame in re.findall(r"at com\.github\.vortexvpn\.[\w.$]+\([\w.]+:\d+\)", node.text or "")[:6]:
+                              print(frame)
+          print("JVM tests, failures, errors, skipped", totals)
+          if totals != [95,0,0,0] or len(results) != 10:
+              sys.exit("JVM suite incomplete or unsuccessful")
+
   signed:
     name: Owner-signed APK for update verification
-    if: *only-candidate
+    needs: [engine, jvm, instrumentation]
+    if: >-
+      success() && needs.engine.result == 'success' && needs.jvm.result == 'success' &&
+      needs.instrumentation.result == 'success' && github.ref == 'refs/heads/main' &&
+      github.event_name == 'push' && github.event.after == github.sha
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -228,16 +335,15 @@ jobs:
       - *java
       - *sdk
       - *go
-      - name: Compile local Xray and SSH test peers for JVM integration
-        working-directory: native/core
+      - *peers
+      - name: Build all native core targets before using production credentials
         shell: bash
         run: |
           set -euo pipefail
-          go test -mod=readonly -c -o "$RUNNER_TEMP/peer.test" .
-          test -x "$RUNNER_TEMP/peer.test"
-          echo "VORTEX_TEST_PEER=$RUNNER_TEMP/peer.test" >> "$GITHUB_ENV"
+          bash native/core/build.sh all patch "$PWD/app/build/generated/jniLibs"
+          git diff --exit-code --quiet HEAD --
 
-      - name: Compile the application and run all JVM tests with the configured build material
+      - name: Repeat JVM checks with the configured build material before signing
         id: build
         shell: bash
         env:
@@ -246,33 +352,12 @@ jobs:
           set -euo pipefail
           export VORTEX_BUILD_SECRET_HEX="$(printf '%s' "$VORTEX_BUILD_SECRET_HEX" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
           [[ "$VORTEX_BUILD_SECRET_HEX" =~ ^([0-9a-fA-F]{2}){32,128}$ ]] || { echo "::error::Invalid build material"; exit 1; }
-          echo "::add-mask::$VORTEX_BUILD_SECRET_HEX"
           export VORTEX_BUILD_TIMESTAMP_MS="$(($(date +%s) * 1000))"
           echo "VORTEX_BUILD_TIMESTAMP_MS=$VORTEX_BUILD_TIMESTAMP_MS" >> "$GITHUB_ENV"
           bash gradlew --no-daemon --no-configuration-cache --no-build-cache --max-workers=3 \
             --console=plain :app:testDebugUnitTest
 
-      - name: Require complete JVM results including the two integration tests
-        if: ${{ !cancelled() && (steps.build.outcome == 'success' || hashFiles('app/build/test-results/testDebugUnitTest/TEST-*.xml') != '') }}
-        shell: python
-        run: |
-          import sys, pathlib, xml.etree.ElementTree as ET
-          results = list(pathlib.Path("app/build/test-results/testDebugUnitTest").glob("TEST-*.xml"))
-          totals = [0,0,0,0]
-          for path in sorted(results):
-              suite = ET.parse(path).getroot()
-              row = [int(suite.get(name, "0")) for name in ("tests","failures","errors","skipped")]
-              print(suite.get("name"), row)
-              totals = [a+b for a,b in zip(totals,row)]
-              for case in suite.findall("testcase"):
-                  for tag in ("failure","error","skipped"):
-                      node = case.find(tag)
-                      if node is not None:
-                          print(tag, case.get("name"), node.get("type"))
-          print("JVM tests, failures, errors, skipped", totals)
-          if totals != [95,0,0,0] or len(results) != 10:
-              sys.exit("JVM suite incomplete or unsuccessful")
-
+      - *results
       - name: Validate the permanent signing key and assemble Release
         shell: bash
         env:
@@ -288,7 +373,7 @@ jobs:
             echo "::error::Existing signing credentials are required"; exit 1;
           }
           export VORTEX_BUILD_SECRET_HEX="$(printf '%s' "$VORTEX_BUILD_SECRET_HEX" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-          echo "::add-mask::$VORTEX_BUILD_SECRET_HEX"
+          [[ "$VORTEX_BUILD_SECRET_HEX" =~ ^([0-9a-fA-F]{2}){32,128}$ ]] || { echo "::error::Invalid build material"; exit 1; }
           umask 077
           export KEYSTORE_PATH="$RUNNER_TEMP/vortex-signing.jks"
           trap 'rm -f "$KEYSTORE_PATH" "$RUNNER_TEMP/check.csr"' EXIT

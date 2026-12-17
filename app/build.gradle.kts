@@ -164,6 +164,7 @@ dependencies {
   implementation(libs.androidx.lifecycle.viewmodel.compose)
   implementation(libs.androidx.room.ktx)
   implementation(libs.androidx.room.runtime)
+  compileOnly("org.jspecify:jspecify:1.0.0") // Java DAO return types for Room/KSP.
   implementation(libs.androidx.security.crypto)
   implementation(libs.androidx.sqlite.ktx)
   implementation(libs.kotlinx.coroutines.android)

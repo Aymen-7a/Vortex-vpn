@@ -2936,7 +2936,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                         dnsSettings.put("network", "tcp");
                         dnsSettings.put("address", "1.1.1.1");
                         dnsSettings.put("port", 53);
-                        ((Outbound<Object>) outbound).settings = dnsSettings;
+                        outbound = outbound.copyWithSettings(dnsSettings);
                         if (idx != 0 && !proxyIdsList.isEmpty()) {
                             Long catchAllId = proxyIdsList.get(0);
                             Proxy catchAllProxy = AppDatabase.getInstance().proxyDao().findById(catchAllId);
@@ -3248,10 +3248,9 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         }
     }
 
-    @SuppressWarnings("unchecked")
     private Outbound<Socks5Settings> buildSshBackedSocksOutbound(Outbound<?> rawOutbound, String tag) throws IOException {
-        Outbound<SshSettings> sshOutbound = (Outbound<SshSettings>) rawOutbound;
-        SshSettings sshSettings = sshOutbound.settings != null ? sshOutbound.settings : new SshSettings();
+        SshSettings sshSettings = rawOutbound.settings != null
+                ? (SshSettings) rawOutbound.settings : new SshSettings();
         OvpnParser.PairHostPort hp = OvpnParser.splitHostPort(sshSettings.hostPort, 22);
         String serverHost = hp.host;
         int serverPort = hp.port;
@@ -3259,15 +3258,15 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         String connectHost = serverHost;
         int connectPort = serverPort;
 
-        if (sshOutbound.vortexTunnel != null) {
-            sshOutbound.vortexTunnel.normalizeAndMigrate();
+        if (rawOutbound.vortexTunnel != null) {
+            rawOutbound.vortexTunnel.normalizeAndMigrate();
         }
         LocalTunnelEngine.TunnelLayerPlan plan = LocalTunnelEngine.buildLayerPlan(
-                "ssh", "ssh", "none", sshOutbound.vortexTunnel);
+                "ssh", "ssh", "none", rawOutbound.vortexTunnel);
         boolean isTunnelActive = plan.usePayload || plan.useProxy || plan.useTls || plan.useFragment;
 
         if (isTunnelActive && !serverHost.isEmpty()) {
-            VortexTunnelSettings effectiveVt = prepareEffectiveTunnelSettings(sshOutbound, plan);
+            VortexTunnelSettings effectiveVt = prepareEffectiveTunnelSettings(rawOutbound, plan);
             LocalTunnelEngine localTunnel = new LocalTunnelEngine(
                     this,
                     effectiveVt,
@@ -3287,7 +3286,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         SshTunnelEngine sshEngine = new SshTunnelEngine(
                 this,
                 sshSettings,
-                sshOutbound.vortexTunnel,
+                rawOutbound.vortexTunnel,
                 connectHost,
                 connectPort
         );
@@ -3460,7 +3459,6 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         }
     }
 
-    @SuppressWarnings("unchecked")
     private void configureOutboundWithTunnelOrResolve(Outbound<?> outbound, String protocol, XrayDNS dnsConfig) throws IOException {
         if ("wireguard".equals(protocol) && outbound != null && outbound.settings instanceof WireguardSettings) {
             WireguardSettings ws = (WireguardSettings) outbound.settings;
@@ -3689,55 +3687,54 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         }
     }
 
-    @SuppressWarnings("unchecked")
     public static Pair<String, Integer> extractEndpointFromOutbound(Outbound<?> outbound, String protocol) {
         try {
             if (outbound == null || outbound.settings == null || protocol == null) return null;
             switch (protocol) {
                 case "vmess": {
-                    Outbound<VmessSettings> o = (Outbound<VmessSettings>) outbound;
-                    if (!o.settings.vnext.isEmpty()) {
-                        return new Pair<>(o.settings.vnext.get(0).address, o.settings.vnext.get(0).port);
+                    VmessSettings settings = (VmessSettings) outbound.settings;
+                    if (!settings.vnext.isEmpty()) {
+                        return new Pair<>(settings.vnext.get(0).address, settings.vnext.get(0).port);
                     }
                     break;
                 }
                 case "vless": {
-                    Outbound<VlessSettings> o = (Outbound<VlessSettings>) outbound;
-                    if (!o.settings.vnext.isEmpty()) {
-                        return new Pair<>(o.settings.vnext.get(0).address, o.settings.vnext.get(0).port);
+                    VlessSettings settings = (VlessSettings) outbound.settings;
+                    if (!settings.vnext.isEmpty()) {
+                        return new Pair<>(settings.vnext.get(0).address, settings.vnext.get(0).port);
                     }
                     break;
                 }
                 case "trojan": {
-                    Outbound<TrojanSettings> o = (Outbound<TrojanSettings>) outbound;
-                    if (!o.settings.servers.isEmpty()) {
-                        return new Pair<>(o.settings.servers.get(0).address, o.settings.servers.get(0).port);
+                    TrojanSettings settings = (TrojanSettings) outbound.settings;
+                    if (!settings.servers.isEmpty()) {
+                        return new Pair<>(settings.servers.get(0).address, settings.servers.get(0).port);
                     }
                     break;
                 }
                 case "shadowsocks": {
-                    Outbound<ShadowsocksSettings> o = (Outbound<ShadowsocksSettings>) outbound;
-                    if (!o.settings.servers.isEmpty()) {
-                        return new Pair<>(o.settings.servers.get(0).address, o.settings.servers.get(0).port);
+                    ShadowsocksSettings settings = (ShadowsocksSettings) outbound.settings;
+                    if (!settings.servers.isEmpty()) {
+                        return new Pair<>(settings.servers.get(0).address, settings.servers.get(0).port);
                     }
                     break;
                 }
                 case "http": {
-                    Outbound<HttpSettings> o = (Outbound<HttpSettings>) outbound;
-                    return new Pair<>(o.settings.address, o.settings.port);
+                    HttpSettings settings = (HttpSettings) outbound.settings;
+                    return new Pair<>(settings.address, settings.port);
                 }
                 case "socks": {
-                    Outbound<Socks5Settings> o = (Outbound<Socks5Settings>) outbound;
-                    return new Pair<>(o.settings.address, o.settings.port);
+                    Socks5Settings settings = (Socks5Settings) outbound.settings;
+                    return new Pair<>(settings.address, settings.port);
                 }
                 case "hysteria": {
-                    Outbound<HysteriaSettings> o = (Outbound<HysteriaSettings>) outbound;
-                    return new Pair<>(o.settings.address, o.settings.port);
+                    HysteriaSettings settings = (HysteriaSettings) outbound.settings;
+                    return new Pair<>(settings.address, settings.port);
                 }
                 case "wireguard": {
-                    Outbound<WireguardSettings> o = (Outbound<WireguardSettings>) outbound;
-                    if (o.settings.peers != null && !o.settings.peers.isEmpty() && o.settings.peers.get(0) != null) {
-                        String ep = o.settings.peers.get(0).endpoint;
+                    WireguardSettings settings = (WireguardSettings) outbound.settings;
+                    if (settings.peers != null && !settings.peers.isEmpty() && settings.peers.get(0) != null) {
+                        String ep = settings.peers.get(0).endpoint;
                         if (ep != null && !ep.trim().isEmpty()) {
                             OvpnParser.PairHostPort hp = OvpnParser.splitHostPort(ep.trim(), 51820);
                             return new Pair<>(hp.host, hp.port);
@@ -3752,66 +3749,65 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         return null;
     }
 
-    @SuppressWarnings("unchecked")
     public static void redirectOutboundToEndpoint(Outbound<?> outbound, String protocol, String newAddress, int newPort) {
         if (outbound == null || outbound.settings == null || protocol == null) return;
         switch (protocol) {
             case "vmess": {
-                Outbound<VmessSettings> o = (Outbound<VmessSettings>) outbound;
-                if (!o.settings.vnext.isEmpty()) {
-                    o.settings.vnext.get(0).address = newAddress;
-                    o.settings.vnext.get(0).port = newPort;
+                VmessSettings settings = (VmessSettings) outbound.settings;
+                if (!settings.vnext.isEmpty()) {
+                    settings.vnext.get(0).address = newAddress;
+                    settings.vnext.get(0).port = newPort;
                 }
                 break;
             }
             case "vless": {
-                Outbound<VlessSettings> o = (Outbound<VlessSettings>) outbound;
-                if (!o.settings.vnext.isEmpty()) {
-                    o.settings.vnext.get(0).address = newAddress;
-                    o.settings.vnext.get(0).port = newPort;
+                VlessSettings settings = (VlessSettings) outbound.settings;
+                if (!settings.vnext.isEmpty()) {
+                    settings.vnext.get(0).address = newAddress;
+                    settings.vnext.get(0).port = newPort;
                 }
                 break;
             }
             case "trojan": {
-                Outbound<TrojanSettings> o = (Outbound<TrojanSettings>) outbound;
-                if (!o.settings.servers.isEmpty()) {
-                    o.settings.servers.get(0).address = newAddress;
-                    o.settings.servers.get(0).port = newPort;
+                TrojanSettings settings = (TrojanSettings) outbound.settings;
+                if (!settings.servers.isEmpty()) {
+                    settings.servers.get(0).address = newAddress;
+                    settings.servers.get(0).port = newPort;
                 }
                 break;
             }
             case "shadowsocks": {
-                Outbound<ShadowsocksSettings> o = (Outbound<ShadowsocksSettings>) outbound;
-                if (!o.settings.servers.isEmpty()) {
-                    o.settings.servers.get(0).address = newAddress;
-                    o.settings.servers.get(0).port = newPort;
+                ShadowsocksSettings settings = (ShadowsocksSettings) outbound.settings;
+                if (!settings.servers.isEmpty()) {
+                    settings.servers.get(0).address = newAddress;
+                    settings.servers.get(0).port = newPort;
                 }
                 break;
             }
             case "http": {
-                Outbound<HttpSettings> o = (Outbound<HttpSettings>) outbound;
-                o.settings.address = newAddress;
-                o.settings.port = newPort;
+                HttpSettings settings = (HttpSettings) outbound.settings;
+                settings.address = newAddress;
+                settings.port = newPort;
                 break;
             }
             case "socks": {
-                Outbound<Socks5Settings> o = (Outbound<Socks5Settings>) outbound;
-                o.settings.address = newAddress;
-                o.settings.port = newPort;
+                Socks5Settings settings = (Socks5Settings) outbound.settings;
+                settings.address = newAddress;
+                settings.port = newPort;
                 break;
             }
             case "hysteria": {
-                Outbound<HysteriaSettings> o = (Outbound<HysteriaSettings>) outbound;
-                o.settings.address = newAddress;
-                o.settings.port = newPort;
+                HysteriaSettings settings = (HysteriaSettings) outbound.settings;
+                settings.address = newAddress;
+                settings.port = newPort;
                 break;
             }
             case "wireguard": {
-                Outbound<WireguardSettings> o = (Outbound<WireguardSettings>) outbound;
-                if (o.settings.peers != null && !o.settings.peers.isEmpty() && o.settings.peers.get(0) != null) {
+                WireguardSettings settings = (WireguardSettings) outbound.settings;
+                if (settings.peers != null && !settings.peers.isEmpty() && settings.peers.get(0) != null) {
                     String formattedHost = (newAddress != null && newAddress.contains(":") && !newAddress.startsWith("["))
                             ? "[" + newAddress + "]" : newAddress;
-                    o.settings.peers.get(0).endpoint = formattedHost + ":" + newPort;
+                    settings.peers.get(0).endpoint = formattedHost + ":" + newPort;
                 }
                 break;
             }
