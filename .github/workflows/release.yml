@@ -23,7 +23,7 @@ jobs:
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' ||
        (github.event_name == 'push' && github.event.head_commit.message != '' &&
-        github.event.before != '33ffd01101998c4c290fa99e561ae1c09542d240' &&
+        github.event.before != '318019233018765d97922707c01da0bf5188ee76' &&
         !startsWith(github.event.head_commit.message, 'artifact-only:')))
     runs-on: ubuntu-24.04
     timeout-minutes: 60
