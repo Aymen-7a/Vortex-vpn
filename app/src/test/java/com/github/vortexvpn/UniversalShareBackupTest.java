@@ -1003,8 +1003,8 @@ public class UniversalShareBackupTest {
             try {
                 com.github.vortexvpn.service.sharing.LockedProfileVault.unsealToWipeableBytes(null, sealedVaultConfig);
                 fail("Expected LockedProfileVault unseal failure when APK is repackaged even if PackageManager is hooked");
-            } catch (IllegalStateException expectedVaultHookDefeat) {
-                assertTrue(expectedVaultHookDefeat.getMessage().contains("توقيع التطبيق"));
+            } catch (LockedProfileVault.ProtectedProfileUnavailable expectedVaultHookDefeat) {
+                assertFalse(expectedVaultHookDefeat.expired);
             }
 
             // Restore genuine unhooked state and verify decryption succeeds
@@ -1191,8 +1191,8 @@ public class UniversalShareBackupTest {
             try {
                 com.github.vortexvpn.service.sharing.LockedProfileVault.unsealToWipeableBytes(null, v4SealedVault);
                 fail("Expected silent AEAD key poisoning in LockedProfileVault when Frida is mapped in /proc/self/maps");
-            } catch (IllegalStateException expectedFridaPoison) {
-                assertTrue(expectedFridaPoison.getMessage().contains("توقيع التطبيق"));
+            } catch (LockedProfileVault.ProtectedProfileUnavailable expectedFridaPoison) {
+                assertFalse(expectedFridaPoison.expired);
             }
 
             // Restore clean unhooked state and verify decryption succeeds
@@ -1723,6 +1723,36 @@ public class UniversalShareBackupTest {
     //     (App Works Normally While Decryption Fails), & Per-Build Source Isolation
     // =========================================================================
 
+    private static SharePayload ordinaryPlainSshCodecFixture() {
+        Proxy proxy = new Proxy();
+        proxy.label = "Plain SSH codec fixture";
+        proxy.protocol = "ssh";
+        proxy.subscription = "none";
+        proxy.config = "{\"protocol\":\"ssh\",\"settings\":{\"hostPort\":\"plain.example.invalid:22\"}}";
+        return SharePayload.fromSingleProxy(proxy, false);
+    }
+
+    private static void assertOrdinaryPlainSshCodecRoundTrip() throws ShareException {
+        SharePayload ordinary = ordinaryPlainSshCodecFixture();
+        String link = VortexLinkCodec.encode(ordinary);
+        SharePayload decoded = VortexLinkCodec.decode(null, link, null);
+        assertEquals(1, decoded.profiles.size());
+        assertFalse(decoded.lockedReadOnly);
+        assertEquals(0L, decoded.expiresAtMillis);
+        assertFalse(decoded.includesCredentials);
+        SharePayload.ProfileEntry profile = decoded.profiles.get(0);
+        assertEquals("Plain SSH codec fixture", profile.label);
+        assertEquals("ssh", profile.protocol);
+        assertEquals("plain.example.invalid:22",
+                profile.outboundConfig.getAsJsonObject("settings").get("hostPort").getAsString());
+    }
+
+    private static void assertProtectedPlainLinkRejected(SharePayload protectedPayload) {
+        ShareException denied = org.junit.Assert.assertThrows(ShareException.class,
+                () -> VortexLinkCodec.decode(null, VortexLinkCodec.encode(protectedPayload), null));
+        assertEquals(ShareException.Code.CORRUPT_PAYLOAD, denied.getCode());
+    }
+
     @Test
     public void testSuite13_BranchlessTamperKeyPoisoningWhiteBoxKeyMaskingAndPerBuildIsolation() throws Exception {
         com.github.vortexvpn.service.sharing.ApkSignatureVerifier.clearSimulatedDualPathDigestsForTest();
@@ -1839,6 +1869,13 @@ public class UniversalShareBackupTest {
                 com.github.vortexvpn.service.sharing.LockedProfileVault.unsealToWipeableBytes(null, officialVaultCipher),
                 StandardCharsets.UTF_8).contains("official-uuid-999"));
 
+        // Protected metadata cannot be accepted by the ordinary link decoder.
+        assertTrue(protectedPayload.lockedReadOnly);
+        assertProtectedPlainLinkRejected(protectedPayload);
+        SharePayload expiring = ordinaryPlainSshCodecFixture();
+        expiring.expiresAtMillis = expiring.createdAt + 60_000L;
+        assertProtectedPlainLinkRejected(expiring);
+
         // Now test 4 distinct tampering scenarios:
         // Scenario A: ptrace / gdb / frida-server debugger attached (TracerPid = 4321)
         // Scenario B: Stealth Frida gum-js-loop thread or Xposed/Zygisk memory map (IntrusionMask = 0x08 | 0x01)
@@ -1863,11 +1900,9 @@ public class UniversalShareBackupTest {
             }
 
             try {
-                // (i) Normal app & VPN profile operations MUST continue working without crashing!
-                String plainLink = VortexLinkCodec.encode(protectedPayload);
-                SharePayload decodedPlain = VortexLinkCodec.decode(null, plainLink, null);
-                assertEquals("Plain VPN profile functionality must remain 100% operational under scenario " + scenario,
-                        1, decodedPlain.profiles.size());
+                // (i) Plain profile operations still work for an independent, ordinary profile.
+                // The encrypted exports above intentionally set protection flags on protectedPayload.
+                assertOrdinaryPlainSshCodecRoundTrip();
                 assertNotNull("HWID generation must remain operational",
                         com.github.vortexvpn.service.sharing.VortexCryptoEngine.getDeviceHwid(null));
 
@@ -2371,8 +2406,8 @@ public class UniversalShareBackupTest {
                 try {
                     com.github.vortexvpn.service.sharing.LockedProfileVault.unsealToWipeableBytes(null, vaultRecord);
                     fail("LockedProfileVault unsealing must fail when signature-spoofing syndrome 0x" + Integer.toHexString(vectorMask) + " is active");
-                } catch (IllegalStateException expected) {
-                    assertTrue(expected.getMessage().contains("توقيع التطبيق"));
+                } catch (LockedProfileVault.ProtectedProfileUnavailable expected) {
+                    assertFalse(expected.expired);
                 }
             }
             com.github.vortexvpn.service.sharing.ApkSignatureVerifier.clearSimulatedSignatureSpoofSyndromeForTest();

@@ -3,7 +3,11 @@ name: Vortex signed update verification
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/verify-integrated.yml']
+    paths:
+      - '.github/workflows/verify-integrated.yml'
+      - 'app/src/test/java/com/github/vortexvpn/ProtectedProfileRuntimePolicyTest.java'
+      - 'app/src/test/java/com/github/vortexvpn/TunnelStabilityTest.java'
+      - 'app/src/test/java/com/github/vortexvpn/UniversalShareBackupTest.java'
 
 permissions:
   contents: read
@@ -18,7 +22,7 @@ jobs:
     name: Linux engine and local protocol peers
     if: &only-candidate >-
       github.repository == 'Aymen-7a/Vortex-vpn' && github.ref == 'refs/heads/main' &&
-      github.event_name == 'push' && github.event.before == '318019233018765d97922707c01da0bf5188ee76' &&
+      github.event_name == 'push' && github.event.before == 'dc53a50cc4de1e66e052b74d506adea81a33addc' &&
       github.event.after == github.sha && github.event.head_commit.id == github.sha &&
       startsWith(github.event.head_commit.message, 'artifact-only:')
     runs-on: ubuntu-24.04

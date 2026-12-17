@@ -83,10 +83,17 @@ public class ProtectedProfileRuntimePolicyTest {
     @Test
     public void profileMarkerWithoutAnAuthenticatedVaultIsNeverExecutedAsPlainSettings() {
         Gson gson = new Gson();
-        String malformed = "{\"protocol\":\"ssh\",\"vortexExpiresAt\":42,\"settings\":{}}";
+        String syntheticPrivateValue = "synthetic-private-profile-value";
+        String malformed = "{\"protocol\":\"ssh\",\"vortexExpiresAt\":42,\"settings\":{\"password\":\""
+                + syntheticPrivateValue + "\"}}";
         assertTrue(LockedProfileVault.isLockedConfig(malformed));
-        assertFalse(assertThrows(LockedProfileVault.ProtectedProfileUnavailable.class,
-                () -> LockedProfileVault.unsealAndParseWithGson(null, gson, malformed, JsonObject.class)).expired);
+        LockedProfileVault.ProtectedProfileUnavailable refusal =
+                assertThrows(LockedProfileVault.ProtectedProfileUnavailable.class,
+                        () -> LockedProfileVault.unsealAndParseWithGson(null, gson, malformed, JsonObject.class));
+        assertFalse(refusal.expired);
+        assertEquals("Protected profile could not be authenticated.", refusal.getMessage());
+        assertFalse(refusal.getMessage().contains(syntheticPrivateValue));
+        assertEquals(null, refusal.getCause());
         assertEquals("ssh", LockedProfileVault.<JsonObject>unsealAndParseWithGson(null, gson, sample().config, JsonObject.class)
                 .get("protocol").getAsString());
     }

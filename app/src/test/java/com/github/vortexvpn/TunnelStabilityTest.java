@@ -215,8 +215,55 @@ public class TunnelStabilityTest {
             assertFalse(TunnelVerifier.isNoContent(new ByteArrayInputStream(ascii(line))));
         }
         VortexVpnService service = new VortexVpnService();
-        java.lang.reflect.Method method = VortexVpnService.class.getDeclaredMethod("verifyTunnelConnectivity", int.class);
+        long generation = sessionGeneration(service).get();
+        assertFalse((Boolean) verifyTunnelMethod().invoke(service, 0, generation));
+        assertStaleVerifierIsRejected();
+    }
+
+    private static void assertStaleVerifierIsRejected() throws Exception {
+        VortexVpnService service = new VortexVpnService();
+        java.util.concurrent.atomic.AtomicLong generation = sessionGeneration(service);
+        long previous = generation.incrementAndGet();
+        setVerifierFixtureField(service, "verifierToken", "local-verifier-fixture");
+        setVerifierFixtureField(service, "currentVerifierPort", 1);
+        java.util.concurrent.atomic.AtomicBoolean forbidProbe = new java.util.concurrent.atomic.AtomicBoolean();
+        setVerifierFixtureField(service, "vortexCoreProcess", new Process() {
+            @Override public boolean isAlive() {
+                if (forbidProbe.get()) throw new AssertionError("Invalid verification must not touch the live core");
+                return true;
+            }
+            @Override public java.io.OutputStream getOutputStream() { return java.io.OutputStream.nullOutputStream(); }
+            @Override public java.io.InputStream getInputStream() { return java.io.InputStream.nullInputStream(); }
+            @Override public java.io.InputStream getErrorStream() { return java.io.InputStream.nullInputStream(); }
+            @Override public int waitFor() { throw new AssertionError("Fixture must not wait on a process"); }
+            @Override public int exitValue() { throw new IllegalThreadStateException("Fixture is live"); }
+            @Override public void destroy() { }
+        });
+        java.lang.reflect.Method canVerify = VortexVpnService.class.getDeclaredMethod("canVerify", long.class);
+        canVerify.setAccessible(true);
+        assertTrue("The fixture must represent a live session", (Boolean) canVerify.invoke(service, previous));
+        long current = generation.incrementAndGet();
+        assertTrue("The replacement session must also be live", (Boolean) canVerify.invoke(service, current));
+        forbidProbe.set(true);
+        assertFalse("A stale session cannot begin verification", (Boolean) verifyTunnelMethod().invoke(service, 1, previous));
+        assertFalse("A live session still needs a nonzero verifier port", (Boolean) verifyTunnelMethod().invoke(service, 0, current));
+    }
+
+    private static java.util.concurrent.atomic.AtomicLong sessionGeneration(VortexVpnService service) throws Exception {
+        java.lang.reflect.Field field = VortexVpnService.class.getDeclaredField("sessionGeneration");
+        field.setAccessible(true);
+        return (java.util.concurrent.atomic.AtomicLong) field.get(service);
+    }
+
+    private static java.lang.reflect.Method verifyTunnelMethod() throws Exception {
+        java.lang.reflect.Method method = VortexVpnService.class.getDeclaredMethod("verifyTunnelConnectivity", int.class, long.class);
         method.setAccessible(true);
-        assertEquals(false, method.invoke(service, 0));
+        return method;
+    }
+
+    private static void setVerifierFixtureField(VortexVpnService service, String name, Object value) throws Exception {
+        java.lang.reflect.Field field = VortexVpnService.class.getDeclaredField(name);
+        field.setAccessible(true);
+        field.set(service, value);
     }
 }
