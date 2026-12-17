@@ -30,7 +30,7 @@ jobs:
       github.ref == 'refs/heads/vortex-1084-connection-check' &&
       github.event_name == 'push' &&
       !github.event.deleted && !github.event.created && !github.event.forced &&
-      github.event.before == '834fb23f05121d6196d188fe79e35e0686bccb9f' &&
+      github.event.before == '7511624e43522080ea870f826a25f0dcdc974e70' &&
       github.event.after == github.sha &&
       github.event.head_commit.id == github.sha
     runs-on: ubuntu-24.04
@@ -75,13 +75,15 @@ jobs:
             exit 0
           fi
           # Never retry Android tests or generation failures here: this step only resolves Gradle configuration.
-          if ! grep -Eq 'could not resolve plugin artifact|Could not (GET|HEAD|download|resolve [^ ]+:[^ ]+:[^ ]+)|HTTP (429|502|503|504)' "$preflight"; then
+          if ! grep -Eq 'could not resolve plugin artifact|Could not (GET|HEAD|download|resolve [^ ]+:[^ ]+:[^ ]+)|(HTTP|status code) (429|502|503|504)' "$preflight"; then
             tail -80 "$preflight"
             exit 1
           fi
           echo "::warning::Dependency resolution failed; retrying the same Gradle configuration once with unchanged repositories and TLS"
-          if ! bash gradlew "${opts[@]}" --refresh-dependencies help >"$preflight" 2>&1; then
-            tail -80 "$preflight"
+          if ! bash gradlew "${opts[@]}" --info help >"$preflight" 2>&1; then
+            grep -Ei 'HTTP (429|403|404|502|503|504)|status code|could not resolve|Resource missing|Could not (GET|HEAD|download)|PKIX|timed out' "$preflight" \
+              | grep -Eiv 'password|token|key|secret|credential|Authorization' | cut -c1-350 | tail -25 || :
+            tail -65 "$preflight" | grep -Eiv 'password|token|key|secret|credential|Authorization' || :
             exit 1
           fi
           echo "Gradle plugin resolution ready after one retry"
