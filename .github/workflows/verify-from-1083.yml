@@ -29,7 +29,7 @@ jobs:
       github.ref == 'refs/heads/dev/from-1083' &&
       github.event_name == 'push' &&
       !github.event.deleted && !github.event.created && !github.event.forced &&
-      github.event.before == '5aa467085894b319a917b26dacfb723cd0c56e7f' &&
+      github.event.before == 'e82e6e1aec4c0e33e50e51d76243ca47d72729dc' &&
       github.event.after == github.sha &&
       github.event.head_commit.id == github.sha &&
       startsWith(github.event.head_commit.message, 'artifact-only:')
@@ -48,7 +48,7 @@ jobs:
         shell: bash
         env:
           SOURCE: 1f0990da08d2f63b6ddad64fbe8561334fdfec4f
-          EXPECTED_PARENT: 5aa467085894b319a917b26dacfb723cd0c56e7f
+          EXPECTED_PARENT: e82e6e1aec4c0e33e50e51d76243ca47d72729dc
         run: |
           set -euo pipefail
           [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" && "$(git log -1 --format=%P)" == "$EXPECTED_PARENT" ]]
@@ -281,17 +281,38 @@ jobs:
           7fa6452d1be734cbcd6e2a1bbed0a16e2dfe213784056236f8dd1388cc91d7d7  compose-compiler-gradle-plugin-2.2.10.pom
           HASHES
           )
+          # Resolve the exact Foojay implementation even if the Gradle marker POM is unavailable.
+          rel=org/gradle/toolchains/foojay-resolver/1.0.0
+          dir="$repo/$rel"
+          mkdir -p "$dir"
+          while read -r digest file; do
+            url="https://plugins-artifacts.gradle.org/org.gradle.toolchains/foojay-resolver/1.0.0/$digest/$file"
+            if ! curl --proto '=https' --retry 3 --connect-timeout 15 --max-time 60 -fsSL "$url" -o "$dir/$file"; then
+              echo "::warning::Trying the official plugin portal for $file"
+              curl --proto '=https' --retry 3 --connect-timeout 15 --max-time 60 -fsSL "https://plugins.gradle.org/m2/$rel/$file" -o "$dir/$file"
+            fi
+            printf '%s  %s\n' "$digest" "$dir/$file" | sha256sum --check
+          done <<'FOOJAY'
+          9bc48b49e422d9edabc396ac18d8b041dfc22212d7fae8e35667d285d481029a  foojay-resolver-1.0.0.pom
+          6190cf0e42e664c11e1ac0a785699ab02b549cea34392c679f36d8a2c550fcb9  foojay-resolver-1.0.0.module
+          78b86a47dfdf7697c9bd15da78983fd80da7247d6e02fc106bdf07e0388b60a8  foojay-resolver-1.0.0.jar
+          FOOJAY
           cat > "$HOME/.gradle/init.d/vortex-plugins.gradle" <<'INIT'
           gradle.beforeSettings { settings ->
               settings.pluginManagement {
                   repositories {
                       maven {
                           url = new File(System.getenv("RUNNER_TEMP"),"ci-maven").toURI()
-                          content { includeVersion('org.jetbrains.kotlin','compose-compiler-gradle-plugin','2.2.10') }
+                          content {
+                              includeVersion('org.jetbrains.kotlin','compose-compiler-gradle-plugin','2.2.10')
+                              includeVersion('org.gradle.toolchains','foojay-resolver','1.0.0')
+                          }
                       }
                       mavenCentral { content { includeGroup('com.google.devtools.ksp') } }
                   }
                   resolutionStrategy.eachPlugin {
+                      if (requested.id.id == 'org.gradle.toolchains.foojay-resolver-convention' && requested.version == '1.0.0')
+                          useModule("org.gradle.toolchains:foojay-resolver:1.0.0")
                       if (requested.id.id == 'org.jetbrains.kotlin.plugin.compose' && requested.version == '2.2.10')
                           useModule("org.jetbrains.kotlin:compose-compiler-gradle-plugin:2.2.10")
                       if (requested.id.id == 'com.google.devtools.ksp' && requested.version == '2.3.6') {
@@ -659,7 +680,7 @@ jobs:
       github.ref == 'refs/heads/dev/from-1083' && github.event_name == 'push' &&
       !github.event.deleted && !github.event.created && !github.event.forced &&
       startsWith(github.event.head_commit.message, 'artifact-only:') &&
-      github.event.before == '5aa467085894b319a917b26dacfb723cd0c56e7f' && github.event.after == github.sha &&
+      github.event.before == 'e82e6e1aec4c0e33e50e51d76243ca47d72729dc' && github.event.after == github.sha &&
       github.event.head_commit.id == github.sha
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -674,7 +695,7 @@ jobs:
       - name: Verify one owner push and no project change from the already-reviewed branch head
         shell: bash
         env:
-          EXPECTED_PARENT: 5aa467085894b319a917b26dacfb723cd0c56e7f
+          EXPECTED_PARENT: e82e6e1aec4c0e33e50e51d76243ca47d72729dc
         run: |
           set -euo pipefail
           [[ "$GITHUB_REPOSITORY" == "Aymen-7a/Vortex-vpn" && "$GITHUB_REPOSITORY_ID" == 1439484310 ]]
@@ -834,7 +855,7 @@ jobs:
       github.repository == 'Aymen-7a/Vortex-vpn' &&
       github.ref == 'refs/heads/dev/from-1083' && github.event_name == 'push' &&
       startsWith(github.event.head_commit.message, 'artifact-only:') &&
-      github.event.before == '5aa467085894b319a917b26dacfb723cd0c56e7f' && github.event.after == github.sha &&
+      github.event.before == 'e82e6e1aec4c0e33e50e51d76243ca47d72729dc' && github.event.after == github.sha &&
       needs.signed.outputs.artifact_id != ''
     permissions:
       actions: read
