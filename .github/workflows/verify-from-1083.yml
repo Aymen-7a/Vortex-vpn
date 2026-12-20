@@ -29,7 +29,7 @@ jobs:
       github.ref == 'refs/heads/dev/from-1083' &&
       github.event_name == 'push' &&
       !github.event.deleted && !github.event.created && !github.event.forced &&
-      github.event.before == '0072ddcdd2d7e1dc672d02643513e1560013ad22' &&
+      github.event.before == 'a0a29557fa2dafa39dd407a5f0f374bc398c210f' &&
       github.event.after == github.sha &&
       github.event.head_commit.id == github.sha &&
       startsWith(github.event.head_commit.message, 'artifact-only:')
@@ -44,16 +44,18 @@ jobs:
           fetch-depth: 0
 
       - &source-check
-        name: Require only this workflow to differ from the tested code
+        name: Verify application sources and the single KSP metadata change
         shell: bash
         env:
           SOURCE: 1f0990da08d2f63b6ddad64fbe8561334fdfec4f
-          EXPECTED_PARENT: 0072ddcdd2d7e1dc672d02643513e1560013ad22
+          EXPECTED_PARENT: a0a29557fa2dafa39dd407a5f0f374bc398c210f
         run: |
           set -euo pipefail
           [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" && "$(git log -1 --format=%P)" == "$EXPECTED_PARENT" ]]
           [[ "$(git diff --name-only --no-renames "$EXPECTED_PARENT" HEAD)" == ".github/workflows/verify-from-1083.yml" ]]
-          [[ "$(git diff --name-only --no-renames "$SOURCE" HEAD)" == ".github/workflows/verify-from-1083.yml" ]]
+          git diff --quiet "$SOURCE" HEAD -- . ':!.github/workflows/verify-from-1083.yml' ':!gradle/libs.versions.toml'
+          echo '01603ff4950fe3355ddbdf7e98414bb3e025842c3d25c93485e69fbac293532a  gradle/libs.versions.toml' | sha256sum --check
+          git show "$SOURCE:gradle/libs.versions.toml" | sed 's/^googleDevtoolsKsp = "2.3.5"$/googleDevtoolsKsp = "2.3.6"/' | cmp - gradle/libs.versions.toml
           [[ "$(git rev-parse "$SOURCE^{tree}")" == "f8db9139f12db34c4a5f0487054a98a4c68eae3c" ]]
           git diff --exit-code --quiet HEAD --
           printf 'Source %s verified on %s\n' "$SOURCE" "$GITHUB_SHA"
@@ -291,7 +293,7 @@ jobs:
                   resolutionStrategy.eachPlugin {
                       if (requested.id.id == 'org.jetbrains.kotlin.plugin.compose' && requested.version == '2.2.10')
                           useModule("org.jetbrains.kotlin:compose-compiler-gradle-plugin:2.2.10")
-                      if (requested.id.id == 'com.google.devtools.ksp' && requested.version == '2.3.5') {
+                      if (requested.id.id == 'com.google.devtools.ksp' && requested.version == '2.3.6') {
                           println("Vortex CI: using KSP 2.3.6 for the 1083 source (worker crash on 2.3.5)")
                           useModule("com.google.devtools.ksp:symbol-processing-gradle-plugin:2.3.6")
                       }
