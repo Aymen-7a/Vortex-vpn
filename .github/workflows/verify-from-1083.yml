@@ -29,7 +29,7 @@ jobs:
       github.ref == 'refs/heads/dev/from-1083' &&
       github.event_name == 'push' &&
       !github.event.deleted && !github.event.created && !github.event.forced &&
-      github.event.before == '1f0990da08d2f63b6ddad64fbe8561334fdfec4f' &&
+      github.event.before == '0072ddcdd2d7e1dc672d02643513e1560013ad22' &&
       github.event.after == github.sha &&
       github.event.head_commit.id == github.sha &&
       startsWith(github.event.head_commit.message, 'artifact-only:')
@@ -48,7 +48,7 @@ jobs:
         shell: bash
         env:
           SOURCE: 1f0990da08d2f63b6ddad64fbe8561334fdfec4f
-          EXPECTED_PARENT: 1f0990da08d2f63b6ddad64fbe8561334fdfec4f
+          EXPECTED_PARENT: 0072ddcdd2d7e1dc672d02643513e1560013ad22
         run: |
           set -euo pipefail
           [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" && "$(git log -1 --format=%P)" == "$EXPECTED_PARENT" ]]
@@ -260,7 +260,7 @@ jobs:
         run: |
           set -euo pipefail
           test -z "${VORTEX_BUILD_SECRET_HEX:-}${KEYSTORE_PATH:-}${STORE_PASSWORD:-}${KEY_PASSWORD:-}"
-          # Keep the application's plugin versions. Reuse the repository's verified Compose artifacts.
+          # Same CI toolchain fix used on 1086. Keep the tested source files untouched.
           repo="$RUNNER_TEMP/ci-maven"
           rel=org/jetbrains/kotlin/compose-compiler-gradle-plugin/2.2.10
           dir="$repo/$rel"
@@ -291,8 +291,10 @@ jobs:
                   resolutionStrategy.eachPlugin {
                       if (requested.id.id == 'org.jetbrains.kotlin.plugin.compose' && requested.version == '2.2.10')
                           useModule("org.jetbrains.kotlin:compose-compiler-gradle-plugin:2.2.10")
-                      if (requested.id.id == 'com.google.devtools.ksp' && requested.version == '2.3.5')
-                          useModule("com.google.devtools.ksp:symbol-processing-gradle-plugin:2.3.5")
+                      if (requested.id.id == 'com.google.devtools.ksp' && requested.version == '2.3.5') {
+                          println("Vortex CI: using KSP 2.3.6 for the 1083 source (worker crash on 2.3.5)")
+                          useModule("com.google.devtools.ksp:symbol-processing-gradle-plugin:2.3.6")
+                      }
                   }
               }
           }
@@ -508,6 +510,10 @@ jobs:
         run: |
           set -euo pipefail
           test -s "$RUNNER_TEMP/android-compile.log"
+          grep -F 'Vortex CI: using KSP 2.3.6' "$RUNNER_TEMP/android-compile.log"
+          grep -E '^> Task :app:kspDebugKotlin$' "$RUNNER_TEMP/android-compile.log"
+          test -n "$(find app/build/generated/ksp/debug -type f -name '*_Impl.*' -size +0c -print -quit)"
+          echo "KSP 2.3.6 generated Room implementations"
           if grep -E 'Exception in thread .*ksp\.com\.intellij' "$RUNNER_TEMP/android-compile.log"; then
             echo "::error::Uncaught KSP exception during compilation"
             exit 1
@@ -589,7 +595,12 @@ jobs:
           export VORTEX_BUILD_SECRET_HEX
           echo "::add-mask::$VORTEX_BUILD_SECRET_HEX"
           bash gradlew --no-daemon --no-configuration-cache --no-build-cache --max-workers=3 \
-            --console=plain --init-script "$RUNNER_TEMP/verified-tests.gradle" -PvortexInterop=true :app:testDebugUnitTest
+            --console=plain --init-script "$RUNNER_TEMP/verified-tests.gradle" -PvortexInterop=true :app:testDebugUnitTest |& tee "$RUNNER_TEMP/jvm-compile.log"
+          grep -F 'Vortex CI: using KSP 2.3.6' "$RUNNER_TEMP/jvm-compile.log"
+          if grep -E 'Exception in thread .*ksp\.com\.intellij' "$RUNNER_TEMP/jvm-compile.log"; then
+            echo "::error::Uncaught KSP exception during JVM compilation"
+            exit 1
+          fi
 
       - name: Require all 124 JVM tests and all 12 suites, including interoperability
         if: ${{ !cancelled() && (steps.build.outcome == 'success' || hashFiles('app/build/test-results/testDebugUnitTest/TEST-*.xml') != '') }}
