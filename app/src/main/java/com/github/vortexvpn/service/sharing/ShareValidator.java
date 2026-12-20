@@ -288,6 +288,7 @@ public class ShareValidator {
         if (vt == null) return false;
         vt.normalizeAndMigrate();
         return vt.usePayload
+                || !VortexTunnelSettings.PAYLOAD_MODE_LEGACY.equals(vt.payloadMode)
                 || vt.useProxy
                 || vt.useTls
                 || vt.mux

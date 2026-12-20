@@ -17,6 +17,8 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
@@ -91,6 +93,8 @@ public class LocalTunnelEngine {
     public static final int KERNEL_TCP_KEEPCNT = 3;
     public static final int KERNEL_TCP_USER_TIMEOUT_MS = 20_000;
     private static final Pattern CONNECTION_HEADER = Pattern.compile("(?im)^Connection:[ \\t]*([^\\r\\n]*)");
+    private static final Pattern SPLITS = Pattern.compile("(?i)\\[(?:split|delay_split|instant_split)\\]");
+    private static final Pattern PROXY_CREDENTIAL = Pattern.compile("(?im)^[ \\t]*Proxy-Authorization[ \\t]*:");
     private static final int MAX_HTTP_HEADER_BYTES = 65_536;
     private static final long MAX_WS_FRAME_PAYLOAD_BYTES = 16L * 1024L * 1024L;
     public static final int RELAY_BUFFER_SIZE = 65_536; // 64 KB zero-allocation pooled relay buffers for maximum throughput
@@ -151,6 +155,7 @@ public class LocalTunnelEngine {
      */
     static final class EagerScalingTaskQueue extends LinkedBlockingQueue<Runnable> {
         private volatile ThreadPoolExecutor executor;
+        private final AtomicInteger outstanding = new AtomicInteger();
 
         EagerScalingTaskQueue(int capacity) {
             super(capacity);
@@ -165,9 +170,10 @@ public class LocalTunnelEngine {
             ThreadPoolExecutor exec = this.executor;
             if (exec != null) {
                 int poolSize = exec.getPoolSize();
-                // If all current worker threads are busy and we haven't reached maximumPoolSize yet,
-                // return false so ThreadPoolExecutor immediately spawns a new worker thread.
-                if (exec.getActiveCount() >= poolSize && poolSize < exec.getMaximumPoolSize()) {
+                // getActiveCount() misses work between submission and worker start.
+                // A burst of long-lived relays could otherwise remain queued behind
+                // the first few connections forever, even with unused capacity.
+                if (outstanding.get() > poolSize && poolSize < exec.getMaximumPoolSize()) {
                     return false;
                 }
             }
@@ -213,7 +219,24 @@ public class LocalTunnelEngine {
                         throw new RejectedExecutionException("Interrupted while waiting for tunnel executor slot", ie);
                     }
                 }
-        );
+        ) {
+            @Override
+            public void execute(Runnable task) {
+                queue.outstanding.incrementAndGet();
+                try {
+                    super.execute(task);
+                } catch (RuntimeException | Error rejected) {
+                    queue.outstanding.decrementAndGet();
+                    throw rejected;
+                }
+            }
+
+            @Override
+            protected void afterExecute(Runnable task, Throwable failure) {
+                queue.outstanding.decrementAndGet();
+                super.afterExecute(task, failure);
+            }
+        };
         queue.setExecutor(executor);
         executor.allowCoreThreadTimeOut(true);
         return executor;
@@ -265,6 +288,7 @@ public class LocalTunnelEngine {
 
     public enum PayloadFinalKind {
         NONE,
+        OPAQUE_PREFACE,
         HTTP_CONNECT,
         HTTP_REQUEST,
         WEBSOCKET_UPGRADE,
@@ -645,10 +669,8 @@ public class LocalTunnelEngine {
     }
 
     /**
-     * Evaluates whether a tunnel connection has completed a genuine cryptographic key exchange
-     * (bidirectional inner protocol handshake where both uplink and downlink key material are exchanged
-     * rapidly), distinguishing it from fake/blackhole connections where keys are NOT exchanged and
-     * immediate reconnection is necessary.
+     * Legacy byte-count heuristic for stall diagnostics only. It cannot prove
+     * authentication, and is never used to set the verified state.
      */
     public static KeyExchangeAssessment evaluateKeyExchange(
             long uplinkBytes,
@@ -791,12 +813,18 @@ public class LocalTunnelEngine {
     }
 
     public void setPreWarmEnabled(boolean enabled) {
-        this.preWarmEnabled = enabled;
-        if (enabled && isRunning && !reconnectingPaused.get() && tunnelVerified.get()) {
+        this.preWarmEnabled = enabled && !dedicatedStream();
+        if (preWarmEnabled && isRunning && !reconnectingPaused.get() && tunnelVerified.get()) {
             replenishWarmPoolAsync();
-        } else if (!enabled) {
+        } else if (!preWarmEnabled) {
             drainWarmPool();
         }
+    }
+
+    // The inner transport owns all bytes after handoff. Its authentication
+    // state cannot be reattached to a fresh server-side connection.
+    private boolean dedicatedStream() {
+        return settings.isAcceptPayloads() || "openvpn".equalsIgnoreCase(transportNetwork);
     }
 
     public boolean isPreWarmEnabled() {
@@ -1033,9 +1061,9 @@ public class LocalTunnelEngine {
         }
 
         // 1. Validate unsupported protocol/transport combinations
-        if ("udp".equals(net) && (usePayload || useProxy || useTls)) {
+        if ("udp".equals(net) && (usePayload || useProxy || useTls || useFragment)) {
             throw new TunnelException(ErrorCode.UNSUPPORTED_COMBINATION,
-                    "UDP transport does not support Payload, Proxy, or TLS tunnel layers");
+                    "UDP transport cannot use TCP tunnel layers");
         }
         if (("wireguard".equals(proto) || "hysteria".equals(proto) || "hysteria".equals(net) || "kcp".equals(net))
                 && (usePayload || useProxy || useTls)) {
@@ -1052,14 +1080,31 @@ public class LocalTunnelEngine {
         }
 
         // 2. Validate active layer inputs
-        if (usePayload) {
+        boolean preface = vt.isAcceptPayloads();
+        if (preface) {
+            if ("websocket".equals(net)) net = "ws";
+            if ("splithttp".equals(net)) net = "xhttp";
+            switch (net) {
+                case "tcp": case "raw": case "ws": case "httpupgrade":
+                case "grpc": case "xhttp": case "splithttp": case "ssh": case "openvpn":
+                    break;
+                default:
+                    throw new TunnelException(ErrorCode.UNSUPPORTED_COMBINATION,
+                            "Accept Payloads requires a supported TCP transport");
+            }
+            validateAcceptPayload(vt.customPayload);
+        } else if (usePayload) {
+            if (!VortexTunnelSettings.PAYLOAD_MODE_LEGACY.equals(vt.payloadMode)) {
+                throw new TunnelException(ErrorCode.PAYLOAD_INVALID, "Unsupported Payload mode");
+            }
             validatePayloadTemplate(vt.customPayload);
         }
         if (useProxy) {
+            if (preface) validateAcceptProxy(vt.remoteProxy);
             RemoteProxyInfo pInfo = parseRemoteProxy(vt.remoteProxy);
             if (pInfo == null || pInfo.host == null || pInfo.host.isEmpty() || pInfo.port <= 0 || pInfo.port > 65535) {
                 throw new TunnelException(ErrorCode.PROXY_CONNECT_REJECTED,
-                        "Proxy mode is enabled but remote proxy address is invalid: " + vt.remoteProxy);
+                        "Proxy mode is enabled but remote proxy address is invalid");
             }
         }
         if (useFragment) {
@@ -1073,7 +1118,10 @@ public class LocalTunnelEngine {
             }
         }
 
-        boolean effectiveUseTls = (usePayload || useProxy || useFragment) ? useTls : (useTls || "tls".equals(sec));
+        boolean localProtocol = "ssh".equals(proto) || "openvpn".equals(proto)
+                || "ssh".equals(net) || "openvpn".equals(net);
+        boolean effectiveUseTls = preface ? (localProtocol && useTls)
+                : ((usePayload || useProxy || useFragment) ? useTls : (useTls || "tls".equals(sec)));
 
         ConnectionMode mode;
         if (!usePayload && !useProxy && !effectiveUseTls) {
@@ -1103,6 +1151,14 @@ public class LocalTunnelEngine {
                     false, false, false,
                     net, sec
             );
+        }
+
+        if (preface) {
+            // A standalone listener and an integrated listener both remove
+            // exactly one preface. Xray retains its native transport and TLS.
+            String security = localProtocol ? "none" : (useTls ? "tls" : sec);
+            return new TunnelLayerPlan(mode, true, useProxy, effectiveUseTls, useFragment,
+                    PayloadFinalKind.OPAQUE_PREFACE, effectiveUseTls, false, false, net, security);
         }
 
         PayloadFinalKind payloadKind = usePayload
@@ -1158,6 +1214,67 @@ public class LocalTunnelEngine {
         }
         if (openBrackets != 0) {
             throw new TunnelException(ErrorCode.PAYLOAD_INVALID, "Malformed placeholder bracket in payload template");
+        }
+    }
+
+    public static void validateAcceptProxy(String remoteProxy) throws TunnelException {
+        String spec = remoteProxy == null ? "" : remoteProxy.trim();
+        boolean standalone = !spec.contains("://");
+        try {
+            URI uri = new URI(standalone ? "tcp://" + spec : spec);
+            String scheme = uri.getScheme();
+            boolean socks = "socks5".equalsIgnoreCase(scheme) || "socks".equalsIgnoreCase(scheme);
+            if (!standalone && !socks && !"http".equalsIgnoreCase(scheme)) {
+                throw new TunnelException(ErrorCode.UNSUPPORTED_COMBINATION, "Unsupported proxy scheme");
+            }
+            RemoteProxyInfo proxy = parseRemoteProxy(spec);
+            if (uri.getHost() == null || uri.getRawQuery() != null || uri.getRawFragment() != null
+                    || !uri.getRawPath().isEmpty() || proxy == null || proxy.port <= 0 || proxy.port > 65535
+                    || (standalone && (uri.getPort() < 1 || uri.getRawUserInfo() != null))) {
+                throw new TunnelException(ErrorCode.PROXY_CONNECT_REJECTED, "Invalid proxy endpoint");
+            }
+            if (proxy.username != null && (proxy.username.isEmpty()
+                    || (socks && (proxy.username.getBytes(StandardCharsets.UTF_8).length > 255
+                    || proxy.password.getBytes(StandardCharsets.UTF_8).length > 255)))) {
+                throw new TunnelException(ErrorCode.PROXY_AUTH_REQUIRED, "Invalid proxy credentials");
+            }
+        } catch (URISyntaxException e) {
+            // URI exceptions include the possibly credential-bearing input.
+            throw new TunnelException(ErrorCode.PROXY_CONNECT_REJECTED, "Invalid proxy endpoint");
+        }
+    }
+
+    public static void validateAcceptPayload(String template) throws TunnelException {
+        validatePayloadTemplate(template);
+        String expanded = template.replaceAll("(?i)\\[crlf\\]", "\r\n")
+                .replaceAll("(?i)\\[lf\\]", "\n").replaceAll("(?i)\\[cr\\]", "\r");
+        validatePrefaceWire(terminatePreface(normalizeLineEndings(expanded)));
+    }
+
+    private static String normalizeLineEndings(String payload) {
+        return payload.replace("\r\n", "\n").replace('\r', '\n').replace("\n", "\r\n");
+    }
+
+    private static String terminatePreface(String payload) {
+        String wire = SPLITS.matcher(payload).replaceAll("");
+        if (wire.endsWith("\r\n\r\n")) return payload;
+        return payload + (wire.endsWith("\r\n") ? "\r\n" : "\r\n\r\n");
+    }
+
+    // Validate the actual expanded UTF-8 bytes before sending anything. A second
+    // header would be passed verbatim to the backend as application traffic.
+    private static void validatePrefaceWire(String payload) throws TunnelException {
+        String wire = SPLITS.matcher(payload).replaceAll("");
+        int end = wire.indexOf("\r\n\r\n");
+        if (end <= 0 || end != wire.length() - 4 || wire.substring(0, end).trim().isEmpty()
+                || wire.getBytes(StandardCharsets.UTF_8).length > MAX_HTTP_HEADER_BYTES
+                || wire.toLowerCase(Locale.ROOT).contains("[ssl_split]")) {
+            throw new TunnelException(ErrorCode.PAYLOAD_INVALID,
+                    "Accept Payloads requires a single header of at most 64 KiB");
+        }
+        if (PROXY_CREDENTIAL.matcher(wire).find()) {
+            throw new TunnelException(ErrorCode.PAYLOAD_INVALID,
+                    "Proxy credentials must be configured on the proxy");
         }
     }
 
@@ -1492,7 +1609,44 @@ public class LocalTunnelEngine {
                     }
 
                     // Step 2: Execute layered TLS and/or HTTP Payload handshakes according to mode
-                    if (plan.usePayload && !plan.useTls) {
+                    if (plan.payloadKind == PayloadFinalKind.OPAQUE_PREFACE) {
+                        if (hasProxy && settings.remoteProxy.trim().regionMatches(true, 0, "http://", 0, 7)) {
+                            notifyPhase("PROXY_HANDSHAKE");
+                            transitionState(TunnelState.PROXY_AUTHENTICATION);
+                            remoteSocket.setSoTimeout(proxyHandshakeTimeoutMs);
+                            performHttpProxyConnect(remoteSocket, proxyInfo, serverHost, serverPort, shouldLogVerbose);
+                            transitionState(TunnelState.PROXY_TUNNEL_ESTABLISHED);
+                        }
+                        notifyPhase("TRANSPORT_HANDSHAKE");
+                        transitionState(TunnelState.HTTP_HANDSHAKE);
+                        remoteSocket.setSoTimeout(httpHandshakeTimeoutMs);
+                        FormattedPayloadResult preface = buildFormattedPayload(settings.customPayload,
+                                serverHost, serverPort, settings.sni, null, plan.payloadKind);
+                        validatePrefaceWire(preface.payload);
+                        sendPayload(wrapFragmentingOutputStreamIfNeeded(remoteSocket.getOutputStream(), false),
+                                preface.payload);
+                        // Do not prefetch any bytes before wrapping the same socket in TLS.
+                        // For a raw handoff the relay owns this exact pushback stream.
+                        relayIn = new PushbackInputStream(remoteSocket.getInputStream(), MAX_HTTP_HEADER_BYTES);
+                        finalHsResult = readPrefaceResponse(plan.engineOwnsTls
+                                ? remoteSocket.getInputStream() : relayIn, shouldLogVerbose);
+                        transitionState(TunnelState.PROXY_TUNNEL_ESTABLISHED);
+                        relaySocket = remoteSocket;
+                        if (plan.engineOwnsTls) {
+                            notifyPhase("TLS_HANDSHAKE");
+                            transitionState(TunnelState.INNER_TLS_HANDSHAKE);
+                            tlsOrPlainSocket = wrapInTls(remoteSocket, serverHost, serverPort,
+                                    resolveEffectiveSni(settings.sni), settings.tlsVersion,
+                                    settings.allowInsecure, shouldLogVerbose);
+                            activeSockets.add(tlsOrPlainSocket);
+                            transitionState(TunnelState.INNER_TLS_VERIFIED);
+                            relaySocket = tlsOrPlainSocket;
+                            relayIn = new PushbackInputStream(relaySocket.getInputStream(), MAX_HTTP_HEADER_BYTES);
+                            relayOut = relaySocket.getOutputStream();
+                        } else {
+                            relayOut = wrapFragmentingOutputStreamIfNeeded(remoteSocket.getOutputStream(), true);
+                        }
+                    } else if (plan.usePayload && !plan.useTls) {
                         // PAYLOAD_ONLY or PROXY_PAYLOAD
                         notifyPhase(hasProxy && !proxyInfo.isSocks5 ? "PROXY_HANDSHAKE" : "TRANSPORT_HANDSHAKE");
                         transitionState(hasProxy && !proxyInfo.isSocks5 ? TunnelState.PROXY_AUTHENTICATION : TunnelState.HTTP_HANDSHAKE);
@@ -1528,6 +1682,7 @@ public class LocalTunnelEngine {
                                 performHttpProxyConnect(remoteSocket, proxyInfo, serverHost, serverPort, shouldLogVerbose);
                                 transitionState(TunnelState.PROXY_TUNNEL_ESTABLISHED);
                             } catch (Exception proxyConnectErr) {
+                                if (dedicatedStream()) throw proxyConnectErr;
                                 // Clean-IP / Bug-Host fallback: if the user entered a direct TLS front-end IP/domain
                                 // in Remote Proxy with TLS/SNI enabled (and no Payload), the endpoint expects a direct
                                 // TLS ClientHello rather than a plaintext HTTP CONNECT. Reconnect and perform direct TLS.
@@ -1786,7 +1941,7 @@ public class LocalTunnelEngine {
             rec.alpn = ("http/1.1".equals(lastNegotiatedAlpn) || "h2".equals(lastNegotiatedAlpn))
                     ? lastNegotiatedAlpn : "-";
             rec.requestNumber = 1;
-            rec.responseStatus = hsResult != null ? hsResult.finalStatusCode : 200;
+            rec.responseStatus = hsResult != null ? hsResult.finalStatusCode : 0;
             rec.responseLayer = hsResult != null ? hsResult.responseLayer : mode.name();
             rec.currentState = tunnelState.name();
             rec.handshakeDurationMs = handshakeDurationMs;
@@ -1892,6 +2047,7 @@ public class LocalTunnelEngine {
     }
 
     private WarmUpstreamConnection dialSingleUpstreamConnection(boolean shouldLogVerbose) throws IOException {
+        if (dedicatedStream()) throw new IOException("Transport requires a fresh client connection");
         TunnelLayerPlan plan = buildLayerPlan("tunnel", transportNetwork, settings.useTls ? "tls" : "none", settings);
         RemoteProxyInfo proxyInfo = plan.useProxy ? parseRemoteProxy(settings.remoteProxy) : null;
         boolean isSameEndpointTlsOnly = !plan.usePayload && plan.useTls && proxyInfo != null
@@ -2076,11 +2232,13 @@ public class LocalTunnelEngine {
         } else {
             socket.bind(new InetSocketAddress(0));
         }
-        if (socketProtect != null) {
-            socketProtect.protectSocket(socket);
-        }
         try {
+            if (socketProtect != null) socketProtect.protectSocket(socket);
             socket.connect(new InetSocketAddress(targetAddress, port), connectTimeoutMs);
+        } catch (IllegalStateException e) {
+            activeSockets.remove(socket);
+            closeQuietly(socket);
+            throw new TunnelException(ErrorCode.SOCKET_PROTECTION_FAILED, "Could not protect transport socket", e);
         } catch (SocketTimeoutException ste) {
             activeSockets.remove(socket);
             closeQuietly(socket);
@@ -2427,6 +2585,9 @@ public class LocalTunnelEngine {
     }
 
     private void performHttpProxyConnect(Socket socket, RemoteProxyInfo proxyInfo, String targetHost, int targetPort, boolean shouldLogVerbose) throws IOException {
+        if (targetHost.indexOf('\r') >= 0 || targetHost.indexOf('\n') >= 0) {
+            throw new TunnelException(ErrorCode.PROXY_CONNECT_REJECTED, "Invalid CONNECT destination");
+        }
         StringBuilder req = new StringBuilder();
         String hostPort = formatHostPort(targetHost, targetPort);
         req.append("CONNECT ").append(hostPort).append(" HTTP/1.1\r\n");
@@ -2440,6 +2601,17 @@ public class LocalTunnelEngine {
         String connectStr = req.toString();
         socket.getOutputStream().write(connectStr.getBytes(StandardCharsets.US_ASCII));
         socket.getOutputStream().flush();
+
+        if (dedicatedStream()) {
+            // This negotiation is independent of the opaque application preface.
+            // Read only through CRLFCRLF, as a second parser or TLS will take over.
+            String header = readSingleHttpHeader(socket.getInputStream());
+            int status = responseStatus(header);
+            if (status / 100 != 2 || closesConnection(header)) {
+                throw rejectedStage(status, header);
+            }
+            return;
+        }
 
         PushbackInputStream proxyIn = new PushbackInputStream(socket.getInputStream(), 65536);
         FormattedPayloadResult fp = new FormattedPayloadResult(connectStr, 1, PayloadFinalKind.HTTP_CONNECT, null);
@@ -2488,7 +2660,7 @@ public class LocalTunnelEngine {
 
             byte[] authResp = new byte[2];
             readFully(in, authResp, 2);
-            if (authResp[1] != 0x00) {
+            if (authResp[0] != 0x01 || authResp[1] != 0x00) {
                 throw new TunnelException(ErrorCode.PROXY_AUTH_REQUIRED, "SOCKS5 authentication failed (status=" + authResp[1] + ")");
             }
         } else if (method != 0x00) {
@@ -2497,6 +2669,9 @@ public class LocalTunnelEngine {
 
         // Send SOCKS5 CONNECT request using domain ATYP (0x03)
         byte[] hostBytes = targetHost.getBytes(StandardCharsets.US_ASCII);
+        if (hostBytes.length == 0 || hostBytes.length > 255) {
+            throw new TunnelException(ErrorCode.PROXY_CONNECT_REJECTED, "Invalid SOCKS5 destination");
+        }
         ByteArrayOutputStream connReq = new ByteArrayOutputStream();
         connReq.write(0x05);
         connReq.write(0x01); // CONNECT
@@ -2511,7 +2686,7 @@ public class LocalTunnelEngine {
 
         byte[] connHdr = new byte[4];
         readFully(in, connHdr, 4);
-        if (connHdr[1] != 0x00) {
+        if (connHdr[0] != 0x05 || connHdr[1] != 0x00 || connHdr[2] != 0x00) {
             throw new TunnelException(ErrorCode.PROXY_CONNECT_REJECTED, "SOCKS5 CONNECT rejected with reply code: " + connHdr[1]);
         }
         int atyp = connHdr[3] & 0xFF;
@@ -2523,6 +2698,8 @@ public class LocalTunnelEngine {
             discardBytes(in, len + 2);
         } else if (atyp == 0x04) {
             discardBytes(in, 16 + 2);
+        } else {
+            throw new TunnelException(ErrorCode.PROXY_CONNECT_REJECTED, "Invalid SOCKS5 address type");
         }
     }
 
@@ -2534,11 +2711,8 @@ public class LocalTunnelEngine {
             SSLSocketFactory factory = this.customSslSocketFactory;
             if (factory == null) {
                 SSLContext sslContext = SSLContext.getInstance("TLS");
-                // In SNI / Bug-Host tunneling (SSL/TLS -> SSH / OpenVPN / V2Ray), the server certificate
-                // (e.g. CN=vpn.xserver.cc.cd or self-signed VPS cert) deliberately differs from the spoofed
-                // carrier bug-host SNI (e.g. smarty.uk). Always use trustAllCerts at the SSLContext layer
-                // and enforce explicit SHA-256 certificate pinning below when pinnedCertSha256 is set.
-                TrustManager[] trustManagers = Utils.trustAllCerts;
+                // Strict OpenVPN and Accept Payloads use the platform CA store.
+                TrustManager[] trustManagers = dedicatedStream() && !allowInsecure ? null : Utils.trustAllCerts;
                 sslContext.init(null, trustManagers, secureRandom);
                 factory = sslContext.getSocketFactory();
             }
@@ -2558,7 +2732,10 @@ public class LocalTunnelEngine {
             }
 
             String effectiveSni = (sniHost != null && !sniHost.isEmpty()) ? sniHost : host;
-            SSLSocket sslSocket = (SSLSocket) factory.createSocket(baseSocket, effectiveSni, port, true);
+            boolean verifyIdentity = dedicatedStream() && !allowInsecure && !skipHostnameVerificationForTesting;
+            String explicitVerifyName = (settings.verifyPeerCertByName != null) ? settings.verifyPeerCertByName.trim() : "";
+            String peer = verifyIdentity && !explicitVerifyName.isEmpty() ? explicitVerifyName : effectiveSni;
+            SSLSocket sslSocket = (SSLSocket) factory.createSocket(baseSocket, peer, port, true);
             sslSocket.setSoTimeout(HANDSHAKE_READ_TIMEOUT_MS);
 
             if ("TLSv1.3".equalsIgnoreCase(tlsVersion)) {
@@ -2574,6 +2751,7 @@ public class LocalTunnelEngine {
             }
 
             SSLParameters sslParams = sslSocket.getSSLParameters();
+            if (verifyIdentity) sslParams.setEndpointIdentificationAlgorithm("HTTPS");
             try {
                 if (!isIpLiteral(effectiveSni)) {
                     sslParams.setServerNames(Collections.singletonList(new SNIHostName(effectiveSni)));
@@ -2584,7 +2762,7 @@ public class LocalTunnelEngine {
                     || "ws-framed".equalsIgnoreCase(transportNetwork)
                     || "httpupgrade".equalsIgnoreCase(transportNetwork)
                     || "xhttp".equalsIgnoreCase(transportNetwork)
-                    || settings.usePayload;
+                    || (settings.usePayload && !settings.isAcceptPayloads());
             if (offerHttpAlpn) {
                 try {
                     sslParams.setApplicationProtocols(new String[]{"http/1.1"});
@@ -2618,15 +2796,12 @@ public class LocalTunnelEngine {
                 lastTlsVerifyStatus = "PIN_VERIFIED";
             }
 
-            // In SNI / Bug-Host mode, effectiveSni is a spoofed carrier bug host (e.g. smarty.uk) while
-            // the origin server presents its own certificate (e.g. CN=vpn.xserver.cc.cd).
-            // Only enforce strict hostname verification if allowInsecure is false AND the user explicitly
-            // configured a separate verifyPeerCertByName (vcn) distinct from the spoofed SNI.
-            String explicitVerifyName = (settings.verifyPeerCertByName != null) ? settings.verifyPeerCertByName.trim() : "";
             boolean hasExplicitDistinctVcn = !explicitVerifyName.isEmpty()
                     && !explicitVerifyName.equalsIgnoreCase(effectiveSni)
                     && !isIpLiteral(explicitVerifyName);
-            if (!allowInsecure && !skipHostnameVerificationForTesting && hasExplicitDistinctVcn) {
+            if (verifyIdentity) {
+                if (!"PIN_VERIFIED".equals(lastTlsVerifyStatus)) lastTlsVerifyStatus = "STRICT_CA_VERIFIED";
+            } else if (!allowInsecure && !skipHostnameVerificationForTesting && hasExplicitDistinctVcn) {
                 HostnameVerifier verifier = HttpsURLConnection.getDefaultHostnameVerifier();
                 if (!verifier.verify(explicitVerifyName, session)) {
                     lastTlsVerifyStatus = "HOSTNAME_MISMATCH";
@@ -2790,7 +2965,8 @@ public class LocalTunnelEngine {
     }
 
     public String formatPayload(String rawPayload, String sHost, int sPort, String sniHost, String proxyAuthHeader) {
-        PayloadFinalKind kind = classifyFinalPayloadRequest(rawPayload, transportNetwork);
+        PayloadFinalKind kind = settings.isAcceptPayloads() ? PayloadFinalKind.OPAQUE_PREFACE
+                : classifyFinalPayloadRequest(rawPayload, transportNetwork);
         return buildFormattedPayload(rawPayload, sHost, sPort, sniHost, proxyAuthHeader, kind).payload;
     }
 
@@ -2851,8 +3027,14 @@ public class LocalTunnelEngine {
             p = replaceIgnoreCase(p, "[ws_key]", generatedKey);
         }
 
-        // Normalize bare LF/CR into standard HTTP CRLF and normalize whitespace-only blank lines ("[lf] [lf]")
-        p = p.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n");
+        p = normalizeLineEndings(p);
+        if (finalKind == PayloadFinalKind.OPAQUE_PREFACE) {
+            // The listener strips exactly one user-supplied header, independent
+            // of any GET, CONNECT or Upgrade text it contains.
+            return new FormattedPayloadResult(terminatePreface(p), 1, finalKind, null,
+                    Collections.singletonList("PREFACE"));
+        }
+        // Legacy templates normalize whitespace-only blank lines ("[lf] [lf]").
         p = p.replaceAll("\\r\\n[ \\t]+\\r\\n", "\r\n\r\n");
 
         if (proxyAuthHeader != null && !proxyAuthHeader.isEmpty()) {
@@ -3051,13 +3233,12 @@ public class LocalTunnelEngine {
     }
 
     private void sendPayload(OutputStream out, String payload) throws IOException, InterruptedException {
-        Pattern splitPattern = Pattern.compile("(?i)(\\[split\\]|\\[delay_split\\]|\\[instant_split\\])");
-        Matcher matcher = splitPattern.matcher(payload);
+        Matcher matcher = SPLITS.matcher(payload);
 
         int lastIndex = 0;
         while (matcher.find()) {
             String segment = payload.substring(lastIndex, matcher.start());
-            String delimiter = matcher.group(1);
+            String delimiter = matcher.group();
             lastIndex = matcher.end();
 
             if (!segment.isEmpty()) {
@@ -3402,6 +3583,63 @@ public class LocalTunnelEngine {
      * RFC 6455 Sec-WebSocket-Accept verification, Retry-After parsing on 429/503, and zero-loss preservation
      * of trailing TLS/WebSocket/protocol bytes in the PushbackInputStream.
      */
+    private static int responseStatus(String headers) throws TunnelException {
+        int end = headers.indexOf("\r\n");
+        String first = end < 0 ? "" : headers.substring(0, end);
+        if (!first.matches("HTTP/1\\.[01] [1-5][0-9][0-9](?:[ \\t].*)?")) {
+            throw new TunnelException(ErrorCode.PROXY_CONNECT_REJECTED, "Malformed HTTP status line");
+        }
+        return Integer.parseInt(first.substring(9, 12));
+    }
+
+    private static boolean closesConnection(String headers) {
+        return containsHeaderToken(extractHeaderValue(headers, "Connection"), "close")
+                || containsHeaderToken(extractHeaderValue(headers, "Proxy-Connection"), "close");
+    }
+
+    private static TunnelException rejectedStage(int status, String headers) {
+        ErrorCode error = ErrorCode.PROXY_CONNECT_REJECTED;
+        if (status == 401 || status == 407) error = ErrorCode.PROXY_AUTH_REQUIRED;
+        else if (status / 100 == 3) error = ErrorCode.HTTP_REDIRECT_UNSUPPORTED;
+        else if (status == 429) error = ErrorCode.RATE_LIMITED;
+        else if (status / 100 == 5) error = ErrorCode.SERVER_ERROR;
+        long retry = (status == 429 || status == 503) ? parseRetryAfterMs(headers) : 0L;
+        return new TunnelException(error, "HTTP negotiation rejected (" + status + ")", status, retry);
+    }
+
+    private HandshakeResult readPrefaceResponse(InputStream in, boolean verbose) throws IOException {
+        String headers = readSingleHttpHeader(in);
+        int status = responseStatus(headers);
+        if (verbose) VortexLogManager.log("Payload", "Preface response " + status);
+        if (status != 101 || !headers.startsWith("HTTP/1.1 ") || closesConnection(headers)) {
+            throw rejectedStage(status, headers);
+        }
+        boolean upgrade = false;
+        boolean connection = false;
+        for (String line : headers.substring(headers.indexOf("\r\n") + 2).split("\r\n")) {
+            int colon = line.indexOf(':');
+            if (colon < 1 || line.charAt(0) <= ' ') throw rejectedStage(status, headers);
+            String name = line.substring(0, colon).trim().toLowerCase(Locale.ROOT);
+            String value = line.substring(colon + 1).trim();
+            switch (name) {
+                case "upgrade":
+                    upgrade |= containsHeaderToken(value, "websocket");
+                    break;
+                case "connection":
+                    if (containsHeaderToken(value, "close")) throw rejectedStage(status, headers);
+                    connection |= containsHeaderToken(value, "upgrade");
+                    break;
+                case "sec-websocket-accept":
+                case "transfer-encoding":
+                case "content-length":
+                    // A native WS handshake or an HTTP body cannot be handed off as raw transport.
+                    throw rejectedStage(status, headers);
+            }
+        }
+        if (!upgrade || !connection) throw rejectedStage(status, headers);
+        return new HandshakeResult(false, status, "HTTP/1.1", "PAYLOAD", "PENDING_CORE_AUTH");
+    }
+
     public HandshakeResult consumeHttpHandshakeResponses(
             PushbackInputStream in,
             FormattedPayloadResult fp,
@@ -3414,6 +3652,9 @@ public class LocalTunnelEngine {
             PushbackInputStream in,
             FormattedPayloadResult fp,
             boolean shouldLogVerbose) throws IOException {
+        if (fp.finalKind == PayloadFinalKind.OPAQUE_PREFACE) {
+            return readPrefaceResponse(in, shouldLogVerbose);
+        }
         int expectedRequests = Math.max(1, fp.expectedResponses);
         String lastHttpVer = "HTTP/1.1";
         boolean useRfc6455Framing = ("ws".equalsIgnoreCase(transportNetwork) || "ws-framed".equalsIgnoreCase(transportNetwork))
@@ -4086,7 +4327,7 @@ public class LocalTunnelEngine {
                     lastRelayActivityTimeMs.set(now);
                     streamUplinkBytes.addAndGet(n);
                     totalBytesUplink.addAndGet(n);
-                    if (streamDownlinkBytes.get() > 0L) {
+                    if (dedicatedStream() || streamDownlinkBytes.get() > 0L) {
                         // Lock-free fast path once bidirectional stream is established (zero replayLock or ioctl contention)
                         OutputStream curOut = activeRemoteOutRef.get();
                         if (curOut != null) {
@@ -4178,10 +4419,10 @@ public class LocalTunnelEngine {
                 // If the remote proxy leaked a Cloudflare challenge script (e.g. window.__CF$cv$params,
                 // /cdn-cgi/challenge-platform/scripts/jsd/main.js, <!DOCTYPE html) instead of genuine protocol bytes,
                 // intercept it BEFORE writing to clientSocket (SSH / Xray) and trigger instant Zero-Drop failover!
-                boolean contaminatedFirstChunk = (n > 0 && streamDownlinkBytes.get() == 0L
+                boolean contaminatedFirstChunk = (!dedicatedStream() && n > 0 && streamDownlinkBytes.get() == 0L
                         && isContaminatedChallengeOrHtmlPayload(buffer, 0, n));
                 if (n == -1 || contaminatedFirstChunk) {
-                    if (streamDownlinkBytes.get() == 0L
+                    if (!dedicatedStream() && streamDownlinkBytes.get() == 0L
                             && zeroDropReplayAttempts < 2
                             && isRunning
                             && !reconnectingPaused.get()
@@ -4197,12 +4438,7 @@ public class LocalTunnelEngine {
                                 replayPayload = initialUplinkCapture.toByteArray();
                             }
                         }
-                        boolean isOpenVpnProbeReset = !contaminatedFirstChunk
-                                && replayPayload.length == 16
-                                && replayPayload[0] == 0x00
-                                && replayPayload[1] == 0x0E
-                                && (replayPayload[2] & 0xF8) == 0x38;
-                        if (!isOpenVpnProbeReset && (replayPayload.length > 0 || contaminatedFirstChunk)) {
+                        if (replayPayload.length > 0 || contaminatedFirstChunk) {
                             zeroDropReplayAttempts++;
                             try {
                                 WarmUpstreamConnection replacement = dialSingleUpstreamConnection(false);
@@ -4245,11 +4481,8 @@ public class LocalTunnelEngine {
                         && streamKeyExchangeRecorded.compareAndSet(false, true)) {
                     long baseMs = firstUplinkTimeMs.get() > 0L ? firstUplinkTimeMs.get() : streamStartMs;
                     lastKeyExchangeLatencyMs.set(Math.max(0L, now - baseMs));
-                    keyExchangeVerified.set(true);
+                    // Transport traffic is not proof of inner authentication.
                     stalledKeyExchangeCount.set(0);
-                    if (!tunnelVerified.get()) {
-                        transitionState(TunnelState.KEY_EXCHANGE);
-                    }
                 }
                 out.write(buffer, 0, n);
             }
@@ -4496,11 +4729,8 @@ public class LocalTunnelEngine {
                                 && streamKeyExchangeRecorded.compareAndSet(false, true)) {
                             long baseMs = firstUplinkTimeMs.get() > 0L ? firstUplinkTimeMs.get() : streamStartMs;
                             lastKeyExchangeLatencyMs.set(Math.max(0L, System.currentTimeMillis() - baseMs));
-                            keyExchangeVerified.set(true);
+                            // Transport traffic is not proof of inner authentication.
                             stalledKeyExchangeCount.set(0);
-                            if (!tunnelVerified.get()) {
-                                transitionState(TunnelState.KEY_EXCHANGE);
-                            }
                         }
                         remaining -= r;
                     }

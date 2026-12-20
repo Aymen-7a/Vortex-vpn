@@ -69,6 +69,7 @@ public class OpenVpnActivity extends AppCompatActivity {
     private LinearLayout layoutTlsFields;
 
     private TextInputEditText editPayload;
+    private PayloadModeControl payloadMode;
     private TextInputEditText editRemoteProxy;
     private TextInputEditText editSni;
     private AutoCompleteTextView spinnerTlsVersion;
@@ -146,6 +147,7 @@ public class OpenVpnActivity extends AppCompatActivity {
         layoutTlsFields = findViewById(R.id.layout_tls_fields);
 
         editPayload = findViewById(R.id.edit_payload);
+        payloadMode = new PayloadModeControl(this);
         editRemoteProxy = findViewById(R.id.edit_remote_proxy);
         editSni = findViewById(R.id.edit_sni);
         spinnerTlsVersion = findViewById(R.id.spinner_tls_version);
@@ -255,6 +257,7 @@ public class OpenVpnActivity extends AppCompatActivity {
                         chipProxy.setChecked(outbound.vortexTunnel.useProxy);
                     }
                     chipTls.setChecked(outbound.vortexTunnel.useTls);
+                    payloadMode.restore(outbound.vortexTunnel);
                     editPayload.setText(outbound.vortexTunnel.customPayload);
                     editRemoteProxy.setText(outbound.vortexTunnel.remoteProxy);
                     editSni.setText(outbound.vortexTunnel.sni);
@@ -602,14 +605,7 @@ public class OpenVpnActivity extends AppCompatActivity {
             String customPayload = editPayload.getText() != null ? editPayload.getText().toString() : "";
             String remoteProxy = editRemoteProxy.getText() != null ? editRemoteProxy.getText().toString().trim() : "";
 
-            if (usePayload && customPayload.trim().isEmpty()) {
-                editPayload.setError("Payload cannot be empty when Payload mode is enabled");
-                return null;
-            }
-            if (useProxy && !ProxyActivity.isValidHostPortSpec(remoteProxy)) {
-                editRemoteProxy.setError("Valid Host:Port is required when Proxy mode is enabled");
-                return null;
-            }
+            if (!payloadMode.validate(usePayload, useProxy)) return null;
             if (fragmentEnabled && editFragLength != null && editFragInterval != null) {
                 String fragLen = editFragLength.getText() != null ? editFragLength.getText().toString().trim() : "";
                 String fragInt = editFragInterval.getText() != null ? editFragInterval.getText().toString().trim() : "";
@@ -627,6 +623,7 @@ public class OpenVpnActivity extends AppCompatActivity {
 
             VortexTunnelSettings vt = new VortexTunnelSettings();
             vt.usePayload = usePayload;
+            vt.payloadMode = payloadMode.selectedMode();
             vt.useProxy = useProxy;
             vt.proxyEnabled = useProxy;
             vt.useTls = useTls;

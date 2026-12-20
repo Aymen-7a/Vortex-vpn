@@ -1,3 +1,5 @@
+//go:build android
+
 package main
 
 /*
@@ -28,7 +30,7 @@ func log(msg string) {
 
 func recvFd() int {
 	buf := make([]byte, syscall.CmsgSpace(4))
-	_, n, _, _, err := ipcConn.ReadMsgUnix(nil, buf)
+	_, n, _, _, err := ipcConn.ReadMsgUnix(make([]byte, 1), buf)
 	if err != nil {
 		panic(fmt.Errorf("recv from ipc conn: %w", err))
 	}
@@ -55,29 +57,23 @@ func recvFd() int {
 var (
 	ipcWriteLock sync.Mutex
 
-	protectLock     sync.Mutex
-	protectDone     = make(chan int, 1)
+	protection      protector
 	findProcessLock sync.Mutex
 	findProcessDone = make(chan int, 1) // uid
 )
 
-func protectFd(fd uintptr) {
-	protectLock.Lock()
-	defer protectLock.Unlock()
-
+func sendOpenVpnEvent(slot uint32, code string) {
 	ipcWriteLock.Lock()
-	err := sendProtectRequest(ipcConn, int(fd))
-	ipcWriteLock.Unlock()
-	if err != nil {
-		log(fmt.Sprintf("protectFd %d send error: %v", fd, err))
-		return
-	}
+	defer ipcWriteLock.Unlock()
+	fmt.Fprintf(ipcConn, "ovpn_event %d %s\n", slot, code)
+}
 
-	select {
-	case <-protectDone:
-	case <-time.After(5 * time.Second):
-		log(fmt.Sprintf("protectFd %d ack timeout", fd))
-	}
+func protectFd(fd uintptr) bool {
+	return protection.request(func(seq uint64) error {
+		ipcWriteLock.Lock()
+		defer ipcWriteLock.Unlock()
+		return sendProtectRequest(ipcConn, int(fd), seq)
+	}, 5*time.Second)
 }
 
 func main() {
@@ -169,10 +165,11 @@ ipcLoop:
 		case "pong":
 			// heartbeat acknowledged
 
-		case "protect_ack":
-			select {
-			case protectDone <- 1:
-			default:
+		case "protect_ack", "protect_failed":
+			if len(splits) == 2 {
+				if id, e := strconv.ParseUint(splits[1], 10, 64); e == nil {
+					protection.reply(id, splits[0] == "protect_ack")
+				}
 			}
 
 		case "stop":
@@ -191,9 +188,12 @@ ipcLoop:
 			}
 
 		case "stats":
-			up, down := vortexcoreStats()
+			up, down, vu, vd, available := trafficStats()
+			if !available {
+				continue
+			}
 			ipcWriteLock.Lock()
-			_, err := fmt.Fprintf(ipcConn, "stats_resp %d %d\n", up, down)
+			_, err := fmt.Fprintf(ipcConn, "stats_resp %d %d %d %d\n", up, down, vu, vd)
 			ipcWriteLock.Unlock()
 			if err != nil {
 				log("ipc write stats_resp error: " + err.Error())

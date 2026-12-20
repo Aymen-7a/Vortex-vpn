@@ -45,6 +45,7 @@ import com.github.vortexvpn.tunnel.LocalTunnelEngine.PayloadFinalKind;
 import com.github.vortexvpn.tunnel.LocalTunnelEngine.TunnelException;
 import com.github.vortexvpn.tunnel.LocalTunnelEngine.TunnelLayerPlan;
 import com.github.vortexvpn.tunnel.OpenVpnTunnelEngine;
+import com.github.vortexvpn.tunnel.OpenVpnProfile;
 import com.github.vortexvpn.tunnel.VortexLogManager;
 import com.github.vortexvpn.tunnel.VortexLogManager.ErrorCode;
 import com.github.vortexvpn.tunnel.VortexTunnelSettings;
@@ -232,7 +233,7 @@ public class TunnelEngineOverhaulTest {
             assertEquals(ErrorCode.UNSUPPORTED_COMBINATION, e.errorCode);
         }
 
-        // 2. OpenVpnTunnelEngine.start() with UDP + Proxy enabled
+        // 2. The service must reject UDP + Proxy before launching the native outbound
         OpenVpnSettings ovpnUdp = new OpenVpnSettings();
         ovpnUdp.proto = "udp";
         ovpnUdp.remoteHostPort = "127.0.0.1:1194";
@@ -240,9 +241,8 @@ public class TunnelEngineOverhaulTest {
         vtProxy.useProxy = true;
         vtProxy.proxyEnabled = true;
         vtProxy.remoteProxy = "127.0.0.1:8080";
-        OpenVpnTunnelEngine ovpnEngine = new OpenVpnTunnelEngine(null, ovpnUdp, vtProxy, "127.0.0.1", 1194);
         try {
-            ovpnEngine.start();
+            LocalTunnelEngine.buildLayerPlan("openvpn-udp", ovpnUdp.proto, "none", vtProxy);
             fail("Expected UNSUPPORTED_COMBINATION when starting OpenVPN UDP with Proxy");
         } catch (Exception e) {
             assertTrue(e instanceof TunnelException);
@@ -2925,21 +2925,14 @@ public class TunnelEngineOverhaulTest {
             assertEquals(trailingPayload, new String(buf200, StandardCharsets.ISO_8859_1));
         }
 
-        // Verify OpenVPN TCP control frame validation & rejection of leaked Cloudflare/HTML challenges
-        byte[] validOvpnServerReset = new byte[]{
-                0x00, 0x1A, // 2-byte big-endian length = 26 bytes
-                0x40,       // P_CONTROL_HARD_RESET_SERVER_V2 (8 << 3 = 0x40)
-                0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, // server session id
-                0x01, 0x00, 0x00, 0x00, 0x00
-        };
-        assertTrue("Valid OpenVPN TCP P_CONTROL_HARD_RESET_SERVER_V2 frame must be accepted",
-                com.github.vortexvpn.tunnel.OpenVpnTunnelEngine.isValidOpenVpnTcpServerControlPacket(
-                        validOvpnServerReset, 0, validOvpnServerReset.length));
-
-        byte[] leakedHtmlIntoOvpn = "<html><body>403 Forbidden</body></html>".getBytes(StandardCharsets.ISO_8859_1);
-        assertFalse("Leaked HTML/Cloudflare challenge must NEVER be mistaken for an OpenVPN TCP control frame",
-                com.github.vortexvpn.tunnel.OpenVpnTunnelEngine.isValidOpenVpnTcpServerControlPacket(
-                        leakedHtmlIntoOvpn, 0, leakedHtmlIntoOvpn.length));
+        // A reset or an HTTP reply can never signal a completed OpenVPN session.
+        // The native integration test also sends both to the real client.
+        for (String invalid : new String[]{"P_CONTROL_HARD_RESET_SERVER_V2", "<html>403</html>"}) {
+            OpenVpnTunnelEngine session = new OpenVpnTunnelEngine();
+            session.acceptEvent(invalid);
+            assertFalse(session.isSessionReady());
+            assertEquals(ErrorCode.OPENVPN_TRANSPORT_FAILED, session.failure());
+        }
     }
 
     @Test
@@ -3221,21 +3214,23 @@ public class TunnelEngineOverhaulTest {
                     chunkStr.contains("smarty.uk"));
         }
 
-        // 2. Verify OpenVpnTunnelEngine auto-extracts remoteHostPort, proto, and inline credentials from ovpnConfig
+        // 2. Verify OpenVpnProfile auto-extracts remoteHostPort, proto, and inline credentials from ovpnConfig
         com.github.vortexvpn.xrayconfig.OpenVpnSettings ovpnSettings = new com.github.vortexvpn.xrayconfig.OpenVpnSettings();
         ovpnSettings.remoteHostPort = "";
         ovpnSettings.username = "";
         ovpnSettings.password = "";
-        ovpnSettings.ovpnConfig = "client\nproto tcp-client\nremote 1smarty.uk.myclaude.co.uk 443\n<auth-user-pass>\nay\nsecret123\n</auth-user-pass>\n";
+        String sample = java.util.UUID.randomUUID().toString();
+        ovpnSettings.ovpnConfig = "client\nproto tcp-client\nremote vpn.test 443\n<auth-user-pass>\nloopback\n" + sample + "\n</auth-user-pass>\n";
 
-        com.github.vortexvpn.tunnel.OpenVpnTunnelEngine ovpnEngine =
-                new com.github.vortexvpn.tunnel.OpenVpnTunnelEngine(null, ovpnSettings, fragSettings, "127.0.0.1", 443);
-        assertEquals("1smarty.uk.myclaude.co.uk:443", ovpnSettings.remoteHostPort);
-        assertEquals("tcp", ovpnSettings.proto);
-        assertEquals("ay", ovpnSettings.username);
-        assertEquals("secret123", ovpnSettings.password);
-        assertEquals(0L, ovpnEngine.getTotalBytesDownlink());
-        assertEquals(0L, ovpnEngine.getTotalBytesUplink());
+        ovpnSettings.ovpnConfig += "<ca>\nTEST CA\n</ca>\n";
+        OpenVpnProfile profile = OpenVpnProfile.prepare(ovpnSettings);
+        assertEquals("vpn.test", profile.host);
+        assertEquals(443, profile.port);
+        assertEquals("tcp", profile.proto);
+        assertEquals("loopback", profile.username);
+        assertEquals(sample, profile.password);
+        assertFalse(profile.profile.contains(sample));
+        assertFalse(new OpenVpnTunnelEngine().isSessionReady());
     }
 
     @Test
@@ -3280,22 +3275,20 @@ public class TunnelEngineOverhaulTest {
                 assertTrue("Stopping an incomplete Direct SSH connection must complete in < 500ms (took " + sshStopElapsedMs + "ms)",
                         sshStopElapsedMs < 500L);
 
-                // 2. Direct OpenVPN TCP incomplete connection -> abortInFlightHandshake() + stop() must finish in < 500ms
-                com.github.vortexvpn.xrayconfig.OpenVpnSettings ovpnSettings = new com.github.vortexvpn.xrayconfig.OpenVpnSettings();
-                ovpnSettings.remoteHostPort = "127.0.0.1:" + hangingPort;
-                ovpnSettings.proto = "tcp";
-                ovpnSettings.username = "ay";
-                ovpnSettings.password = "pass";
-
-                com.github.vortexvpn.tunnel.OpenVpnTunnelEngine ovpnEngine =
-                        new com.github.vortexvpn.tunnel.OpenVpnTunnelEngine(null, ovpnSettings, directSettings, "127.0.0.1", hangingPort);
-                ovpnEngine.start();
-                Thread.sleep(120); // Let background handshake thread enter initiateOpenVpnSession()
-
+                // 2. Android must release all waiters while OpenVPN 3 is still dialing.
+                // The native socket cancellation is also exercised in the Go tests.
+                OpenVpnTunnelEngine ovpnEngine = new OpenVpnTunnelEngine();
+                java.util.concurrent.FutureTask<Boolean> waiting =
+                        new java.util.concurrent.FutureTask<>(() -> ovpnEngine.waitForInitialHandshake(8000));
+                Thread waiter = new Thread(waiting);
+                waiter.start();
+                Thread.sleep(120);
+                assertFalse(waiting.isDone());
                 long t1 = System.currentTimeMillis();
-                ovpnEngine.abortInFlightHandshake();
-                boolean ovpnWaitResult = ovpnEngine.waitForInitialHandshake(8000L);
                 ovpnEngine.stop();
+                boolean ovpnWaitResult = waiting.get(500, java.util.concurrent.TimeUnit.MILLISECONDS);
+                ovpnEngine.acceptEvent("CONNECTED");
+                assertFalse(ovpnEngine.isSessionReady());
                 long ovpnStopElapsedMs = System.currentTimeMillis() - t1;
 
                 assertFalse("Incomplete OpenVPN TCP session must not report connected", ovpnWaitResult);

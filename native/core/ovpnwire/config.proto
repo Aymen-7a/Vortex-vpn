@@ -1,0 +1,10 @@
+syntax = "proto3";
+
+package vortex.openvpn;
+option go_package = "vortexcore/ovpnwire";
+
+// Private configuration passed directly to the outbound, never via a file.
+message Config {
+  uint32 slot = 1;
+  bytes settings = 2;
+}

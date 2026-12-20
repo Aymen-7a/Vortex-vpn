@@ -76,30 +76,11 @@ fi
 
 echo "Using Android NDK toolchain: $NDK"
 
-# 3. Resolve xray-core module directory and apply Vortex Go source overlays
-if ! XRAY_MOD_DIR="$(go list -m -f '{{.Dir}}' github.com/xtls/xray-core 2>/dev/null)" || [ -z "$XRAY_MOD_DIR" ] || [ ! -d "$XRAY_MOD_DIR" ]; then
-  go mod download
-  XRAY_MOD_DIR="$(go list -m -f '{{.Dir}}' github.com/xtls/xray-core)"
-fi
-if [ -z "$XRAY_MOD_DIR" ] || [ ! -d "$XRAY_MOD_DIR" ]; then
-  echo "ERROR: Failed to resolve github.com/xtls/xray-core module directory." >&2
-  exit 1
-fi
-
-if ! cmp -s "$SCRIPT_DIR/overlays/transport_security.go" "$XRAY_MOD_DIR/infra/conf/transport_security.go"; then
-  chmod u+w "$XRAY_MOD_DIR/infra/conf" "$XRAY_MOD_DIR/infra/conf/transport_security.go" 2>/dev/null || true
-  cp -f "$SCRIPT_DIR/overlays/transport_security.go" "$XRAY_MOD_DIR/infra/conf/transport_security.go"
-fi
-if ! cmp -s "$SCRIPT_DIR/overlays/tls_config.go" "$XRAY_MOD_DIR/transport/internet/tls/config.go"; then
-  chmod u+w "$XRAY_MOD_DIR/transport/internet/tls" "$XRAY_MOD_DIR/transport/internet/tls/config.go" 2>/dev/null || true
-  cp -f "$SCRIPT_DIR/overlays/tls_config.go" "$XRAY_MOD_DIR/transport/internet/tls/config.go"
-fi
-
-HY2_TLS_PATCH="$SCRIPT_DIR/overlays/hysteria_client_tls.patch"
-if ! patch --force --fuzz=0 --dry-run -R -p1 -d "$XRAY_MOD_DIR" < "$HY2_TLS_PATCH" >/dev/null 2>&1; then
-  chmod u+w "$XRAY_MOD_DIR/transport/internet/hysteria" "$XRAY_MOD_DIR/transport/internet/hysteria/dialer.go"
-  patch --batch --fuzz=0 --forward -p1 -d "$XRAY_MOD_DIR" < "$HY2_TLS_PATCH"
-fi
+# 3. Apply the same checked patches as the host tests, outside GOMODCACHE.
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+source "$SCRIPT_DIR/overlays/prepare.sh"
+prepare_vortex_modules "$work"
 
 export GOOS=android
 export CGO_ENABLED=1
@@ -121,8 +102,10 @@ is_so_up_to_date() {
     "$SCRIPT_DIR/go.sum" \
     "$SCRIPT_DIR/main.go" \
     "$SCRIPT_DIR/vortexcore.go" \
+    "$SCRIPT_DIR/openvpn_outbound.go" "$SCRIPT_DIR"/openvpn/*.go \
+    "$SCRIPT_DIR"/ovpnwire/*.go "$SCRIPT_DIR"/openvpn/native/* "$SCRIPT_DIR"/openvpn/build.sh \
     "$SCRIPT_DIR/overlays/transport_security.go" \
-    "$HY2_TLS_PATCH" \
+    "$SCRIPT_DIR"/overlays/*.patch "$SCRIPT_DIR/overlays/prepare.sh" \
     "$SCRIPT_DIR/overlays/tls_config.go"; do
     if [ "$src_file" -nt "$so_file" ]; then
       return 1
@@ -167,8 +150,10 @@ build_abi() {
   export CXX="$cxx_bin"
   export TARGET="$target_triple"
 
-  go build \
-    -buildmode=pie \
+  local ovpn_flags
+  ovpn_flags="$(NDK="$NDK" bash "$SCRIPT_DIR/openvpn/build.sh" "$abi_dir")"
+  CGO_LDFLAGS="$CGO_LDFLAGS $ovpn_flags" go build \
+    -mod=readonly -modfile="$work/vortex.mod" -buildmode=pie \
     -trimpath \
     -buildvcs=false \
     -ldflags="-s -w -buildid=" \

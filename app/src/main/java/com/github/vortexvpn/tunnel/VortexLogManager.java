@@ -32,6 +32,16 @@ public class VortexLogManager {
         RATE_LIMITED(true),
         SERVER_ERROR(true),
         PROTOCOL_AUTH_FAILED(false),
+        TUNNEL_VERIFICATION_FAILED(true),
+        SOCKET_PROTECTION_FAILED(false),
+        SSH_AUTH_REJECTED(false),
+        SSH_TRANSPORT_FAILED(true),
+        OPENVPN_CONFIG_INVALID(false),
+        OPENVPN_CREDENTIALS_REQUIRED(false),
+        OPENVPN_AUTH_REJECTED(false),
+        OPENVPN_TLS_FAILED(false),
+        OPENVPN_TUN_FAILED(true),
+        OPENVPN_TRANSPORT_FAILED(true),
         KEY_EXCHANGE_FAILED(true),
         PAYLOAD_INVALID(false),
         REMOTE_TIMEOUT(true),
@@ -94,9 +104,13 @@ public class VortexLogManager {
     private static final Pattern AUTH_HEADER_PATTERN = Pattern.compile(
             "(?i)(Proxy-Authorization|Authorization)\\s*:\\s*(Basic|Bearer|Digest)\\s+[^\\r\\n\\s]+");
     private static final Pattern URL_CREDENTIAL_PATTERN = Pattern.compile(
-            "(?i)((?:socks5|http|https|ssh|vless|vmess|trojan|ss|hysteria2?)://[^:\\s/@]+:)([^@\\s]+)(@)");
+            "(?i)((?:socks5?|http|https|ssh|vless|vmess|trojan|ss|hysteria2?)://)([^@\\s/]+)(@)");
     private static final Pattern JSON_SECRET_PATTERN = Pattern.compile(
-            "(?i)(\"(?:password|id|uuid|privateKey|secretKey|publicKey|shortId|auth|secret|token|customPayload|remoteProxy|sni|pinnedCertSha256|verifyPeerCertByName)\"\\s*:\\s*\")([^\"]*)(\")");
+            "(?i)\"(?:user|username|pass|password|id|uuid|privateKey|secretKey|publicKey|shortId|auth|secret|token|customPayload|remoteProxy|sni|pinnedCertSha256|verifyPeerCertByName)\"\\s*:\\s*\"");
+    private static final Pattern PRIVATE_CONFIG_PATTERN = Pattern.compile(
+            "(?i)(?:\"(?:ovpnConfig|profile|customOptions|accounts|verifierToken|sshSettings)\"\\s*:"
+            + "|</?(?:auth-user-pass|ca|cert|key|tls-auth|tls-crypt(?:-v2)?|extra-certs|crl-verify)>"
+            + "|-----BEGIN (?:CERTIFICATE|OpenVPN [^-]+)-----)");
     private static final Pattern CORE_START_CONFIG_PATTERN = Pattern.compile(
             "(?is)\\bstart\\s*\\{.*");
     private static final Pattern PAYLOAD_MARKER_PATTERN = Pattern.compile(
@@ -134,6 +148,7 @@ public class VortexLogManager {
     public static String redactSensitive(String input) {
         if (input == null || input.isEmpty()) return "";
         if (CORE_START_CONFIG_PATTERN.matcher(input).find()
+                || PRIVATE_CONFIG_PATTERN.matcher(input).find()
                 || input.contains("\"vortexTunnel\"")
                 || input.contains("\"customPayload\"")
                 || input.contains("\"vnext\"")) {
@@ -142,10 +157,11 @@ public class VortexLogManager {
         if (PAYLOAD_MARKER_PATTERN.matcher(input).find()) {
             return "[REDACTED_PAYLOAD]";
         }
+        // An escaped quote or truncated JSON value must not expose a credential suffix.
+        if (JSON_SECRET_PATTERN.matcher(input).find()) return "[REDACTED]";
         String sanitized = UUID_PATTERN.matcher(input).replaceAll("****-****-****");
         sanitized = AUTH_HEADER_PATTERN.matcher(sanitized).replaceAll("$1: $2 [REDACTED]");
         sanitized = URL_CREDENTIAL_PATTERN.matcher(sanitized).replaceAll("$1[REDACTED]$3");
-        sanitized = JSON_SECRET_PATTERN.matcher(sanitized).replaceAll("$1[REDACTED]$3");
         if (sanitized.contains("-----BEGIN") && sanitized.contains("PRIVATE KEY-----")) {
             sanitized = "[REDACTED_PRIVATE_KEY]";
         }

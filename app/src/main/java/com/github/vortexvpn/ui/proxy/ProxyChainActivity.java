@@ -2,7 +2,6 @@ package com.github.vortexvpn.ui.proxy;
 
 import android.content.Intent;
 import android.os.Bundle;
-import android.util.Log;
 import android.view.Menu;
 import android.view.MenuItem;
 import android.widget.Toast;
@@ -39,7 +38,6 @@ import com.github.vortexvpn.xrayconfig.ProxyChainSettings;
 
 public class ProxyChainActivity extends AppCompatActivity {
 
-    private final static String TAG = "ProxyChainActivity";
 
     private final ArrayList<LabelSubscription> proxyChains = new ArrayList<>();
     private String label = "";
@@ -174,7 +172,6 @@ public class ProxyChainActivity extends AppCompatActivity {
 
             Gson gson = new GsonBuilder().setPrettyPrinting().create();
             String json = gson.toJson(outbound);
-            Log.d(TAG, json);
 
             // save
             ProxyDao proxyDao = AppDatabase.getInstance().proxyDao();

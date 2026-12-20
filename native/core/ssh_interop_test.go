@@ -1,0 +1,119 @@
+//go:build interop && linux && !android
+
+package main
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"golang.org/x/crypto/ssh"
+	"io"
+	"net"
+	"os"
+	"time"
+)
+
+// A one-process, loopback-only SSH echo endpoint for the JVM tests. It never
+// opens a destination socket or provides a shell.
+func serveSSH(mode string) error {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return err
+	}
+	signer, err := ssh.NewSignerFromKey(key)
+	if err != nil {
+		return err
+	}
+	pass := make([]byte, 24)
+	if _, err = rand.Read(pass); err != nil {
+		return err
+	}
+	password := hex.EncodeToString(pass)
+	config := &ssh.ServerConfig{PasswordCallback: func(c ssh.ConnMetadata, p []byte) (*ssh.Permissions, error) {
+		if mode == "reject" || c.User() != "loopback" || string(p) != password {
+			return nil, errors.New("invalid test credentials")
+		}
+		return nil, nil
+	}}
+	config.AddHostKey(signer)
+	if err = json.NewEncoder(os.Stdout).Encode(map[string]any{"port": listener.Addr().(*net.TCPAddr).Port, "password": password}); err != nil {
+		return err
+	}
+	go func() {
+		for {
+			c, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go sshEcho(c, mode, config)
+		}
+	}()
+	_, err = io.Copy(io.Discard, os.Stdin)
+	return err
+}
+
+func sshEcho(c net.Conn, mode string, config *ssh.ServerConfig) {
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(25 * time.Second))
+	if mode == "closed" {
+		return
+	}
+	if mode != "direct" && mode != "reject" {
+		count := 1
+		if mode == "legacy" {
+			count = 2
+		}
+		for range count {
+			var header []byte
+			b := make([]byte, 1)
+			for !bytes.HasSuffix(header, []byte("\r\n\r\n")) {
+				if _, err := io.ReadFull(c, b); err != nil || len(header) >= 4096 {
+					return
+				}
+				header = append(header, b[0])
+			}
+			if mode == "accept" && !bytes.Equal(header, []byte("GET /prelude HTTP/1.1\r\nHost: outer.test\r\n\r\n")) {
+				return
+			}
+		}
+		response := "HTTP/1.1 101 <b>Payload</b>\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+		if count == 2 {
+			response = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n" + response
+		}
+		if _, err := io.WriteString(c, response); err != nil {
+			return
+		}
+	}
+	server, channels, reqs, err := ssh.NewServerConn(c, config)
+	if err != nil {
+		return
+	}
+	defer server.Close()
+	go ssh.DiscardRequests(reqs)
+	for ch := range channels {
+		var request struct {
+			Host       string
+			Port       uint32
+			Origin     string
+			OriginPort uint32
+		}
+		if ch.ChannelType() != "direct-tcpip" || ssh.Unmarshal(ch.ExtraData(), &request) != nil || request.Host != "echo.test" || request.Port != 7341 {
+			ch.Reject(ssh.Prohibited, "only the virtual echo service is available")
+			continue
+		}
+		stream, requests, err := ch.Accept()
+		if err != nil {
+			return
+		}
+		go ssh.DiscardRequests(requests)
+		go func() { defer stream.Close(); _, _ = io.Copy(stream, stream) }()
+	}
+}

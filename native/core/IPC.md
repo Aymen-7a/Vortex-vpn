@@ -20,7 +20,7 @@ After passing the TUN descriptor, the service streams one UTF-8 JSON configurati
 ```text
 ping\n
 ```
-Receiver replies with `pong\n`. `VortexVpnService` sends the initial `ping\n` together with the ancillary TUN file descriptor.
+The receiver replies with `pong\n`. Before line parsing starts, Android passes the TUN descriptor with a single zero byte. The native process consumes that byte and the descriptor together.
 
 ### Pong (Clientbound & Serverbound)
 ```text
@@ -35,15 +35,22 @@ Instructs `libvortexcore.so` to cleanly stop the Xray core instance and exit.
 
 ### Protect (Serverbound)
 ```text
-protect\n
+protect [request_id]\n
 ```
 Sent by `libvortexcore.so` with an ancillary socket file descriptor to be protected via `VpnService.protect(fd)`.
 
 ### Protect Ack (Clientbound)
 ```text
-protect_ack\n
+protect_ack [request_id]\n
+protect_failed [request_id]\n
 ```
-Sent by `VortexVpnService` once the socket file descriptor has been protected.
+Android acknowledges a protected socket or reports failure. The core permits one pending request and accepts only its matching ID within five seconds. Refusal or timeout fails the dial.
+
+### OpenVPN event (Serverbound)
+```text
+ovpn_event [outbound_index] [event]\n
+```
+The index is the position in this process's outbound array. Events contain only fixed status codes. The selected session must report `CONNECTED` after attaching its virtual interface. `RECONNECTING` clears readiness. A terminal event or service stop prevents stale callbacks from reopening that session. No profile, credential or native diagnostic string is sent.
 
 ### Find Process (Serverbound)
 ```text
@@ -64,6 +71,6 @@ stats\n
 
 ### Stats Response (Serverbound)
 ```text
-stats_resp [uplink_bytes] [downlink_bytes]\n
+stats_resp [uplink_bytes] [downlink_bytes] [verifier_up] [verifier_down]\n
 ```
-Returns the cumulative uplink and downlink bytes across the `tun-in` and `verifier-in` inbounds.
+The first pair sums the `tun-in` and `verifier-in` counters. The last pair counts only the password-protected loopback verifier. Android checks for growth in both verifier counters during a successful HTTPS 204 exchange. Ordinary TUN traffic cannot replace either counter.

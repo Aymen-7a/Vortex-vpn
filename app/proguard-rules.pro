@@ -84,3 +84,7 @@
 -dontwarn org.openjsse.**
 
 
+
+# Persistent payload preferences and OpenVPN JSON passed to the native core.
+-keep class com.github.vortexvpn.tunnel.OpenVpnProfile { *; }
+-keep class com.github.vortexvpn.tunnel.VortexTunnelSettings { *; }

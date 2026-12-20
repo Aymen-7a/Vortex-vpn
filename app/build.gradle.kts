@@ -75,6 +75,10 @@ android {
     buildConfig = true
   }
   sourceSets {
+    // Requires the host loopback peers built by native/core/test.sh.
+    if (providers.gradleProperty("vortexInterop").orNull == "true") {
+      getByName("test").java.srcDir("src/interop/java")
+    }
     getByName("main") {
       jniLibs.directories.add(vortexCoreOutputDir.get().asFile.path)
     }
@@ -764,6 +768,9 @@ val buildVortexCore by tasks.registering {
   val cppSourceFile = layout.projectDirectory.file("src/main/cpp/vortex_shield_jni.cpp").asFile
   val cppHeaderFile = layout.projectDirectory.file("src/main/cpp/vortex_generated_polymorphic.h").asFile
   inputs.dir(File(srcDir, "overlays"))
+  inputs.dir(File(srcDir, "openvpn"))
+  inputs.dir(File(srcDir, "ovpnwire"))
+  inputs.file(File(srcDir, "openvpn_outbound.go"))
   inputs.files(
     File(srcDir, "build.sh"),
     File(srcDir, "go.mod"),
@@ -843,6 +850,9 @@ val buildVortexCore by tasks.registering {
 
     val goSrcStamp = maxOf(
       File(srcDir, "vortexcore.go").lastModified(),
+      File(srcDir, "openvpn_outbound.go").lastModified(),
+      File(srcDir, "openvpn").walkTopDown().filter { it.isFile }.maxOf { it.lastModified() },
+      File(srcDir, "ovpnwire").walkTopDown().filter { it.isFile }.maxOf { it.lastModified() },
       File(srcDir, "main.go").lastModified(),
       File(srcDir, "go.mod").lastModified(),
       File(srcDir, "go.sum").lastModified(),

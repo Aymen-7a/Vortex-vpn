@@ -198,6 +198,14 @@
     <!-- Tunnel Configuration Strings -->
     <string name="tunnel_method">طريقة الاتصال</string>
     <string name="payload">Payload</string>
+    <string name="payload_mode">وضع Payload</string>
+    <string name="payload_mode_legacy">تقليدي</string>
+    <string name="payload_mode_accept_hint">أرسل ترويسة واحدة. يبدأ TLS بعد الرد 101 إذا كان مفعّلًا. عطّل Proxy عند الاتصال مباشرة بخادم يدعم Accept Payloads. للبروكسي المستقل أدخل \u2066host:port\u2069. استخدم \u2066http://\u2069 مع CONNECT أو \u2066socks5://\u2069 مع SOCKS5.</string>
+    <string name="payload_required">أدخل محتوى Payload.</string>
+    <string name="payload_accept_invalid">استخدم ترويسة واحدة دون \u2066[ssl_split]\u2069 أو بيانات دخول البروكسي. أدخل بيانات الدخول في حقل البروكسي.</string>
+    <string name="payload_proxy_required">أدخل عنوان البروكسي والمنفذ.</string>
+    <string name="payload_accept_proxy_invalid">استخدم \u2066host:port\u2069 دون بيانات دخول، أو حدّد بروكسي \u2066http://\u2069 أو \u2066socks5://\u2069.</string>
+    <string name="payload_accept_transport_invalid">اختر نقلًا عبر TCP دون تمويه HTTP أو REALITY أو HTTP/3.</string>
     <string name="proxy_method">Proxy</string>
     <string name="tls">TLS</string>
     <string name="custom_payload">Payload مخصص</string>

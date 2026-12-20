@@ -129,6 +129,14 @@
 
     <string name="tunnel_method">الطريقة</string>
     <string name="payload">Payload</string>
+    <string name="payload_mode">Режим Payload</string>
+    <string name="payload_mode_legacy">Прежний</string>
+    <string name="payload_mode_accept_hint">Отправляется один заголовок. Если включён TLS, он запускается после ответа 101. Для сервера с Accept Payloads отключите прокси. Для отдельного прокси укажите host:port. Используйте http:// для CONNECT или socks5:// для SOCKS5.</string>
+    <string name="payload_required">Введите Payload.</string>
+    <string name="payload_accept_invalid">Укажите один заголовок без [ssl_split] и данных для входа. Укажите данные для входа в поле прокси.</string>
+    <string name="payload_proxy_required">Введите адрес и порт прокси.</string>
+    <string name="payload_accept_proxy_invalid">Укажите host:port без данных для входа или задайте прокси http:// или socks5://.</string>
+    <string name="payload_accept_transport_invalid">Выберите транспорт TCP без маскировки HTTP, REALITY и HTTP/3.</string>
     <string name="tls">TLS</string>
     <string name="custom_payload">Payload مخصص</string>
     <string name="remote_proxy">وكيل بعيد</string>

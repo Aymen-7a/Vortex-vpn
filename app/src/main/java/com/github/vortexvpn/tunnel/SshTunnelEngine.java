@@ -3,7 +3,9 @@ package com.github.vortexvpn.tunnel;
 import android.util.Log;
 
 import com.jcraft.jsch.ChannelDirectTCPIP;
+import com.github.vortexvpn.tunnel.VortexLogManager.ErrorCode;
 import com.jcraft.jsch.JSch;
+import com.jcraft.jsch.JSchException;
 import com.jcraft.jsch.Session;
 import com.jcraft.jsch.SocketFactory;
 
@@ -70,7 +72,7 @@ public class SshTunnelEngine {
     private volatile Session sshSession;
     private volatile Session connectingSession;
     private long lastFailureTimeMs = 0L;
-    private String lastFailureMessage = null;
+    private volatile ErrorCode failure;
     private final Object sessionLock = new Object();
     private final Set<Socket> activeSockets = Collections.synchronizedSet(new HashSet<>());
 
@@ -241,13 +243,19 @@ public class SshTunnelEngine {
         }
     }
 
+    public ErrorCode failure() { return failure; }
+
     public boolean waitForInitialHandshake(long maxWaitMs) {
         try {
-            initialHandshakeLatch.await(Math.max(0L, maxWaitMs), java.util.concurrent.TimeUnit.MILLISECONDS);
+            if (!initialHandshakeLatch.await(Math.max(0L, maxWaitMs), java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                return false;
+            }
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
+            return false;
         }
-        return isAnySessionConnected();
+        Session primary = sshSession;
+        return isRunning && primary != null && primary.isConnected();
     }
 
     public long getTotalBytesUplink() {
@@ -359,7 +367,7 @@ public class SshTunnelEngine {
             sessionsToClose.add(primary);
         }
         lastFailureTimeMs = 0L;
-        lastFailureMessage = null;
+        failure = null;
 
         ExecutorService pool = threadPool;
         threadPool = null;
@@ -466,7 +474,6 @@ public class SshTunnelEngine {
 
         if (logPrimaryBanner) {
             VortexLogManager.log("SSH", "SSH authentication succeeded");
-            VortexLogManager.log("VPN", "Connected — تم الاتصال بنجاح");
         }
         return session;
     }
@@ -516,8 +523,11 @@ public class SshTunnelEngine {
             }
 
             long now = System.currentTimeMillis();
+            if (failure == ErrorCode.SSH_AUTH_REJECTED) {
+                throw new IOException("SSH authentication rejected");
+            }
             if (lastFailureTimeMs > 0 && (now - lastFailureTimeMs) < RECONNECT_COOLDOWN_MS) {
-                throw new IOException("SSH reconnect cooldown active (" + lastFailureMessage + ")");
+                throw new IOException("SSH reconnect cooldown active");
             }
 
             Exception lastErr = null;
@@ -528,14 +538,22 @@ public class SshTunnelEngine {
                     cylinderActiveChannels[0].set(0);
                     sshSession = primary;
                     lastFailureTimeMs = 0L;
-                    lastFailureMessage = null;
+                    failure = null;
                     if (outSlotIndex != null && outSlotIndex.length > 0) {
                         outSlotIndex[0] = 0;
                     }
                     return primary;
                 } catch (Exception e) {
                     lastErr = e;
-                    if (attempt == 0 && isRunning) {
+                    // Only the local JSch authentication result is meaningful here.
+                    // A proxy error, timeout or missing banner says nothing about credentials.
+                    if (e instanceof JSchException && e.getMessage() != null
+                            && ("Auth fail".equals(e.getMessage()) || e.getMessage().startsWith("Auth fail for methods '"))) {
+                        failure = ErrorCode.SSH_AUTH_REJECTED;
+                        break;
+                    }
+                    if (!isRunning) break;
+                    if (attempt == 0) {
                         try {
                             Thread.sleep(40L);
                         } catch (InterruptedException ie) {
@@ -546,8 +564,10 @@ public class SshTunnelEngine {
                 }
             }
             lastFailureTimeMs = System.currentTimeMillis();
-            lastFailureMessage = lastErr != null ? lastErr.getMessage() : "SSH handshake failed";
-            VortexLogManager.log("SSH", "SSH connection failed");
+            if (isRunning) {
+                if (failure == null) failure = ErrorCode.SSH_TRANSPORT_FAILED;
+                VortexLogManager.logError("SSH", failure, "SSH connection failed");
+            }
             throw lastErr != null ? lastErr : new IOException("SSH connection failed");
         }
     }

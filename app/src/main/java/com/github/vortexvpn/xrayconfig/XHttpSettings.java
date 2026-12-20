@@ -7,4 +7,5 @@ public class XHttpSettings {
     public String mode;
     public String host;
     public JsonObject extra;
+    public JsonObject downloadSettings;
 }

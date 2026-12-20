@@ -89,6 +89,7 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
     private LinearLayout layoutTlsFields;
 
     private TextInputEditText editPayload;
+    private PayloadModeControl payloadMode;
     private TextInputEditText editRemoteProxy;
 
     private TextInputEditText editSni;
@@ -138,7 +139,7 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                     config = fresh.config;
                 }
             } catch (Exception e) {
-                Log.w(TAG, "Could not query fresh config from DB, falling back to intent extra", e);
+                Log.w(TAG, "Could not query fresh config from DB, falling back to intent extra");
             }
         }
 
@@ -210,6 +211,7 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
         layoutTlsFields = findViewById(R.id.layout_tls_fields);
 
         editPayload = findViewById(R.id.edit_payload);
+        payloadMode = new PayloadModeControl(this);
         editRemoteProxy = findViewById(R.id.edit_remote_proxy);
 
         editSni = findViewById(R.id.edit_sni);
@@ -343,7 +345,6 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                 Outbound<T> outbound = buildOutboundConfig(this.adapter);
                 Gson gson = new GsonBuilder().setPrettyPrinting().create();
                 String json = gson.toJson(outbound);
-                Log.d(TAG, json);
 
                 if (!inline) {
                     if (adapter.exists("PROFILE_LABEL")) {
@@ -375,7 +376,6 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                         VortexVpnService.markConfigStaleIfProfileActive(this, label, subscription);
                     }
                 } else {
-                    Log.i(TAG, "inline result: " + json);
                     Intent intent = new Intent();
                     intent.putExtra("CONFIG", json);
                     setResult(RESULT_OK, intent);
@@ -462,23 +462,8 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
         }
 
         if (hasStreamSettings()) {
-            if (chipPayload != null && chipPayload.isChecked()) {
-                String payloadText = editPayload.getText() != null ? editPayload.getText().toString().trim() : "";
-                if (payloadText.isEmpty()) {
-                    editPayload.setError("Payload cannot be empty when Payload mode is enabled");
-                    valid = false;
-                } else {
-                    editPayload.setError(null);
-                }
-            }
-            if (chipProxy != null && chipProxy.isChecked()) {
-                String proxyText = editRemoteProxy.getText() != null ? editRemoteProxy.getText().toString().trim() : "";
-                if (! isValidHostPortSpec(proxyText)) {
-                    editRemoteProxy.setError("Valid Host:Port is required when Proxy mode is enabled");
-                    valid = false;
-                } else {
-                    editRemoteProxy.setError(null);
-                }
+            if (!payloadMode.validate(chipPayload.isChecked(), chipProxy.isChecked())) {
+                valid = false;
             }
             if (switchFragment != null && switchFragment.isChecked()) {
                 String fragLen = editFragLength.getText() != null ? editFragLength.getText().toString().trim() : "";
@@ -586,7 +571,7 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                         new Gson().fromJson(value, JsonObject.class);
                         return true;
                     } catch (JsonSyntaxException e) {
-                        Log.e(TAG, "validate" + key, e);
+                        Log.w(TAG, "Invalid JSON for " + key);
                         return false;
                     }
                 }
@@ -594,6 +579,25 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
         }
 
         return true;
+    }
+
+    // Xray also accepts a top-level downloadSettings when extra is absent.
+    // Normalize a copy for the editor so saving an imported profile keeps its downlink.
+    static String extraForEditor(XHttpSettings settings) {
+        JsonObject extra = settings.extra == null ? new JsonObject() : settings.extra.deepCopy();
+        if (settings.downloadSettings != null
+                && (!extra.has("downloadSettings") || extra.get("downloadSettings").isJsonNull())) {
+            extra.add("downloadSettings", settings.downloadSettings.deepCopy());
+        }
+        return extra.size() == 0 ? "" : new GsonBuilder().setPrettyPrinting().create().toJson(extra);
+    }
+
+    static void ensureDownloadTransport(XHttpStreamSettings down, String fallbackPath) {
+        down.network = "xhttp";
+        if (down.xHttpSettings == null) down.xHttpSettings = new XHttpSettings();
+        if (down.xHttpSettings.path == null || down.xHttpSettings.path.isBlank()) {
+            down.xHttpSettings.path = fallbackPath;
+        }
     }
 
     abstract protected Type getType();
@@ -610,7 +614,7 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
             try {
                 outbound.streamSettings.finalmask = new Gson().fromJson(finalmaskString, JsonObject.class);
             } catch (JsonSyntaxException e) {
-                Log.e(TAG, "parse finalmask", e);
+                Log.w(TAG, "Invalid finalmask JSON");
             }
         }
 
@@ -633,6 +637,7 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
 
             VortexTunnelSettings vt = new VortexTunnelSettings();
             vt.usePayload = usePayload;
+            vt.payloadMode = payloadMode.selectedMode();
             vt.useProxy = useProxy;
             vt.proxyEnabled = useProxy;
             vt.useTls = useTls;
@@ -751,12 +756,9 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                         if (downloadSettings != null) {
                             extra.downloadSettings = gson.fromJson(downloadSettings, XHttpStreamSettings.class);
 
-                            extra.downloadSettings.network = "xhttp";
+                            ensureDownloadTransport(extra.downloadSettings, adapter.getValue("NETWORK_XHTTP_PATH"));
                             extra.downloadSettings.address = adapter.getValue("NETWORK_XHTTP_EXTRA_DOWNLOAD_ADDRESS");
                             extra.downloadSettings.port = Integer.valueOf(adapter.getValue("NETWORK_XHTTP_EXTRA_DOWNLOAD_PORT"));
-
-                            extra.downloadSettings.xHttpSettings = new XHttpSettings();
-                            extra.downloadSettings.xHttpSettings.path = adapter.getValue("NETWORK_XHTTP_PATH");
                         }
                     }
 
@@ -796,7 +798,8 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                 || (chipProxy != null && chipProxy.isChecked()))
                 && (chipTls == null || !chipTls.isChecked());
         String security = this.adapter.getValue("SECURITY");
-        if (tunnelPayloadOrProxyWithoutTls && "tls".equals(security)) {
+        boolean acceptPayloads = chipPayload != null && chipPayload.isChecked() && payloadMode.isAcceptSelected();
+        if (!acceptPayloads && tunnelPayloadOrProxyWithoutTls && "tls".equals(security)) {
             security = "none";
         }
         if (security.equals("tls")) {
@@ -897,6 +900,7 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                 chipProxy.setChecked(outbound.vortexTunnel.useProxy);
             }
             chipTls.setChecked(outbound.vortexTunnel.useTls);
+            payloadMode.restore(outbound.vortexTunnel);
             editPayload.setText(outbound.vortexTunnel.customPayload);
             editRemoteProxy.setText(outbound.vortexTunnel.remoteProxy);
             syncingTlsControls = true;
@@ -919,6 +923,7 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
             layoutFragmentFields.setVisibility(outbound.vortexTunnel.fragmentEnabled ? View.VISIBLE : View.GONE);
             updateTunnelCardVisibility();
         } else {
+            payloadMode.restore(null);
             chipPayload.setChecked(false);
             if (chipProxy != null) chipProxy.setChecked(false);
             chipTls.setChecked(false);
@@ -946,8 +951,13 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
 
         if (outbound.streamSettings == null || outbound.streamSettings.network == null) return initials;
 
-        initials.put("NETWORK", outbound.streamSettings.network);
-        switch (outbound.streamSettings.network) {
+        String network = switch (outbound.streamSettings.network) {
+            case "splithttp" -> "xhttp";
+            case "raw" -> "tcp";
+            default -> outbound.streamSettings.network;
+        };
+        initials.put("NETWORK", network);
+        switch (network) {
             case "tcp":
                 if (outbound.streamSettings.rawSettings != null && outbound.streamSettings.rawSettings.header != null && "http".equals(outbound.streamSettings.rawSettings.header.type)) {
                     initials.put("NETWORK_TCP_HEADER", "http");
@@ -984,16 +994,8 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                 initials.put("NETWORK_XHTTP_PATH", Objects.requireNonNullElse(outbound.streamSettings.xHttpSettings.path, "/"));
                 initials.put("NETWORK_XHTTP_HOST", Objects.requireNonNullElse(outbound.streamSettings.xHttpSettings.host, ""));
 
-                try {
-                    Gson gson = new GsonBuilder().setPrettyPrinting().create();
-                    initials.put("NETWORK_XHTTP_EXTRA", "Edit JSON");
-                    if (outbound.streamSettings.xHttpSettings.extra != null) {
-                        initials.put("NETWORK_XHTTP_EXTRA_JSON", gson.toJson(outbound.streamSettings.xHttpSettings.extra));
-                    } else {
-                        initials.put("NETWORK_XHTTP_EXTRA_JSON", "");
-                    }
-                } catch (Exception ignored) {
-                }
+                initials.put("NETWORK_XHTTP_EXTRA", "Edit JSON");
+                initials.put("NETWORK_XHTTP_EXTRA_JSON", extraForEditor(outbound.streamSettings.xHttpSettings));
                 break;
             case "hysteria":
                 if (outbound.streamSettings.hysteriaSettings == null) break;
@@ -1381,13 +1383,11 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                             JsonElement downloadSettings = gson.fromJson(xhttpDownload, JsonObject.class).get("streamSettings");
                             if (downloadSettings != null) {
                                 extra.downloadSettings = gson.fromJson(downloadSettings, XHttpStreamSettings.class);
-                                extra.downloadSettings.network = "xhttp";
+                                ensureDownloadTransport(extra.downloadSettings, adapter.getValue("NETWORK_XHTTP_PATH"));
                                 extra.downloadSettings.address = manualDownloadAddress;
                                 if (manualDownloadPort != null && !manualDownloadPort.isBlank()) {
                                     try { extra.downloadSettings.port = Integer.parseInt(manualDownloadPort); } catch (NumberFormatException ignored) {}
                                 }
-                                extra.downloadSettings.xHttpSettings = new XHttpSettings();
-                                extra.downloadSettings.xHttpSettings.path = adapter.getValue("NETWORK_XHTTP_PATH");
                             }
                         } catch (JsonSyntaxException ignored) {}
                     }
@@ -1461,7 +1461,8 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
         if (data == null) return;
 
         if (resultCode == RESULT_OK && requestCode == 2) {
-            xhttpDownload = data.getStringExtra("CONFIG");
+            String edited = data.getStringExtra("CONFIG");
+            if (edited != null && !edited.isBlank()) xhttpDownload = edited;
         } else if (resultCode == RESULT_OK && requestCode == 1001 && data.getData() != null && pendingShareProxy != null) {
             final android.net.Uri targetUri = data.getData();
             final Proxy proxyToExport = pendingShareProxy;

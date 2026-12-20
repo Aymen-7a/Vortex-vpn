@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -174,10 +175,7 @@ func resolveDnsServers() []bootstrapDNSServer {
 func newBootstrapResolver(servers []bootstrapDNSServer) *net.Resolver {
 	dialer := &net.Dialer{
 		Control: func(network, address string, conn syscall.RawConn) error {
-			return conn.Control(func(fd uintptr) {
-				tuneVortexSocket(int(fd), network)
-				protectFd(fd)
-			})
+			return protectControl(network, conn)
 		},
 	}
 	return &net.Resolver{
@@ -239,8 +237,51 @@ func exchangeBootstrapDNS(ctx context.Context, dialer *net.Dialer, servers []boo
 	return lastResponse
 }
 
-func sendProtectRequest(conn *net.UnixConn, fd int) error {
-	payload := []byte("protect\n")
+// A Unix stream carries the protected descriptor as ancillary data. Only one
+// request can be pending. Each gets its own reply channel so a delayed ACK can
+// never authorize the next socket or fill its channel.
+type protectionRequest struct {
+	id   uint64
+	done chan bool
+}
+
+type protector struct {
+	mu      sync.Mutex
+	seq     uint64
+	pending atomic.Pointer[protectionRequest]
+}
+
+func (p *protector) request(send func(uint64) error, timeout time.Duration) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.seq++
+	req := &protectionRequest{id: p.seq, done: make(chan bool, 1)}
+	p.pending.Store(req)
+	defer p.pending.Store(nil)
+	if send(req.id) != nil {
+		return false
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case ok := <-req.done:
+		return ok
+	case <-timer.C:
+		return false
+	}
+}
+
+func (p *protector) reply(id uint64, ok bool) {
+	if req := p.pending.Load(); req != nil && req.id == id {
+		select {
+		case req.done <- ok:
+		default:
+		}
+	}
+}
+
+func sendProtectRequest(conn *net.UnixConn, fd int, seq uint64) error {
+	payload := []byte(fmt.Sprintf("protect %d\n", seq))
 	rights := syscall.UnixRights(fd)
 	n, oobn, err := conn.WriteMsgUnix(payload, rights, nil)
 	if err == nil && (n != len(payload) || oobn != len(rights)) {
@@ -275,20 +316,14 @@ func vortexcoreStart(config io.Reader, tunFd int) error {
 		log("register vortex socket controllers")
 
 		err := internet.RegisterDialerController(func(network, address string, conn syscall.RawConn) error {
-			return conn.Control(func(fd uintptr) {
-				tuneVortexSocket(int(fd), network)
-				protectFd(fd)
-			})
+			return protectControl(network, conn)
 		})
 		if err != nil {
 			log("failed to register dialer controller: " + err.Error())
 		}
 
 		err = internet.RegisterListenerController(func(network, address string, conn syscall.RawConn) error {
-			return conn.Control(func(fd uintptr) {
-				tuneVortexSocket(int(fd), network)
-				protectFd(fd)
-			})
+			return protectControl(network, conn)
 		})
 		if err != nil {
 			log("failed to register listener controller: " + err.Error())
@@ -302,7 +337,7 @@ func vortexcoreStart(config io.Reader, tunFd int) error {
 
 	_ = os.Setenv("XRAY_TUN_FD", strconv.Itoa(tunFd))
 
-	xrayConfig, err := core.LoadConfig("json", config)
+	xrayConfig, err := loadVortexConfig(config)
 	if err != nil {
 		log("Failed to start: config parse error")
 		return err
@@ -358,28 +393,44 @@ func vortexcoreStop() {
 	}
 }
 
+// The IPC reader also handles socket protection while Xray starts or
+// stops. Never wait here for a core lock held by a pending socket dial.
+func trafficStats() (up, down, verifierUp, verifierDown int64, available bool) {
+	if !xrayMu.TryLock() {
+		return
+	}
+	defer xrayMu.Unlock()
+	if xrayServer == nil || xrayStats == nil {
+		return
+	}
+	get := func(tag, dir string) int64 {
+		if c := xrayStats.GetCounter("inbound>>>" + tag + ">>>traffic>>>" + dir); c != nil {
+			return c.Value()
+		}
+		return 0
+	}
+	verifierUp, verifierDown = get("verifier-in", "uplink"), get("verifier-in", "downlink")
+	up, down = get("tun-in", "uplink")+verifierUp, get("tun-in", "downlink")+verifierDown
+	available = true
+	return
+}
+
 func vortexcoreStats() (int64, int64) {
-	xrayMu.Lock()
-	s := xrayStats
-	running := xrayServer != nil
-	xrayMu.Unlock()
-
-	if !running || s == nil {
-		return 0, 0
-	}
-
-	var up int64
-	var down int64
-
-	// Aggregate traffic across primary TUN inbound ("tun-in") and Vortex verification SOCKS5 inbound ("verifier-in")
-	for _, tag := range []string{"tun-in", "verifier-in"} {
-		if c := s.GetCounter("inbound>>>" + tag + ">>>traffic>>>uplink"); c != nil {
-			up += c.Value()
-		}
-		if c := s.GetCounter("inbound>>>" + tag + ">>>traffic>>>downlink"); c != nil {
-			down += c.Value()
-		}
-	}
-
+	up, down, _, _, _ := trafficStats()
 	return up, down
+}
+
+func protectControl(network string, conn syscall.RawConn) error {
+	var protected bool
+	err := conn.Control(func(fd uintptr) {
+		tuneVortexSocket(int(fd), network)
+		protected = protectFd(fd)
+	})
+	if err != nil {
+		return err
+	}
+	if !protected {
+		return fmt.Errorf("socket protection failed")
+	}
+	return nil
 }

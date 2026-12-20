@@ -1,0 +1,528 @@
+//go:build interop && linux && !android
+
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/transport/internet"
+	"golang.org/x/net/proxy"
+	"vortexcore/openvpn"
+)
+
+// This executable doubles as the isolated server's userspace TUN. It never
+// changes host routes and never needs CAP_NET_ADMIN.
+func TestMain(m *testing.M) {
+	if os.Getenv("TUNTAP_SOCKET_FD") != "" {
+		if openvpn.ServeTestInterface() != nil {
+			os.Exit(1)
+		}
+		return
+	}
+	if mode := os.Getenv("VORTEX_TEST_SSH"); mode != "" {
+		if serveSSH(mode) != nil {
+			os.Exit(1)
+		}
+		return
+	}
+	os.Exit(m.Run())
+}
+
+type testVPN struct {
+	cfg  openvpn.Config
+	ca   []byte
+	pair tls.Certificate
+}
+
+func check(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func ephemeralCertificates(t *testing.T) (ca, crt, key []byte) {
+	t.Helper()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	check(t, err)
+	now := time.Now()
+	root := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "Temporary VPN test CA"},
+		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(3 * time.Hour), BasicConstraintsValid: true,
+		IsCA: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign}
+	der, err := x509.CreateCertificate(rand.Reader, root, root, &caKey.PublicKey, caKey)
+	check(t, err)
+	ca = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	serverKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	check(t, err)
+	leaf := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "server.test"},
+		DNSNames: []string{"server.test"}, NotBefore: root.NotBefore, NotAfter: root.NotAfter, BasicConstraintsValid: true,
+		KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+	der, err = x509.CreateCertificate(rand.Reader, leaf, root, &serverKey.PublicKey, caKey)
+	check(t, err)
+	crt = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	der, err = x509.MarshalPKCS8PrivateKey(serverKey)
+	check(t, err)
+	key = pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+	return
+}
+
+func serveVPN(t *testing.T, protocol string) testVPN {
+	t.Helper()
+	binary := os.Getenv("VORTEX_OPENVPN_SERVER")
+	if binary == "" {
+		t.Fatal("Set VORTEX_OPENVPN_SERVER to OpenVPN 2.7 or later")
+	}
+	self, err := os.Executable()
+	check(t, err)
+	dir := t.TempDir()
+	write := func(name string, data []byte, mode os.FileMode) {
+		check(t, os.WriteFile(filepath.Join(dir, name), data, mode))
+	}
+	ca, crt, key := ephemeralCertificates(t)
+	pair, err := tls.X509KeyPair(crt, key)
+	check(t, err)
+	write("ca.pem", ca, 0600)
+	write("server.crt", crt, 0600)
+	write("server.key", key, 0600)
+	random := make([]byte, 24)
+	_, err = rand.Read(random)
+	check(t, err)
+	pass := hex.EncodeToString(random)
+	write("expected", []byte("loopback\n"+pass+"\n"), 0600)
+	write("verify", []byte("#!/bin/sh\nexec /usr/bin/cmp -s expected \"$1\"\n"), 0700)
+	var port int
+	proto, clientProto := "tcp-server", "tcp-client"
+	if protocol == "udp" {
+		conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		check(t, err)
+		port = conn.LocalAddr().(*net.UDPAddr).Port
+		conn.Close()
+		proto, clientProto = "udp", "udp"
+	} else {
+		l, err := net.Listen("tcp4", "127.0.0.1:0")
+		check(t, err)
+		port = l.Addr().(*net.TCPAddr).Port
+		l.Close()
+	}
+	cmd := exec.Command(binary, "--local", "127.0.0.1", "--port", strconv.Itoa(port), "--proto", proto,
+		"--dev", "tun", "--dev-node", "unix:"+self, "--topology", "subnet", "--server", "10.77.0.0", "255.255.255.0",
+		"--script-security", "2", "--ca", "ca.pem", "--cert", "server.crt", "--key", "server.key", "--dh", "none",
+		"--verify-client-cert", "none", "--auth-user-pass-verify", "./verify", "via-file", "--tmp-dir", dir,
+		"--keepalive", "5", "25", "--push", "dhcp-option DNS 10.77.0.1", "--verb", "3")
+	if os.Getenv("VORTEX_TEST_VERIFIER") == "1" {
+		cmd.Args = append(cmd.Args, "--setenv", "VORTEX_INTEROP_HTTPS", "1")
+	}
+	cmd.Dir = dir
+	cmd.Env = []string{"PATH=/usr/bin:/bin"}
+	output, err := cmd.StdoutPipe()
+	check(t, err)
+	cmd.Stderr = cmd.Stdout
+	check(t, cmd.Start())
+	ready := make(chan bool, 1)
+	go func() {
+		scanner := bufio.NewScanner(output)
+		for scanner.Scan() {
+			if strings.Contains(scanner.Text(), "Initialization Sequence Completed") {
+				ready <- true
+			}
+		}
+		close(ready)
+	}()
+	t.Cleanup(func() {
+		_ = cmd.Process.Signal(os.Interrupt)
+		done := make(chan struct{})
+		go func() { _ = cmd.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			cmd.Process.Kill()
+			<-done
+		}
+	})
+	select {
+	case ok := <-ready:
+		if !ok {
+			t.Fatal("test server startup failed")
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatal("test server did not start")
+	}
+	config := fmt.Sprintf("client\ndev tun\nproto %s\nremote 127.0.0.1 %d\nremote-cert-tls server\nverify-x509-name server.test name\nauth-user-pass\n<ca>\n%s</ca>\n", clientProto, port, ca)
+	return testVPN{openvpn.Config{Profile: config, Host: "127.0.0.1", Port: port, Proto: protocol, Username: "loopback", Password: pass}, ca, pair}
+}
+
+func exchangeVPN(c net.Conn, size int) error {
+	defer c.Close()
+	payload := make([]byte, size)
+	if _, err := rand.Read(payload); err != nil {
+		return err
+	}
+	if n, err := c.Write(payload); err != nil || n != len(payload) {
+		return errors.New("tunnel write failed")
+	}
+	reply := make([]byte, len(payload))
+	if _, err := io.ReadFull(c, reply); err != nil {
+		return errors.New("tunnel read failed")
+	}
+	if !bytes.Equal(payload, reply) {
+		return errors.New("tunnel data corrupted")
+	}
+	return nil
+}
+
+func TestOpenVPNDataChannel(t *testing.T) {
+	for _, protocol := range []string{"tcp", "udp"} {
+		t.Run(protocol, func(t *testing.T) {
+			s := serveVPN(t, protocol)
+			var protected, connected atomic.Bool
+			c, err := openvpn.New(s.cfg, func(fd int) bool { protected.Store(fd >= 0); return fd >= 0 }, func(code string) {
+				t.Log(code)
+				if code == "CONNECTED" {
+					connected.Store(true)
+				}
+			})
+			check(t, err)
+			defer c.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+			defer cancel()
+			for _, network := range []string{"tcp", "udp"} {
+				conn, err := c.DialContext(ctx, network, "echo.test:7341")
+				check(t, err)
+				conn.SetDeadline(time.Now().Add(4 * time.Second))
+				size := 32771
+				if network == "udp" {
+					size = 1237
+				}
+				check(t, exchangeVPN(conn, size))
+			}
+			if !protected.Load() || !connected.Load() {
+				t.Fatal("missing protection or authentication")
+			}
+			if c, err := c.DialContext(ctx, "tcp", "absent.test:7341"); err == nil {
+				c.Close()
+				t.Fatal("accepted negative DNS response")
+			}
+		})
+	}
+}
+
+func TestOpenVPNFailureCategories(t *testing.T) {
+	s := serveVPN(t, "tcp")
+	for _, reason := range []string{"PROTECT_FAILED", "AUTH_FAILED", "TLS_FAILED"} {
+		t.Run(reason, func(t *testing.T) {
+			cfg := s.cfg
+			if reason == "AUTH_FAILED" {
+				cfg.Password += "x"
+			}
+			if reason == "TLS_FAILED" {
+				cfg.Profile = strings.ReplaceAll(cfg.Profile, "server.test", "different.test")
+			}
+			c, err := openvpn.New(cfg, func(int) bool { return reason != "PROTECT_FAILED" }, func(code string) { t.Log(code) })
+			check(t, err)
+			defer c.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+			defer cancel()
+			if conn, err := c.DialContext(ctx, "tcp", "10.77.0.1:7341"); err == nil {
+				conn.Close()
+				t.Fatal("unexpected data channel")
+			} else if err.Error() != "OpenVPN: "+reason {
+				t.Fatalf("expected %s, got %v", reason, err)
+			}
+		})
+	}
+}
+
+func checkXrayVPN(t *testing.T, cfg openvpn.Config) {
+	t.Helper()
+	config, err := json.Marshal(map[string]any{
+		"log": map[string]string{"loglevel": "none"}, "stats": map[string]any{},
+		"outbounds": []any{map[string]any{"tag": "selected", "protocol": "openvpn", "settings": cfg}},
+	})
+	check(t, err)
+	check(t, vortexcoreStart(bytes.NewReader(config), -1))
+	defer vortexcoreStop()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	for _, n := range []xnet.Network{xnet.Network_TCP, xnet.Network_UDP} {
+		dest := xnet.Destination{Network: n, Address: xnet.DomainAddress("echo.test"), Port: 7341}
+		conn, err := core.Dial(ctx, xrayServer, dest)
+		check(t, err)
+		size := 32771
+		if n == xnet.Network_UDP {
+			size = 1237
+		}
+		done := make(chan error, 1)
+		go func() { done <- exchangeVPN(conn, size) }()
+		select {
+		case err := <-done:
+			check(t, err)
+		case <-ctx.Done():
+			conn.Close()
+			t.Fatal("Xray peer timeout")
+		}
+	}
+}
+
+func TestOpenVPNXrayOutbound(t *testing.T) {
+	s := serveVPN(t, "tcp")
+	if mode := os.Getenv("VORTEX_JAVA_LAYERS"); mode != "" {
+		viaJava(t, s, mode)
+		return
+	}
+	checkXrayVPN(t, s.cfg)
+}
+
+// The Java test starts this binary once per combination. The only possible
+// backend is the just-created temporary VPN server on loopback.
+func viaJava(t *testing.T, s testVPN, mode string) {
+	serverPort := s.cfg.Port
+	frontPort := serverPort
+	var accepted atomic.Bool
+	if mode != "direct" {
+		front, err := net.Listen("tcp4", "127.0.0.1:0")
+		check(t, err)
+		defer front.Close()
+		frontPort = front.Addr().(*net.TCPAddr).Port
+		go func() {
+			c, err := front.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			c.SetDeadline(time.Now().Add(20 * time.Second))
+			if strings.Contains(mode, "connect") {
+				var req []byte
+				b := make([]byte, 1)
+				for !bytes.HasSuffix(req, []byte("\r\n\r\n")) {
+					if _, err := io.ReadFull(c, b); err != nil || len(req) > 4096 {
+						return
+					}
+					req = append(req, b[0])
+				}
+				if !bytes.HasPrefix(req, []byte(fmt.Sprintf("CONNECT 127.0.0.1:%d HTTP/1.1\r\n", serverPort))) {
+					return
+				}
+				if _, err := io.WriteString(c, "HTTP/1.1 200 Connection established\r\n\r\n"); err != nil {
+					return
+				}
+			}
+			if strings.Contains(mode, "payload") {
+				header := "GET /prelude HTTP/1.1\r\nHost: outer.test\r\n\r\n"
+				got := make([]byte, len(header))
+				if _, err := io.ReadFull(c, got); err != nil || string(got) != header {
+					return
+				}
+				if _, err := io.WriteString(c, "HTTP/1.1 101 <b>Payload</b>\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"); err != nil {
+					return
+				}
+			}
+			if strings.Contains(mode, "tls") {
+				wrapped := tls.Server(c, &tls.Config{Certificates: []tls.Certificate{s.pair}, MinVersion: tls.VersionTLS12})
+				if wrapped.Handshake() != nil || wrapped.ConnectionState().ServerName != "server.test" {
+					return
+				}
+				c = wrapped
+			}
+			backend, err := net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(serverPort)), time.Second)
+			if err != nil {
+				return
+			}
+			defer backend.Close()
+			accepted.Store(true)
+			go io.Copy(backend, c)
+			_, _ = io.Copy(c, backend)
+		}()
+	}
+	check(t, json.NewEncoder(os.Stdout).Encode(map[string]any{"profile": s.cfg.Profile, "user": s.cfg.Username,
+		"pass": s.cfg.Password, "ca": string(s.ca), "frontPort": frontPort, "serverPort": serverPort}))
+	var cfg openvpn.Config
+	if json.NewDecoder(os.Stdin).Decode(&cfg) != nil || cfg.Host != "127.0.0.1" || cfg.Proto != "tcp" || cfg.Wrapped != (mode != "direct") ||
+		(!cfg.Wrapped && cfg.Port != serverPort) {
+		t.Fatal("incorrect runtime profile")
+	}
+	checkXrayVPN(t, cfg)
+	if mode != "direct" && !accepted.Load() {
+		t.Fatal("did not traverse Java relay")
+	}
+	fmt.Println("OK")
+}
+
+func TestOpenVPNRejectsIncompleteSessionAndStops(t *testing.T) {
+	ca, _, _ := ephemeralCertificates(t)
+	for _, tc := range []struct {
+		name  string
+		reply []byte
+	}{
+		{"silence", nil},
+		{"reset", []byte{0, 26, 0x40, 1, 2, 3, 4, 5, 6, 7, 8, 1, 0, 0, 0, 0}},
+		{"html", []byte("<html><body>Forbidden</body></html>")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			check(t, err)
+			defer ln.Close()
+			check(t, ln.SetDeadline(time.Now().Add(4*time.Second)))
+			port := ln.Addr().(*net.TCPAddr).Port
+			cfg := openvpn.Config{Profile: fmt.Sprintf("client\ndev tun\nproto tcp-client\nremote 127.0.0.1 %d\nremote-cert-tls server\nauth-user-pass\n<ca>\n%s</ca>\n", port, ca),
+				Host: "127.0.0.1", Port: port, Proto: "tcp", Username: "test", Password: "ephemeral"}
+			var ready atomic.Bool
+			c, err := openvpn.New(cfg, func(int) bool { return true }, func(code string) {
+				if code == "CONNECTED" {
+					ready.Store(true)
+				}
+			})
+			check(t, err)
+			defer c.Close()
+			done := make(chan error, 1)
+			go func() {
+				conn, err := c.DialContext(t.Context(), "tcp", "10.77.0.1:7341")
+				if conn != nil {
+					conn.Close()
+				}
+				done <- err
+			}()
+			peer, err := ln.AcceptTCP()
+			check(t, err)
+			defer peer.Close()
+			check(t, peer.SetDeadline(time.Now().Add(3*time.Second)))
+			initial := make([]byte, 3)
+			_, err = io.ReadFull(peer, initial)
+			check(t, err)
+			if len(tc.reply) > 0 {
+				_, err = peer.Write(tc.reply)
+				check(t, err)
+			}
+			select {
+			case err := <-done:
+				if err == nil || tc.name == "silence" {
+					t.Fatal("premature completion")
+				}
+			case <-time.After(150 * time.Millisecond):
+			}
+			start := time.Now()
+			check(t, c.Close())
+			check(t, peer.SetReadDeadline(start.Add(500*time.Millisecond)))
+			_, err = io.Copy(io.Discard, peer)
+			if e, ok := err.(net.Error); ok && e.Timeout() {
+				t.Fatal("physical handshake socket was not closed")
+			}
+			if ready.Load() {
+				t.Fatal("unauthenticated connection reported ready")
+			}
+		})
+	}
+}
+
+// Exercise the exact password-authenticated verification inbound used by Android.
+// The catch-all deliberately drops traffic. Only the selected OpenVPN outbound
+// can reach the virtual echo service, whose name is resolved inside the session.
+func TestOpenVPNVerifiedSocksRoute(t *testing.T) {
+	s := serveVPN(t, "tcp")
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	check(t, err)
+	port := l.Addr().(*net.TCPAddr).Port
+	check(t, l.Close())
+	nonce := make([]byte, 24)
+	_, err = rand.Read(nonce)
+	check(t, err)
+	token := hex.EncodeToString(nonce)
+	config, err := json.Marshal(map[string]any{
+		"log": map[string]string{"loglevel": "none"}, "stats": map[string]any{},
+		"policy": map[string]any{"system": map[string]bool{"statsInboundUplink": true, "statsInboundDownlink": true}},
+		"inbounds": []any{map[string]any{"tag": "verifier-in", "listen": "127.0.0.1", "port": port, "protocol": "socks",
+			"settings": map[string]any{"auth": "password", "udp": false, "accounts": []any{map[string]string{"user": "verify", "pass": token}}}}},
+		"outbounds": []any{map[string]string{"tag": "blocked", "protocol": "blackhole"},
+			map[string]any{"tag": "selected", "protocol": "openvpn", "settings": s.cfg}},
+		"routing": map[string]any{"rules": []any{map[string]any{"type": "field", "inboundTag": []string{"verifier-in"}, "outboundTag": "selected"}}},
+	})
+	check(t, err)
+	check(t, vortexcoreStart(bytes.NewReader(config), -1))
+	defer vortexcoreStop()
+	_, _, initialUp, initialDown, valid := trafficStats()
+	if !valid || initialUp != 0 || initialDown != 0 {
+		t.Fatal("incorrect initial stats")
+	}
+	if os.Getenv("VORTEX_TEST_VERIFIER") == "1" {
+		// The Java probe uses the same verifier-only routing and the dynamic
+		// test CA. No private key or server password leaves the test process.
+		check(t, json.NewEncoder(os.Stdout).Encode(map[string]any{
+			"token": token, "port": port, "ca": string(s.ca),
+		}))
+		cmd := bufio.NewScanner(os.Stdin)
+		if !cmd.Scan() || cmd.Text() != "stats" {
+			t.Fatal("missing verifier stats request")
+		}
+		up, down, vu, vd, valid := trafficStats()
+		if !valid || vu <= 0 || vd <= 0 || vu != up || vd != down {
+			t.Fatal("unverified traffic")
+		}
+		fmt.Printf("stats_resp %d %d %d %d\n", up, down, vu, vd)
+		// Stay alive until the Java test finishes its negative checks.
+		if !cmd.Scan() || cmd.Text() != "stop" {
+			t.Fatal("missing verifier stop")
+		}
+		return
+	}
+	dialer, err := proxy.SOCKS5("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)),
+		&proxy.Auth{User: "verify", Password: token}, &net.Dialer{Timeout: 5 * time.Second})
+	check(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	conn, err := dialer.(proxy.ContextDialer).DialContext(ctx, "tcp", "echo.test:7341")
+	check(t, err)
+	check(t, conn.SetDeadline(time.Now().Add(10*time.Second)))
+	const size = 16385
+	check(t, exchangeVPN(conn, size))
+	up, down, vu, vd, valid := trafficStats()
+	if !valid || vu < size || vd < size || up != vu || down != vd {
+		t.Fatalf("incorrect verifier traffic: %d %d %d %d", up, down, vu, vd)
+	}
+}
+
+// A failed Android socket protection callback must prevent the kernel dial,
+// including UDP ListenPacket. A refused local destination cannot satisfy this test.
+func TestOutboundProtectionFailureClosesDial(t *testing.T) {
+	rejected := errors.New("test socket protection refused")
+	old := internet.Controllers
+	internet.Controllers = []func(string, string, syscall.RawConn) error{
+		func(string, string, syscall.RawConn) error { return rejected },
+	}
+	defer func() { internet.Controllers = old }()
+	for _, network := range []xnet.Network{xnet.Network_TCP, xnet.Network_UDP} {
+		dest := xnet.Destination{Network: network, Address: xnet.LocalHostIP, Port: 7341}
+		conn, err := new(internet.DefaultSystemDialer).Dial(t.Context(), nil, dest, nil)
+		if conn != nil {
+			conn.Close()
+		}
+		if !errors.Is(err, rejected) {
+			t.Fatalf("%v did not propagate socket protection failure: %v", network, err)
+		}
+	}
+}

@@ -201,6 +201,15 @@
     <!-- Tunnel Configuration Strings -->
     <string name="tunnel_method">Tunnel Method</string>
     <string name="payload">Payload</string>
+    <string name="payload_mode_accept" translatable="false">Accept Payloads</string>
+    <string name="payload_mode">Payload mode</string>
+    <string name="payload_mode_legacy">Legacy</string>
+    <string name="payload_mode_accept_hint">Send one header. If TLS is enabled, it starts after the 101 response. Leave Proxy off for a server with Accept Payloads. For a standalone proxy, use host:port. Use http:// for CONNECT or socks5:// for SOCKS5.</string>
+    <string name="payload_required">Enter a payload.</string>
+    <string name="payload_accept_invalid">Use one header without [ssl_split] or proxy credentials. Put proxy credentials in the proxy field.</string>
+    <string name="payload_proxy_required">Enter a proxy host and port.</string>
+    <string name="payload_accept_proxy_invalid">Use host:port without credentials, or specify an http:// or socks5:// proxy.</string>
+    <string name="payload_accept_transport_invalid">Use a TCP transport without HTTP obfuscation, REALITY or HTTP/3.</string>
     <string name="proxy_method">Proxy</string>
     <string name="tls">TLS</string>
     <string name="custom_payload">Custom Payload</string>

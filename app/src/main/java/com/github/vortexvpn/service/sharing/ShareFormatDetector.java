@@ -131,7 +131,8 @@ public class ShareFormatDetector {
                     if (vt.usePayload || vt.useProxy || vt.useTls || vt.mux || vt.fragmentEnabled || vt.payloadFragmentation) {
                         return false;
                     }
-                    if (!vt.customPayload.isEmpty() || !vt.remoteProxy.isEmpty()) {
+                    if (!VortexTunnelSettings.PAYLOAD_MODE_LEGACY.equals(vt.payloadMode)
+                            || !vt.customPayload.isEmpty() || !vt.remoteProxy.isEmpty()) {
                         return false;
                     }
                     if (!"Default".equalsIgnoreCase(vt.tlsVersion)) {

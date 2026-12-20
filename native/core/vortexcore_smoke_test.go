@@ -25,7 +25,11 @@ func log(msg string) {
 	fmt.Fprintln(os.Stderr, "VortexCore", time.Now().Format(time.DateTime), msg)
 }
 
-func protectFd(fd uintptr) {
+func protectFd(fd uintptr) bool { return true }
+func sendOpenVpnEvent(slot uint32, code string) {
+	if os.Getenv("VORTEX_TEST_VERIFIER") == "1" {
+		fmt.Printf("ovpn_event %d %s\n", slot, code)
+	}
 }
 
 func TestVortexCoreVersionAndLogPrefix(t *testing.T) {
@@ -179,10 +183,10 @@ func TestVortexCoreProtectRequestReusesUnixSocket(t *testing.T) {
 
 	before := countDescriptors()
 	for range 32 {
-		if err := sendProtectRequest(sender, fd); err != nil {
+		if err := sendProtectRequest(sender, fd, 42); err != nil {
 			t.Fatal(err)
 		}
-		payload := make([]byte, len("protect\n"))
+		payload := make([]byte, len("protect 42\n"))
 		oob := make([]byte, syscall.CmsgSpace(4))
 		n, oobn, _, _, err := receiver.ReadMsgUnix(payload, oob)
 		if err != nil {
@@ -197,7 +201,7 @@ func TestVortexCoreProtectRequestReusesUnixSocket(t *testing.T) {
 			t.Fatalf("expected one protected descriptor: %v, %v", rights, err)
 		}
 		syscall.Close(rights[0])
-		if _, err := io.ReadFull(receiver, payload[n:]); err != nil || string(payload) != "protect\n" {
+		if _, err := io.ReadFull(receiver, payload[n:]); err != nil || string(payload) != "protect 42\n" {
 			t.Fatalf("invalid protection request: %q, %v", payload, err)
 		}
 	}
@@ -376,6 +380,10 @@ func TestVortexCoreExpectedErrorOnInvalidConfig(t *testing.T) {
 }
 
 func TestVortexCoreIpcProtocolSmoke(t *testing.T) {
+	if err := vortexcoreStart(strings.NewReader(`{"stats":{},"outbounds":[{"protocol":"blackhole"}]}`), -1); err != nil {
+		t.Fatal(err)
+	}
+	defer vortexcoreStop()
 	tmpDir := t.TempDir()
 	sockPath := filepath.Join(tmpDir, "ipcsock")
 
@@ -403,8 +411,8 @@ func TestVortexCoreIpcProtocolSmoke(t *testing.T) {
 			case "ping":
 				_, _ = conn.Write([]byte("pong\n"))
 			case "stats":
-				up, down := vortexcoreStats()
-				_, _ = fmt.Fprintf(conn, "stats_resp %d %d\n", up, down)
+				up, down, vu, vd, _ := trafficStats()
+				_, _ = fmt.Fprintf(conn, "stats_resp %d %d %d %d\n", up, down, vu, vd)
 			case "stop":
 				vortexcoreStop()
 				clientDone <- nil
@@ -432,13 +440,13 @@ func TestVortexCoreIpcProtocolSmoke(t *testing.T) {
 		t.Fatalf("expected pong, got %q (err=%v)", pongLine, err)
 	}
 
-	// 2. stats -> stats_resp 0 0
+	// 2. stats -> stats_resp 0 0 0 0
 	if _, err := serverConn.Write([]byte("stats\n")); err != nil {
 		t.Fatalf("write stats: %v", err)
 	}
 	statsLine, err := reader.ReadString('\n')
-	if err != nil || strings.TrimSpace(statsLine) != "stats_resp 0 0" {
-		t.Fatalf("expected 'stats_resp 0 0', got %q (err=%v)", statsLine, err)
+	if err != nil || strings.TrimSpace(statsLine) != "stats_resp 0 0 0 0" {
+		t.Fatalf("expected 'stats_resp 0 0 0 0', got %q (err=%v)", statsLine, err)
 	}
 
 	// 3. stop -> clean exit
@@ -449,4 +457,45 @@ func TestVortexCoreIpcProtocolSmoke(t *testing.T) {
 		t.Fatalf("IPC client error: %v", err)
 	}
 	_ = os.Remove(sockPath)
+}
+
+func TestProtectionAckBoundToCurrentRequest(t *testing.T) {
+	var p protector
+	var stale uint64
+	if p.request(func(seq uint64) error { stale = seq; return nil }, time.Millisecond) {
+		t.Fatal("missing ACK authorized a socket")
+	}
+	if p.request(func(seq uint64) error {
+		p.reply(stale, true)
+		p.reply(seq, false)
+		p.reply(seq, true)
+		return nil
+	}, time.Second) {
+		t.Fatal("late ACK or duplicate overrode rejection")
+	}
+	if !p.request(func(seq uint64) error {
+		p.reply(stale, false)
+		p.reply(seq, true)
+		return nil
+	}, time.Second) {
+		t.Fatal("late failure consumed the new reply")
+	}
+	if p.request(func(seq uint64) error { return io.ErrClosedPipe }, time.Second) {
+		t.Fatal("IPC error accepted")
+	}
+}
+
+func TestStatsDoNotBlockProtectionDuringStartup(t *testing.T) {
+	xrayMu.Lock()
+	defer xrayMu.Unlock()
+	done := make(chan bool, 1)
+	go func() { _, _, _, _, available := trafficStats(); done <- available }()
+	select {
+	case ready := <-done:
+		if ready {
+			t.Fatal("published counters before startup")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("stats blocked the IPC reader")
+	}
 }

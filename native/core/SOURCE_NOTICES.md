@@ -36,7 +36,7 @@ In accordance with Section 5 of the GNU General Public License v3.0, the followi
 1. **VortexCore Module & Architecture (`go.mod`, `main.go`, `vortexcore.go`, `build.sh`)**:
    - Organized the native Go source under `native/core/` with module name `vortexcore` and source file `vortexcore.go` (`vortexcoreStart`, `vortexcoreStop`, `vortexcoreStats`, `vortexcoreVersion`).
    - Configured `build.sh` to compile directly to `libvortexcore.so` inside Android ABI directories (`arm64-v8a/libvortexcore.so`, `x86_64/libvortexcore.so`, `armeabi-v7a/libvortexcore.so`) using deterministic flags (`-buildmode=pie -trimpath -buildvcs=false -ldflags="-s -w -buildid="`) and 16 KB page alignment (`-Wl,-z,max-page-size=16384`).
-   - Added immediate zero-trace wiping and removal of `config.json` (`secureWipeAndDeleteConfig`) upon reading, and eliminated plaintext configuration logging to `os.Stderr`.
+   - Switched the runtime configuration handoff to a private stdin pipe and removed configuration dumps.
    - Added native socket tuning (`tuneVortexSocket`), multi-server resilient DNS resolution (`VORTEX_DNS_SERVERS`), graceful signal handling (`SIGTERM`/`SIGINT`), and aggregated traffic accounting across `tun-in` and `verifier-in` inbounds.
 2. **Compile-Time Go Source Overlays (`overlays/transport_security.go`, `overlays/tls_config.go`)**:
    - Applied compile-time Go source overlays on `github.com/xtls/xray-core`:
@@ -44,3 +44,14 @@ In accordance with Section 5 of the GNU General Public License v3.0, the followi
      - `transport/internet/tls/config.go`: Delegates certificate verification through `RandCarrier.verifyPeerCert` and supports carrier bug-host SNI (`verifyPeerCertByName`) connections when no SHA-256 certificate pin (`pinnedPeerCertSha256`) is specified.
 
 On 2026-11-25, Vortex added `overlays/hysteria_client_tls.patch` to make the Hysteria 2 QUIC client verify the system certificate chain and server name. Profiles can also supply a certificate pin or explicitly enable insecure TLS.
+
+## 4. OpenVPN transport and verification changes on 2026-12-20
+
+The Android native build links the following dependencies. The source archives and SHA-256 checks are specified in `openvpn/build.sh`. The installed app displays license texts in `app/src/main/assets/licenses.txt`.
+
+- [OpenVPN 3 Core 3.11.8](https://github.com/OpenVPN/openvpn3/tree/release/3.11.8) under the MPL 2.0 option. The upstream files remain unmodified. Vortex supplies the client callbacks in `openvpn/native/bridge.cpp`.
+- [Asio 1.32.0](https://github.com/chriskohlhoff/asio/tree/asio-1-32-0) under the Boost Software License 1.0.
+- [OpenSSL 3.5.10](https://github.com/openssl/openssl/tree/openssl-3.5.10) under Apache 2.0 on Android. Host tests use system OpenSSL.
+- [LZ4 1.10.0 library](https://github.com/lz4/lz4/tree/v1.10.0/lib) under BSD 2-Clause.
+
+Vortex added the OpenVPN 3 outbound and private gVisor stack, correlated Android socket protection replies and verifier traffic accounting. The Xray change in `overlays/socket_protection.patch` returns the controller error before opening an unprotected outbound socket. The module overlay step runs in a private copy for both Android and Linux.
