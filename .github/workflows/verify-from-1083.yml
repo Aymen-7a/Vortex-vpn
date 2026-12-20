@@ -1,0 +1,630 @@
+name: Vortex 1083 base • APK build and verification
+
+on:
+  push:
+    branches: [dev/from-1083]
+    paths: ['.github/workflows/verify-from-1083.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vortex-check-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CI: 'true'
+  GOMAXPROCS: '3'
+  VORTEX_BUILD_JOBS: '3'
+
+jobs:
+  engine:
+    name: Linux engine and local protocol peers
+    if: &only-candidate >-
+      github.repository == 'Aymen-7a/Vortex-vpn' &&
+      github.repository_id == '1439484310' &&
+      github.repository_owner_id == '136937600' &&
+      github.actor == 'Aymen-7a' && github.triggering_actor == 'Aymen-7a' &&
+      github.event.sender.login == 'Aymen-7a' &&
+      github.ref == 'refs/heads/dev/from-1083' &&
+      github.event_name == 'push' &&
+      !github.event.deleted && !github.event.created && !github.event.forced &&
+      github.event.before == '1f0990da08d2f63b6ddad64fbe8561334fdfec4f' &&
+      github.event.after == github.sha &&
+      github.event.head_commit.id == github.sha &&
+      startsWith(github.event.head_commit.message, 'artifact-only:')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - &checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - &source-check
+        name: Require only this workflow to differ from the tested code
+        shell: bash
+        env:
+          SOURCE: 1f0990da08d2f63b6ddad64fbe8561334fdfec4f
+          EXPECTED_PARENT: 1f0990da08d2f63b6ddad64fbe8561334fdfec4f
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" && "$(git log -1 --format=%P)" == "$EXPECTED_PARENT" ]]
+          [[ "$(git diff --name-only --no-renames "$EXPECTED_PARENT" HEAD)" == ".github/workflows/verify-from-1083.yml" ]]
+          [[ "$(git diff --name-only --no-renames "$SOURCE" HEAD)" == ".github/workflows/verify-from-1083.yml" ]]
+          [[ "$(git rev-parse "$SOURCE^{tree}")" == "f8db9139f12db34c4a5f0487054a98a4c68eae3c" ]]
+          git diff --exit-code --quiet HEAD --
+          printf 'Source %s verified on %s\n' "$SOURCE" "$GITHUB_SHA"
+
+      - &go
+        name: Prepare the pinned Go toolchain and transport overlays
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd native/core
+          grep -Fx 'go 1.26.4' go.mod
+          curl --retry 3 -fsSL https://go.dev/dl/go1.26.4.linux-amd64.tar.gz -o "$RUNNER_TEMP/go.tar.gz"
+          echo "1153d3d50e0ac764b447adfe05c2bcf08e889d42a02e0fe0259bd47f6733ad7f  $RUNNER_TEMP/go.tar.gz" | sha256sum -c -
+          mkdir .go
+          tar -xzf "$RUNNER_TEMP/go.tar.gz" -C .go --strip-components=1
+          patch -d .go -p1 < goruntime-boottime-over-monotonic.diff
+          echo "$PWD/.go/bin" >> "$GITHUB_PATH"
+          export GOMODCACHE="$RUNNER_TEMP/go-modules"
+          echo "GOMODCACHE=$GOMODCACHE" >> "$GITHUB_ENV"
+          export PATH="$PWD/.go/bin:$PATH"
+          go version | grep -F 'go1.26.4'
+          go mod download
+          go mod verify
+
+      - &server
+        name: Build OpenVPN 3 client and the isolated OpenVPN 2.7 test server
+        id: server
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get -q update
+          sudo apt-get install -y --no-install-recommends libcap-ng-dev libssl-dev libcmocka-dev \
+            pkg-config libpam0g-dev liblz4-dev liblzo2-dev
+          pkg-config --exists cmocka
+          pkg-config --modversion cmocka
+          bash native/core/openvpn/build.sh host
+          cd "$RUNNER_TEMP"
+          curl --retry 3 -fsSL https://github.com/OpenVPN/openvpn/releases/download/v2.7.10/openvpn-2.7.10.tar.gz -o server.tar.gz
+          echo '0584613ade97a5ab67bf3e7b99feaaf6a70d50f8a2600a66cc32ed2458d64d63  server.tar.gz' | sha256sum -c -
+          tar xzf server.tar.gz
+          cd openvpn-2.7.10
+          ./configure --quiet --disable-dco --disable-dependency-tracking --disable-dns-updown-by-default \
+            --enable-unit-tests --enable-plugin-auth-pam
+          grep -E '^SUBDIRS *=.*openvpn' tests/unit_tests/Makefile
+          make -s -j3
+          test -x src/openvpn/openvpn
+          echo "VORTEX_OPENVPN_SERVER=$PWD/src/openvpn/openvpn" >> "$GITHUB_ENV"
+
+      - name: Run upstream OpenVPN C unit tests and count cmocka cases
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/openvpn-2.7.10/tests/unit_tests"
+          # The upstream BF-CBC test needs the OpenSSL legacy provider, only in this test process.
+          cat > "$RUNNER_TEMP/openssl-unit.cnf" <<'CONF'
+          openssl_conf = init
+          [init]
+          providers = providers
+          [providers]
+          default = activate_provider
+          legacy = activate_provider
+          [activate_provider]
+          activate = 1
+          CONF
+          rc=0
+          OPENSSL_CONF="$RUNNER_TEMP/openssl-unit.cnf" make -s -k -j3 check || rc=$?
+          python3 - <<'PY'
+          from pathlib import Path
+          import re, sys
+          drivers = cases = 0
+          errors = []
+          for result in sorted(Path(".").rglob("*_testdriver.trs")):
+              log = result.with_suffix(".log").read_text(errors="replace")
+              passed = len(re.findall(r"^\[\s*OK\s*\]", log, re.M))
+              skipped = len(re.findall(r"^\[\s*SKIPPED\s*\]", log, re.M))
+              started = len(re.findall(r"^\[\s*RUN\s*\]", log, re.M))
+              print(result.stem, "started", started, "passed", passed, "skipped records", skipped)
+              if (not re.search(r"^:test-result:\s+PASS\s*$", result.read_text(), re.M)
+                  or not passed or passed != started or skipped):
+                  errors.append(result.stem)
+              drivers += 1
+              cases += passed
+          print("OpenVPN C unit drivers", drivers, "cmocka cases passed", cases)
+          if drivers < 20 or errors:
+              sys.exit(f"Incomplete or unsuccessful C suite: {errors}")
+          PY
+          exit "$rc"
+
+      - name: Run all native tests including both OpenVPN transports
+        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
+        working-directory: native/core
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          bash native/core/test.sh --linux-only 2>&1 | tee "$RUNNER_TEMP/native.log"
+          python3 - "$RUNNER_TEMP/native.log" <<'PY'
+          import sys, pathlib, re
+          log = pathlib.Path(sys.argv[1]).read_text()
+          passed = re.findall(r"^--- PASS: (Test\w+) ", log, re.M)
+          required = set()
+          for f in [*pathlib.Path('native/core').glob('*_test.go'), *pathlib.Path('native/core/openvpn').glob('*_test.go')]:
+              if f.name != "openvpn_soak_test.go":
+                  required.update(re.findall(r"^func (Test\w+)\(t \*testing.T\)", f.read_text(), re.M))
+          assert len(passed) == 22 and required == set(passed), sorted(required - set(passed))
+          assert not re.search(r"--- (?:FAIL|SKIP):", log)
+          for proto in ("tcp","udp"):
+              assert "--- PASS: TestOpenVPNDataChannel/" + proto + " " in log
+          print("Native Linux tests passed:", len(passed))
+          PY
+          cd native/core
+          flags="$(bash openvpn/build.sh host)"
+          CGO_LDFLAGS="$flags" go test -mod=readonly -race -count=2 -timeout 3m ./openvpn
+
+  instrumentation:
+    name: Android 35 UI tests (ephemeral Debug installation)
+    if: *only-candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - *checkout
+      - *source-check
+      - &java
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - &sdk
+        name: Prepare Android SDK and NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          java -version
+          javac -version | grep -E '^javac 21([.]|$)'
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            'platforms;android-36.1' 'build-tools;36.0.0' 'ndk;27.0.12077973' 'platform-tools'
+          ndk="$ANDROID_HOME/ndk/27.0.12077973"
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ndk" >> "$GITHUB_ENV"
+          echo "NDK=$ndk/toolchains/llvm/prebuilt/linux-x86_64" >> "$GITHUB_ENV"
+
+      - name: Boot and verify the Android 35 emulator before compiling
+        shell: bash
+        timeout-minutes: 18
+        run: |
+          set -euo pipefail
+          export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          image='system-images;android-35;google_apis;x86_64'
+          sdkmanager --install emulator "$image"
+          if [[ ! -w /dev/kvm ]]; then
+            sudo chgrp "$(id -gn)" /dev/kvm
+            sudo chmod g+rw /dev/kvm
+          fi
+          test -w /dev/kvm
+          emulator -accel-check
+          df -h "$RUNNER_TEMP" /mnt
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          avdmanager create avd --name verify35 --path "$ANDROID_AVD_HOME/verify35.avd" --package "$image" --device pixel_6 <<<no
+          emulator -list-avds | grep -Fx verify35
+          config="$ANDROID_AVD_HOME/verify35.avd/config.ini"
+          test -s "$config"
+          # Bound the guest's data disk without pruning anything on the runner.
+          if grep -q '^disk.dataPartition.size *=' "$config"; then
+            sed -i 's/^disk.dataPartition.size *=.*/disk.dataPartition.size=2048M/' "$config"
+          else
+            echo 'disk.dataPartition.size=2048M' >> "$config"
+          fi
+          export ANDROID_SERIAL=emulator-5554
+          echo "ANDROID_SERIAL=$ANDROID_SERIAL" >> "$GITHUB_ENV"
+          adb start-server
+          log="$RUNNER_TEMP/emulator.log"
+          emulator -avd verify35 -port 5554 -no-window -noaudio -no-snapshot -no-boot-anim \
+            -gpu software -no-metrics -camera-back none -accel on -cores 2 -memory 3072 \
+            > "$log" 2>&1 < /dev/null &
+          pid=$!
+          boot_failure() {
+            echo "::error::$1"
+            adb devices
+            df -h "$RUNNER_TEMP"
+            grep -Ei 'emulator version|KVM|accel|disk space|fatal|error|failed|panic|unknown option|warning|missing|cannot' "$log" \
+              | grep -Eiv 'https?://|pass(word)?|token|key|secret|cert|credential|auth|grpc' | tail -40 || :
+            exit 1
+          }
+          deadline=$((SECONDS+420))
+          while :; do
+            kill -0 "$pid" 2>/dev/null || boot_failure 'Emulator exited before Android was ready'
+            if [[ "$(timeout 10 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == 1 ]] &&
+               timeout 10 adb shell pm path android | grep -q '^package:'; then
+              break
+            fi
+            (( SECONDS < deadline )) || boot_failure 'Timed out waiting for Android and the package manager'
+            sleep 3
+          done
+          test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = 35
+          echo "Android 35 booted and package manager available"
+          adb shell svc power stayon true
+
+      - *go
+      - &dependency-preflight
+        name: Resolve Gradle plugins without secrets; retry once for dependency download errors
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -z "${VORTEX_BUILD_SECRET_HEX:-}${KEYSTORE_PATH:-}${STORE_PASSWORD:-}${KEY_PASSWORD:-}"
+          # Keep the application's plugin versions. Reuse the repository's verified Compose artifacts.
+          repo="$RUNNER_TEMP/ci-maven"
+          rel=org/jetbrains/kotlin/compose-compiler-gradle-plugin/2.2.10
+          dir="$repo/$rel"
+          mkdir -p "$dir" "$HOME/.gradle/init.d"
+          prefix=compose-compiler-gradle-plugin-2.2.10
+          for suffix in .module .pom .jar -gradle813.jar; do
+            curl --proto '=https' --retry 3 -fsSL "https://raw.githubusercontent.com/Aymen-7a/Vortex-vpn/7c608ea37834074609a510e5d4e409106ea07a05/gradle/ci-maven/$rel/$prefix$suffix" -o "$dir/$prefix$suffix"
+          done
+          (
+            cd "$dir"
+            sha256sum --check <<'HASHES'
+          736d595884c87f3fb88df50c0d6fdfd0b651f5117aefacaeabeb19c4f3b15b1a  compose-compiler-gradle-plugin-2.2.10-gradle813.jar
+          736d595884c87f3fb88df50c0d6fdfd0b651f5117aefacaeabeb19c4f3b15b1a  compose-compiler-gradle-plugin-2.2.10.jar
+          f7c7c352ece1b07d87e172bdb6e955cf58d8204759600c1c31cf740486acf68c  compose-compiler-gradle-plugin-2.2.10.module
+          7fa6452d1be734cbcd6e2a1bbed0a16e2dfe213784056236f8dd1388cc91d7d7  compose-compiler-gradle-plugin-2.2.10.pom
+          HASHES
+          )
+          cat > "$HOME/.gradle/init.d/vortex-plugins.gradle" <<'INIT'
+          gradle.beforeSettings { settings ->
+              settings.pluginManagement {
+                  repositories {
+                      maven {
+                          url = new File(System.getenv("RUNNER_TEMP"),"ci-maven").toURI()
+                          content { includeVersion('org.jetbrains.kotlin','compose-compiler-gradle-plugin','2.2.10') }
+                      }
+                      mavenCentral { content { includeGroup('com.google.devtools.ksp') } }
+                  }
+                  resolutionStrategy.eachPlugin {
+                      if (requested.id.id == 'org.jetbrains.kotlin.plugin.compose' && requested.version == '2.2.10')
+                          useModule("org.jetbrains.kotlin:compose-compiler-gradle-plugin:2.2.10")
+                      if (requested.id.id == 'com.google.devtools.ksp' && requested.version == '2.3.5')
+                          useModule("com.google.devtools.ksp:symbol-processing-gradle-plugin:2.3.5")
+                  }
+              }
+          }
+          INIT
+          opts=(--no-daemon --no-configuration-cache --no-build-cache --console=plain --max-workers=3)
+          preflight="$RUNNER_TEMP/gradle-plugin-preflight.log"
+          if bash gradlew "${opts[@]}" help >"$preflight" 2>&1; then
+            echo "Gradle plugin resolution ready"
+            exit 0
+          fi
+          # Never retry Android tests or generation failures here: this step only resolves Gradle configuration.
+          if ! grep -Eq 'could not resolve plugin artifact|Could not (GET|HEAD|download|resolve [^ ]+:[^ ]+:[^ ]+)|HTTP (429|502|503|504)' "$preflight"; then
+            tail -80 "$preflight"
+            exit 1
+          fi
+          echo "::warning::Dependency resolution failed; retrying the same Gradle configuration once with unchanged repositories and TLS"
+          if ! bash gradlew "${opts[@]}" help >"$preflight" 2>&1; then
+            tail -80 "$preflight"
+            exit 1
+          fi
+          echo "Gradle plugin resolution ready after one retry"
+
+
+      - name: Create single-run Debug credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test ! -e debug.keystore
+          export VORTEX_LOCAL_DEBUG_PASSWORD="$(openssl rand -hex 24)"
+          echo "::add-mask::$VORTEX_LOCAL_DEBUG_PASSWORD"
+          material="$(openssl rand -hex 32)"
+          echo "::add-mask::$material"
+          echo "VORTEX_LOCAL_DEBUG_PASSWORD=$VORTEX_LOCAL_DEBUG_PASSWORD" >> "$GITHUB_ENV"
+          echo "VORTEX_BUILD_SECRET_HEX=$material" >> "$GITHUB_ENV"
+          keytool -genkeypair -keystore debug.keystore -storetype PKCS12 \
+            -storepass:env VORTEX_LOCAL_DEBUG_PASSWORD -keypass:env VORTEX_LOCAL_DEBUG_PASSWORD \
+            -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 30 -dname "CN=Vortex CI Debug"
+          # Assign a random password only to the throwaway Debug test build.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("app/build.gradle.kts")
+          data = p.read_text()
+          import re
+          start = data.index('create("debugConfig") {')
+          end = data.index('\n    }',start)
+          section, changed = re.subn(r'(?m)^(\s*(?:storePassword|keyPassword) = )"[^"]*"$',
+                                     r'\1System.getenv("VORTEX_LOCAL_DEBUG_PASSWORD")',data[start:end])
+          assert changed == 2
+          p.write_text(data[:start] + section + data[end:])
+          PY
+
+      - name: Add four device checks to the isolated Android test source set
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir=app/src/androidTest/java/com/github/vortexvpn/ui/proxy
+          mkdir -p "$dir"
+          test ! -e "$dir/Api35Test.java"
+          cat > "$dir/Api35Test.java" <<'JAVA'
+          package com.github.vortexvpn.ui.proxy;
+
+          import android.app.Activity;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.os.Build;
+          import android.view.View;
+          import android.widget.EditText;
+          import android.widget.RadioGroup;
+
+          import androidx.test.core.app.ActivityScenario;
+          import androidx.test.ext.junit.runners.AndroidJUnit4;
+          import androidx.test.platform.app.InstrumentationRegistry;
+
+          import com.github.vortexvpn.R;
+          import com.google.android.material.chip.Chip;
+
+          import org.junit.Test;
+          import org.junit.runner.RunWith;
+
+          import static org.junit.Assert.*;
+
+          @RunWith(AndroidJUnit4.class)
+          public final class Api35Test {
+              private static <T extends Activity> ActivityScenario<T> launch(Class<T> type, String config) {
+                  Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+                  assertEquals(35, Build.VERSION.SDK_INT);
+                  assertEquals("com.github.vortexvpn.debug", context.getPackageName());
+                  Intent intent = new Intent(context, type).putExtra("INLINE", true).putExtra("LABEL", "Test");
+                  if (config != null) intent.putExtra("CONFIG", config);
+                  return ActivityScenario.launch(intent);
+              }
+
+              private static void assertPayloadControls(Activity screen, boolean accept) {
+                  assertTrue(screen.<Chip>findViewById(R.id.chip_payload).isChecked());
+                  assertEquals(View.VISIBLE, screen.findViewById(R.id.layout_payload_fields).getVisibility());
+                  RadioGroup group = screen.findViewById(R.id.payload_mode);
+                  assertEquals(accept ? R.id.payload_mode_accept : R.id.payload_mode_legacy, group.getCheckedRadioButtonId());
+                  assertEquals(accept ? View.VISIBLE : View.GONE, screen.findViewById(R.id.payload_mode_accept_hint).getVisibility());
+              }
+
+              @Test public void vlessLegacyDefaultAndExplicitSelection() {
+                  try (ActivityScenario<VlessActivity> scenario = launch(VlessActivity.class, null)) {
+                      scenario.onActivity(screen -> {
+                          Chip chip = screen.findViewById(R.id.chip_payload);
+                          assertFalse(chip.isChecked());
+                          chip.performClick();
+                          assertPayloadControls(screen, false);
+                          screen.findViewById(R.id.payload_mode_accept).performClick();
+                          assertPayloadControls(screen, true);
+                          screen.findViewById(R.id.payload_mode_legacy).performClick();
+                          assertPayloadControls(screen, false);
+                      });
+                  }
+              }
+
+              @Test public void sshRestoresLegacyWithoutAddingProxy() {
+                  String config = """
+                          {"protocol":"ssh","settings":{"hostPort":"ssh.invalid:22"},
+                           "vortexTunnel":{"usePayload":true,"customPayload":"GET / HTTP/1.1[crlf][crlf]"}}
+                          """;
+                  try (ActivityScenario<SshActivity> scenario = launch(SshActivity.class, config)) {
+                      scenario.onActivity(screen -> {
+                          assertPayloadControls(screen, false);
+                          assertEquals("ssh.invalid:22", screen.<EditText>findViewById(R.id.edit_ssh_host_port).getText().toString());
+                          assertFalse(screen.<Chip>findViewById(R.id.chip_proxy).isChecked());
+                      });
+                  }
+              }
+
+              @Test public void openVpnTcpRestoresPrefaceProxyAndTls() {
+                  String config = """
+                          {"protocol":"openvpn","settings":{"proto":"tcp","remoteHostPort":"vpn.invalid:443"},
+                           "vortexTunnel":{"usePayload":true,"payloadMode":"acceptPayloads","useProxy":true,"proxyEnabled":true,
+                           "remoteProxy":"proxy.invalid:8080","useTls":true,"sni":"vpn.invalid","customPayload":"GET / HTTP/1.1[crlf][crlf]"}}
+                          """;
+                  try (ActivityScenario<OpenVpnActivity> scenario = launch(OpenVpnActivity.class, config)) {
+                      scenario.onActivity(screen -> {
+                          assertPayloadControls(screen, true);
+                          assertTrue(screen.<Chip>findViewById(R.id.chip_proxy).isChecked());
+                          assertTrue(screen.<Chip>findViewById(R.id.chip_tls).isChecked());
+                          assertEquals("proxy.invalid:8080", screen.<EditText>findViewById(R.id.edit_remote_proxy).getText().toString());
+                          assertEquals("vpn.invalid", screen.<EditText>findViewById(R.id.edit_sni).getText().toString());
+                      });
+                  }
+              }
+
+              @Test public void openVpnUdpRejectsTcpOnlyLayers() {
+                  String config = """
+                          {"protocol":"openvpn","settings":{"proto":"udp","remoteHostPort":"vpn.invalid:1194"},
+                           "vortexTunnel":{"usePayload":true,"useProxy":true,"useTls":true}}
+                          """;
+                  try (ActivityScenario<OpenVpnActivity> scenario = launch(OpenVpnActivity.class, config)) {
+                      scenario.onActivity(screen -> {
+                          assertEquals(View.GONE, screen.findViewById(R.id.card_tunnel).getVisibility());
+                          for (int id : new int[]{R.id.chip_payload, R.id.chip_proxy, R.id.chip_tls}) {
+                              Chip chip = screen.findViewById(id);
+                              assertFalse(chip.isEnabled());
+                              assertFalse(chip.isChecked());
+                          }
+                      });
+                  }
+              }
+          }
+          JAVA
+
+      - name: Compile the isolated test app and instrumentation APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash gradlew --no-daemon --no-configuration-cache --no-build-cache --max-workers=3 \
+            --console=plain --no-parallel --continue :app:assembleDebug :app:assembleDebugAndroidTest \
+            |& tee "$RUNNER_TEMP/android-compile.log"
+
+      - name: Run the entire instrumented suite on Android 35
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          set -euo pipefail
+          tests=app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          test -s "$tests"
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1
+          test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = 35
+          adb shell wm dismiss-keyguard
+          adb shell input keyevent 82
+          for setting in window_animation_scale transition_animation_scale animator_duration_scale; do
+            adb shell settings put global "$setting" 0
+          done
+          adb install -t app/build/outputs/apk/debug/app-debug.apk
+          adb install -t "$tests"
+          echo "Starting Android instrumentation on API 35"
+          timeout 600 adb shell am instrument -w -r \
+            com.github.vortexvpn.debug.test/androidx.test.runner.AndroidJUnitRunner > "$RUNNER_TEMP/instrumentation.txt"
+          python3 - "$RUNNER_TEMP/instrumentation.txt" <<'PY'
+          import sys, re
+          data = open(sys.argv[1]).read()
+          for line in data.splitlines():
+              if line.startswith(("INSTRUMENTATION_STATUS: test=", "INSTRUMENTATION_STATUS_CODE:", "INSTRUMENTATION_CODE:", "OK (")):
+                  print(line)
+              if re.match(r"\s*at com\.github\.vortexvpn\..*\.(kt|java):\d+\)", line):
+                  print(line.strip())
+              if re.match(r"(?:INSTRUMENTATION_STATUS: stack=)?[\w.$]+(?:Error|Exception):", line):
+                  print(line.split(":", 2)[0:2] if line.startswith("INSTRUMENTATION") else line.split(":")[0])
+          codes = re.findall(r"^INSTRUMENTATION_STATUS_CODE: (-?\d+)\s*$",data,re.M)
+          if (codes.count("0") != 4 or any(s.startswith("-") for s in codes)
+              or "OK (4 tests)" not in data or "INSTRUMENTATION_CODE: -1" not in data):
+              sys.exit("Android tests failed, skipped or incomplete")
+          PY
+
+      - name: Check for uncaught KSP worker exceptions
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s "$RUNNER_TEMP/android-compile.log"
+          if grep -E 'Exception in thread .*ksp\.com\.intellij' "$RUNNER_TEMP/android-compile.log"; then
+            echo "::error::Uncaught KSP exception during compilation"
+            exit 1
+          fi
+
+
+  jvm:
+    name: JVM unit and integration tests (isolated test material)
+    if: *only-candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - *checkout
+      - *source-check
+      - *java
+      - *sdk
+      - name: Verify the two large Robolectric test dependencies before Gradle
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Identical Maven Central artifacts. Check the pinned bytes even on a cache hit.
+          fetch_test_file() {
+            local path="org/robolectric/$1/$2/$1-$2.$3" digest="$4"
+            local dest="$HOME/.m2/repository/$path"
+            if [[ ! -e "$dest" ]]; then
+              mkdir -p "$(dirname "$dest")"
+              local tmp
+              tmp="$(mktemp "$RUNNER_TEMP/robolectric.XXXXXXXX")"
+              if ! curl --proto '=https' --retry 2 --connect-timeout 15 --max-time 240 -fsSL \
+                "https://maven-central.storage-download.googleapis.com/maven2/$path" -o "$tmp"; then
+                echo "::warning::Maven Central mirror unavailable for $path; retrying on the primary"
+                curl --proto '=https' --retry 3 --connect-timeout 15 --max-time 240 -fsSL \
+                  "https://repo.maven.apache.org/maven2/$path" -o "$tmp"
+              fi
+              echo "$digest  $tmp" | sha256sum --check --status
+              mv "$tmp" "$dest"
+            fi
+            echo "$digest  $dest" | sha256sum --check
+          }
+          fetch_test_file nativeruntime-dist-compat 1.0.18 pom fca7dfc0e6a41dde9a3e835218c98628c0a8d4909679eda790ac684354fdfd70
+          fetch_test_file nativeruntime-dist-compat 1.0.18 jar a6c34d92c990754e5aee076032a36f8e38fcacb5eb878ebe0a324509f3864eef
+          fetch_test_file android-all-instrumented 13-robolectric-9030017-i7 pom cc3ee7cd344a048a93ca0e288a64933453fd17e0b4af157bc547b06d5878e7e0
+          fetch_test_file android-all-instrumented 13-robolectric-9030017-i7 jar 1c3fd182c03d47626686ca3b39c4ec5bdb0898b1056f4eb8f96f32c6209a5c04
+          # Robolectric resolves the API 33 platform from ~/.m2 itself. Limit Gradle
+          # to the verified native test artifact, only for the two JVM invocations.
+          cat > "$RUNNER_TEMP/verified-tests.gradle" <<'GRADLE'
+          gradle.beforeSettings { settings ->
+              settings.dependencyResolutionManagement.repositories.maven {
+                  name = 'VerifiedRobolectricNative'
+                  url = new File(System.getProperty('user.home'), '.m2/repository').toURI()
+                  content { includeVersion('org.robolectric', 'nativeruntime-dist-compat', '1.0.18') }
+              }
+          }
+          GRADLE
+      - *go
+      - *server
+      - name: Compile local Xray and SSH test peers for JVM integration
+        working-directory: native/core
+        shell: bash
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d "$RUNNER_TEMP/peers.XXXXXXXX")
+          source overlays/prepare.sh
+          prepare_vortex_modules "$work"
+          flags="$(bash openvpn/build.sh host)"
+          CGO_LDFLAGS="$flags" go test -mod=readonly -modfile="$work/vortex.mod" -tags interop -c -o "$work/interop" .
+          go build -mod=readonly -modfile="$work/vortex.mod" -o "$work/xray-test" ./cmd/xray-peer
+          test -x "$work/interop" && test -x "$work/xray-test"
+          echo "VORTEX_INTEROP_PEER=$work/interop" >> "$GITHUB_ENV"
+          echo "VORTEX_XRAY_PEER=$work/xray-test" >> "$GITHUB_ENV"
+
+      - *dependency-preflight
+      - name: Compile and run all JVM tests without production credentials
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+          VORTEX_BUILD_SECRET_HEX="$(openssl rand -hex 32)"
+          export VORTEX_BUILD_SECRET_HEX
+          echo "::add-mask::$VORTEX_BUILD_SECRET_HEX"
+          bash gradlew --no-daemon --no-configuration-cache --no-build-cache --max-workers=3 \
+            --console=plain --init-script "$RUNNER_TEMP/verified-tests.gradle" -PvortexInterop=true :app:testDebugUnitTest
+
+      - name: Require all 124 JVM tests and all 12 suites, including interoperability
+        if: ${{ !cancelled() && (steps.build.outcome == 'success' || hashFiles('app/build/test-results/testDebugUnitTest/TEST-*.xml') != '') }}
+        shell: python
+        run: |
+          import re, sys, pathlib, xml.etree.ElementTree as ET
+          results = list(pathlib.Path("app/build/test-results/testDebugUnitTest").glob("TEST-*.xml"))
+          totals = [0,0,0,0]
+          for path in sorted(results):
+              suite = ET.parse(path).getroot()
+              row = [int(suite.get(name, "0")) for name in ("tests","failures","errors","skipped")]
+              print(suite.get("name"), row)
+              totals = [a+b for a,b in zip(totals,row)]
+              for case in suite.findall("testcase"):
+                  for tag in ("failure","error","skipped"):
+                      node = case.find(tag)
+                      if node is not None:
+                          print(tag, case.get("name"), node.get("type"))
+                          for frame in re.findall(r"at com\.github\.vortexvpn\.[\w.$]+\([\w.]+:\d+\)", node.text or "")[:6]:
+                              print(frame)
+          print("JVM tests, failures, errors, skipped", totals)
+          expected = {
+              "com.github.vortexvpn.AcceptPayloadsTest": 9,
+              "com.github.vortexvpn.OpenVpnTcpIntegrationTest": 9,
+              "com.github.vortexvpn.OpenVpnVerifierIntegrationTest": 1,
+              "com.github.vortexvpn.ProtocolImportTest": 7,
+              "com.github.vortexvpn.SshPayloadIntegrationTest": 5,
+              "com.github.vortexvpn.TunnelEngineOverhaulTest": 39,
+              "com.github.vortexvpn.TunnelWorkerPoolTest": 1,
+              "com.github.vortexvpn.UniversalShareBackupTest": 22,
+              "com.github.vortexvpn.VpnCoreIntegrationTest": 7,
+              "com.github.vortexvpn.XrayAcceptPayloadsIntegrationTest": 13,
+              "com.github.vortexvpn.service.TunnelVerificationTest": 5,
+              "com.github.vortexvpn.ui.proxy.PayloadModeControlTest": 6,
+          }
+          actual = {ET.parse(p).getroot().get("name"):len(ET.parse(p).getroot().findall("testcase")) for p in results}
+          if totals != [124,0,0,0] or len(results) != 12 or actual != expected:
+              sys.exit("JVM suite incomplete or unsuccessful")
