@@ -1,4 +1,4 @@
-name: Vortex 1088 owner-signed APK and Android upgrade
+name: Vortex 1089 owner-signed APK and Android upgrade
 
 on:
   push:
@@ -29,7 +29,7 @@ jobs:
       github.ref == 'refs/heads/dev/from-1083' &&
       github.event_name == 'push' &&
       !github.event.deleted && !github.event.created && !github.event.forced &&
-      github.event.before == 'e82e6e1aec4c0e33e50e51d76243ca47d72729dc' &&
+      github.event.before == 'fb62de8d23c142df39acafadb56bc1e849230941' &&
       github.event.after == github.sha &&
       github.event.head_commit.id == github.sha &&
       startsWith(github.event.head_commit.message, 'artifact-only:')
@@ -44,19 +44,24 @@ jobs:
           fetch-depth: 0
 
       - &source-check
-        name: Verify application sources and the single KSP metadata change
+        name: Verify reviewed application tree, its 1088 parent and pinned KSP metadata
         shell: bash
         env:
-          SOURCE: 1f0990da08d2f63b6ddad64fbe8561334fdfec4f
-          EXPECTED_PARENT: e82e6e1aec4c0e33e50e51d76243ca47d72729dc
+          SOURCE: 1aa2ea8b7e2b53e6ab005c62d1cbf37b93acca24
+          PREVIOUS: fb62de8d23c142df39acafadb56bc1e849230941
+          CATALOG_BASE: 1f0990da08d2f63b6ddad64fbe8561334fdfec4f
+          EXPECTED_PARENT: 1aa2ea8b7e2b53e6ab005c62d1cbf37b93acca24
         run: |
           set -euo pipefail
           [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" && "$(git log -1 --format=%P)" == "$EXPECTED_PARENT" ]]
           [[ "$(git diff --name-only --no-renames "$EXPECTED_PARENT" HEAD)" == ".github/workflows/verify-from-1083.yml" ]]
-          git diff --quiet "$SOURCE" HEAD -- . ':!.github/workflows/verify-from-1083.yml' ':!gradle/libs.versions.toml'
+          [[ "$(git log -1 --format=%P "$SOURCE")" == "$PREVIOUS" ]]
+          [[ "$(git rev-parse "$SOURCE^{tree}")" == "edb80d961f20c8642ef40cf2f9c0fdce9d0eb1e0" ]]
+          git diff --quiet "$SOURCE" HEAD -- . ':!.github/workflows/verify-from-1083.yml'
+          git diff --quiet "$PREVIOUS" "$SOURCE" -- . ':!app/src/main/' ':!app/src/test/'
           echo '01603ff4950fe3355ddbdf7e98414bb3e025842c3d25c93485e69fbac293532a  gradle/libs.versions.toml' | sha256sum --check
-          git show "$SOURCE:gradle/libs.versions.toml" | sed 's/^googleDevtoolsKsp = "2.3.5"$/googleDevtoolsKsp = "2.3.6"/' | cmp - gradle/libs.versions.toml
-          [[ "$(git rev-parse "$SOURCE^{tree}")" == "f8db9139f12db34c4a5f0487054a98a4c68eae3c" ]]
+          git show "$CATALOG_BASE:gradle/libs.versions.toml" | sed 's/^googleDevtoolsKsp = "2.3.5"$/googleDevtoolsKsp = "2.3.6"/' | cmp - gradle/libs.versions.toml
+          [[ "$(git rev-parse "$CATALOG_BASE^{tree}")" == "f8db9139f12db34c4a5f0487054a98a4c68eae3c" ]]
           git diff --exit-code --quiet HEAD --
           printf 'Source %s verified on %s\n' "$SOURCE" "$GITHUB_SHA"
 
@@ -668,7 +673,7 @@ jobs:
               sys.exit("JVM suite incomplete or unsuccessful")
 
   signed:
-    name: Owner-signed 1088 APK retained only in Actions
+    name: Owner-signed 1089 APK retained only in Actions
     needs: [engine, jvm, instrumentation]
     if: >-
       success() &&
@@ -680,22 +685,22 @@ jobs:
       github.ref == 'refs/heads/dev/from-1083' && github.event_name == 'push' &&
       !github.event.deleted && !github.event.created && !github.event.forced &&
       startsWith(github.event.head_commit.message, 'artifact-only:') &&
-      github.event.before == 'e82e6e1aec4c0e33e50e51d76243ca47d72729dc' && github.event.after == github.sha &&
+      github.event.before == 'fb62de8d23c142df39acafadb56bc1e849230941' && github.event.after == github.sha &&
       github.event.head_commit.id == github.sha
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
-      VORTEX_VERSION_CODE: '1088'
+      VORTEX_VERSION_CODE: '1089'
       SIGNER_SHA256: '9b875f193f521cc06cb0fa72d74c853f11086a911dfcb5150de03c19a6f20778'
     outputs:
       artifact_id: ${{ steps.official_artifact.outputs.artifact-id }}
     steps:
       - *checkout
       - *source-check
-      - name: Verify one owner push and no project change from the already-reviewed branch head
+      - name: Verify owner push and unchanged project from the pinned source commit
         shell: bash
         env:
-          EXPECTED_PARENT: e82e6e1aec4c0e33e50e51d76243ca47d72729dc
+          EXPECTED_PARENT: 1aa2ea8b7e2b53e6ab005c62d1cbf37b93acca24
         run: |
           set -euo pipefail
           [[ "$GITHUB_REPOSITORY" == "Aymen-7a/Vortex-vpn" && "$GITHUB_REPOSITORY_ID" == 1439484310 ]]
@@ -705,7 +710,7 @@ jobs:
           [[ "$(git log -1 --format=%P HEAD)" == "$EXPECTED_PARENT" ]]
           [[ "$(git diff --name-only --no-renames "$EXPECTED_PARENT" HEAD)" == '.github/workflows/verify-from-1083.yml' ]]
           git diff --exit-code --quiet HEAD --
-          [[ "$VORTEX_VERSION_CODE" == 1088 ]]
+          [[ "$VORTEX_VERSION_CODE" == 1089 ]]
           printf 'Verified reviewed parent %s and exact signing candidate %s\n' "$EXPECTED_PARENT" "$GITHUB_SHA"
 
       - *java
@@ -844,18 +849,18 @@ jobs:
           retention-days: 7
 
   upgrade:
-    name: Android 35 in-place upgrade from ${{ matrix.baseline }} to 1088
+    name: Android 35 in-place upgrade from ${{ matrix.baseline }} to 1089
     strategy:
       fail-fast: false
       matrix:
-        baseline: ['1083', '1086']
+        baseline: ['1083', '1086', '1088']
     needs: [signed]
     if: >-
       success() && needs.signed.result == 'success' &&
       github.repository == 'Aymen-7a/Vortex-vpn' &&
       github.ref == 'refs/heads/dev/from-1083' && github.event_name == 'push' &&
       startsWith(github.event.head_commit.message, 'artifact-only:') &&
-      github.event.before == 'e82e6e1aec4c0e33e50e51d76243ca47d72729dc' && github.event.after == github.sha &&
+      github.event.before == 'fb62de8d23c142df39acafadb56bc1e849230941' && github.event.after == github.sha &&
       needs.signed.outputs.artifact_id != ''
     permissions:
       actions: read
@@ -886,6 +891,17 @@ jobs:
           path: ${{ runner.temp }}/vortex-baseline
           digest-mismatch: error
 
+      - name: Fetch the exact existing owner-signed 1088 Actions artifact
+        if: matrix.baseline == '1088'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          repository: Aymen-7a/Vortex-vpn
+          run-id: '50682347021'
+          artifact-ids: '17390026695'
+          path: ${{ runner.temp }}/vortex-baseline
+          digest-mismatch: error
+
       - name: Fetch the exact newly signed artifact from this run only
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -893,7 +909,7 @@ jobs:
           repository: Aymen-7a/Vortex-vpn
           run-id: ${{ github.run_id }}
           artifact-ids: ${{ needs.signed.outputs.artifact_id }}
-          path: ${{ runner.temp }}/vortex-candidate-1088
+          path: ${{ runner.temp }}/vortex-candidate-1089
           digest-mismatch: error
 
       - *java
@@ -909,11 +925,12 @@ jobs:
           set -euo pipefail
           # Never needs a checkout or any signing/encryption secret.
           old="$RUNNER_TEMP/vortex-baseline/Vortex-VPN.apk"
-          new="$RUNNER_TEMP/vortex-candidate-1088/Vortex-VPN.apk"
-          list="$RUNNER_TEMP/vortex-candidate-1088/SHA256SUMS.txt"
+          new="$RUNNER_TEMP/vortex-candidate-1089/Vortex-VPN.apk"
+          list="$RUNNER_TEMP/vortex-candidate-1089/SHA256SUMS.txt"
           case "$BASELINE" in
             1083) expected=9a2af5bfdc43a5663fe5ab12c222e8ae9af873222a4a49cd5d5c9359588a6f56 ;;
             1086) expected=782bd3025cb5083df22966d928ed3564520c55ae5ee18cc79fe0c6f06c80b23a ;;
+            1088) expected=fd0bdf2bafcaca093e7ec77362f6ca2dce8b3223b263240cfa917c31d2d3216a ;;
             *) exit 1 ;;
           esac
           printf '%s  %s\n' "$expected" "$old" | sha256sum --check
@@ -938,17 +955,17 @@ jobs:
             if grep -Fq 'application-debuggable' "$RUNNER_TEMP/apk-badging-$code"; then exit 1; fi
           }
           checks "$old" "$BASELINE"
-          checks "$new" 1088
+          checks "$new" 1089
 
       - *emulator
-      - name: Install the baseline and replace it in place with 1088
+      - name: Install the baseline and replace it in place with 1089
         shell: bash
         run: |
           set -euo pipefail
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
           pkg=com.github.vortexvpn
           old="$RUNNER_TEMP/vortex-baseline/Vortex-VPN.apk"
-          new="$RUNNER_TEMP/vortex-candidate-1088/Vortex-VPN.apk"
+          new="$RUNNER_TEMP/vortex-candidate-1089/Vortex-VPN.apk"
           test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = 35
           if adb shell pm path "$pkg" | grep -q '^package:'; then
             echo "::error::Baseline app is already installed on this device"; exit 1
@@ -964,7 +981,7 @@ jobs:
           timeout 240 adb install "$old"
           before="$(get_identity "$BASELINE")"
           timeout 240 adb install -r "$new"
-          after="$(get_identity 1088)"
+          after="$(get_identity 1089)"
           [[ "$before" =~ ^[0-9]+$ && "$after" == "$before" ]]
-          printf 'Update accepted in place on Android 35: %s -> 1088, same UID %s\n' "$BASELINE" "$after"
-          printf 'Android API 35 accepted %s → 1088 via adb install -r with unchanged package UID.\n' "$BASELINE" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Update accepted in place on Android 35: %s -> 1089, same UID %s\n' "$BASELINE" "$after"
+          printf 'Android API 35 accepted %s → 1089 via adb install -r with unchanged package UID.\n' "$BASELINE" >> "$GITHUB_STEP_SUMMARY"
