@@ -118,12 +118,17 @@ public class AcceptPayloadsTest {
                 RESPONSE.replace("WebSocket", "h2c"), RESPONSE.replace("keep-alive", "close"),
                 RESPONSE.replace("uPgRaDe:", "Sec-WebSocket-Accept: present\r\nUpgrade:"),
                 RESPONSE.replace("uPgRaDe:", "Content-Length: 8\r\nUpgrade:"),
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n" + RESPONSE,
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".repeat(2),
                 "HTTP/1.1 404 Not Found\r\n\r\n" + RESPONSE, "HTTP/1.1 407 Proxy Auth\r\n\r\n",
                 "HTTP/1.1 101 " + "x".repeat(65536) + "\r\n\r\n"}) {
             var stream = new PushbackInputStream(new ByteArrayInputStream(
                     invalid.getBytes(StandardCharsets.ISO_8859_1)), 65536);
             var error = assertThrows(TunnelException.class, () -> engine.consumeHttpHandshakeResponses(stream, fp, false));
             if (invalid.contains("407")) assertEquals(ErrorCode.PROXY_AUTH_REQUIRED, error.errorCode);
+            if (invalid.startsWith("HTTP/1.1 403")) assertEquals(403, error.httpStatusCode);
+            if (invalid.startsWith("HTTP/1.1 404")) assertEquals(404, error.httpStatusCode);
+            assertFalse(engine.isTunnelVerified());
         }
     }
 

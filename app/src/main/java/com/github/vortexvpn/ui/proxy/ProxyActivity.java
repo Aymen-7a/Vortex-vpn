@@ -197,6 +197,7 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
             }
             initialLoadedConfig = new GsonBuilder().setPrettyPrinting().create().toJson(buildOutboundConfig(this.adapter));
         }
+        if (hasStreamSettings()) payloadMode.showPresetFor(adapter.getValue("NETWORK"));
     }
 
     private void bindTunnelViews() {
@@ -880,6 +881,15 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
         boolean resolvedAllowInsecure = true;
         if (outbound.vortexTunnel != null) {
             resolvedAllowInsecure = outbound.vortexTunnel.allowInsecure;
+            // Older payload profiles can omit the tunnel flag (default true).
+            // Editing the preface must preserve the native transport's stricter TLS setting.
+            if (outbound.vortexTunnel.usePayload && outbound.streamSettings != null
+                    && VortexTunnelSettings.hasNativeHttpTransport(outbound.streamSettings.network)
+                    && "tls".equals(outbound.streamSettings.security)
+                    && outbound.streamSettings.tlsSettings != null
+                    && Boolean.FALSE.equals(outbound.streamSettings.tlsSettings.allowInsecure)) {
+                resolvedAllowInsecure = false;
+            }
         } else if (outbound.streamSettings != null && outbound.streamSettings.tlsSettings != null
                 && outbound.streamSettings.tlsSettings.allowInsecure != null) {
             resolvedAllowInsecure = outbound.streamSettings.tlsSettings.allowInsecure;
@@ -1084,6 +1094,7 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
 
         switch (key) {
             case "NETWORK":
+                payloadMode.showPresetFor(value);
                 String prevWsPath = adapter.exists("NETWORK_WS_PATH") ? adapter.getValue("NETWORK_WS_PATH") : "/";
                 String prevWsHost = adapter.exists("NETWORK_WS_HOST") ? adapter.getValue("NETWORK_WS_HOST") : "";
                 String prevHuPath = adapter.exists("NETWORK_HTTPUPGRADE_PATH") ? adapter.getValue("NETWORK_HTTPUPGRADE_PATH") : "/";

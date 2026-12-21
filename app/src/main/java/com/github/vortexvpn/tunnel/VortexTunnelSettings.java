@@ -6,6 +6,12 @@ public class VortexTunnelSettings {
     public static final String PAYLOAD_MODE_LEGACY = "legacy";
     public static final String PAYLOAD_MODE_ACCEPT_PAYLOADS = "acceptPayloads";
 
+    public static boolean hasNativeHttpTransport(String network) {
+        return "ws".equalsIgnoreCase(network) || "websocket".equalsIgnoreCase(network)
+                || "httpupgrade".equalsIgnoreCase(network) || "xhttp".equalsIgnoreCase(network)
+                || "splithttp".equalsIgnoreCase(network) || "grpc".equalsIgnoreCase(network);
+    }
+
     @Expose
     public boolean usePayload = false;
 

@@ -9,6 +9,7 @@ import android.widget.EditText;
 import android.widget.RadioGroup;
 
 import com.github.vortexvpn.R;
+import com.github.vortexvpn.tunnel.LocalTunnelEngine;
 import com.github.vortexvpn.tunnel.VortexTunnelSettings;
 import com.github.vortexvpn.xrayconfig.XHttpExtraSettings;
 import com.github.vortexvpn.xrayconfig.XHttpSettings;
@@ -25,9 +26,72 @@ import org.robolectric.annotation.Config;
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 33, application = android.app.Application.class)
 public class PayloadModeControlTest {
-    @Test public void v2rayEditor() { exercise(R.layout.activity_proxy); }
+    @Test public void v2rayEditor() throws Exception {
+        exercise(R.layout.activity_proxy);
+        for (String transport : new String[]{"ws", "httpupgrade", "xhttp", "grpc"}) {
+            exerciseSingleHeaderPreset(transport);
+        }
+    }
     @Test public void sshEditor() { exercise(R.layout.activity_ssh); }
     @Test public void openVpnEditor() { exercise(R.layout.activity_openvpn); }
+
+    private static void exerciseSingleHeaderPreset(String transport) throws Exception {
+        String old = "GET /first HTTP/1.1[crlf][crlf][split]"
+                + "GET /second HTTP/1.1[crlf]Upgrade: websocket[crlf][crlf]";
+        String config = """
+                {"protocol":"vless","settings":{"vnext":[{"address":"inner.test","port":443,
+                 "users":[{"id":"test","encryption":"none"}]}]},
+                 "streamSettings":{"network":"%s","security":"tls",
+                 "tlsSettings":{"serverName":"inner.test","allowInsecure":false}},
+                 "vortexTunnel":{"usePayload":true,"customPayload":"%s",
+                 "useProxy":true,"remoteProxy":"outer.test:80"}}
+                """.formatted(transport, old);
+        for (int pass = 0; pass < 2; pass++) {
+            Intent open = new Intent().putExtra("INLINE", true).putExtra("CONFIG", config);
+            try (var controller = Robolectric.buildActivity(VlessActivity.class, open)) {
+                VlessActivity activity = controller.get();
+                activity.setTheme(R.style.Theme_VortexVPN);
+                controller.create();
+                View preset = activity.findViewById(R.id.payload_single_header);
+                EditText header = activity.findViewById(R.id.edit_payload);
+                RadioGroup group = activity.findViewById(R.id.payload_mode);
+                assertEquals(View.VISIBLE, preset.getVisibility());
+                if (pass == 0) {
+                    assertEquals(R.id.payload_mode_legacy, group.getCheckedRadioButtonId());
+                    assertEquals(old, header.getText().toString());
+                    preset.performClick();
+                    assertEquals(R.id.payload_mode_accept, group.getCheckedRadioButtonId());
+                    preset.performClick();
+                    assertEquals(R.id.payload_mode_legacy, group.getCheckedRadioButtonId());
+                    assertEquals(old, header.getText().toString());
+                    preset.performClick();
+                    group.check(R.id.payload_mode_legacy);
+                    assertEquals(old, header.getText().toString());
+                    preset.performClick();
+                }
+                var outbound = activity.buildOutboundConfig(activity.adapter);
+                var vt = outbound.vortexTunnel;
+                assertTrue(vt.isAcceptPayloads());
+                assertTrue(vt.isProxyActive());
+                assertEquals("outer.test:80", vt.remoteProxy);
+                assertEquals(transport, outbound.streamSettings.network);
+                assertEquals("tls", outbound.streamSettings.security);
+                assertEquals("inner.test", outbound.streamSettings.tlsSettings.serverName);
+                assertFalse(outbound.streamSettings.tlsSettings.allowInsecure);
+                assertFalse(vt.allowInsecure);
+                var plan = LocalTunnelEngine.buildLayerPlan("vless", transport, "tls", vt);
+                assertEquals(LocalTunnelEngine.PayloadFinalKind.OPAQUE_PREFACE, plan.payloadKind);
+                assertEquals(transport, plan.effectiveXrayNetwork);
+                var engine = new LocalTunnelEngine(null, vt, "inner.test", 443, transport, "inner.test", "/inner");
+                var request = engine.buildFormattedPayload(vt.customPayload, "inner.test", 443, "", null, plan.payloadKind);
+                assertEquals(1, request.expectedResponses);
+                assertEquals("CONNECT inner.test:443 HTTP/1.1\r\nHost: inner.test:443\r\n\r\n", request.payload);
+                config = new Gson().toJson(outbound);
+                activity.adapter.setValue("NETWORK", "tcp");
+                assertEquals(View.GONE, preset.getVisibility());
+            }
+        }
+    }
 
     private static final String DOWNLOAD = """
             {
@@ -127,6 +191,7 @@ public class PayloadModeControlTest {
             activity.setTheme(R.style.Theme_VortexVPN);
             controller.create();
             activity.setContentView(layout);
+            if (layout != R.layout.activity_proxy) assertNull(activity.findViewById(R.id.payload_single_header));
             PayloadModeControl mode = new PayloadModeControl(activity);
             RadioGroup group = activity.findViewById(R.id.payload_mode);
             EditText header = activity.findViewById(R.id.edit_payload);

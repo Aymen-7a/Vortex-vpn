@@ -1623,6 +1623,9 @@ public class LocalTunnelEngine {
                         FormattedPayloadResult preface = buildFormattedPayload(settings.customPayload,
                                 serverHost, serverPort, settings.sni, null, plan.payloadKind);
                         validatePrefaceWire(preface.payload);
+                        if (shouldLogVerbose && VortexTunnelSettings.hasNativeHttpTransport(transportNetwork)) {
+                            VortexLogManager.log("Payload", "Accept Payloads: sending one header before native transport");
+                        }
                         sendPayload(wrapFragmentingOutputStreamIfNeeded(remoteSocket.getOutputStream(), false),
                                 preface.payload);
                         // Do not prefetch any bytes before wrapping the same socket in TLS.
@@ -1876,6 +1879,13 @@ public class LocalTunnelEngine {
             }
 
         } catch (TunnelException te) {
+            if (primaryLoggingEngine && !tunnelVerified.get() && settings.usePayload
+                    && VortexTunnelSettings.hasNativeHttpTransport(transportNetwork)
+                    && (te.httpStatusCode == 403 || te.httpStatusCode == 404)) {
+                VortexLogManager.log("Payload", settings.isAcceptPayloads()
+                        ? "Accept Payloads: check the listener and proxy port. No preface accepted."
+                        : "Legacy payload rejected. For Accept Payloads, use the single-header preset.");
+            }
             invalidateHostCache(connectHost);
             handleTunnelFailure(te.errorCode);
         } catch (SocketTimeoutException ste) {
