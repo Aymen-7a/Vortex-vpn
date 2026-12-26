@@ -269,6 +269,120 @@ public class V2RayPayloadTest {
         }
     }
 
+    @Test public void conflictIsOnlyAnIntermediateResponseAndPreservesNativeBytes() throws Exception {
+        for (String body : new String[]{"Content-Length: 0\r\n\r\n", "Content-Length: 4\r\n\r\nbusy",
+                "Transfer-Encoding: chunked\r\n\r\n4\r\nbusy\r\n0\r\n\r\n"}) {
+            var stream = input("HTTP/1.1 409 Conflict\r\n" + body + SWITCH + "N");
+            var events = new ArrayList<String>();
+            var result = V2RayHandshake.exchange(requests(route("proxy.test:80", TWO)), stream,
+                    events::add, () -> events.add("wait"), false, true, n -> events.add("completed " + n));
+            assertEquals(List.of(FIRST, "completed 1", "wait", "GET /second HTTP/1.1\r\n\r\n"), events);
+            assertEquals(2, result.requestNumber);
+            assertEquals("PAYLOAD_2", result.responseLayer);
+            assertEquals(101, result.finalStatusCode);
+            assertEquals("PENDING_CORE_AUTH", result.wsVerificationResult);
+            assertEquals('N', stream.read());
+        }
+    }
+
+    @Test public void neverTreatsConflictAsAnOpeningOrRescansAmbiguousReplies() throws Exception {
+        String conflict = "HTTP/1.1 409 Conflict\r\n";
+        String end = "Content-Length: 0\r\n\r\n";
+        assertThrows(TunnelException.class, () -> V2RayHandshake.exchange(requests(route("", TWO)),
+                input(conflict + end + SWITCH), ignored -> {}, () -> fail("TCP order changed"), false,
+                false, n -> fail("TCP must keep the previous stage policy")));
+        for (String header : new String[]{"\r\n", "Connection: close\r\n" + end, "Location: /new\r\n" + end,
+                "WWW-Authenticate: Basic\r\n" + end, "Proxy-Authenticate: Basic\r\n" + end,
+                "Content-Length: 0\r\n" + end, "Transfer-Encoding: chunked\r\n" + end,
+                "Content-Type: text/html\r\n" + end, "Content-Length: 5\r\n\r\n<html"}) {
+            var sent = new ArrayList<String>();
+            assertThrows(TunnelException.class, () -> V2RayHandshake.exchange(requests(route("", TWO)),
+                    input(conflict + header + SWITCH), sent::add, () -> fail("No second stage"), false));
+            assertEquals(List.of(FIRST), sent);
+        }
+        for (var query : List.of(requests(route("", ONE)), requests(route("http://proxy.test", TWO)),
+                requests(route("", "CONNECT [host_port] [protocol][crlf*2]" + TWO)))) {
+            var sent = new ArrayList<String>();
+            var error = assertThrows(TunnelException.class, () -> V2RayHandshake.exchange(query,
+                    input(conflict + end + SWITCH), sent::add, () -> fail("No second stage"), false));
+            assertEquals(409, error.httpStatusCode);
+            assertEquals(1, sent.size());
+        }
+    }
+
+    @Test public void bareListenerUsesTheCardAndDefaultsToItsOwnHostname() throws Exception {
+        VortexTunnelSettings vt = new VortexTunnelSettings();
+        vt.usePayload = vt.useProxy = vt.useTls = true;
+        vt.remoteProxy = "proxy.test";
+        vt.customPayload = TWO;
+        for (String transport : new String[]{"ws", "httpupgrade", "grpc", "xhttp", "splithttp"}) {
+            for (String security : new String[]{"none", "tls"}) {
+                var plan = LocalTunnelEngine.buildLayerPlan("vmess", transport, security, vt);
+                assertEquals(LocalTunnelEngine.ConnectionMode.PROXY_TLS_PAYLOAD, plan.mode);
+                assertTrue(plan.engineOwnsTls);
+                assertEquals(security, plan.effectiveXraySecurity);
+                var route = V2RayPayload.create("server.test", 8080, vt, "", false, 0, null);
+                assertEquals("proxy.test", route.sni);
+                assertEquals(443, route.proxy.port);
+            }
+        }
+        vt.remoteProxy = "proxy.test:8443";
+        assertEquals(8443, V2RayPayload.create("server.test", 8080, vt, "", false, 0, null).proxy.port);
+        for (String proxy : new String[]{"http://proxy.test", "https://proxy.test", "socks5://proxy.test"}) {
+            vt.remoteProxy = proxy;
+            var plan = LocalTunnelEngine.buildLayerPlan("vless", "ws", "none", vt);
+            assertFalse(plan.engineOwnsTls);
+            assertEquals("tls", plan.effectiveXraySecurity);
+        }
+    }
+
+    @Test public void retryAfterPausesTheListenerAndDoesNotAdvanceThePayload() throws Exception {
+        for (int status : new int[]{409, 429, 503}) {
+            var sent = new ArrayList<String>();
+            String reply = "HTTP/1.1 " + status + " Stop\r\nRetry-After: 17\r\nContent-Length: 0\r\n\r\n";
+            var failure = assertThrows(TunnelException.class, () -> V2RayHandshake.exchange(
+                    requests(route("proxy.test:80", TWO)), input(reply + SWITCH), sent::add,
+                    () -> fail("No second request during cooldown"), false));
+            assertEquals(List.of(FIRST), sent);
+            assertEquals(17_000L, failure.retryAfterMs);
+            assertEquals(status, failure.httpStatusCode);
+        }
+    }
+
+    @Test public void invalidListenerTlsNeverFallsBackToPlainPayload() throws Exception {
+        InetAddress local = InetAddress.getByName("127.0.0.1");
+        try (ServerSocket listener = new ServerSocket(0, 2, local)) {
+            listener.setSoTimeout(5000);
+            var settings = new VortexTunnelSettings();
+            settings.usePayload = settings.useProxy = settings.useTls = true;
+            settings.customPayload = TWO;
+            settings.allowInsecure = false;
+            settings.remoteProxy = "127.0.0.1:" + listener.getLocalPort();
+            var route = V2RayPayload.create("inner.test", 8443, settings, "proxy.test", false, 0, null);
+            var relay = new LocalTunnelEngine(null, settings, route.host, route.port, "grpc", "", "/", route);
+            try (Socket client = new Socket(local, relay.start()); Socket peer = listener.accept()) {
+                client.setSoTimeout(5000);
+                peer.setSoTimeout(5000);
+                client.getOutputStream().write(0x41);
+                var input = new java.io.DataInputStream(peer.getInputStream());
+                assertEquals(0x16, input.readUnsignedByte());
+                input.readUnsignedShort();
+                int length = input.readUnsignedShort();
+                assertTrue(length > 0 && length < 16384);
+                input.readFully(new byte[length]);
+                peer.getOutputStream().write(SWITCH.getBytes(StandardCharsets.US_ASCII));
+                peer.shutdownOutput();
+                assertEquals(-1, client.getInputStream().read());
+                assertFalse(relay.hasPayloadHandoff());
+                assertEquals(0, relay.getTotalBytesUplink());
+                assertEquals(0, relay.getTotalBytesDownlink());
+                assertEquals(1, relay.getPayloadMilestone());
+            } finally {
+                relay.stop();
+            }
+        }
+    }
+
     @Test public void separateProxyAndListenerResponses() throws Exception {
         var forward = requests(route("http://proxy.test", TWO));
         var events = new ArrayList<String>();

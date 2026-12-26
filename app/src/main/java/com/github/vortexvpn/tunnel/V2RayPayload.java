@@ -59,6 +59,19 @@ public final class V2RayPayload {
         };
     }
 
+    // A bare listener with the TLS chip enabled receives the payload inside
+    // TLS. Explicit proxy schemes and saved single-preface profiles retain
+    // their existing TLS order. Never infer encryption just from the port.
+    public static boolean usesListenerTls(String network, VortexTunnelSettings settings) {
+        return VortexTunnelSettings.hasNativeHttpTransport(network) && settings != null
+                && settings.usePayload && settings.useProxy && settings.useTls
+                && !settings.isAcceptPayloads() && isBareListener(settings.remoteProxy);
+    }
+
+    public static boolean isBareListener(String address) {
+        return address != null && !address.contains("://") && !address.trim().isEmpty();
+    }
+
     public static void validate(String host, int port, String proxy, String sni, boolean tls, String text)
             throws TunnelException {
         // UI validation must not resolve a real hostname or start a network connection.
@@ -77,8 +90,12 @@ public final class V2RayPayload {
 
     public static V2RayPayload create(String host, int port, VortexTunnelSettings settings, String sni,
                                      boolean tls, int turn, SocketProtect protect) throws IOException {
+        // The layer plan clears useTls when the native core owns the TLS card.
+        boolean outer = settings.useTls && settings.useProxy && !settings.isAcceptPayloads()
+                && isBareListener(settings.remoteProxy);
+        if (outer && (sni == null || sni.trim().isEmpty())) sni = "[proxy_host]";
         return new V2RayPayload(host, port, settings.useProxy ? settings.remoteProxy : "",
-                sni, tls, settings.customPayload, turn,
+                sni, tls || outer, settings.customPayload, turn,
                 name -> LocalTunnelEngine.resolveHostAddress(name, protect).getHostAddress());
     }
 

@@ -4,6 +4,7 @@ import static org.junit.Assert.*;
 
 import com.github.vortexvpn.tunnel.LocalTunnelEngine;
 import com.github.vortexvpn.tunnel.OpenVpnTunnelEngine;
+import com.github.vortexvpn.tunnel.V2RayPayload;
 import com.github.vortexvpn.tunnel.VortexLogManager.ErrorCode;
 import com.github.vortexvpn.tunnel.VortexTunnelSettings;
 import com.github.vortexvpn.xrayconfig.StreamSettings;
@@ -16,11 +17,139 @@ import org.robolectric.annotation.Config;
 
 import java.io.ByteArrayInputStream;
 import java.lang.reflect.Field;
+import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 33, application = android.app.Application.class)
 public class TunnelVerificationTest {
+    private static final PayloadStartup.Progress IDLE =
+            new PayloadStartup.Progress(0, false, false, 0, 0, 0);
+
+    @Test public void setupWaitsForNewMilestonesButCapsTheWholeAttempt() {
+        var noRoute = new PayloadStartup.Window(0, PayloadStartup.MAX_MS, IDLE);
+        assertFalse(noRoute.expired(4499, IDLE, null, false));
+        assertTrue(noRoute.expired(4500, IDLE, null, false));
+        var live = new PayloadStartup.Window(0, PayloadStartup.MAX_MS, IDLE);
+        var tcp = new PayloadStartup.Progress(1, false, true, 0, 0, 0);
+        var tls = new PayloadStartup.Progress(2, false, true, 0, 0, 0);
+        var stage = new PayloadStartup.Progress(3, false, true, 0, 0, 0);
+        var handoff = new PayloadStartup.Progress(3, true, true, 0, 0, 0);
+        var sent = new PayloadStartup.Progress(3, true, true, 1, 0, 0);
+        var received = new PayloadStartup.Progress(3, true, true, 64, 128, 0);
+        assertFalse(live.expired(3700, tcp, null, false));
+        assertFalse(live.expired(5500, tls, null, false));
+        assertFalse(live.expired(7800, stage, null, false));
+        assertFalse(live.expired(9500, handoff, null, false));
+        assertFalse(live.expired(10700, sent, null, false));
+        assertFalse(live.expired(13200, received, null, false));
+        assertFalse(live.expired(15999, received, null, true));
+        assertTrue(live.expired(16000, received, null, true));
+        var repeated = new PayloadStartup.Window(0, PayloadStartup.MAX_MS, IDLE);
+        assertFalse(repeated.expired(500, stage, null, false));
+        assertFalse(repeated.expired(4100, stage, null, false));
+        assertTrue(repeated.expired(5000, stage, null, false));
+    }
+
+    @Test public void refusedSetupEndsEarlyAndDoesNotInterruptAParallelDial() {
+        var timer = new PayloadStartup.Window(0, PayloadStartup.MAX_MS, IDLE);
+        var pending = new PayloadStartup.Progress(1, false, true, 0, 0, 0);
+        var opened = new PayloadStartup.Progress(3, true, true, 2, 1, 0);
+        ErrorCode error = ErrorCode.PROXY_CONNECT_REJECTED;
+        assertFalse(timer.expired(500, IDLE, error, false));
+        assertFalse(timer.expired(600, pending, error, false));
+        assertFalse(timer.expired(1100, pending, error, false));
+        assertFalse(timer.expired(1250, opened, error, false));
+        assertFalse(timer.expired(7100, opened, error, false));
+        assertTrue(timer.expired(7101, opened, ErrorCode.CERTIFICATE_VERIFY_FAILED, false));
+        var refused = new PayloadStartup.Window(0, PayloadStartup.MAX_MS, IDLE);
+        assertFalse(refused.expired(100, IDLE, error, false));
+        assertTrue(refused.expired(300, IDLE, error, false));
+    }
+
+    @Test public void retriesRespectCooldownAndBackOffAfterEarlyAttempts() {
+        var failure = ErrorCode.REMOTE_TIMEOUT;
+        assertEquals(400, PayloadStartup.reconnectDelay(0, 0, 0, failure));
+        assertEquals(999, PayloadStartup.reconnectDelay(1, 199, 0, failure));
+        assertEquals(1600, PayloadStartup.reconnectDelay(2, 0, 0, failure));
+        assertEquals(30000, PayloadStartup.reconnectDelay(Integer.MAX_VALUE, 199, 0, failure));
+        assertEquals(5000, PayloadStartup.reconnectDelay(0, 0, 0, ErrorCode.RATE_LIMITED));
+        assertEquals(92000, PayloadStartup.reconnectDelay(0, 0, 92000, ErrorCode.SERVER_ERROR));
+    }
+
+    @Test public void proofMustUseFreshTrafficInBothDirectionsDuringThisProbe() {
+        var start = new PayloadStartup.Progress(2, true, true, 19, 31, 0);
+        assertFalse(PayloadStartup.passed(start, start));
+        assertFalse(PayloadStartup.passed(start, new PayloadStartup.Progress(2, true, true, 20, 31, 0)));
+        assertFalse(PayloadStartup.passed(start, new PayloadStartup.Progress(2, true, true, 19, 32, 0)));
+        assertFalse(PayloadStartup.passed(start, new PayloadStartup.Progress(2, false, true, 20, 32, 0)));
+        assertTrue(PayloadStartup.passed(start, new PayloadStartup.Progress(2, true, true, 20, 32, 0)));
+        var next = new PayloadStartup.Window(0, PayloadStartup.MAX_MS, start);
+        assertTrue(next.expired(4500, start, null, false));
+    }
+
+    @Test public void adaptiveStartupOnlyAppliesToTheSelectedCustomRoute() throws Exception {
+        var vt = new VortexTunnelSettings();
+        vt.usePayload = true;
+        vt.customPayload = "GET / HTTP/1.1[crlf*2]";
+        var legacy = new LocalTunnelEngine(null, vt, "server.test", 443);
+        assertNull(PayloadStartup.selected(List.of()));
+        assertNull(PayloadStartup.selected(List.of(legacy)));
+        var payload = V2RayPayload.create("server.test", 443, vt, "", false, 0, null);
+        var custom = new LocalTunnelEngine(null, vt, payload.host, payload.port, "ws", "", "/", payload);
+        var setup = PayloadStartup.selected(List.of(legacy, custom));
+        assertNotNull(setup);
+        assertNull(setup.begin(true, ErrorCode.PROXY_AUTH_REQUIRED));
+        assertNull(setup.begin(true, ErrorCode.RATE_LIMITED));
+        assertNull(setup.begin(false, ErrorCode.PROXY_CONNECT_REJECTED));
+        var probe = setup.begin(true, null);
+        assertNotNull(probe);
+        assertFalse(probe.passedTraffic());
+        probe.httpsReady();
+        assertFalse(probe.passedTraffic());
+        assertFalse(custom.isKeyExchangeVerified());
+    }
+
+    @Test public void rejectedProxyClosesOnlyTheBlockedStartupProbe() throws Exception {
+        var service = new VortexVpnService();
+        var vt = new VortexTunnelSettings();
+        vt.usePayload = true;
+        vt.customPayload = "GET / HTTP/1.1[crlf*2]";
+        var route = V2RayPayload.create("server.test", 443, vt, "", false, 0, null);
+        var engine = new LocalTunnelEngine(null, vt, route.host, route.port, "grpc", "", "/", route);
+        var setup = PayloadStartup.selected(List.of(engine));
+        var method = VortexVpnService.class.getDeclaredMethod("probeViaLocalSocks5",
+                int.class, String.class, int.class, String.class, boolean.class, int.class, PayloadStartup.Probe.class);
+        method.setAccessible(true);
+        var listener = VortexVpnService.class.getDeclaredMethod("selectedRouteListener");
+        listener.setAccessible(true);
+        var current = (LocalTunnelEngine.TunnelEventListener) listener.invoke(service);
+        var runner = Executors.newSingleThreadExecutor();
+        try (var socks = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+            socks.setSoTimeout(5000);
+            var result = runner.submit(() -> (boolean) method.invoke(service, socks.getLocalPort(), "proof.test",
+                    443, "/generate_204", true, PayloadStartup.MAX_MS, setup.begin(true, null)));
+            try (var blocked = socks.accept()) {
+                blocked.setSoTimeout(5000);
+                assertArrayEquals(new byte[]{5, 1, 0}, blocked.getInputStream().readNBytes(3));
+                current.onHandshakeFailure(ErrorCode.PROXY_CONNECT_REJECTED, "");
+                assertFalse(result.get(3, TimeUnit.SECONDS));
+                assertEquals(-1, blocked.getInputStream().read());
+                assertFalse(engine.isTunnelVerified());
+            }
+        } finally {
+            runner.shutdownNow();
+            var timers = VortexVpnService.class.getDeclaredField("probeTimeouts");
+            timers.setAccessible(true);
+            ((ScheduledExecutorService) timers.get(service)).shutdownNow();
+        }
+    }
+
     private static boolean verified(String reply) throws Exception {
         return VortexVpnService.readNoContentResponse(
                 new ByteArrayInputStream(reply.getBytes(StandardCharsets.US_ASCII)));

@@ -163,6 +163,49 @@ public class PayloadModeControlTest {
         }
     }
 
+    @Test public void listenerAndNativeTlsStayIndependentThroughEditsAndReloads() {
+        String config = """
+                {"protocol":"vless","settings":{"vnext":[{"address":"server.test","port":443,
+                 "users":[{"id":"test","encryption":"none"}]}]},
+                 "streamSettings":{"network":"ws","security":"tls","tlsSettings":{
+                    "serverName":"inner.test","allowInsecure":false,"pinnedPeerCertSha256":"inner-pin"}},
+                 "vortexTunnel":{"usePayload":true,"customPayload":"GET /first HTTP/1.1[crlf*2]",
+                 "useProxy":true,"remoteProxy":"proxy.test:8443","useTls":true,
+                 "sni":"outer.test","pinnedCertSha256":"outer-pin","allowInsecure":true}}
+                """;
+        for (int pass = 0; pass < 2; pass++) {
+            Intent open = new Intent().putExtra("LABEL", "lab").putExtra("CONFIG", config);
+            try (var controller = Robolectric.buildActivity(VlessActivity.class, open)) {
+                var editor = controller.get();
+                editor.setTheme(R.style.Theme_VortexVPN);
+                controller.create();
+                EditText card = editor.findViewById(R.id.edit_sni);
+                android.widget.CompoundButton unsafe = editor.findViewById(R.id.switch_allow_insecure);
+                var inputs = editor.adapter;
+                assertEquals(pass == 0 ? "outer.test" : "", card.getText().toString());
+                assertEquals(pass == 0, unsafe.isChecked());
+                assertEquals(pass == 0 ? "inner.test" : "native.test", inputs.getValue("SECURITY_TLS_SNI"));
+                assertEquals("False", inputs.getValue("SECURITY_TLS_ALLOW_INSECURE"));
+                card.setText("changed.test");
+                unsafe.setChecked(false);
+                inputs.setValue("SECURITY_TLS_SNI", "native.test");
+                inputs.setValue("SECURITY_TLS_ALLOW_INSECURE", "True");
+                assertEquals("changed.test", card.getText().toString());
+                assertFalse(unsafe.isChecked());
+                inputs.setValue("SECURITY_TLS_ALLOW_INSECURE", "False");
+                card.setText("");
+                var saved = editor.buildOutboundConfig(inputs);
+                assertEquals("native.test", saved.streamSettings.tlsSettings.serverName);
+                assertEquals("inner-pin", saved.streamSettings.tlsSettings.pinnedPeerCertSha256);
+                assertFalse(saved.streamSettings.tlsSettings.allowInsecure);
+                assertEquals("", saved.vortexTunnel.sni);
+                assertEquals("outer-pin", saved.vortexTunnel.pinnedCertSha256);
+                assertFalse(saved.vortexTunnel.allowInsecure);
+                config = new Gson().toJson(saved);
+            }
+        }
+    }
+
     private static final String DOWNLOAD = """
             {
               "address": "download.test", "port": 8443, "security": "tls",

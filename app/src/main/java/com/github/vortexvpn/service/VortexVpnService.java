@@ -1428,6 +1428,10 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     }
 
     private void scheduleAutoReconnect(VortexLogManager.ErrorCode reason, String detail, long retryAfterMs) {
+        scheduleAutoReconnect(reason, detail, retryAfterMs, false);
+    }
+
+    private void scheduleAutoReconnect(ErrorCode reason, String detail, long retryAfterMs, boolean payloadStartup) {
         if (userRequestedDisconnect) return;
         if (isAirplaneModeActive(this) || isAirplaneModePaused) {
             handleCellularNetworkLost(true);
@@ -1445,7 +1449,9 @@ public class VortexVpnService extends VpnService implements SocketProtect {
 
             int attempt = Math.max(0, reconnectAttempts.getAndIncrement());
             long delayMs;
-            if (attempt == 0 && retryAfterMs == NEAR_TOTAL_RECONNECT_IMMEDIATE_DELAY_MS) {
+            if (payloadStartup) {
+                delayMs = PayloadStartup.reconnectDelay(attempt, jitterRandom.nextInt(200), retryAfterMs, reason);
+            } else if (attempt == 0 && retryAfterMs == NEAR_TOTAL_RECONNECT_IMMEDIATE_DELAY_MS) {
                 delayMs = NEAR_TOTAL_RECONNECT_IMMEDIATE_DELAY_MS;
             } else if (attempt == 0) {
                 delayMs = Math.max(1050L, retryAfterMs);
@@ -2353,6 +2359,9 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             reason = protocolFailure;
         }
         if (reason == null) reason = ErrorCode.TUNNEL_VERIFICATION_FAILED;
+        // stopVortexCore releases the selected relays and their Retry-After hints.
+        PayloadStartup payload = selectedPayloadStartup();
+        long retryAfterMs = payload == null ? 0L : payload.progress().retryAfter();
         stopVortexCore();
         if (userRequestedDisconnect) return;
         if (!reason.isRetryable()) {
@@ -2376,7 +2385,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         sendMessage(reason.name());
         VortexLogManager.logError("VPN", reason, "Retrying connection");
         dispatchQuickPopupEvent(QuickPopupEvent.CONNECTION_FAILED_RETRYING, reconnectAttempts.get() + 1);
-        scheduleAutoReconnect(reason, detail, 0L);
+        scheduleAutoReconnect(reason, detail, retryAfterMs, payload != null);
     }
 
     @SuppressWarnings("BooleanMethodIsAlwaysInverted")
@@ -3484,6 +3493,11 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         effective.fragmentInterval = src.fragmentInterval;
         effective.payloadFragmentation = src.payloadFragmentation;
 
+        // The proxy and the native server can have independent names and pins.
+        if (plan.payloadKind == LocalTunnelEngine.PayloadFinalKind.OPAQUE_PREFACE
+                && plan.engineOwnsTls && V2RayPayload.usesListenerTls(plan.effectiveXrayNetwork, src)) {
+            return effective;
+        }
         if (outbound.streamSettings != null && outbound.streamSettings.tlsSettings != null) {
             TLSSettings tls = outbound.streamSettings.tlsSettings;
             if (!hasVortexTunnel && tls.allowInsecure != null) {
@@ -3583,7 +3597,8 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             if (outbound.streamSettings.tlsSettings == null) {
                 outbound.streamSettings.tlsSettings = new TLSSettings();
             }
-            if (plan.payloadKind == LocalTunnelEngine.PayloadFinalKind.OPAQUE_PREFACE && outbound.vortexTunnel != null) {
+            if (plan.payloadKind == LocalTunnelEngine.PayloadFinalKind.OPAQUE_PREFACE
+                    && !plan.engineOwnsTls && outbound.vortexTunnel != null) {
                 TLSSettings tls = outbound.streamSettings.tlsSettings;
                 VortexTunnelSettings vt = outbound.vortexTunnel;
                 if (payload != null) tls.serverName = payload.sni;
@@ -3684,14 +3699,17 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         int targetPort = cfg.port == null || cfg.port == 0 ? port : cfg.port;
         if (targetPort < 1 || targetPort > 65535) throw invalidDownload();
         String sni = cfg.tlsSettings == null ? null : cfg.tlsSettings.serverName;
-        V2RayPayload payload = uplink.forDownload(host, targetPort, sni, "tls".equalsIgnoreCase(cfg.security));
+        boolean outerTls = V2RayPayload.usesListenerTls(stream.network, settings);
+        V2RayPayload payload = uplink.forDownload(host, targetPort, outerTls ? uplink.sni : sni,
+                outerTls || "tls".equalsIgnoreCase(cfg.security));
         host = payload.host;
         targetPort = payload.port;
+        String nativeName = outerTls ? nativePayloadName(payload, sni) : payload.sni;
         String path = cfg.xHttpSettings == null || cfg.xHttpSettings.path == null
                 || cfg.xHttpSettings.path.isBlank() ? xhttp.path : cfg.xHttpSettings.path;
         if (path == null || path.isBlank()) path = "/";
         String authority = cfg.xHttpSettings == null ? null : payload.expandAuthority(cfg.xHttpSettings.host);
-        if (authority == null || authority.isBlank()) authority = payload.sni;
+        if (authority == null || authority.isBlank()) authority = nativeName;
         JsonObject http = null;
         for (String key : new String[]{"xhttpSettings", "xHttpSettings", "splithttpSettings"}) {
             JsonElement value = down.remove(key);
@@ -3707,7 +3725,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         down.add("xhttpSettings", http);
         if ("tls".equalsIgnoreCase(cfg.security)) {
             JsonObject tls = cfg.tlsSettings == null ? new JsonObject() : down.getAsJsonObject("tlsSettings");
-            tls.addProperty("serverName", payload.sni);
+            tls.addProperty("serverName", nativeName);
             tls.remove("allowInsecure");
             down.add("tlsSettings", tls);
         }
@@ -3718,6 +3736,10 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         activeTunnelEngines.add(relay);
         down.addProperty("address", "127.0.0.1");
         down.addProperty("port", relayPort);
+    }
+
+    private static String nativePayloadName(V2RayPayload payload, String name) throws IOException {
+        return name == null || name.trim().isEmpty() ? payload.host : payload.expandAuthority(name.trim());
     }
 
     @SuppressWarnings("unchecked")
@@ -3836,8 +3858,12 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 wsHost = payload.expandAuthority(wsHost);
                 if (stream != null) {
                     if (tls) {
-                        if (stream.tlsSettings == null) stream.tlsSettings = new TLSSettings();
-                        stream.tlsSettings.serverName = payload.sni;
+                        if (stream.tlsSettings == null) {
+                            stream.tlsSettings = new TLSSettings();
+                            if (plan.engineOwnsTls) stream.tlsSettings.allowInsecure = false;
+                        }
+                        stream.tlsSettings.serverName = plan.engineOwnsTls
+                                ? nativePayloadName(payload, stream.tlsSettings.serverName) : payload.sni;
                     }
                     if (stream.wsSettings != null && "ws".equals(origNetwork)) stream.wsSettings.host = wsHost;
                     if (stream.httpupgradeSettings != null && "httpupgrade".equals(origNetwork)) stream.httpupgradeSettings.host = wsHost;
@@ -4285,6 +4311,12 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 && process != null && process.isAlive() && (ovpn == null || ovpn.failure() == null);
     }
 
+    private PayloadStartup selectedPayloadStartup() {
+        if (selectedOpenVpn != null || selectedSsh != null
+                || !V2RayPayload.supports(currentCatchAllProtocol)) return null;
+        return PayloadStartup.selected(selectedRelays);
+    }
+
     private boolean verifyTunnelConnectivity(int port) {
         long generation = sessionGeneration;
         long deadline = android.os.SystemClock.elapsedRealtime() + 5000;
@@ -4302,6 +4334,11 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         }
         SshTunnelEngine ssh = selectedSsh;
         if (!canVerify(port, generation) || (ssh != null && !ssh.waitForInitialHandshake(16000))) return false;
+        PayloadStartup payload = selectedPayloadStartup();
+        if (payload != null) {
+            return verifyPayloadConnectivity(port, generation, payload,
+                    "connectivitycheck.gstatic.com", "cp.cloudflare.com", "www.google.com");
+        }
         // The first outbound dial starts OpenVPN. Waiting for CONNECTED before
         // sending this probe would deadlock. Allow its 25 s session timeout.
         int first = selectedOpenVpn == null ? 12000 : 32000;
@@ -4310,20 +4347,40 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 || verifiedProbe(port, generation, "www.google.com", 8000);
     }
 
+    private boolean verifyPayloadConnectivity(int port, long generation, PayloadStartup payload, String... targets) {
+        boolean first = true;
+        for (String host : targets) {
+            if (!canVerify(port, generation)) return false;
+            PayloadStartup.Probe probe = payload.begin(first, setupFailure);
+            if (probe == null) return false;
+            if (verifiedProbe(port, generation, host, probe.timeoutMs(), probe)) {
+                VortexLogManager.log("VPN", "Verified HTTPS 204 and bidirectional Xray traffic");
+                return true;
+            }
+            first = false;
+        }
+        return false;
+    }
+
     private boolean verifiedProbe(int port, long generation, String host, int timeout) {
+        return verifiedProbe(port, generation, host, timeout, null);
+    }
+
+    private boolean verifiedProbe(int port, long generation, String host, int timeout, PayloadStartup.Probe probe) {
         if (!canVerify(port, generation)) return false;
         long beforeUp = verifierUp, beforeDown = verifierDown;
-        if (!probeViaLocalSocks5(port, host, 443, "/generate_204", true, timeout)
+        if (!probeViaLocalSocks5(port, host, 443, "/generate_204", true, timeout, probe)
                 || !canVerify(port, generation)) return false;
         OpenVpnTunnelEngine ovpn = selectedOpenVpn;
         SshTunnelEngine ssh = selectedSsh;
         if ((ovpn != null && !ovpn.waitForInitialHandshake(1000))
                 || (ssh != null && !ssh.isAnySessionConnected())) return false;
         requestCoreStatsQuietly();
-        long deadline = android.os.SystemClock.elapsedRealtime() + 1500;
+        long deadline = probe == null ? android.os.SystemClock.elapsedRealtime() + 1500
+                : PayloadStartup.now() + Math.min(1500, probe.timeoutMs());
         synchronized (verifierLock) {
             while (canVerify(port, generation) && (verifierUp <= beforeUp || verifierDown <= beforeDown)) {
-                long remaining = deadline - android.os.SystemClock.elapsedRealtime();
+                long remaining = deadline - (probe == null ? android.os.SystemClock.elapsedRealtime() : PayloadStartup.now());
                 if (remaining <= 0) return false;
                 try { verifierLock.wait(remaining); } catch (InterruptedException stopped) {
                     Thread.currentThread().interrupt();
@@ -4331,7 +4388,8 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 }
             }
             if (!canVerify(port, generation) || (ovpn != null && !ovpn.isSessionReady())
-                    || verifierUp <= beforeUp || verifierDown <= beforeDown) return false;
+                    || verifierUp <= beforeUp || verifierDown <= beforeDown
+                    || (probe != null && !probe.passedTraffic())) return false;
             heartbeatTraffic.lastProofAt = android.os.SystemClock.elapsedRealtime();
             return true;
         }
@@ -4373,6 +4431,11 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             String path,
             boolean useTls,
             int timeoutMs) {
+        return probeViaLocalSocks5(socksPort, targetHost, targetPort, path, useTls, timeoutMs, null);
+    }
+
+    private boolean probeViaLocalSocks5(int socksPort, String targetHost, int targetPort,
+                                        String path, boolean useTls, int timeoutMs, PayloadStartup.Probe probe) {
         String token = verifierToken;
         if (token != null && (socksPort != currentVerifierPort || !useTls)) return false;
         Socket sock = new Socket();
@@ -4382,7 +4445,14 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         }
         ScheduledFuture<?> cancel = null;
         try {
-            cancel = probeTimeouts.schedule(() -> closeSocketQuietly(sock), timeoutMs, TimeUnit.MILLISECONDS);
+            if (probe == null) {
+                cancel = probeTimeouts.schedule(() -> closeSocketQuietly(sock), timeoutMs, TimeUnit.MILLISECONDS);
+            } else {
+                // Close only this socket. A delayed tick cannot cancel a later generation or target.
+                cancel = probeTimeouts.scheduleAtFixedRate(() -> {
+                    if (probe.expired(setupFailure)) closeSocketQuietly(sock);
+                }, 100, 100, TimeUnit.MILLISECONDS);
+            }
             sock.connect(new InetSocketAddress("127.0.0.1", socksPort), Math.min(2500, timeoutMs));
             sock.setSoTimeout(timeoutMs);
             sock.setTcpNoDelay(true);
@@ -4445,6 +4515,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 params.setEndpointIdentificationAlgorithm("HTTPS");
                 sslSocket.setSSLParameters(params);
                 sslSocket.startHandshake();
+                if (probe != null) probe.httpsReady();
                 streamSocket = sslSocket;
                 in = streamSocket.getInputStream();
                 out = streamSocket.getOutputStream();

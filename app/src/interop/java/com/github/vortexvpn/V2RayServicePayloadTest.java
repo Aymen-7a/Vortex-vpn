@@ -14,11 +14,20 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.annotation.Config;
+import org.robolectric.annotation.ConscryptMode;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.security.KeyStore;
+import java.security.cert.CertificateFactory;
 import java.util.List;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
 /** Exercise the real service configuration and actual Xray endpoints on loopback. */
@@ -52,6 +61,39 @@ public class V2RayServicePayloadTest {
         }
     }
 
+    // The desktop Conscrypt shim drops SSLParameters ALPN under Robolectric.
+    // Run these with JSSE so the Go peer can enforce both SNI and HTTP/1.1.
+    @ConscryptMode(ConscryptMode.Mode.OFF)
+    @Test public void twoStagesCarryRealTrafficWithOrWithoutOuterTls() throws Exception {
+        String text = "GET /first HTTP/1.1[crlf]Host: outer.test[crlf*2]" + CUSTOM;
+        for (String transport : new String[]{"ws", "httpupgrade", "xhttp", "grpc"}) {
+            for (boolean listenerTls : new boolean[]{false, true}) {
+                for (String response : new String[]{"staged-409", "staged-200"}) {
+                    exercise("vless", transport, false, true, text, false, false, listenerTls, response);
+                }
+            }
+        }
+    }
+
+    @ConscryptMode(ConscryptMode.Mode.OFF)
+    @Test public void listenerAndNativeServerUseSeparateVerifiedTlsSessions() throws Exception {
+        String text = "GET /first HTTP/1.1[crlf]Host: [sni][crlf*2]" + CUSTOM;
+        for (String transport : new String[]{"ws", "httpupgrade", "xhttp", "grpc", "splithttp"}) {
+            exercise("vmess", transport, true, true, text, transport.equals("splithttp"),
+                    false, true, "staged-409");
+        }
+        exercise("trojan", "xhttp", false, true, text, true, false, true, "staged-200");
+    }
+
+    @ConscryptMode(ConscryptMode.Mode.OFF)
+    @Test public void verificationUsesRealSocksHttpsAndXrayCounters() throws Exception {
+        String text = "GET /first HTTP/1.1[crlf]Host: outer.test[crlf*2]" + CUSTOM;
+        for (String check : new String[]{"success", "unexpected", "mismatch", "no-stats", "fallback"}) {
+            exercise("vless", "ws", true, true, text, false, false, true, "staged-409", check);
+        }
+        exercise("trojan", "xhttp", false, true, text, true, false, true, "staged-200", "success");
+    }
+
     static void exercise(String protocol, String network, boolean tls, boolean proxy,
                          String text, boolean separate) throws Exception {
         exercise(protocol, network, tls, proxy, text, separate, true);
@@ -59,10 +101,22 @@ public class V2RayServicePayloadTest {
 
     static void exercise(String protocol, String network, boolean tls, boolean proxy,
                          String text, boolean separate, boolean dynamic) throws Exception {
+        exercise(protocol, network, tls, proxy, text, separate, dynamic, false, "accept");
+    }
+
+    static void exercise(String protocol, String network, boolean tls, boolean proxy, String text,
+                         boolean separate, boolean dynamic, boolean listenerTls, String outer) throws Exception {
+        exercise(protocol, network, tls, proxy, text, separate, dynamic, listenerTls, outer, "");
+    }
+
+    private static void exercise(String protocol, String network, boolean tls, boolean proxy, String text,
+                                 boolean separate, boolean dynamic, boolean listenerTls,
+                                 String outer, String proof) throws Exception {
         String executable = System.getenv("VORTEX_XRAY_PEER");
         assertNotNull(executable);
         ProcessBuilder builder = new ProcessBuilder(executable);
         builder.environment().clear();
+        if (listenerTls) builder.environment().put("VORTEX_TEST_PROXY_TLS", "1");
         Process peer = builder.start();
         VortexVpnService service = new VortexVpnService() {
             @Override public void protectSocket(java.net.Socket socket) { /* loopback */ }
@@ -92,6 +146,11 @@ public class V2RayServicePayloadTest {
             vt.remoteProxy = proxy ? (dynamic ? "[rotate=127.0.0.1;localhost]:" : "127.0.0.1:") + ports[0] : "";
             if (proxy && separate) vt.remoteProxy = "127.0.0.1:[port]";
             vt.sni = dynamic ? "[rotate=inner.test;unused.invalid]" : "inner.test";
+            if (listenerTls) {
+                vt.useTls = true;
+                vt.sni = "outer.test";
+                vt.tlsVersion = tls ? "TLSv1.2" : "TLSv1.3";
+            }
             String authority = dynamic ? "[sni]" : "inner.test";
             vt.allowInsecure = false;
             StreamSettings stream = new StreamSettings();
@@ -101,6 +160,7 @@ public class V2RayServicePayloadTest {
             if (tls) {
                 stream.tlsSettings = new TLSSettings();
                 stream.tlsSettings.allowInsecure = false;
+                if (listenerTls) stream.tlsSettings.serverName = "inner.test";
             }
             switch (network) {
                 case "ws", "websocket" -> {
@@ -146,11 +206,16 @@ public class V2RayServicePayloadTest {
             var configure = VortexVpnService.class.getDeclaredMethod("configureOutboundWithTunnelOrResolve",
                     Outbound.class, String.class, XrayDNS.class, boolean.class);
             configure.setAccessible(true);
-            configure.invoke(service, ob, protocol, null, false);
+            configure.invoke(service, ob, protocol, null, !proof.isEmpty());
             var active = VortexVpnService.class.getDeclaredField("activeTunnelEngines");
             active.setAccessible(true);
             List<?> relays = (List<?>) active.get(service);
             assertEquals(separate ? 2 : 1, relays.size());
+            if (listenerTls) {
+                for (Object relay : relays) {
+                    LoopbackTls.trust((LocalTunnelEngine) relay, java.util.Base64.getDecoder().decode(ports[2]));
+                }
+            }
             var target = VortexVpnService.extractEndpointFromOutbound(ob, protocol);
             assertNotNull(target);
             assertEquals("127.0.0.1", target.first);
@@ -166,30 +231,129 @@ public class V2RayServicePayloadTest {
             assertFalse(gson.toJson(stream).contains("[sni]"));
 
             JsonObject command = new JsonObject();
-            command.addProperty("outer", "accept");
+            command.addProperty("outer", outer);
+            if (!proof.isEmpty()) command.addProperty("proof", proof);
             command.addProperty("port", target.second);
             command.addProperty("protocol", protocol);
             command.addProperty("separate", separate);
             command.add("stream", gson.toJsonTree(stream));
             try (var stdin = peer.getOutputStream()) {
                 stdin.write(command.toString().getBytes(StandardCharsets.UTF_8));
+                stdin.flush();
+                if (!proof.isEmpty()) {
+                    verify(service, peer, response, stdin, relays, proof, protocol);
+                }
             }
-            String label = protocol + "/" + network + " TLS=" + tls + " proxy=" + proxy;
+            String label = protocol + "/" + network + " TLS=" + tls + " proxy=" + proxy
+                    + " listenerTls=" + listenerTls + " mode=" + outer;
             assertTrue(label, peer.waitFor(20, TimeUnit.SECONDS));
             assertEquals(label, 0, peer.exitValue());
             assertTrue(label, response.lines().anyMatch(line -> line.matches("OK [1-9][0-9]*")));
             for (Object relay : relays) {
                 LocalTunnelEngine engine = (LocalTunnelEngine) relay;
+                assertTrue(engine.hasPayloadHandoff());
+                if (outer.startsWith("staged-")) assertTrue(engine.getPayloadMilestone() >= 3);
                 assertTrue(engine.getTotalBytesUplink() > 0);
                 assertTrue(engine.getTotalBytesDownlink() > 0);
-                assertFalse(engine.isTunnelVerified());
-                assertFalse(engine.isKeyExchangeVerified());
+                boolean verified = proof.equals("success") || proof.equals("fallback");
+                assertEquals(verified, engine.isTunnelVerified());
+                assertEquals(verified, engine.isKeyExchangeVerified());
             }
         } finally {
             peer.destroyForcibly();
             var stop = VortexVpnService.class.getDeclaredMethod("stopAllTunnelEngines");
             stop.setAccessible(true);
             stop.invoke(service);
+            ((ScheduledExecutorService) field("probeTimeouts").get(service)).shutdownNow();
+        }
+    }
+
+    private static Field field(String name) throws ReflectiveOperationException {
+        var field = VortexVpnService.class.getDeclaredField(name);
+        field.setAccessible(true);
+        return field;
+    }
+
+    private static String[] readPeerEvent(BufferedReader reader, String tag) throws IOException {
+        for (String line; (line = reader.readLine()) != null;) {
+            if (line.startsWith(tag + " ")) return line.split(" ");
+            if (line.contains("[Error]")) fail("Xray error before " + tag);
+            if (line.contains("[Warning]")) {
+                System.err.println(com.github.vortexvpn.tunnel.VortexLogManager.redactSensitive(line));
+            }
+        }
+        throw new IOException("Missing " + tag + " event");
+    }
+
+    private static void verify(VortexVpnService service, Process process, BufferedReader reader, OutputStream writer,
+                               List<?> relays, String mode, String protocol) throws Exception {
+        var details = readPeerEvent(reader, "local");
+        assertEquals(4, details.length);
+        assertEquals("local", details[0]);
+        int port = Integer.parseInt(details[1]);
+        field("currentCatchAllProtocol").set(service, protocol);
+        field("currentVerifierPort").setInt(service, port);
+        field("verifierToken").set(service, details[2]);
+        field("vortexCoreProcess").set(service, process);
+        field("selectedRelays").set(service, relays);
+        // Carry the actual inbound counters across the test process boundary.
+        var up = field("verifierUp");
+        var down = field("verifierDown");
+        field("ipcWriter").set(service, new OutputStream() {
+            @Override public void write(int b) throws IOException { writer.write(b); }
+            @Override public void flush() throws IOException {
+                writer.flush();
+                String[] stats = readPeerEvent(reader, "stats");
+                assertEquals("stats", stats[0]);
+                try {
+                    up.setLong(service, Long.parseLong(stats[1]));
+                    down.setLong(service, Long.parseLong(stats[2]));
+                } catch (IllegalAccessException failed) {
+                    throw new AssertionError(failed);
+                }
+            }
+        });
+        if (mode.equals("no-stats")) field("ipcWriter").set(service, null);
+        String name = "javax.net.ssl.trustStore";
+        String old = System.getProperty(name), type = System.getProperty(name + "Type");
+        var root = Files.createTempFile("vortex-public-proof", ".jks");
+        try {
+            KeyStore roots = KeyStore.getInstance("JKS");
+            roots.load(null, null);
+            roots.setCertificateEntry("proof", CertificateFactory.getInstance("X.509").generateCertificate(
+                    new ByteArrayInputStream(java.util.Base64.getDecoder().decode(details[3]))));
+            try (var stream = Files.newOutputStream(root)) {
+                roots.store(stream, new char[0]);
+            }
+            System.setProperty(name, root.toAbsolutePath().toString());
+            System.setProperty(name + "Type", "JKS");
+            var select = VortexVpnService.class.getDeclaredMethod("selectedPayloadStartup");
+            select.setAccessible(true);
+            Object selected = select.invoke(service);
+            assertNotNull(selected);
+            var check = VortexVpnService.class.getDeclaredMethod("verifyPayloadConnectivity",
+                    int.class, long.class, selected.getClass(), String[].class);
+            check.setAccessible(true);
+            String[] targets = switch (mode) {
+                case "mismatch" -> new String[]{"other.test"};
+                case "fallback" -> new String[]{"other.test", "proof.test"};
+                default -> new String[]{"proof.test"};
+            };
+            boolean ok = (boolean) check.invoke(service, port, 0L, selected, targets);
+            assertEquals(mode, mode.equals("success") || mode.equals("fallback"), ok);
+            for (Object relay : relays) assertFalse(((LocalTunnelEngine) relay).isTunnelVerified());
+            if (ok) {
+                assertTrue(up.getLong(service) > 0 && down.getLong(service) > 0);
+                var mark = VortexVpnService.class.getDeclaredMethod("markSelectedRelaysVerified");
+                mark.setAccessible(true);
+                mark.invoke(service);
+            }
+            writer.write("stop\n".getBytes(StandardCharsets.US_ASCII));
+            writer.flush();
+        } finally {
+            if (old == null) System.clearProperty(name); else System.setProperty(name, old);
+            if (type == null) System.clearProperty(name + "Type"); else System.setProperty(name + "Type", type);
+            Files.deleteIfExists(root);
         }
     }
 }

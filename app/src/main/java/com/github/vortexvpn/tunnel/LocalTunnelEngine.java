@@ -477,6 +477,10 @@ public class LocalTunnelEngine {
     private final SecureRandom secureRandom = new SecureRandom();
     private final Semaphore handshakeSemaphore = new Semaphore(128);
     private final AtomicBoolean firstHandshakeCompleted = new AtomicBoolean(false);
+    // High-water mark only. Concurrent XHTTP sockets and repeated attempts
+    // must not continually extend the verifier's deadline.
+    private final AtomicInteger payloadMilestone = new AtomicInteger();
+    private final AtomicLong payloadRetryAfterMs = new AtomicLong();
     private final AtomicBoolean tunnelVerified = new AtomicBoolean(false);
     private final AtomicBoolean firstConnectLogged = new AtomicBoolean(false);
     private final AtomicBoolean reconnectingPaused = new AtomicBoolean(false);
@@ -535,12 +539,19 @@ public class LocalTunnelEngine {
         public final String httpVersion;
         public final String responseLayer;
         public final String wsVerificationResult;
+        public final int requestNumber;
 
         public HandshakeResult(boolean isWebSocketFramed, int finalStatusCode) {
             this(isWebSocketFramed, finalStatusCode, "HTTP/1.1", "ORIGIN", isWebSocketFramed ? "RFC6455_VERIFIED" : "RAW_STREAM");
         }
 
         public HandshakeResult(boolean isWebSocketFramed, int finalStatusCode, String httpVersion, String responseLayer, String wsVerificationResult) {
+            this(isWebSocketFramed, finalStatusCode, httpVersion, responseLayer, wsVerificationResult, 1);
+        }
+
+        HandshakeResult(boolean isWebSocketFramed, int finalStatusCode, String httpVersion,
+                        String responseLayer, String wsVerificationResult, int requestNumber) {
+            this.requestNumber = requestNumber;
             this.isWebSocketFramed = isWebSocketFramed;
             this.finalStatusCode = finalStatusCode;
             this.httpVersion = httpVersion != null ? httpVersion : "HTTP/1.1";
@@ -609,6 +620,22 @@ public class LocalTunnelEngine {
 
     public int getActiveRelayStreams() {
         return activeRelayStreams.get();
+    }
+
+    public boolean isAdaptivePayload() {
+        return customV2Ray != null && VortexTunnelSettings.hasNativeHttpTransport(transportNetwork);
+    }
+
+    public int getPayloadMilestone() {
+        return payloadMilestone.get();
+    }
+
+    public boolean hasPayloadHandoff() {
+        return customV2Ray != null && firstHandshakeCompleted.get();
+    }
+
+    public long getPayloadRetryAfterMs() {
+        return payloadRetryAfterMs.get();
     }
 
     public long getTotalBytesUplink() {
@@ -1140,7 +1167,8 @@ public class LocalTunnelEngine {
 
         boolean localProtocol = "ssh".equals(proto) || "openvpn".equals(proto)
                 || "ssh".equals(net) || "openvpn".equals(net);
-        boolean effectiveUseTls = preface ? (localProtocol && useTls)
+        boolean listenerTls = automatic && V2RayPayload.usesListenerTls(net, vt);
+        boolean effectiveUseTls = preface ? (listenerTls || (localProtocol && useTls))
                 : ((usePayload || useProxy || useFragment) ? useTls : (useTls || "tls".equals(sec)));
 
         ConnectionMode mode;
@@ -1174,9 +1202,9 @@ public class LocalTunnelEngine {
         }
 
         if (preface) {
-            // A standalone listener and an integrated listener both remove
-            // exactly one preface. Xray retains its native transport and TLS.
-            String security = localProtocol ? "none" : (useTls ? "tls" : sec);
+            // Only explicit server security belongs to Xray when the TLS
+            // chip is already protecting the payload on the proxy connection.
+            String security = localProtocol ? "none" : (useTls && !listenerTls ? "tls" : sec);
             return new TunnelLayerPlan(mode, true, useProxy, effectiveUseTls, useFragment,
                     PayloadFinalKind.OPAQUE_PREFACE, effectiveUseTls, false, false, net, security);
         }
@@ -1401,6 +1429,8 @@ public class LocalTunnelEngine {
         );
         isRunning = true;
         firstHandshakeCompleted.set(false);
+        payloadMilestone.set(0);
+        payloadRetryAfterMs.set(0L);
         tunnelVerified.set(false);
         firstConnectLogged.set(false);
         reconnectingPaused.set(false);
@@ -1554,15 +1584,18 @@ public class LocalTunnelEngine {
             }
             permitAcquired = true;
 
-            if (!isRunning || reconnectingPaused.get()) {
+            if (!isRunning || reconnectingPaused.get()
+                    || (isAdaptivePayload() && !tunnelVerified.get() && payloadRetryAfterMs.get() > 0)) {
                 return;
             }
 
+            boolean listenerTls = customV2Ray != null && V2RayPayload.usesListenerTls(transportNetwork, settings);
             TunnelLayerPlan plan = customV2Ray == null
                     ? buildLayerPlan("tunnel", transportNetwork, settings.useTls ? "tls" : "none", settings)
-                    : new TunnelLayerPlan(settings.useProxy ? ConnectionMode.PROXY_PAYLOAD : ConnectionMode.PAYLOAD_ONLY,
-                            true, settings.useProxy, false, settings.fragmentEnabled, PayloadFinalKind.OPAQUE_PREFACE,
-                            false, false, false, transportNetwork, "none");
+                    : new TunnelLayerPlan(listenerTls ? ConnectionMode.PROXY_TLS_PAYLOAD
+                            : settings.useProxy ? ConnectionMode.PROXY_PAYLOAD : ConnectionMode.PAYLOAD_ONLY,
+                            true, settings.useProxy, listenerTls, settings.fragmentEnabled, PayloadFinalKind.OPAQUE_PREFACE,
+                            listenerTls, false, false, transportNetwork, "none");
             RemoteProxyInfo proxyInfo = customV2Ray == null && plan.useProxy ? parseRemoteProxy(settings.remoteProxy) : null;
             V2RayProxy hop = customV2Ray == null ? null : customV2Ray.proxy;
             boolean isSameEndpointTlsOnly = !plan.usePayload && plan.useTls && proxyInfo != null
@@ -1591,6 +1624,7 @@ public class LocalTunnelEngine {
                     && !tunnelVerified.get() && !firstHandshakeCompleted.get();
             int maxHandshakeAttempts = isLoopbackFirstStream ? 1 : 3;
             List<String> candidates = customV2Ray == null ? Collections.emptyList() : customV2Ray.candidates();
+            if (isAdaptivePayload() && !tunnelVerified.get()) maxHandshakeAttempts = Math.min(maxHandshakeAttempts, 2);
             if (candidates.size() > 1) maxHandshakeAttempts = candidates.size();
             PushbackInputStream relayIn = null;
             OutputStream relayOut = null;
@@ -1640,14 +1674,26 @@ public class LocalTunnelEngine {
 
                     // Step 2: Execute layered TLS and/or HTTP Payload handshakes according to mode
                     if (customV2Ray != null) {
+                        payloadMilestone.accumulateAndGet(1, Math::max);
                         relaySocket = remoteSocket;
-                        if (hop != null && hop.type == V2RayProxy.Type.HTTPS) {
+                        if (listenerTls || (hop != null && hop.type == V2RayProxy.Type.HTTPS)) {
+                            if (hop == null || (listenerTls && hop.type != V2RayProxy.Type.LISTENER)) {
+                                throw new TunnelException(ErrorCode.PAYLOAD_INVALID, "Inconsistent proxy TLS endpoint");
+                            }
                             notifyPhase("TLS_HANDSHAKE");
                             transitionState(TunnelState.OUTER_TLS_HANDSHAKE);
-                            tlsOrPlainSocket = hop.secure(remoteSocket, customSslSocketFactory, tlsHandshakeTimeoutMs);
+                            // Never send a payload or proxy credentials in clear text when
+                            // TLS was requested. A failed handshake terminates this socket.
+                            if (listenerTls) {
+                                tlsOrPlainSocket = wrapInTls(remoteSocket, hop.host, hop.port,
+                                        customV2Ray.sni, settings.tlsVersion, settings.allowInsecure, shouldLogVerbose);
+                            } else {
+                                tlsOrPlainSocket = hop.secure(remoteSocket, customSslSocketFactory, tlsHandshakeTimeoutMs);
+                                lastTlsVerifyStatus = "PROXY_TLS_VERIFIED";
+                            }
                             activeSockets.add(tlsOrPlainSocket);
                             relaySocket = tlsOrPlainSocket;
-                            lastTlsVerifyStatus = "PROXY_TLS_VERIFIED";
+                            payloadMilestone.accumulateAndGet(2, Math::max);
                             transitionState(TunnelState.OUTER_TLS_VERIFIED);
                         }
                         if (hop != null && hop.isSocks()) {
@@ -1655,6 +1701,7 @@ public class LocalTunnelEngine {
                             transitionState(TunnelState.PROXY_AUTHENTICATION);
                             relaySocket.setSoTimeout(proxyHandshakeTimeoutMs);
                             hop.openSocks(relaySocket, serverHost, serverPort, socketProtect);
+                            payloadMilestone.accumulateAndGet(2, Math::max);
                             transitionState(TunnelState.PROXY_TUNNEL_ESTABLISHED);
                         }
                         notifyPhase("TRANSPORT_HANDSHAKE");
@@ -1666,8 +1713,15 @@ public class LocalTunnelEngine {
                             VortexLogManager.log("Payload", "Custom payload attempt " + usedAttempt
                                     + " before native " + transportNetwork);
                         }
+                        // A deliberate [delay] is not a stalled proxy. Count it once per
+                        // position, like a completed stage, even when Xray dials in parallel.
+                        AtomicInteger completed = new AtomicInteger(2);
+                        Runnable progress = () -> payloadMilestone.accumulateAndGet(completed.incrementAndGet(), Math::max);
                         finalHsResult = V2RayHandshake.exchange(requests, relayIn,
-                                part -> writeSegment(payloadOut, part), () -> Thread.sleep(1000L), shouldLogVerbose);
+                                part -> writeSegment(payloadOut, part), () -> {
+                                    Thread.sleep(1000L);
+                                    progress.run();
+                                }, shouldLogVerbose, isAdaptivePayload(), index -> progress.run());
                         relayOut = wrapFragmentingOutputStreamIfNeeded(payloadOut, true);
                         transitionState(TunnelState.PROXY_TUNNEL_ESTABLISHED);
                     } else if (plan.payloadKind == PayloadFinalKind.OPAQUE_PREFACE) {
@@ -1902,9 +1956,20 @@ public class LocalTunnelEngine {
                     remoteSocket = null;
 
                     rotateOrInvalidateHostCache(connectHost);
-                    if (customV2Ray != null && handshakeErr instanceof TunnelException failure
-                            && (failure.httpStatusCode == 403 || failure.httpStatusCode == 429)) {
-                        throw failure;
+                    if (customV2Ray != null && handshakeErr instanceof TunnelException failure) {
+                        int status = failure.httpStatusCode;
+                        if (isAdaptivePayload() && !tunnelVerified.get()) {
+                            long cooldown = status == 429 && failure.retryAfterMs == 0 ? 5000 : failure.retryAfterMs;
+                            if (cooldown > 0) payloadRetryAfterMs.accumulateAndGet(cooldown, Math::max);
+                            if (cooldown > 0 || (status >= 400 && status < 500 && candidates.size() == 1)) {
+                                throw failure;
+                            }
+                        }
+                        if (status == 403 || status == 429) throw failure;
+                    }
+                    if (isAdaptivePayload() && handshakeErr instanceof SSLException ssl
+                            && !classifySslError(ssl).isRetryable()) {
+                        throw ssl;
                     }
                     if (handshakeErr instanceof TunnelException && !((TunnelException) handshakeErr).errorCode.isRetryable()) {
                         throw handshakeErr;
@@ -2005,7 +2070,7 @@ public class LocalTunnelEngine {
             rec.httpVersion = hsResult != null ? hsResult.httpVersion : "HTTP/1.1";
             rec.alpn = ("http/1.1".equals(lastNegotiatedAlpn) || "h2".equals(lastNegotiatedAlpn))
                     ? lastNegotiatedAlpn : "-";
-            rec.requestNumber = 1;
+            rec.requestNumber = hsResult == null ? 1 : hsResult.requestNumber;
             rec.responseStatus = hsResult != null ? hsResult.finalStatusCode : 0;
             rec.responseLayer = hsResult != null ? hsResult.responseLayer : mode.name();
             rec.currentState = tunnelState.name();
@@ -2828,14 +2893,14 @@ public class LocalTunnelEngine {
                     || "httpupgrade".equalsIgnoreCase(transportNetwork)
                     || "xhttp".equalsIgnoreCase(transportNetwork)
                     || (settings.usePayload && !settings.isAcceptPayloads());
-            if (offerHttpAlpn) {
+            // Android 9 has no public SSLParameters ALPN API.
+            if (!isAdaptivePayload() || android.os.Build.VERSION.SDK_INT >= 29) {
                 try {
-                    sslParams.setApplicationProtocols(new String[]{"http/1.1"});
-                } catch (Exception ignored) {
-                }
-            } else if ("grpc".equalsIgnoreCase(transportNetwork)) {
-                try {
-                    sslParams.setApplicationProtocols(new String[]{"h2"});
+                    if (offerHttpAlpn) {
+                        sslParams.setApplicationProtocols(new String[]{"http/1.1"});
+                    } else if ("grpc".equalsIgnoreCase(transportNetwork)) {
+                        sslParams.setApplicationProtocols(new String[]{"h2"});
+                    }
                 } catch (Exception ignored) {
                 }
             }
@@ -2847,7 +2912,8 @@ public class LocalTunnelEngine {
             sslSocket.setSoTimeout(tlsHandshakeTimeoutMs);
             sslSocket.startHandshake();
             SSLSession session = sslSocket.getSession();
-            String defaultAlpnFallback = offerHttpAlpn ? "http/1.1" : ("grpc".equalsIgnoreCase(transportNetwork) ? "h2" : "-");
+            String defaultAlpnFallback = isAdaptivePayload() ? "-"
+                    : offerHttpAlpn ? "http/1.1" : ("grpc".equalsIgnoreCase(transportNetwork) ? "h2" : "-");
             try {
                 String alpn = sslSocket.getApplicationProtocol();
                 lastNegotiatedAlpn = (alpn != null && !alpn.isEmpty()) ? alpn : defaultAlpnFallback;

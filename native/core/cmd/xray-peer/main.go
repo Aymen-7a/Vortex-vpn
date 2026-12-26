@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -38,6 +39,7 @@ type request struct {
 	Stream   object
 	Outer    string
 	Separate bool
+	Proof    string
 }
 
 const (
@@ -47,15 +49,19 @@ const (
 
 // Terminate authenticated streams in memory. The test server cannot forward
 // user traffic to the host, a LAN address or the public Internet.
-type echoHandler struct{}
+type echoHandler struct{ proof *proofServer }
 
 func (echoHandler) Start() error                         { return nil }
 func (echoHandler) Close() error                         { return nil }
 func (echoHandler) Tag() string                          { return "echo" }
 func (echoHandler) SenderSettings() *serial.TypedMessage { return nil }
 func (echoHandler) ProxySettings() *serial.TypedMessage  { return nil }
-func (echoHandler) Dispatch(ctx context.Context, link *transport.Link) {
+func (h echoHandler) Dispatch(ctx context.Context, link *transport.Link) {
 	defer common.Close(link.Writer)
+	if h.proof != nil {
+		h.proof.serve(link)
+		return
+	}
 	_ = buf.Copy(link.Reader, link.Writer)
 }
 
@@ -67,14 +73,32 @@ func listen() net.Listener {
 	return l
 }
 
-// The outer protocol reads exactly one header and does not frame subsequent bytes.
+// The outer listener strips only the negotiated headers, then forwards raw bytes.
 // XHTTP can use multiple physical connections to serve a single exchange.
 func relay(front net.Conn, backend string, accepted *atomic.Int32, outer string) error {
 	defer front.Close()
+	if encrypted, ok := front.(*tls.Conn); ok {
+		if err := encrypted.Handshake(); err != nil {
+			return fmt.Errorf("listener TLS: %w", err)
+		}
+	}
 	request, response := preface, switched
 	switch outer {
 	case "standard":
 		request, response = "", ""
+	case "staged-409", "staged-200":
+		first := "GET /first HTTP/1.1\r\nHost: outer.test\r\n\r\n"
+		got := make([]byte, len(first))
+		if _, err := io.ReadFull(front, got); err != nil || string(got) != first {
+			return errors.New("wrong first header")
+		}
+		status := "409 Conflict"
+		if outer == "staged-200" {
+			status = "200 OK"
+		}
+		if _, err := io.WriteString(front, "HTTP/1.1 "+status+"\r\nContent-Length: 3\r\n\r\none"); err != nil {
+			return err
+		}
 	case "http":
 		var connect []byte
 		b := make([]byte, 1)
@@ -196,7 +220,34 @@ func run() error {
 	// a fresh certificate. Only its public part is sent to the test relay.
 	var javaTLS object
 	var public string
-	if os.Getenv("VORTEX_TEST_JAVA_TLS") == "1" {
+	if os.Getenv("VORTEX_TEST_PROXY_TLS") == "1" {
+		pair, err := cert.Generate(nil, cert.CommonName("outer.test"), cert.DNSNames("outer.test"))
+		if err != nil {
+			return err
+		}
+		der, key := pair.ToPEM()
+		pem, err := tls.X509KeyPair(der, key)
+		if err != nil {
+			return err
+		}
+		outer := &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{pem},
+			NextProtos:   []string{"http/1.1"},
+			VerifyConnection: func(cs tls.ConnectionState) error {
+				if cs.ServerName != "outer.test" {
+					return errors.New("wrong listener SNI")
+				}
+				if cs.NegotiatedProtocol != "http/1.1" {
+					return errors.New("wrong listener ALPN")
+				}
+				return nil
+			},
+		}
+		proxy = tls.NewListener(proxy, outer)
+		download = tls.NewListener(download, outer)
+		public = " " + base64.StdEncoding.EncodeToString(der)
+	} else if os.Getenv("VORTEX_TEST_JAVA_TLS") == "1" {
 		pair, err := cert.Generate(nil, cert.DNSNames("inner.test"))
 		if err != nil {
 			return err
@@ -254,8 +305,31 @@ func run() error {
 		return fmt.Errorf("start inbound: %w", err)
 	}
 	defer server.Close()
+	if req.Stream["network"] == "grpc" {
+		// Xray's gRPC listener binds in a goroutine after Start returns.
+		// Wait for the loopback test fixture before the single client exchange.
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			ready, dialErr := net.DialTimeout("tcp4", backend.String(), 100*time.Millisecond)
+			if dialErr == nil {
+				ready.Close()
+				break
+			}
+			if time.Now().After(deadline) {
+				return fmt.Errorf("gRPC test listener did not start: %w", dialErr)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
 	manager := server.GetFeature(ob.ManagerType()).(ob.Manager)
-	if err := manager.AddHandler(context.Background(), echoHandler{}); err != nil {
+	var proof *proofServer
+	if req.Proof != "" {
+		proof, err = newProofServer(req.Proof)
+		if err != nil {
+			return err
+		}
+	}
+	if err := manager.AddHandler(context.Background(), echoHandler{proof}); err != nil {
 		return err
 	}
 
@@ -281,9 +355,11 @@ func run() error {
 	if req.Separate {
 		go serve(download, &downloaded)
 	}
-	client, err := start(object{
-		"outbounds": []object{{"protocol": req.Protocol, "settings": outbound, "streamSettings": req.Stream}},
-	})
+	selected := object{"protocol": req.Protocol, "settings": outbound, "streamSettings": req.Stream}
+	if proof != nil {
+		return proof.verify(selected, &accepted)
+	}
+	client, err := start(object{"outbounds": []object{selected}})
 	if err != nil {
 		return fmt.Errorf("start outbound: %w", err)
 	}

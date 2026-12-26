@@ -10,6 +10,7 @@ import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.Locale;
+import java.util.function.IntConsumer;
 
 /** Negotiate only the outer HTTP hop. The native client still must authenticate and pass data. */
 final class V2RayHandshake {
@@ -18,6 +19,13 @@ final class V2RayHandshake {
     static HandshakeResult exchange(V2RayPayload.Requests requests, InputStream in,
                                     V2RayTemplate.Writer out, V2RayTemplate.Delay delay,
                                     boolean verbose) throws IOException, InterruptedException {
+        return exchange(requests, in, out, delay, verbose, true, ignored -> {});
+    }
+
+    static HandshakeResult exchange(V2RayPayload.Requests requests, InputStream in,
+                                    V2RayTemplate.Writer out, V2RayTemplate.Delay delay,
+                                    boolean verbose, boolean nativeHttp, IntConsumer stageCompleted)
+            throws IOException, InterruptedException {
         for (int i = 0; i < requests.stages.size(); i++) {
             String stage = requests.stages.get(i);
             String request = V2RayTemplate.unmarked(stage);
@@ -33,6 +41,8 @@ final class V2RayHandshake {
                 header = LocalTunnelEngine.readSingleHttpHeader(in);
                 code = LocalTunnelEngine.responseStatus(header);
                 if (++information > 9 || LocalTunnelEngine.closesConnection(header)) {
+                    if (verbose) VortexLogManager.log("Payload", "Stage " + (i + 1)
+                            + " response " + code + " cannot continue on this socket");
                     throw rejectedStage(code, header);
                 }
             } while (code < 200 && code != 101);
@@ -47,6 +57,7 @@ final class V2RayHandshake {
             if (proxyOnly) {
                 if (!validConnect(code)) throw rejectedStage(code, header);
                 checkEmptyTunnelResponse(header);
+                stageCompleted.accept(i + 1);
                 continue;
             }
             if (connect && validConnect(code)) {
@@ -59,14 +70,28 @@ final class V2RayHandshake {
                 return ready(code, i, header);
             }
 
-            // Only a fully delimited intermediate response can lead to the
-            // next user-specified stage. Never follow Location or scan a body
-            // for a fake status line. Refusals and challenges are terminal.
+            // A conflict belongs to this request only. Do not follow redirects
+            // or scan the body for a status. Continue only on a reusable socket
+            // with another authored request and a complete, bounded reply.
             boolean last = i + 1 == requests.stages.size();
-            if (last || connect || (code / 100 != 2 && code != 404)) {
+            if (last || connect || (code / 100 != 2 && code != 404 && !(nativeHttp && code == 409))
+                    || unique(header, "Proxy-Authenticate") != null
+                    || unique(header, "WWW-Authenticate") != null
+                    || unique(header, "Location") != null) {
                 throw rejectedStage(code, header);
             }
-            drainIntermediate(in, header, code, request.trim().regionMatches(true, 0, "HEAD ", 0, 5));
+            if (code == 409 && unique(header, "Retry-After") != null) {
+                throw new TunnelException(PROXY_CONNECT_REJECTED, "Conflict with cooldown",
+                        code, LocalTunnelEngine.parseRetryAfterMs(header));
+            }
+            try {
+                drainIntermediate(in, header, code, request.trim().regionMatches(true, 0, "HEAD ", 0, 5));
+            } catch (IOException incomplete) {
+                if (verbose) VortexLogManager.log("Payload", "Stage " + (i + 1)
+                        + " stopped on an unsafe or incomplete HTTP body");
+                throw new TunnelException(PROXY_CONNECT_REJECTED, "Invalid intermediate reply", code, 0, incomplete);
+            }
+            stageCompleted.accept(i + 1);
         }
         throw invalid();
     }
@@ -77,7 +102,7 @@ final class V2RayHandshake {
 
     private static HandshakeResult ready(int status, int index, String headers) {
         return new HandshakeResult(false, status, headers.substring(0, 8),
-                "PAYLOAD_" + (index + 1), "PENDING_CORE_AUTH");
+                "PAYLOAD_" + (index + 1), "PENDING_CORE_AUTH", index + 1);
     }
 
     private static TunnelException invalid() {
@@ -117,9 +142,10 @@ final class V2RayHandshake {
             return;
         }
         DataInputStream data = new DataInputStream(in);
-        byte[] buffer = new byte[LocalTunnelEngine.MAX_STAGE_BODY_DRAIN_BYTES];
+        byte[] buffer;
         int used = 0;
         if (encoding != null && encoding.equalsIgnoreCase("chunked")) {
+            buffer = new byte[LocalTunnelEngine.MAX_STAGE_BODY_DRAIN_BYTES];
             for (int chunks = 0; ; chunks++) {
                 if (chunks > 256) throw invalid();
                 String hex = line(data).split(";", 2)[0].trim();
@@ -138,7 +164,9 @@ final class V2RayHandshake {
         } else {
             if (size == null || !size.matches("[0-9]{1,6}")) throw invalid();
             used = Integer.parseInt(size);
-            if (used > buffer.length) throw invalid();
+            if (used > LocalTunnelEngine.MAX_STAGE_BODY_DRAIN_BYTES) throw invalid();
+            if (used == 0) return;
+            buffer = new byte[used];
             data.readFully(buffer, 0, used);
         }
         if (used > 0 && LocalTunnelEngine.isContaminatedChallengeOrHtmlPayload(buffer, 0, used)) throw invalid();
