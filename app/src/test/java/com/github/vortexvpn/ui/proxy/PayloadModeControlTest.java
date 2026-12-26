@@ -6,7 +6,8 @@ import android.app.Activity;
 import android.content.Intent;
 import android.view.View;
 import android.widget.EditText;
-import android.widget.RadioGroup;
+import android.widget.LinearLayout;
+import com.google.android.material.chip.Chip;
 
 import com.github.vortexvpn.R;
 import com.github.vortexvpn.tunnel.LocalTunnelEngine;
@@ -29,13 +30,85 @@ public class PayloadModeControlTest {
     @Test public void v2rayEditor() throws Exception {
         exercise(R.layout.activity_proxy);
         for (String transport : new String[]{"ws", "httpupgrade", "xhttp", "grpc"}) {
-            exerciseSingleHeaderPreset(transport);
+            exerciseCustomHeader(transport);
         }
     }
     @Test public void sshEditor() { exercise(R.layout.activity_ssh); }
     @Test public void openVpnEditor() { exercise(R.layout.activity_openvpn); }
 
-    private static void exerciseSingleHeaderPreset(String transport) throws Exception {
+    @Test public void editingANewTcpTemplateKeepsExistingTcpProfilesCompatible() throws Exception {
+        String old = "GET /original HTTP/1.1[crlf][crlf]";
+        String custom = "DELETE /my-path HTTP/1.1[crlf][crlf]GET /draft HTTP/1.1[crlf][crlf]";
+        String config = """
+                {"protocol":"vless","settings":{"vnext":[{"address":"inner.test","port":9443,
+                 "users":[{"id":"test","encryption":"none"}]}]},
+                 "streamSettings":{"network":"tcp","security":"none"},
+                 "vortexTunnel":{"usePayload":true,"customPayload":"%s",
+                 "useProxy":true,"remoteProxy":"outer.test:80"}}
+                """.formatted(old);
+        for (int pass = 0; pass < 2; pass++) {
+            Intent open = new Intent().putExtra("LABEL", "lab").putExtra("CONFIG", config);
+            try (var controller = Robolectric.buildActivity(VlessActivity.class, open)) {
+                var editor = controller.get();
+                editor.setTheme(R.style.Theme_VortexVPN);
+                controller.create();
+                assertSingleEditor(editor);
+                var before = editor.buildOutboundConfig(editor.adapter).vortexTunnel;
+                EditText payload = editor.findViewById(R.id.edit_payload);
+                if (pass == 0) {
+                    assertEquals(old, before.customPayload);
+                    assertEquals(VortexTunnelSettings.PAYLOAD_MODE_LEGACY, before.payloadMode);
+                    assertNotEquals(LocalTunnelEngine.PayloadFinalKind.OPAQUE_PREFACE,
+                            LocalTunnelEngine.buildLayerPlan("vless", "tcp", "none", before).payloadKind);
+                    payload.setText(custom);
+                }
+                assertEquals(custom, payload.getText().toString());
+                var saved = editor.buildOutboundConfig(editor.adapter);
+                assertEquals(custom, saved.vortexTunnel.customPayload);
+                assertFalse(saved.vortexTunnel.isAcceptPayloads());
+                assertEquals(LocalTunnelEngine.PayloadFinalKind.OPAQUE_PREFACE,
+                        LocalTunnelEngine.buildLayerPlan("vless", "tcp", "none", saved.vortexTunnel).payloadKind);
+                config = new Gson().toJson(saved);
+            }
+        }
+    }
+
+    @Test public void validatesTemplateAndProxyWithoutRewritingTheDraft() throws Exception {
+        String config = """
+                {"protocol":"vless","settings":{"vnext":[{"address":"[sni_host]","port":8443,
+                 "users":[{"id":"test","encryption":"none"}]}]},
+                 "streamSettings":{"network":"ws","security":"none"},
+                 "vortexTunnel":{"usePayload":true,"useProxy":true,"sni":"inner.test",
+                 "customPayload":"GET / [protocol][crlf*2]","remoteProxy":"socks4a://proxy.test"}}
+                """;
+        try (var controller = Robolectric.buildActivity(VlessActivity.class,
+                new Intent().putExtra("LABEL", "lab").putExtra("CONFIG", config))) {
+            var editor = controller.get();
+            editor.setTheme(R.style.Theme_VortexVPN);
+            controller.create();
+            EditText proxy = editor.findViewById(R.id.edit_remote_proxy);
+            EditText payload = editor.findViewById(R.id.edit_payload);
+            var validate = ProxyActivity.class.getDeclaredMethod("validateTunnelFields");
+            validate.setAccessible(true);
+            assertEquals(true, validate.invoke(editor));
+            for (String endpoint : new String[]{"https://proxy.test", "[2001:db8::1]:1080",
+                    "socks5://proxy.test", "[rotate=first;next].test:[port]"}) {
+                proxy.setText(endpoint);
+                assertEquals(true, validate.invoke(editor));
+                assertEquals(endpoint, editor.buildOutboundConfig(editor.adapter).vortexTunnel.remoteProxy);
+            }
+            proxy.setText("http://proxy.test:70000");
+            assertEquals(false, validate.invoke(editor));
+            assertNotNull(proxy.getError());
+            proxy.setText("proxy.test:81");
+            payload.setText("[crlf*90000]");
+            assertEquals(false, validate.invoke(editor));
+            assertNotNull(payload.getError());
+            assertEquals("[crlf*90000]", payload.getText().toString());
+        }
+    }
+
+    private static void exerciseCustomHeader(String transport) throws Exception {
         String old = "GET /first HTTP/1.1[crlf][crlf][split]"
                 + "GET /second HTTP/1.1[crlf]Upgrade: websocket[crlf][crlf]";
         String config = """
@@ -47,31 +120,29 @@ public class PayloadModeControlTest {
                  "useProxy":true,"remoteProxy":"outer.test:80"}}
                 """.formatted(transport, old);
         for (int pass = 0; pass < 2; pass++) {
-            Intent open = new Intent().putExtra("INLINE", true).putExtra("CONFIG", config);
+            Intent open = new Intent().putExtra("LABEL", "lab").putExtra("CONFIG", config);
             try (var controller = Robolectric.buildActivity(VlessActivity.class, open)) {
                 VlessActivity activity = controller.get();
                 activity.setTheme(R.style.Theme_VortexVPN);
                 controller.create();
-                View preset = activity.findViewById(R.id.payload_single_header);
+                assertSingleEditor(activity);
                 EditText header = activity.findViewById(R.id.edit_payload);
-                RadioGroup group = activity.findViewById(R.id.payload_mode);
-                assertEquals(View.VISIBLE, preset.getVisibility());
-                if (pass == 0) {
-                    assertEquals(R.id.payload_mode_legacy, group.getCheckedRadioButtonId());
-                    assertEquals(old, header.getText().toString());
-                    preset.performClick();
-                    assertEquals(R.id.payload_mode_accept, group.getCheckedRadioButtonId());
-                    preset.performClick();
-                    assertEquals(R.id.payload_mode_legacy, group.getCheckedRadioButtonId());
-                    assertEquals(old, header.getText().toString());
-                    preset.performClick();
-                    group.check(R.id.payload_mode_legacy);
-                    assertEquals(old, header.getText().toString());
-                    preset.performClick();
-                }
+                assertEquals(old, header.getText().toString());
+                Chip payload = activity.findViewById(R.id.chip_payload);
+                assertTrue(payload.isChecked());
+                payload.performClick();
+                assertEquals(View.GONE, activity.findViewById(R.id.layout_payload_fields).getVisibility());
+                payload.performClick();
+                assertEquals(View.VISIBLE, activity.findViewById(R.id.layout_payload_fields).getVisibility());
+                assertEquals(old, header.getText().toString());
+                var validate = ProxyActivity.class.getDeclaredMethod("validateTunnelFields");
+                validate.setAccessible(true);
+                assertEquals(true, validate.invoke(activity));
                 var outbound = activity.buildOutboundConfig(activity.adapter);
                 var vt = outbound.vortexTunnel;
-                assertTrue(vt.isAcceptPayloads());
+                assertTrue(vt.usePayload);
+                assertFalse(vt.isAcceptPayloads());
+                assertEquals(old, vt.customPayload);
                 assertTrue(vt.isProxyActive());
                 assertEquals("outer.test:80", vt.remoteProxy);
                 assertEquals(transport, outbound.streamSettings.network);
@@ -82,13 +153,12 @@ public class PayloadModeControlTest {
                 var plan = LocalTunnelEngine.buildLayerPlan("vless", transport, "tls", vt);
                 assertEquals(LocalTunnelEngine.PayloadFinalKind.OPAQUE_PREFACE, plan.payloadKind);
                 assertEquals(transport, plan.effectiveXrayNetwork);
-                var engine = new LocalTunnelEngine(null, vt, "inner.test", 443, transport, "inner.test", "/inner");
-                var request = engine.buildFormattedPayload(vt.customPayload, "inner.test", 443, "", null, plan.payloadKind);
-                assertEquals(1, request.expectedResponses);
-                assertEquals("CONNECT inner.test:443 HTTP/1.1\r\nHost: inner.test:443\r\n\r\n", request.payload);
+                assertFalse(plan.engineOwnsWebSocket);
+                assertFalse(plan.engineOwnsHttpUpgrade);
+                assertEquals("tls", plan.effectiveXraySecurity);
                 config = new Gson().toJson(outbound);
                 activity.adapter.setValue("NETWORK", "tcp");
-                assertEquals(View.GONE, preset.getVisibility());
+                assertEquals(old, header.getText().toString());
             }
         }
     }
@@ -185,27 +255,41 @@ public class PayloadModeControlTest {
         assertTrue(settings.extra.get("noSSEHeader").getAsBoolean());
     }
 
+    private static void assertSingleEditor(Activity activity) {
+        LinearLayout fields = activity.findViewById(R.id.layout_payload_fields);
+        assertEquals(1, fields.getChildCount());
+        assertSame(activity.findViewById(R.id.layout_payload), fields.getChildAt(0));
+        assertTrue(fields.findViewById(R.id.edit_payload) instanceof EditText);
+    }
+
     private void exercise(int layout) {
         try (var controller = Robolectric.buildActivity(Activity.class)) {
             Activity activity = controller.get();
             activity.setTheme(R.style.Theme_VortexVPN);
             controller.create();
             activity.setContentView(layout);
-            if (layout != R.layout.activity_proxy) assertNull(activity.findViewById(R.id.payload_single_header));
+            assertSingleEditor(activity);
+            if (layout == R.layout.activity_proxy) return;
             PayloadModeControl mode = new PayloadModeControl(activity);
-            RadioGroup group = activity.findViewById(R.id.payload_mode);
             EditText header = activity.findViewById(R.id.edit_payload);
             EditText proxy = activity.findViewById(R.id.edit_remote_proxy);
-            View hint = activity.findViewById(R.id.payload_mode_accept_hint);
             assertEquals(VortexTunnelSettings.PAYLOAD_MODE_LEGACY, mode.selectedMode());
-            assertEquals(View.GONE, hint.getVisibility());
-            group.check(R.id.payload_mode_accept);
-            assertEquals(View.VISIBLE, hint.getVisibility());
             assertTrue(mode.validate(false, false));
             assertFalse(mode.validate(true, true));
             assertNotNull(header.getError());
             assertNotNull(proxy.getError());
-            header.setText("GET / HTTP/1.1[crlf][crlf]GET /second HTTP/1.1[crlf][crlf]");
+            String original = "GET / HTTP/1.1[crlf][crlf]GET /second HTTP/1.1[crlf][crlf]";
+            header.setText(original);
+            assertTrue(mode.validate(true, false));
+
+            // Compatibility only: no control can select the old on-wire mode.
+            VortexTunnelSettings saved = new VortexTunnelSettings();
+            saved.usePayload = true;
+            saved.payloadMode = VortexTunnelSettings.PAYLOAD_MODE_ACCEPT_PAYLOADS;
+            Gson gson = new Gson();
+            mode.restore(gson.fromJson(gson.toJson(saved), VortexTunnelSettings.class));
+            assertEquals(saved.payloadMode, mode.selectedMode());
+            assertEquals(original, header.getText().toString());
             assertFalse(mode.validate(true, false));
             header.setText("GET / HTTP/1.1[crlf]Host: outer.test[crlf][crlf]");
             assertTrue(mode.validate(true, false));
@@ -215,20 +299,10 @@ public class PayloadModeControlTest {
             assertFalse(mode.validate(true, true));
             proxy.setText("http://outer.test:8080");
             assertTrue(mode.validate(true, true));
-
-            VortexTunnelSettings saved = new VortexTunnelSettings();
-            saved.usePayload = true;
-            saved.payloadMode = mode.selectedMode();
-            assertTrue(saved.isAcceptPayloads());
             mode.restore(null);
-            assertEquals(R.id.payload_mode_legacy, group.getCheckedRadioButtonId());
-            Gson gson = new Gson();
-            mode.restore(gson.fromJson(gson.toJson(saved), VortexTunnelSettings.class));
-            assertEquals(R.id.payload_mode_accept, group.getCheckedRadioButtonId());
-            assertEquals(View.VISIBLE, hint.getVisibility());
-            mode.restore(gson.fromJson("{\"usePayload\":true}", VortexTunnelSettings.class));
-            assertFalse(mode.isAcceptSelected());
-            assertEquals(View.GONE, hint.getVisibility());
+            assertEquals(VortexTunnelSettings.PAYLOAD_MODE_LEGACY, mode.selectedMode());
+            mode.restore(gson.fromJson("{'usePayload':true}", VortexTunnelSettings.class));
+            assertEquals(VortexTunnelSettings.PAYLOAD_MODE_LEGACY, mode.selectedMode());
         }
     }
 }

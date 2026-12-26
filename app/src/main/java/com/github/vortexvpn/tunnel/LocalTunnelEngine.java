@@ -73,7 +73,7 @@ public class LocalTunnelEngine {
     private static final Set<String> DIAGNOSTIC_TRANSPORTS = Set.of(
             "tcp", "raw", "ws", "ws-framed", "grpc", "xhttp", "splithttp",
             "httpupgrade", "ssh", "openvpn", "kcp", "quic", "h2", "http");
-    private static final String DEFAULT_USER_AGENT = "Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
+    static final String DEFAULT_USER_AGENT = "Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
     private static final String WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
     private static final long DNS_CACHE_TTL_MS = 300_000L;
     private static final long ERROR_LOG_COOLDOWN_MS = 2_500L;
@@ -461,6 +461,7 @@ public class LocalTunnelEngine {
     private static final ConcurrentHashMap<String, CachedDnsEntry> dnsCache = new ConcurrentHashMap<>();
 
     private final SocketProtect socketProtect;
+    private final V2RayPayload customV2Ray;
     private final VortexTunnelSettings settings;
     private final String serverHost;
     private final int serverPort;
@@ -553,11 +554,18 @@ public class LocalTunnelEngine {
     }
 
     public LocalTunnelEngine(SocketProtect socketProtect, VortexTunnelSettings settings, String serverHost, int serverPort, String transportNetwork, String wsHost, String wsPath) {
+        this(socketProtect, settings, serverHost, serverPort, transportNetwork, wsHost, wsPath, null);
+    }
+
+    public LocalTunnelEngine(SocketProtect socketProtect, VortexTunnelSettings settings, String serverHost,
+                             int serverPort, String transportNetwork, String wsHost, String wsPath,
+                             V2RayPayload customV2Ray) {
+        this.customV2Ray = customV2Ray;
         this.socketProtect = socketProtect;
         this.settings = settings != null ? settings : new VortexTunnelSettings();
         this.settings.normalizeAndMigrate();
-        this.serverHost = serverHost != null ? serverHost.trim() : "";
-        this.serverPort = serverPort;
+        this.serverHost = customV2Ray != null ? customV2Ray.host : (serverHost != null ? serverHost.trim() : "");
+        this.serverPort = customV2Ray != null ? customV2Ray.port : serverPort;
         this.transportNetwork = transportNetwork != null ? transportNetwork.trim() : "tcp";
         this.wsHost = wsHost != null ? wsHost.trim() : "";
         if (wsPath == null || wsPath.trim().isEmpty()) {
@@ -824,7 +832,7 @@ public class LocalTunnelEngine {
     // The inner transport owns all bytes after handoff. Its authentication
     // state cannot be reattached to a fresh server-side connection.
     private boolean dedicatedStream() {
-        return settings.isAcceptPayloads() || "openvpn".equalsIgnoreCase(transportNetwork);
+        return customV2Ray != null || settings.isAcceptPayloads() || "openvpn".equalsIgnoreCase(transportNetwork);
     }
 
     public boolean isPreWarmEnabled() {
@@ -1016,6 +1024,12 @@ public class LocalTunnelEngine {
             String transportNetwork,
             String streamSecurity,
             VortexTunnelSettings vt) throws TunnelException {
+        return buildLayerPlan(protocol, transportNetwork, streamSecurity, vt, "");
+    }
+
+    public static TunnelLayerPlan buildLayerPlan(
+            String protocol, String transportNetwork, String streamSecurity,
+            VortexTunnelSettings vt, String server) throws TunnelException {
         String proto = protocol != null ? protocol.trim().toLowerCase(Locale.ROOT) : "vless";
         String net = (transportNetwork != null && !transportNetwork.trim().isEmpty())
                 ? transportNetwork.trim().toLowerCase(Locale.ROOT) : "tcp";
@@ -1080,7 +1094,8 @@ public class LocalTunnelEngine {
         }
 
         // 2. Validate active layer inputs
-        boolean preface = vt.isAcceptPayloads();
+        boolean automatic = V2RayPayload.supports(proto) && V2RayPayload.usesNativeTransport(net, vt, server);
+        boolean preface = automatic || vt.isAcceptPayloads();
         if (preface) {
             if ("websocket".equals(net)) net = "ws";
             if ("splithttp".equals(net)) net = "xhttp";
@@ -1090,16 +1105,21 @@ public class LocalTunnelEngine {
                     break;
                 default:
                     throw new TunnelException(ErrorCode.UNSUPPORTED_COMBINATION,
-                            "Accept Payloads requires a supported TCP transport");
+                            "The custom payload requires a supported TCP transport");
             }
-            validateAcceptPayload(vt.customPayload);
+            if (automatic) validatePayloadTemplate(vt.customPayload);
+            else validateAcceptPayload(vt.customPayload);
         } else if (usePayload) {
             if (!VortexTunnelSettings.PAYLOAD_MODE_LEGACY.equals(vt.payloadMode)) {
                 throw new TunnelException(ErrorCode.PAYLOAD_INVALID, "Unsupported Payload mode");
             }
             validatePayloadTemplate(vt.customPayload);
         }
-        if (useProxy) {
+        if (automatic && useProxy) {
+            // Templates and default ports are resolved together before opening a listener.
+            if (vt.remoteProxy.trim().isEmpty()) throw new TunnelException(ErrorCode.PROXY_CONNECT_REJECTED,
+                    "Missing remote proxy");
+        } else if (useProxy) {
             if (preface) validateAcceptProxy(vt.remoteProxy);
             RemoteProxyInfo pInfo = parseRemoteProxy(vt.remoteProxy);
             if (pInfo == null || pInfo.host == null || pInfo.host.isEmpty() || pInfo.port <= 0 || pInfo.port > 65535) {
@@ -1270,7 +1290,7 @@ public class LocalTunnelEngine {
                 || wire.getBytes(StandardCharsets.UTF_8).length > MAX_HTTP_HEADER_BYTES
                 || wire.toLowerCase(Locale.ROOT).contains("[ssl_split]")) {
             throw new TunnelException(ErrorCode.PAYLOAD_INVALID,
-                    "Accept Payloads requires a single header of at most 64 KiB");
+                    "This saved profile requires one header of at most 64 KiB");
         }
         if (PROXY_CREDENTIAL.matcher(wire).find()) {
             throw new TunnelException(ErrorCode.PAYLOAD_INVALID,
@@ -1538,22 +1558,27 @@ public class LocalTunnelEngine {
                 return;
             }
 
-            TunnelLayerPlan plan = buildLayerPlan("tunnel", transportNetwork, settings.useTls ? "tls" : "none", settings);
-            RemoteProxyInfo proxyInfo = plan.useProxy ? parseRemoteProxy(settings.remoteProxy) : null;
+            TunnelLayerPlan plan = customV2Ray == null
+                    ? buildLayerPlan("tunnel", transportNetwork, settings.useTls ? "tls" : "none", settings)
+                    : new TunnelLayerPlan(settings.useProxy ? ConnectionMode.PROXY_PAYLOAD : ConnectionMode.PAYLOAD_ONLY,
+                            true, settings.useProxy, false, settings.fragmentEnabled, PayloadFinalKind.OPAQUE_PREFACE,
+                            false, false, false, transportNetwork, "none");
+            RemoteProxyInfo proxyInfo = customV2Ray == null && plan.useProxy ? parseRemoteProxy(settings.remoteProxy) : null;
+            V2RayProxy hop = customV2Ray == null ? null : customV2Ray.proxy;
             boolean isSameEndpointTlsOnly = !plan.usePayload && plan.useTls && proxyInfo != null
                     && proxyInfo.host != null && proxyInfo.host.equalsIgnoreCase(serverHost)
                     && proxyInfo.port == serverPort && !proxyInfo.isSocks5;
             boolean hasProxy = plan.useProxy && proxyInfo != null && proxyInfo.host != null
                     && !proxyInfo.host.isEmpty() && !isSameEndpointTlsOnly;
 
-            connectHost = hasProxy ? proxyInfo.host : serverHost;
-            int connectPort = hasProxy ? proxyInfo.port : serverPort;
+            connectHost = hop != null ? hop.host : (hasProxy ? proxyInfo.host : serverHost);
+            int connectPort = hop != null ? hop.port : (hasProxy ? proxyInfo.port : serverPort);
 
             boolean shouldLogVerbose = primaryLoggingEngine && firstConnectLogged.compareAndSet(false, true);
 
-            notifyPhase(hasProxy ? "CONNECTING_PROXY" : "RESOLVING_DNS");
+            notifyPhase(hasProxy || hop != null ? "CONNECTING_PROXY" : "RESOLVING_DNS");
             if (shouldLogVerbose) {
-                VortexLogManager.log("Tunnel", hasProxy ? "Connecting through proxy" : "Connecting directly");
+                VortexLogManager.log("Tunnel", hasProxy || hop != null ? "Connecting through proxy" : "Connecting directly");
             }
 
             // Transparent upstream handshake retry:
@@ -1565,6 +1590,8 @@ public class LocalTunnelEngine {
             boolean isLoopbackFirstStream = ("127.0.0.1".equals(connectHost) || "localhost".equalsIgnoreCase(connectHost))
                     && !tunnelVerified.get() && !firstHandshakeCompleted.get();
             int maxHandshakeAttempts = isLoopbackFirstStream ? 1 : 3;
+            List<String> candidates = customV2Ray == null ? Collections.emptyList() : customV2Ray.candidates();
+            if (candidates.size() > 1) maxHandshakeAttempts = candidates.size();
             PushbackInputStream relayIn = null;
             OutputStream relayOut = null;
             Socket relaySocket = null;
@@ -1593,6 +1620,9 @@ public class LocalTunnelEngine {
                 for (int attempt = 0; attempt < maxHandshakeAttempts; attempt++) {
                     usedAttempt = attempt + 1;
                     try {
+                        V2RayPayload.Requests requests = customV2Ray == null ? null :
+                                customV2Ray.requests(candidates.get(attempt % candidates.size()),
+                                        customV2Ray.nextTurn(), wsHost, wsPath);
                         transitionState(TunnelState.TCP_CONNECTING);
                         remoteSocket = connectRemoteSocket(connectHost, connectPort);
                         activeSockets.add(remoteSocket);
@@ -1609,7 +1639,38 @@ public class LocalTunnelEngine {
                     }
 
                     // Step 2: Execute layered TLS and/or HTTP Payload handshakes according to mode
-                    if (plan.payloadKind == PayloadFinalKind.OPAQUE_PREFACE) {
+                    if (customV2Ray != null) {
+                        relaySocket = remoteSocket;
+                        if (hop != null && hop.type == V2RayProxy.Type.HTTPS) {
+                            notifyPhase("TLS_HANDSHAKE");
+                            transitionState(TunnelState.OUTER_TLS_HANDSHAKE);
+                            tlsOrPlainSocket = hop.secure(remoteSocket, customSslSocketFactory, tlsHandshakeTimeoutMs);
+                            activeSockets.add(tlsOrPlainSocket);
+                            relaySocket = tlsOrPlainSocket;
+                            lastTlsVerifyStatus = "PROXY_TLS_VERIFIED";
+                            transitionState(TunnelState.OUTER_TLS_VERIFIED);
+                        }
+                        if (hop != null && hop.isSocks()) {
+                            notifyPhase("PROXY_HANDSHAKE");
+                            transitionState(TunnelState.PROXY_AUTHENTICATION);
+                            relaySocket.setSoTimeout(proxyHandshakeTimeoutMs);
+                            hop.openSocks(relaySocket, serverHost, serverPort, socketProtect);
+                            transitionState(TunnelState.PROXY_TUNNEL_ESTABLISHED);
+                        }
+                        notifyPhase("TRANSPORT_HANDSHAKE");
+                        transitionState(TunnelState.HTTP_HANDSHAKE);
+                        relaySocket.setSoTimeout(httpHandshakeTimeoutMs);
+                        relayIn = new PushbackInputStream(relaySocket.getInputStream(), MAX_HTTP_HEADER_BYTES);
+                        OutputStream payloadOut = relaySocket.getOutputStream();
+                        if (shouldLogVerbose) {
+                            VortexLogManager.log("Payload", "Custom payload attempt " + usedAttempt
+                                    + " before native " + transportNetwork);
+                        }
+                        finalHsResult = V2RayHandshake.exchange(requests, relayIn,
+                                part -> writeSegment(payloadOut, part), () -> Thread.sleep(1000L), shouldLogVerbose);
+                        relayOut = wrapFragmentingOutputStreamIfNeeded(payloadOut, true);
+                        transitionState(TunnelState.PROXY_TUNNEL_ESTABLISHED);
+                    } else if (plan.payloadKind == PayloadFinalKind.OPAQUE_PREFACE) {
                         if (hasProxy && settings.remoteProxy.trim().regionMatches(true, 0, "http://", 0, 7)) {
                             notifyPhase("PROXY_HANDSHAKE");
                             transitionState(TunnelState.PROXY_AUTHENTICATION);
@@ -1623,9 +1684,6 @@ public class LocalTunnelEngine {
                         FormattedPayloadResult preface = buildFormattedPayload(settings.customPayload,
                                 serverHost, serverPort, settings.sni, null, plan.payloadKind);
                         validatePrefaceWire(preface.payload);
-                        if (shouldLogVerbose && VortexTunnelSettings.hasNativeHttpTransport(transportNetwork)) {
-                            VortexLogManager.log("Payload", "Accept Payloads: sending one header before native transport");
-                        }
                         sendPayload(wrapFragmentingOutputStreamIfNeeded(remoteSocket.getOutputStream(), false),
                                 preface.payload);
                         // Do not prefetch any bytes before wrapping the same socket in TLS.
@@ -1844,6 +1902,10 @@ public class LocalTunnelEngine {
                     remoteSocket = null;
 
                     rotateOrInvalidateHostCache(connectHost);
+                    if (customV2Ray != null && handshakeErr instanceof TunnelException failure
+                            && (failure.httpStatusCode == 403 || failure.httpStatusCode == 429)) {
+                        throw failure;
+                    }
                     if (handshakeErr instanceof TunnelException && !((TunnelException) handshakeErr).errorCode.isRetryable()) {
                         throw handshakeErr;
                     }
@@ -1879,13 +1941,6 @@ public class LocalTunnelEngine {
             }
 
         } catch (TunnelException te) {
-            if (primaryLoggingEngine && !tunnelVerified.get() && settings.usePayload
-                    && VortexTunnelSettings.hasNativeHttpTransport(transportNetwork)
-                    && (te.httpStatusCode == 403 || te.httpStatusCode == 404)) {
-                VortexLogManager.log("Payload", settings.isAcceptPayloads()
-                        ? "Accept Payloads: check the listener and proxy port. No preface accepted."
-                        : "Legacy payload rejected. For Accept Payloads, use the single-header preset.");
-            }
             invalidateHostCache(connectHost);
             handleTunnelFailure(te.errorCode);
         } catch (SocketTimeoutException ste) {
@@ -2721,7 +2776,7 @@ public class LocalTunnelEngine {
             SSLSocketFactory factory = this.customSslSocketFactory;
             if (factory == null) {
                 SSLContext sslContext = SSLContext.getInstance("TLS");
-                // Strict OpenVPN and Accept Payloads use the platform CA store.
+                // Strict OpenVPN and saved preface profiles use the platform CA store.
                 TrustManager[] trustManagers = dedicatedStream() && !allowInsecure ? null : Utils.trustAllCerts;
                 sslContext.init(null, trustManagers, secureRandom);
                 factory = sslContext.getSocketFactory();
@@ -3593,7 +3648,7 @@ public class LocalTunnelEngine {
      * RFC 6455 Sec-WebSocket-Accept verification, Retry-After parsing on 429/503, and zero-loss preservation
      * of trailing TLS/WebSocket/protocol bytes in the PushbackInputStream.
      */
-    private static int responseStatus(String headers) throws TunnelException {
+    static int responseStatus(String headers) throws TunnelException {
         int end = headers.indexOf("\r\n");
         String first = end < 0 ? "" : headers.substring(0, end);
         if (!first.matches("HTTP/1\\.[01] [1-5][0-9][0-9](?:[ \\t].*)?")) {
@@ -3602,12 +3657,12 @@ public class LocalTunnelEngine {
         return Integer.parseInt(first.substring(9, 12));
     }
 
-    private static boolean closesConnection(String headers) {
+    static boolean closesConnection(String headers) {
         return containsHeaderToken(extractHeaderValue(headers, "Connection"), "close")
                 || containsHeaderToken(extractHeaderValue(headers, "Proxy-Connection"), "close");
     }
 
-    private static TunnelException rejectedStage(int status, String headers) {
+    static TunnelException rejectedStage(int status, String headers) {
         ErrorCode error = ErrorCode.PROXY_CONNECT_REJECTED;
         if (status == 401 || status == 407) error = ErrorCode.PROXY_AUTH_REQUIRED;
         else if (status / 100 == 3) error = ErrorCode.HTTP_REDIRECT_UNSUPPORTED;
@@ -3621,6 +3676,11 @@ public class LocalTunnelEngine {
         String headers = readSingleHttpHeader(in);
         int status = responseStatus(headers);
         if (verbose) VortexLogManager.log("Payload", "Preface response " + status);
+        validatePrefaceResponse(headers, status);
+        return new HandshakeResult(false, status, "HTTP/1.1", "PAYLOAD", "PENDING_CORE_AUTH");
+    }
+
+    static void validatePrefaceResponse(String headers, int status) throws TunnelException {
         if (status != 101 || !headers.startsWith("HTTP/1.1 ") || closesConnection(headers)) {
             throw rejectedStage(status, headers);
         }
@@ -3647,7 +3707,6 @@ public class LocalTunnelEngine {
             }
         }
         if (!upgrade || !connection) throw rejectedStage(status, headers);
-        return new HandshakeResult(false, status, "HTTP/1.1", "PAYLOAD", "PENDING_CORE_AUTH");
     }
 
     public HandshakeResult consumeHttpHandshakeResponses(
@@ -4096,7 +4155,7 @@ public class LocalTunnelEngine {
         }
     }
 
-    private String readSingleHttpHeader(InputStream in) throws IOException {
+    static String readSingleHttpHeader(InputStream in) throws IOException {
         if (in instanceof PushbackInputStream) {
             PushbackInputStream pIn = (PushbackInputStream) in;
             ByteArrayOutputStream headerBuf = new ByteArrayOutputStream(512);

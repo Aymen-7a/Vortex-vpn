@@ -146,9 +146,9 @@
 
     <string name="tunnel_method">الطريقة</string>
     <string name="payload">Payload</string>
-    <string name="payload_mode">Payload 模式</string>
-    <string name="payload_mode_legacy">传统模式</string>
-    <string name="payload_mode_accept_hint">只发送一个请求头。启用 TLS 后，将在收到 101 响应后启动 TLS。服务器自带 Accept Payloads 时请关闭代理。独立代理使用 host:port，CONNECT 使用 http://，SOCKS5 使用 socks5://。</string>
+    <string name="v2ray_payload_invalid">请检查 Payload、宏和分段位置。</string>
+    <string name="v2ray_proxy_invalid">请检查代理地址、协议和端口。</string>
+    <string name="v2ray_address_invalid">请检查服务器、代理和 SNI 的引用。请使用实际地址消除循环引用。</string>
     <string name="payload_required">请输入 Payload。</string>
     <string name="payload_accept_invalid">只使用一个请求头，不要包含 [ssl_split] 或代理凭据。请在代理字段中输入凭据。</string>
     <string name="payload_proxy_required">请输入代理的主机名和端口。</string>

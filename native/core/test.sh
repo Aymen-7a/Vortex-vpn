@@ -29,7 +29,7 @@ if [[ "$mode" == --soak ]]; then
         -run '^TestOpenVPNIdleChannels$' -v .
     exit
 fi
-packages=(. ./openvpn ./cmd/xray-peer ./ovpnwire)
+packages=(. ./openvpn ./cmd/xray-peer ./ovpnwire ./overlays/xhttp)
 host_go vet "${modules[@]}" -tags interop "${packages[@]}"
 host_go test "${modules[@]}" -count=1 -timeout 2m -tags interop -v "${packages[@]}"
 if [[ "$mode" == --linux-only ]]; then exit 0; fi

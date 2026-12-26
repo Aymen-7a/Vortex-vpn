@@ -44,6 +44,9 @@ import com.github.vortexvpn.database.Proxy;
 import com.github.vortexvpn.database.ProxyDao;
 import com.github.vortexvpn.service.VortexVpnService;
 import com.github.vortexvpn.tunnel.VortexTunnelSettings;
+import com.github.vortexvpn.tunnel.LocalTunnelEngine;
+import com.github.vortexvpn.tunnel.V2RayPayload;
+import com.github.vortexvpn.tunnel.VortexLogManager.ErrorCode;
 import com.github.vortexvpn.ui.BlackBackground;
 import com.github.vortexvpn.ui.NonFilterableArrayAdapter;
 import com.github.vortexvpn.xrayconfig.GRPCSettings;
@@ -89,7 +92,6 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
     private LinearLayout layoutTlsFields;
 
     private TextInputEditText editPayload;
-    private PayloadModeControl payloadMode;
     private TextInputEditText editRemoteProxy;
 
     private TextInputEditText editSni;
@@ -106,6 +108,8 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
     private MaterialSwitch switchFragPayload;
 
     private boolean syncingTlsControls = false;
+    private String savedPayloadMode = VortexTunnelSettings.PAYLOAD_MODE_LEGACY;
+    private String originalTcpPayload;
     private String lastKnownAddress = "";
     private String initialLoadedConfig = null;
     private Proxy pendingShareProxy = null;
@@ -197,7 +201,6 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
             }
             initialLoadedConfig = new GsonBuilder().setPrettyPrinting().create().toJson(buildOutboundConfig(this.adapter));
         }
-        if (hasStreamSettings()) payloadMode.showPresetFor(adapter.getValue("NETWORK"));
     }
 
     private void bindTunnelViews() {
@@ -212,7 +215,6 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
         layoutTlsFields = findViewById(R.id.layout_tls_fields);
 
         editPayload = findViewById(R.id.edit_payload);
-        payloadMode = new PayloadModeControl(this);
         editRemoteProxy = findViewById(R.id.edit_remote_proxy);
 
         editSni = findViewById(R.id.edit_sni);
@@ -463,7 +465,7 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
         }
 
         if (hasStreamSettings()) {
-            if (!payloadMode.validate(chipPayload.isChecked(), chipProxy.isChecked())) {
+            if (!validateTunnelFields()) {
                 valid = false;
             }
             if (switchFragment != null && switchFragment.isChecked()) {
@@ -485,6 +487,56 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
         }
 
         return valid;
+    }
+
+    private boolean validateTunnelFields() {
+        editPayload.setError(null);
+        editRemoteProxy.setError(null);
+        boolean proxy = chipProxy != null && chipProxy.isChecked();
+        String address = proxy ? String.valueOf(editRemoteProxy.getText()).trim() : "";
+        if (!chipPayload.isChecked()) {
+            if (proxy && !isValidHostPortSpec(address)) {
+                editRemoteProxy.setError(getText(R.string.payload_proxy_required));
+                return false;
+            }
+            return true;
+        }
+        String text = editPayload.getText() == null ? "" : editPayload.getText().toString();
+        if (text.isBlank()) editPayload.setError(getText(R.string.payload_required));
+        if (proxy && address.isEmpty()) editRemoteProxy.setError(getText(R.string.payload_proxy_required));
+        if (editPayload.getError() != null || editRemoteProxy.getError() != null) return false;
+        String host = adapter.exists("ADDRESS") ? adapter.getValue("ADDRESS") : "";
+        String port = adapter.exists("PORT") ? adapter.getValue("PORT") : "";
+        if (host.isBlank() || !Utils.isValidPort(port)) return false;
+        String sni = editSni.getText() == null ? "" : editSni.getText().toString().trim();
+        boolean tls = chipTls.isChecked() || "tls".equals(adapter.getValue("SECURITY"));
+        if (!chipTls.isChecked() && adapter.exists("SECURITY_TLS_SNI")
+                && !adapter.getValue("SECURITY_TLS_SNI").trim().isEmpty()) {
+            sni = adapter.getValue("SECURITY_TLS_SNI").trim();
+        }
+        try {
+            if (text.equals(originalTcpPayload) && "tcp".equals(adapter.getValue("NETWORK"))
+                    && VortexTunnelSettings.PAYLOAD_MODE_LEGACY.equals(savedPayloadMode)
+                    && text.toLowerCase(java.util.Locale.ROOT).contains("[ssl_split]")) {
+                LocalTunnelEngine.validatePayloadTemplate(text);
+                if (proxy && !isValidHostPortSpec(address)) {
+                    editRemoteProxy.setError(getText(R.string.payload_proxy_required));
+                    return false;
+                }
+                return true;
+            }
+            V2RayPayload.validate(host, Integer.parseInt(port), address, sni, tls, text);
+            return true;
+        } catch (LocalTunnelEngine.TunnelException invalid) {
+            if (invalid.errorCode == ErrorCode.PROXY_CONNECT_REJECTED
+                    || invalid.errorCode == ErrorCode.PROXY_AUTH_REQUIRED) {
+                editRemoteProxy.setError(getText(R.string.v2ray_proxy_invalid));
+            } else {
+                editPayload.setError(getText(invalid.errorCode == ErrorCode.DNS_RESOLUTION_FAILED
+                        ? R.string.v2ray_address_invalid : R.string.v2ray_payload_invalid));
+            }
+            return false;
+        }
     }
 
     public static boolean isValidHostPortSpec(String hostPort) {
@@ -638,7 +690,13 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
 
             VortexTunnelSettings vt = new VortexTunnelSettings();
             vt.usePayload = usePayload;
-            vt.payloadMode = payloadMode.selectedMode();
+            vt.payloadMode = savedPayloadMode;
+            String transport = adapter.getValue("NETWORK");
+            if (usePayload && V2RayPayload.supports(outbound.protocol)
+                    && ("tcp".equals(transport) || "raw".equals(transport))
+                    && !customPayload.equals(originalTcpPayload)) {
+                vt.payloadMode = V2RayPayload.TEMPLATE_FORMAT;
+            }
             vt.useProxy = useProxy;
             vt.proxyEnabled = useProxy;
             vt.useTls = useTls;
@@ -799,8 +857,11 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                 || (chipProxy != null && chipProxy.isChecked()))
                 && (chipTls == null || !chipTls.isChecked());
         String security = this.adapter.getValue("SECURITY");
-        boolean acceptPayloads = chipPayload != null && chipPayload.isChecked() && payloadMode.isAcceptSelected();
-        if (!acceptPayloads && tunnelPayloadOrProxyWithoutTls && "tls".equals(security)) {
+        // An HTTP preface is removed before Xray starts TLS. Preserve the native security setting.
+        boolean nativePayload = chipPayload != null && chipPayload.isChecked()
+                && V2RayPayload.usesNativeTransport(network, outbound.vortexTunnel,
+                        adapter.exists("ADDRESS") ? adapter.getValue("ADDRESS") : "");
+        if (!nativePayload && tunnelPayloadOrProxyWithoutTls && "tls".equals(security)) {
             security = "none";
         }
         if (security.equals("tls")) {
@@ -905,12 +966,15 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
 
         if (outbound.vortexTunnel != null) {
             outbound.vortexTunnel.normalizeAndMigrate();
+            savedPayloadMode = outbound.vortexTunnel.payloadMode;
+            String transport = outbound.streamSettings == null ? null : outbound.streamSettings.network;
+            originalTcpPayload = (transport == null || "tcp".equals(transport) || "raw".equals(transport))
+                    ? outbound.vortexTunnel.customPayload : null;
             chipPayload.setChecked(outbound.vortexTunnel.usePayload);
             if (chipProxy != null) {
                 chipProxy.setChecked(outbound.vortexTunnel.useProxy);
             }
             chipTls.setChecked(outbound.vortexTunnel.useTls);
-            payloadMode.restore(outbound.vortexTunnel);
             editPayload.setText(outbound.vortexTunnel.customPayload);
             editRemoteProxy.setText(outbound.vortexTunnel.remoteProxy);
             syncingTlsControls = true;
@@ -933,7 +997,8 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
             layoutFragmentFields.setVisibility(outbound.vortexTunnel.fragmentEnabled ? View.VISIBLE : View.GONE);
             updateTunnelCardVisibility();
         } else {
-            payloadMode.restore(null);
+            savedPayloadMode = VortexTunnelSettings.PAYLOAD_MODE_LEGACY;
+            originalTcpPayload = null;
             chipPayload.setChecked(false);
             if (chipProxy != null) chipProxy.setChecked(false);
             chipTls.setChecked(false);
@@ -1094,7 +1159,6 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
 
         switch (key) {
             case "NETWORK":
-                payloadMode.showPresetFor(value);
                 String prevWsPath = adapter.exists("NETWORK_WS_PATH") ? adapter.getValue("NETWORK_WS_PATH") : "/";
                 String prevWsHost = adapter.exists("NETWORK_WS_HOST") ? adapter.getValue("NETWORK_WS_HOST") : "";
                 String prevHuPath = adapter.exists("NETWORK_HTTPUPGRADE_PATH") ? adapter.getValue("NETWORK_HTTPUPGRADE_PATH") : "/";

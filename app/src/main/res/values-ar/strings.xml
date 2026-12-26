@@ -198,11 +198,9 @@
     <!-- Tunnel Configuration Strings -->
     <string name="tunnel_method">طريقة الاتصال</string>
     <string name="payload">Payload</string>
-    <string name="payload_mode">وضع Payload</string>
-    <string name="payload_mode_legacy">تقليدي</string>
-    <string name="payload_single_header">تطبيق ترويسة واحدة لوضع Accept Payloads</string>
-    <string name="payload_restore_previous">استعادة الترويسة والوضع السابقين</string>
-    <string name="payload_mode_accept_hint">أرسل ترويسة واحدة. تبدأ المصافحة الأصلية بعد الرد 101. للبروكسي المستقل أدخل العنوان والمنفذ العام بصيغة \u2066host:port\u2069 فقط. للمستمع المدمج عطّل Proxy. استخدم \u2066http://\u2069 أو \u2066socks5://\u2069 فقط عند وجود وسيط إضافي من هذا النوع.</string>
+    <string name="v2ray_payload_invalid">تحقّق من نص Payload والرموز ومواضع التقسيم.</string>
+    <string name="v2ray_proxy_invalid">تحقّق من عنوان البروكسي ونوعه والمنفذ.</string>
+    <string name="v2ray_address_invalid">تحقّق من رموز الخادم والبروكسي وSNI. استخدم عنوانًا صريحًا إذا كانت الحقول تعتمد على بعضها.</string>
     <string name="payload_required">أدخل محتوى Payload.</string>
     <string name="payload_accept_invalid">استخدم ترويسة واحدة دون \u2066[ssl_split]\u2069 أو بيانات دخول البروكسي. أدخل بيانات الدخول في حقل البروكسي.</string>
     <string name="payload_proxy_required">أدخل عنوان البروكسي والمنفذ.</string>

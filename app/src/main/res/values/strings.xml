@@ -201,12 +201,9 @@
     <!-- Tunnel Configuration Strings -->
     <string name="tunnel_method">Tunnel Method</string>
     <string name="payload">Payload</string>
-    <string name="payload_mode_accept" translatable="false">Accept Payloads</string>
-    <string name="payload_mode">Payload mode</string>
-    <string name="payload_mode_legacy">Legacy</string>
-    <string name="payload_single_header">Use one header for Accept Payloads</string>
-    <string name="payload_restore_previous">Restore previous payload and mode</string>
-    <string name="payload_mode_accept_hint">Send one header. The native handshake starts after 101. For a standalone listener, enter its public host:port without a scheme. For an integrated listener, turn Proxy off. Use http:// or socks5:// only for a separate forward proxy.</string>
+    <string name="v2ray_payload_invalid">Check the payload, macros and split points.</string>
+    <string name="v2ray_proxy_invalid">Check the proxy address, scheme and port.</string>
+    <string name="v2ray_address_invalid">Check references between server, proxy and SNI. Use a literal address to resolve a cycle.</string>
     <string name="payload_required">Enter a payload.</string>
     <string name="payload_accept_invalid">Use one header without [ssl_split] or proxy credentials. Put proxy credentials in the proxy field.</string>
     <string name="payload_proxy_required">Enter a proxy host and port.</string>

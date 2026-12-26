@@ -105,6 +105,7 @@ is_so_up_to_date() {
     "$SCRIPT_DIR/openvpn_outbound.go" "$SCRIPT_DIR"/openvpn/*.go \
     "$SCRIPT_DIR"/ovpnwire/*.go "$SCRIPT_DIR"/openvpn/native/* "$SCRIPT_DIR"/openvpn/build.sh \
     "$SCRIPT_DIR/overlays/transport_security.go" \
+    "$SCRIPT_DIR/overlays/xhttp/payload_writer.go" \
     "$SCRIPT_DIR"/overlays/*.patch "$SCRIPT_DIR/overlays/prepare.sh" \
     "$SCRIPT_DIR/overlays/tls_config.go"; do
     if [ "$src_file" -nt "$so_file" ]; then

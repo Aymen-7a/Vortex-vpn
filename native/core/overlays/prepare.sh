@@ -13,7 +13,8 @@ prepare_vortex_modules() {
     chmod -R u+w "$work/xray"
     cp overlays/transport_security.go "$work/xray/infra/conf/transport_security.go"
     cp overlays/tls_config.go "$work/xray/transport/internet/tls/config.go"
-    for patch_file in overlays/hysteria_client_tls.patch overlays/socket_protection.patch; do
+    cp overlays/xhttp/payload_writer.go "$work/xray/transport/internet/splithttp/vortex_payload_writer.go"
+    for patch_file in overlays/hysteria_client_tls.patch overlays/socket_protection.patch overlays/xhttp_payload.patch; do
         # Older Vortex builds could have applied the patch to an existing cache.
         if ! patch --force --fuzz=0 --dry-run -R -p1 -d "$work/xray" < "$patch_file" >/dev/null 2>&1; then
             patch --batch --fuzz=0 --forward -p1 -d "$work/xray" < "$patch_file" >&2

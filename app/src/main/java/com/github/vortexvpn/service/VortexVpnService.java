@@ -88,6 +88,7 @@ import com.github.vortexvpn.database.Proxy;
 import com.github.vortexvpn.database.Rules;
 import com.github.vortexvpn.database.Subscription;
 import com.github.vortexvpn.tunnel.LocalTunnelEngine;
+import com.github.vortexvpn.tunnel.V2RayPayload;
 import com.github.vortexvpn.tunnel.OpenVpnTunnelEngine;
 import com.github.vortexvpn.tunnel.OpenVpnProfile;
 import com.github.vortexvpn.tunnel.VortexLogManager.ErrorCode;
@@ -192,6 +193,8 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     private final ScheduledExecutorService reconnectScheduler = Executors.newSingleThreadScheduledExecutor();
     private ScheduledFuture<?> pendingReconnectTask = null;
     private final AtomicInteger reconnectAttempts = new AtomicInteger(0);
+    // Choose route values once per connection, never separately for each XHTTP socket.
+    private final Map<String, AtomicInteger> payloadTurns = new java.util.concurrent.ConcurrentHashMap<>();
     private final SecureRandom jitterRandom = new SecureRandom();
     private ConnectivityManager.NetworkCallback networkCallback = null;
     private android.database.ContentObserver airplaneModeContentObserver = null;
@@ -3508,6 +3511,12 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             String wsHost,
             String wsPath,
             LocalTunnelEngine.TunnelLayerPlan plan) {
+        applyLayerPlanToOutboundStreamSettings(outbound, serverHost, wsHost, wsPath, plan, null);
+    }
+
+    private static void applyLayerPlanToOutboundStreamSettings(
+            Outbound<?> outbound, String serverHost, String wsHost, String wsPath,
+            LocalTunnelEngine.TunnelLayerPlan plan, V2RayPayload payload) {
         if (outbound.streamSettings == null) {
             outbound.streamSettings = new StreamSettings();
         }
@@ -3549,6 +3558,9 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             if (outbound.streamSettings.xHttpSettings == null) {
                 outbound.streamSettings.xHttpSettings = new XHttpSettings();
             }
+            if (plan.payloadKind == LocalTunnelEngine.PayloadFinalKind.OPAQUE_PREFACE) {
+                outbound.streamSettings.xHttpSettings.vortexPayloadRelay = true;
+            }
             if (outbound.streamSettings.xHttpSettings.path == null || outbound.streamSettings.xHttpSettings.path.trim().isEmpty()) {
                 outbound.streamSettings.xHttpSettings.path = (wsPath != null && !wsPath.isEmpty()) ? wsPath : "/";
             }
@@ -3574,7 +3586,8 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             if (plan.payloadKind == LocalTunnelEngine.PayloadFinalKind.OPAQUE_PREFACE && outbound.vortexTunnel != null) {
                 TLSSettings tls = outbound.streamSettings.tlsSettings;
                 VortexTunnelSettings vt = outbound.vortexTunnel;
-                if (vt.useTls && vt.sni != null && !vt.sni.trim().isEmpty()) tls.serverName = vt.sni.trim();
+                if (payload != null) tls.serverName = payload.sni;
+                else if (vt.useTls && vt.sni != null && !vt.sni.trim().isEmpty()) tls.serverName = vt.sni.trim();
                 if (vt.useTls && ("TLSv1.2".equals(vt.tlsVersion) || "TLSv1.3".equals(vt.tlsVersion))) {
                     // Enforce the user's version on the only TLS layer. Preserve stricter profile bounds.
                     String version = vt.tlsVersion.substring(4);
@@ -3614,7 +3627,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         if (stream.rawSettings != null && stream.rawSettings.header != null
                 && "http".equalsIgnoreCase(stream.rawSettings.header.type)) {
             throw new LocalTunnelEngine.TunnelException(ErrorCode.UNSUPPORTED_COMBINATION,
-                    "HTTP obfuscation conflicts with Accept Payloads");
+                    "HTTP obfuscation conflicts with the custom payload");
         }
         if ("reality".equalsIgnoreCase(stream.security)) {
             throw new LocalTunnelEngine.TunnelException(ErrorCode.UNSUPPORTED_COMBINATION,
@@ -3625,7 +3638,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 if (alpn == null) continue;
                 for (String token : alpn.split(",")) {
                     if ("h3".equalsIgnoreCase(token.trim())) throw new LocalTunnelEngine.TunnelException(
-                            ErrorCode.UNSUPPORTED_COMBINATION, "Accept Payloads requires TCP");
+                            ErrorCode.UNSUPPORTED_COMBINATION, "The custom payload requires TCP");
                 }
             }
         }
@@ -3638,7 +3651,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     // XHTTP may open the downlink on a completely different endpoint. It must
     // also pass through a preface relay, preserving its own SNI, path and host.
     private void routeXHttpDownload(StreamSettings stream, VortexTunnelSettings settings,
-                                    String server, int port, boolean selected) throws IOException {
+                                    String server, int port, boolean selected, V2RayPayload uplink) throws IOException {
         if (stream == null || stream.xHttpSettings == null
                 || !("xhttp".equalsIgnoreCase(stream.network) || "splithttp".equalsIgnoreCase(stream.network))) return;
         XHttpSettings xhttp = stream.xHttpSettings;
@@ -3670,14 +3683,15 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         String host = cfg.address == null || cfg.address.isBlank() ? server : cfg.address.trim();
         int targetPort = cfg.port == null || cfg.port == 0 ? port : cfg.port;
         if (targetPort < 1 || targetPort > 65535) throw invalidDownload();
+        String sni = cfg.tlsSettings == null ? null : cfg.tlsSettings.serverName;
+        V2RayPayload payload = uplink.forDownload(host, targetPort, sni, "tls".equalsIgnoreCase(cfg.security));
+        host = payload.host;
+        targetPort = payload.port;
         String path = cfg.xHttpSettings == null || cfg.xHttpSettings.path == null
                 || cfg.xHttpSettings.path.isBlank() ? xhttp.path : cfg.xHttpSettings.path;
         if (path == null || path.isBlank()) path = "/";
-        String authority = cfg.xHttpSettings == null ? null : cfg.xHttpSettings.host;
-        if (authority == null || authority.isBlank()) {
-            authority = cfg.tlsSettings == null ? null : cfg.tlsSettings.serverName;
-            if (authority == null || authority.isBlank()) authority = host;
-        }
+        String authority = cfg.xHttpSettings == null ? null : payload.expandAuthority(cfg.xHttpSettings.host);
+        if (authority == null || authority.isBlank()) authority = payload.sni;
         JsonObject http = null;
         for (String key : new String[]{"xhttpSettings", "xHttpSettings", "splithttpSettings"}) {
             JsonElement value = down.remove(key);
@@ -3688,16 +3702,17 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         if (http == null) http = new JsonObject();
         http.addProperty("host", authority);
         http.addProperty("path", path);
+        http.addProperty("vortexPayloadRelay", true);
         down.addProperty("network", "xhttp");
         down.add("xhttpSettings", http);
         if ("tls".equalsIgnoreCase(cfg.security)) {
             JsonObject tls = cfg.tlsSettings == null ? new JsonObject() : down.getAsJsonObject("tlsSettings");
-            if (cfg.tlsSettings == null || cfg.tlsSettings.serverName == null
-                    || cfg.tlsSettings.serverName.isBlank()) tls.addProperty("serverName", host);
+            tls.addProperty("serverName", payload.sni);
             tls.remove("allowInsecure");
             down.add("tlsSettings", tls);
         }
-        LocalTunnelEngine relay = new LocalTunnelEngine(this, settings, host, targetPort, "xhttp", authority, path);
+        LocalTunnelEngine relay = new LocalTunnelEngine(this, settings, host, targetPort,
+                "xhttp", authority, path, payload);
         if (selected) relay.setEventListener(selectedRouteListener());
         int relayPort = relay.start();
         activeTunnelEngines.add(relay);
@@ -3734,6 +3749,10 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         String origSecurity = (outbound.streamSettings != null && outbound.streamSettings.security != null)
                 ? outbound.streamSettings.security : "none";
 
+        LocalTunnelEngine.TunnelLayerPlan plan = LocalTunnelEngine.buildLayerPlan(
+                protocol, origNetwork, origSecurity, outbound.vortexTunnel, serverHost);
+        boolean nativePayload = plan.payloadKind == LocalTunnelEngine.PayloadFinalKind.OPAQUE_PREFACE;
+        if (nativePayload) origNetwork = plan.effectiveXrayNetwork;
         String wsHost = "";
         String wsPath = "/";
         if (outbound.streamSettings != null) {
@@ -3792,19 +3811,40 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             wsPath = "/outlet/";
         }
 
-        if ("tcp".equals(origNetwork) && "/outlet/".equals(wsPath)
-                && outbound.vortexTunnel != null && outbound.vortexTunnel.isAcceptPayloads()) {
+        if (nativePayload && "tcp".equals(origNetwork) && "/outlet/".equals(wsPath)) {
             wsPath = "/";
         }
-        LocalTunnelEngine.TunnelLayerPlan plan = LocalTunnelEngine.buildLayerPlan(
-                protocol, origNetwork, origSecurity, outbound.vortexTunnel);
         boolean isTunnelActive = plan.usePayload || plan.useProxy || plan.useTls || plan.useFragment;
 
         if (isTunnelActive) {
             VortexTunnelSettings effectiveVt = prepareEffectiveTunnelSettings(outbound, plan);
-            if (effectiveVt.isAcceptPayloads()) {
-                validatePrefaceTransport(outbound.streamSettings);
-                routeXHttpDownload(outbound.streamSettings, effectiveVt, serverHost, serverPort, selected);
+            V2RayPayload payload = null;
+            if (nativePayload) {
+                StreamSettings stream = outbound.streamSettings;
+                validatePrefaceTransport(stream);
+                int turn = payloadTurns.computeIfAbsent(outbound.tag == null ? "" : outbound.tag,
+                        ignored -> new AtomicInteger()).getAndIncrement();
+                boolean tls = "tls".equals(plan.effectiveXraySecurity);
+                String sni = effectiveVt.sni;
+                if (!outbound.vortexTunnel.useTls && stream != null && stream.tlsSettings != null
+                        && stream.tlsSettings.serverName != null && !stream.tlsSettings.serverName.isBlank()) {
+                    sni = stream.tlsSettings.serverName;
+                }
+                payload = V2RayPayload.create(serverHost, serverPort, effectiveVt, sni, tls, turn, this);
+                serverHost = payload.host;
+                serverPort = payload.port;
+                wsHost = payload.expandAuthority(wsHost);
+                if (stream != null) {
+                    if (tls) {
+                        if (stream.tlsSettings == null) stream.tlsSettings = new TLSSettings();
+                        stream.tlsSettings.serverName = payload.sni;
+                    }
+                    if (stream.wsSettings != null && "ws".equals(origNetwork)) stream.wsSettings.host = wsHost;
+                    if (stream.httpupgradeSettings != null && "httpupgrade".equals(origNetwork)) stream.httpupgradeSettings.host = wsHost;
+                    if (stream.xHttpSettings != null && "xhttp".equals(origNetwork)) stream.xHttpSettings.host = wsHost;
+                    if (stream.grpcSettings != null && "grpc".equals(origNetwork)) stream.grpcSettings.authority = wsHost;
+                }
+                routeXHttpDownload(stream, effectiveVt, serverHost, serverPort, selected, payload);
             }
 
             LocalTunnelEngine engine = new LocalTunnelEngine(
@@ -3814,7 +3854,8 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                     serverPort,
                     origNetwork,
                     wsHost,
-                    wsPath
+                    wsPath,
+                    payload
             );
             engine.setPrimaryLoggingEngine(true);
             if (selected) engine.setEventListener(selectedRouteListener());
@@ -3822,7 +3863,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             activeTunnelEngines.add(engine);
 
             redirectOutboundToEndpoint(outbound, protocol, "127.0.0.1", localPort);
-            applyLayerPlanToOutboundStreamSettings(outbound, serverHost, wsHost, wsPath, plan);
+            applyLayerPlanToOutboundStreamSettings(outbound, serverHost, wsHost, wsPath, plan, payload);
             // Vortex-specific settings and payload text belong only to the local relay.
             outbound.vortexTunnel = null;
 

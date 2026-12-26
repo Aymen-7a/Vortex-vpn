@@ -1,0 +1,349 @@
+package com.github.vortexvpn.tunnel;
+
+import static org.junit.Assert.*;
+
+import com.github.vortexvpn.tunnel.LocalTunnelEngine.TunnelException;
+import com.github.vortexvpn.tunnel.VortexLogManager.ErrorCode;
+
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.annotation.Config;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.PushbackInputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+
+@RunWith(RobolectricTestRunner.class)
+@Config(sdk = 33, application = android.app.Application.class)
+public class V2RayPayloadTest {
+    private static final String SWITCH = "HTTP/1.1 101 local listener\r\n"
+            + "Connection: Keep-Alive, Upgrade\r\nUpgrade: websocket\r\n\r\n";
+    private static final String CONNECTED = "HTTP/1.1 200 Connection established\r\n\r\n";
+    private static final String ONE = "GET /literal [protocol][crlf]Host: [HoSt][crlf*2]";
+    private static final String TWO = ONE + "[delay_split]GET /second HTTP/1.1[crlf*2]";
+    private static final String FIRST = "GET /literal HTTP/1.1\r\nHost: server.test\r\n\r\n";
+
+    private static V2RayPayload route(String proxy, String text) throws IOException {
+        return new V2RayPayload("server.test", 8443, proxy, "sni.test", false, text, 0,
+                host -> "192.0.2.7");
+    }
+
+    private static V2RayPayload.Requests requests(V2RayPayload route) throws IOException {
+        return route.requests(route.candidates().get(0), route.nextTurn(), "inner.test", "/inner");
+    }
+
+    private static String wire(String text) throws IOException {
+        return V2RayTemplate.unmarked(requests(route("", text)).stages.get(0));
+    }
+
+    private static PushbackInputStream input(String data) {
+        return new PushbackInputStream(new ByteArrayInputStream(data.getBytes(StandardCharsets.ISO_8859_1)), 65536);
+    }
+
+    @Test public void expandsAllEndpointAliasesWithoutRewritingRequest() throws Exception {
+        String target = "server.test:8443";
+        for (String protocol : new String[]{"ssh", "vpn", "openvpn", "v2ray", "psiphon",
+                "udp_custom", "udpcustom", "slowdns", "slow"}) {
+            assertEquals(target + "|server.test|8443\r\n\r\n",
+                    wire("[" + protocol + "]|[" + protocol + "_host]|[" + protocol + "_port]"));
+        }
+        var route = route("listener.test:9443", "[host]|[SERVER]|[port]|[HOST_port]|[ip]|[IP_PORT]"
+                + "|[proxy]|[proxy_Host]|[proxy_port]|[sni]|[sni_host]|[sni_port]|[WS_HOST]|[path]");
+        assertEquals("server.test|server.test|8443|server.test:8443|192.0.2.7|192.0.2.7:8443"
+                + "|listener.test:9443|listener.test|9443|sni.test|sni.test|8443|inner.test|/inner\r\n\r\n",
+                requests(route).stages.get(0));
+        assertEquals(FIRST, wire(ONE));
+        assertEquals("GET / HTTP/1.1\r\nHost: a.test\r\nHost: b.test\r\nUpgrade: websocket\r\n\r\n",
+                wire("GET / [protocol]\\r\\nHost: a.test[cr][lf]Host: b.test[crlf]Upgrade: websocket[crlf]*2"));
+        assertEquals("x\n\ry\r\n\r\n", wire("x[lfcr]y"));
+    }
+
+    @Test public void expandsRequestAliasesAndGeneratesAPerDialNonce() throws Exception {
+        String line = "CONNECT server.test:8443 HTTP/1.1";
+        for (String macro : new String[]{"raw", "real_raw"}) {
+            assertEquals(line + "\r\nHost: server.test:8443\r\n\r\n", wire("[" + macro + "]"));
+        }
+        for (String macro : new String[]{"realData", "NETDATA"}) {
+            assertEquals(line + "\r\n\r\n", wire("[" + macro + "]"));
+        }
+        assertEquals(line + "\r\n\r\n", wire("[method] [host_port] [protocol]"));
+        assertEquals(LocalTunnelEngine.DEFAULT_USER_AGENT + "\r\n\r\n", wire("[ua]"));
+        var route = route("", "[ws-key] [ws_key]");
+        var first = requests(route).stages.get(0).trim().split(" ");
+        assertEquals(16, Base64.getDecoder().decode(first[0]).length);
+        assertEquals(first[0], first[1]);
+        assertFalse(requests(route).stages.get(0).contains(first[0]));
+    }
+
+    @Test public void resolvesDependenciesWithoutDnsUnlessIpIsRequested() throws Exception {
+        AtomicInteger calls = new AtomicInteger();
+        var route = new V2RayPayload("[sni_host]", 1234, "[server]:[port]", "a.test",
+                false, "[proxy_host]|[sni_port]|[ip]|[ip_port]", 0, host -> {
+                    assertEquals("a.test", host);
+                    calls.incrementAndGet();
+                    return "2001:db8::5";
+                });
+        assertEquals(0, calls.get());
+        assertEquals("a.test|1234|2001:db8::5|[2001:db8::5]:1234\r\n\r\n", requests(route).stages.get(0));
+        requests(route);
+        assertEquals(1, calls.get());
+        V2RayPayload.validate("[proxy_host]", 443, "edge.test:1443", "[host]", false, ONE);
+        assertThrows(TunnelException.class, () ->
+                V2RayPayload.validate("[proxy_host]", 443, "[sni_host]:80", "[host]", true, ONE));
+        assertThrows(TunnelException.class, () ->
+                V2RayPayload.validate("[server]", 443, "", "", false, ONE));
+    }
+
+    @Test public void splitIsAWriteBoundaryAndDelayOccursOnlyBetweenParts() throws Exception {
+        var route = route("", "[delay]a[split]b[splitNoDelay]c[instant_split]d"
+                + "[delay]e[DELAY_split]f[split_delay]g[crlf][split][crlf][delay]");
+        List<String> writes = new ArrayList<>();
+        var first = requests(route);
+        assertEquals(1, first.stages.size());
+        V2RayTemplate.send(first.stages.get(0), false, writes::add, () -> writes.add("wait"));
+        assertEquals(List.of("a", "b", "c", "d", "wait", "e", "wait", "f",
+                "wait", "g\r\n", "\r\n"), writes);
+        assertEquals("GET / HTTP/1.1\nHost: server.test\r\n\r\n",
+                wire("GET / [protocol][lf]Host: [host][lf][split][lf]"));
+        assertEquals("GET / HTTP/1.1\r\nX: y\r\n\r\n",
+                wire("GET / [protocol][cr][split][lf]X: y[crlf*2]"));
+    }
+
+    @Test public void rotatesAndShufflesAlternativesWithoutEditingSavedInput() throws Exception {
+        var route = route("", "a[ROTATE]b[rotate]c");
+        assertEquals(List.of("a", "b", "c"), route.candidates());
+        var shuffled = route("", "a[random]b[random]c").candidates();
+        shuffled.sort(String::compareTo);
+        assertEquals(List.of("a", "b", "c"), shuffled);
+        var dynamic = route("", "[rotate=a;b;c]-[random=x;y]");
+        for (String letter : new String[]{"a", "b", "c", "a"}) {
+            assertTrue(requests(dynamic).stages.get(0).trim().matches(letter + "-[xy]"));
+        }
+        var end = new V2RayPayload("[rotate=h1;h2].test", 8080, "a.test[rotate]b.test",
+                "[rotate=s1;s2].test", false, ONE, 1, ignored -> failDns());
+        assertEquals("h2.test", end.host);
+        assertEquals("s2.test", end.sni);
+        assertEquals("b.test", end.proxy.host);
+        var up = route("[random=a;b;c].test:[port]", "[rotate=a;b;c]");
+        assertEquals("a\r\n\r\n", requests(up).stages.get(0));
+        var down = up.forDownload("dl.test", 9001, "", false);
+        assertEquals(up.proxy.host, down.proxy.host);
+        assertEquals(9001, down.proxy.port);
+        assertEquals("b\r\n\r\n", requests(down).stages.get(0));
+    }
+
+    private static String failDns() { throw new AssertionError("Unexpected DNS lookup"); }
+
+    @Test public void boundsTextAfterExpansionAndRejectsBrokenTemplates() throws Exception {
+        for (String text : new String[]{"[crlf*2]", "[host*70000]", "[host*0]", "[host*3]*2",
+                "[crlf*999999]", "x[split*513]", "[random]x", "x[rotate]", "[rotate=a;;c]",
+                "x\u0000y", "x\u0002", "[unknown]", "[host", "ش".repeat(32767), "x".repeat(65533)}) {
+            assertThrows(TunnelException.class, () -> wire(text));
+        }
+        assertEquals(65536, wire("x".repeat(65532)).length());
+    }
+
+    @Test public void endpointsAndDefaultsAreSchemeSpecific() throws Exception {
+        assertEquals(80, V2RayProxy.parse("remote.test", false).port);
+        assertEquals(443, V2RayProxy.parse("remote.test", true).port);
+        assertEquals(80, V2RayProxy.parse("http://remote.test", true).port);
+        assertEquals(443, V2RayProxy.parse("https://remote.test", false).port);
+        assertEquals(3443, V2RayProxy.parse("HTTPS://remote.test:3443", false).port);
+        for (String scheme : new String[]{"socks", "socks4", "socks4a", "socks5"}) {
+            assertEquals(1080, V2RayProxy.parse(scheme + "://remote.test", false).port);
+        }
+        assertEquals("2001:db8::1", V2RayProxy.parse("[2001:db8::1]:5600", false).host);
+        for (String invalid : new String[]{"remote.test:0", "remote.test:65536", "ftp://remote.test",
+                "remote.test:-9", "http://remote.test/path", "http://test@remote.test?query", "https://",
+                "socks5://u%0d:p@remote.test", "socks4://u:p@remote.test", "u:private@bad space:12"}) {
+            var ex = assertThrows(TunnelException.class, () -> V2RayProxy.parse(invalid, false));
+            assertFalse(ex.toString().contains("private"));
+            assertNull(ex.getCause());
+        }
+    }
+
+    @Test public void authorizationIsConfinedToTheFirstProxyRequest() throws Exception {
+        String auth = "Proxy-Authorization: Basic " + Base64.getEncoder()
+                .encodeToString("sample:p@ss".getBytes(StandardCharsets.UTF_8));
+        String endpoint = "sample:p%40ss@proxy.test:8080";
+        for (String syntax : new String[]{"[auth]", "Proxy-Authorization: [auth]"}) {
+            var r = requests(route("http://" + endpoint,
+                    "CONNECT [host_port] [protocol][crlf]" + syntax + "[crlf*2]" + ONE));
+            assertFalse(r.forwardConnect);
+            assertEquals("CONNECT server.test:8443 HTTP/1.1\r\n" + auth + "\r\n\r\n", r.stages.get(0));
+            assertEquals(FIRST, r.stages.get(1));
+        }
+        assertEquals("GET / HTTP/1.1\r\n\r\n", wire("GET / HTTP/1.1[crlf][auth][crlf*2]"));
+        var basic = requests(route(endpoint, TWO));
+        assertTrue(basic.stages.get(0).contains(auth));
+        assertFalse(basic.stages.get(1).contains("Authorization"));
+        var forward = requests(route("https://" + endpoint, ONE));
+        assertTrue(forward.forwardConnect);
+        assertTrue(forward.stages.get(0).contains(auth));
+        assertEquals(FIRST, forward.stages.get(1));
+        assertThrows(TunnelException.class, () -> wire("GET / HTTP/1.1[crlf]Proxy-[split]Authorization: test"));
+        assertThrows(TunnelException.class, () -> wire("GET /[auth] HTTP/1.1"));
+    }
+
+    @Test public void stopsAtFirstOpeningWithoutReadingOrWritingNativeBytes() throws Exception {
+        String nativeBytes = "\0\u0016\u0003\u0003\u00ffHTTP/1.1 200 OK\r\n\r\n";
+        var stream = input("HTTP/1.1 100 Continue\r\n\r\n" + SWITCH + nativeBytes);
+        var writes = new ArrayList<String>();
+        var reply = V2RayHandshake.exchange(requests(route("", TWO)), stream, writes::add,
+                () -> fail("No delay after the listener opens"), false);
+        assertEquals(List.of(FIRST), writes);
+        assertFalse(reply.isWebSocketFramed);
+        assertEquals("PENDING_CORE_AUTH", reply.wsVerificationResult);
+        assertEquals(101, reply.finalStatusCode);
+        assertArrayEquals(nativeBytes.getBytes(StandardCharsets.ISO_8859_1), stream.readAllBytes());
+    }
+
+    @Test public void retriesBeforeHandoffAndKeepsTheSameNativeStreamAcrossIdleTimeouts() throws Exception {
+        InetAddress local = InetAddress.getByName("127.0.0.1");
+        try (ServerSocket listener = new ServerSocket(0, 2, local)) {
+            listener.setSoTimeout(5000);
+            var settings = new VortexTunnelSettings();
+            settings.usePayload = true;
+            settings.customPayload = "GET /first [protocol][crlf*2][rotate]" + TWO;
+            settings.useProxy = true;
+            settings.remoteProxy = "127.0.0.1:" + listener.getLocalPort();
+            var payload = V2RayPayload.create("server.test", 8443, settings, "", false, 0, null);
+            var engine = new LocalTunnelEngine(null, settings, payload.host, payload.port,
+                    "ws", "inner.test", "/inner", payload);
+            engine.setRelayIdleTimeoutMs(100, 50);
+            engine.setPreWarmEnabled(true);
+            assertFalse(engine.isPreWarmEnabled());
+            try (Socket client = new Socket(local, engine.start())) {
+                client.setSoTimeout(5000);
+                client.getOutputStream().write(0x16);
+                try (Socket first = listener.accept()) {
+                    first.setSoTimeout(5000);
+                    assertEquals("GET /first HTTP/1.1\r\n\r\n",
+                            LocalTunnelEngine.readSingleHttpHeader(first.getInputStream()));
+                    first.getOutputStream().write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+                            .getBytes(StandardCharsets.US_ASCII));
+                    assertEquals(-1, first.getInputStream().read());
+                }
+                try (Socket next = listener.accept()) {
+                    next.setSoTimeout(5000);
+                    assertEquals(FIRST, LocalTunnelEngine.readSingleHttpHeader(next.getInputStream()));
+                    next.getOutputStream().write((SWITCH + "N").getBytes(StandardCharsets.US_ASCII));
+                    assertEquals('N', client.getInputStream().read());
+                    assertEquals(0x16, next.getInputStream().read());
+                    assertFalse(engine.isTunnelVerified());
+                    // Idle across three relay timeouts. No injected request, ping or frame.
+                    next.setSoTimeout(350);
+                    assertThrows(SocketTimeoutException.class, () -> next.getInputStream().read());
+                    next.setSoTimeout(5000);
+                    client.getOutputStream().write(0xff);
+                    assertEquals(0xff, next.getInputStream().read());
+                    next.getOutputStream().write(0x00);
+                    assertEquals(0, client.getInputStream().read());
+                }
+            } finally {
+                engine.stop();
+            }
+        }
+    }
+
+    @Test public void handlesDelimitedIntermediateRepliesBeforeNextStage() throws Exception {
+        for (String body : new String[]{"Content-Length: 3\r\n\r\nabc",
+                "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"}) {
+            var stream = input("HTTP/1.1 404 Not Found\r\n" + body + SWITCH);
+            var events = new ArrayList<String>();
+            var result = V2RayHandshake.exchange(requests(route("", TWO)), stream,
+                    events::add, () -> events.add("wait"), false);
+            assertEquals(List.of(FIRST, "wait", "GET /second HTTP/1.1\r\n\r\n"), events);
+            assertEquals(101, result.finalStatusCode);
+        }
+    }
+
+    @Test public void separateProxyAndListenerResponses() throws Exception {
+        var forward = requests(route("http://proxy.test", TWO));
+        var events = new ArrayList<String>();
+        var reply = V2RayHandshake.exchange(forward, input(CONNECTED + SWITCH), events::add,
+                () -> fail("Unsent second header"), false);
+        assertEquals(2, events.size());
+        assertTrue(events.get(0).startsWith("CONNECT server.test:8443 HTTP/1.1\r\n"));
+        assertEquals(FIRST, events.get(1));
+        assertEquals(101, reply.finalStatusCode);
+        events.clear();
+        var direct = input(SWITCH + "N");
+        assertEquals(101, V2RayHandshake.exchange(forward, direct, events::add,
+                () -> fail("No delay"), false).finalStatusCode);
+        assertEquals(1, events.size());
+        assertEquals('N', direct.read());
+        var custom = requests(route("http://proxy.test", "CONNECT [host_port] [protocol][crlf*2]" + ONE));
+        events.clear();
+        assertEquals(200, V2RayHandshake.exchange(custom, input(CONNECTED), events::add,
+                () -> fail("No delay"), false).finalStatusCode);
+        assertEquals(1, events.size());
+    }
+
+    @Test public void ambiguousAndTerminalResponsesDoNotOpenOrTriggerAnotherHeader() throws Exception {
+        for (String data : new String[]{"HTTP/1.1 302 Found\r\nLocation: /different\r\n\r\n",
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n", "HTTP/1.1 401 Unauthorized\r\n\r\n",
+                "HTTP/1.1 407 Proxy Authentication Required\r\n\r\n",
+                "HTTP/1.1 429 Rate Limited\r\n\r\n", "HTTP/1.1 404 Unknown body\r\n\r\n",
+                "HTTP/1.1 404 HTML\r\nContent-Length: 0\r\nContent-Type: text/html\r\n\r\n",
+                "HTTP/1.1 101 Unknown\r\n\r\n", SWITCH.replace("Keep-Alive", "close"),
+                SWITCH.replace("Upgrade: websocket", "Upgrade: websocket\r\nSec-WebSocket-Accept: present"),
+                SWITCH.replace("Upgrade: websocket", "Upgrade: websocket\r\nContent-Length: 1"),
+                "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody"}) {
+            var sent = new ArrayList<String>();
+            var query = requests(route("", data.contains("200 OK") ? ONE : TWO));
+            var failure = assertThrows(TunnelException.class, () -> V2RayHandshake.exchange(
+                    query, input(data + SWITCH), sent::add, () -> fail("Refusal is terminal"), false));
+            assertEquals(List.of(FIRST), sent);
+            if (data.contains("407")) assertEquals(ErrorCode.PROXY_AUTH_REQUIRED, failure.errorCode);
+            if (data.contains("302")) assertEquals(ErrorCode.HTTP_REDIRECT_UNSUPPORTED, failure.errorCode);
+        }
+        var error = assertThrows(TunnelException.class, () -> V2RayHandshake.exchange(requests(route("", ONE)),
+                input("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"), x -> {}, () -> {}, false));
+        assertEquals(404, error.httpStatusCode);
+        assertThrows(TunnelException.class, () -> V2RayHandshake.exchange(requests(route("", "[raw]")),
+                input("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n"), x -> {}, () -> {}, false));
+    }
+
+    private static final class TestSocket extends Socket {
+        final ByteArrayOutputStream out = new ByteArrayOutputStream();
+        final ByteArrayInputStream in;
+        TestSocket(String incoming) { in = new ByteArrayInputStream(incoming.getBytes(StandardCharsets.ISO_8859_1)); }
+        @Override public ByteArrayOutputStream getOutputStream() { return out; }
+        @Override public ByteArrayInputStream getInputStream() { return in; }
+        String written() { return out.toString(StandardCharsets.ISO_8859_1); }
+    }
+
+    @Test public void socks4And4aUseTheCorrectAddressAndUserid() throws Exception {
+        for (boolean remote : new boolean[]{true, false}) {
+            var socket = new TestSocket("\0\132\0\0\0\0\0\0N");
+            var proxy = V2RayProxy.parse((remote ? "socks4a" : "socks4") + "://id@edge.test", false);
+            proxy.openSocks(socket, remote ? "inner.test" : "127.0.0.1", 443, null);
+            assertEquals("\4\1\1\273" + (remote ? "\0\0\0\1id\0inner.test\0" : "\177\0\0\1id\0"), socket.written());
+            assertEquals('N', socket.in.read());
+        }
+    }
+
+    @Test public void socks5ChecksAuthenticationAndLeavesSubsequentBytes() throws Exception {
+        var socket = new TestSocket("\5\2\1\0\5\0\0\3\1x\0\0N");
+        var proxy = V2RayProxy.parse("socks5://u:p@edge.test:1080", false);
+        proxy.openSocks(socket, "inner.test", 443, null);
+        assertEquals("\5\1\2\1\1u\1p\5\1\0\3\12inner.test\1\273", socket.written());
+        assertEquals('N', socket.in.read());
+        var downgrade = new TestSocket("\5\0");
+        var failure = assertThrows(TunnelException.class, () -> proxy.openSocks(downgrade, "inner.test", 443, null));
+        assertEquals(ErrorCode.PROXY_AUTH_REQUIRED, failure.errorCode);
+        assertEquals("\5\1\2", downgrade.written());
+    }
+}

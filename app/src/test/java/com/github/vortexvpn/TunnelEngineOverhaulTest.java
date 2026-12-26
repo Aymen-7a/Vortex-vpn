@@ -137,11 +137,12 @@ public class TunnelEngineOverhaulTest {
         assertEquals("ws", plan.effectiveXrayNetwork);
         assertEquals("none", plan.effectiveXraySecurity);
 
+        // The standalone legacy relay still supports its own WS and TLS handshakes.
         // Mode 2: PAYLOAD_ONLY (with WS Upgrade payload) -> Engine owns WS, Xray network becomes "tcp"
         vt = new VortexTunnelSettings();
         vt.usePayload = true;
         vt.customPayload = "GET / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf][crlf]";
-        plan = LocalTunnelEngine.buildLayerPlan("vless", "ws", "none", vt);
+        plan = LocalTunnelEngine.buildLayerPlan("tunnel", "ws", "none", vt);
         assertEquals(ConnectionMode.PAYLOAD_ONLY, plan.mode);
         assertTrue(plan.engineOwnsWebSocket);
         assertEquals("tcp", plan.effectiveXrayNetwork);
@@ -176,7 +177,7 @@ public class TunnelEngineOverhaulTest {
         vt.remoteProxy = "127.0.0.1:8080";
         vt.usePayload = true;
         vt.customPayload = "CONNECT [host_port] HTTP/1.1[crlf]Host: [host_port][crlf][crlf]";
-        plan = LocalTunnelEngine.buildLayerPlan("vless", "ws", "none", vt);
+        plan = LocalTunnelEngine.buildLayerPlan("tunnel", "ws", "none", vt);
         assertEquals(ConnectionMode.PROXY_PAYLOAD, plan.mode);
         assertEquals(PayloadFinalKind.HTTP_CONNECT, plan.payloadKind);
         assertFalse(plan.engineOwnsWebSocket);
@@ -188,7 +189,7 @@ public class TunnelEngineOverhaulTest {
         vt.sni = "sni.example.com";
         vt.usePayload = true;
         vt.customPayload = "GET [path] HTTP/1.1[crlf]Host: [ws_host][crlf]Upgrade: websocket[crlf][crlf]";
-        plan = LocalTunnelEngine.buildLayerPlan("vless", "ws", "tls", vt);
+        plan = LocalTunnelEngine.buildLayerPlan("tunnel", "ws", "tls", vt);
         assertEquals(ConnectionMode.TLS_PAYLOAD, plan.mode);
         assertTrue(plan.engineOwnsTls);
         assertTrue(plan.engineOwnsWebSocket);
@@ -212,7 +213,7 @@ public class TunnelEngineOverhaulTest {
         // Mode 8: PROXY_TLS_PAYLOAD with WS Upgrade
         vt.usePayload = true;
         vt.customPayload = "GET /ws HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf][crlf]";
-        plan = LocalTunnelEngine.buildLayerPlan("vless", "ws", "tls", vt);
+        plan = LocalTunnelEngine.buildLayerPlan("tunnel", "ws", "tls", vt);
         assertEquals(ConnectionMode.PROXY_TLS_PAYLOAD, plan.mode);
         assertTrue(plan.engineOwnsTls);
         assertTrue(plan.engineOwnsWebSocket);
@@ -606,9 +607,13 @@ public class TunnelEngineOverhaulTest {
                 + "Upgrade: websocket[crlf]Connection: keep-alive[crlf][crlf]";
         for (String protocol : new String[]{"vless", "vmess", "trojan"}) {
             LocalTunnelEngine.TunnelLayerPlan plan = LocalTunnelEngine.buildLayerPlan(protocol, "ws", "none", settings);
-            assertTrue(plan.engineOwnsWebSocket);
-            assertEquals("tcp", plan.effectiveXrayNetwork);
+            assertFalse(plan.engineOwnsWebSocket);
+            assertEquals("ws", plan.effectiveXrayNetwork);
+            assertEquals(PayloadFinalKind.OPAQUE_PREFACE, plan.payloadKind);
         }
+        var legacyPlan = LocalTunnelEngine.buildLayerPlan("tunnel", "ws", "none", settings);
+        assertTrue(legacyPlan.engineOwnsWebSocket);
+        assertEquals("tcp", legacyPlan.effectiveXrayNetwork);
 
         LocalTunnelEngine engine = new LocalTunnelEngine(null, settings, "localhost", 80, "ws", "localhost", "/chat");
         LocalTunnelEngine.FormattedPayloadResult request = engine.buildFormattedPayload(settings.customPayload,

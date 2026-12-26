@@ -4,6 +4,7 @@ import static org.junit.Assert.*;
 
 import com.github.vortexvpn.service.VortexVpnService;
 import com.github.vortexvpn.tunnel.LocalTunnelEngine;
+import com.github.vortexvpn.tunnel.V2RayPayload;
 import com.github.vortexvpn.tunnel.VortexTunnelSettings;
 import com.github.vortexvpn.xrayconfig.GRPCSettings;
 import com.github.vortexvpn.xrayconfig.Outbound;
@@ -117,9 +118,11 @@ public class XrayAcceptPayloadsIntegrationTest {
             int outerPort = Integer.parseInt(ports[0]);
             VortexTunnelSettings vt = new VortexTunnelSettings();
             vt.usePayload = true;
-            vt.payloadMode = VortexTunnelSettings.PAYLOAD_MODE_ACCEPT_PAYLOADS;
-            vt.customPayload = "GET /prelude HTTP/1.1[crlf]Host: outer.test[crlf]"
-                    + "Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]";
+            // The peer checks the exact first header. Any following text sent
+            // after its 101 will corrupt native TLS or the transport handshake.
+            vt.customPayload = "GET /pre[splitNoDelay]lude [protocol][crlf]Host: outer.test[crlf]"
+                    + "Upgrade: websocket[crlf]Connection: Upgrade[crlf*2]"
+                    + "[delay]GET /unsent HTTP/1.1[crlf*2]";
             if (legacy) {
                 vt.payloadMode = VortexTunnelSettings.PAYLOAD_MODE_LEGACY;
                 vt.customPayload = "GET /first HTTP/1.1[crlf]Host: outer.test[crlf][crlf]"
@@ -163,9 +166,17 @@ public class XrayAcceptPayloadsIntegrationTest {
             LocalTunnelEngine.TunnelLayerPlan plan = LocalTunnelEngine.buildLayerPlan(
                     protocol, network, stream.security, vt);
             VortexTunnelSettings effective = VortexVpnService.prepareEffectiveTunnelSettings(outbound, plan);
+            V2RayPayload payload = null;
             if (!standard || standardJavaTls) {
-                engine = new LocalTunnelEngine(null, effective, target, standalone ? 443 : outerPort,
-                        network, "inner.test", legacy ? "/outlet/" : "/inner");
+                int targetPort = standalone ? 443 : outerPort;
+                if (!legacy && !standard) {
+                    assertEquals(LocalTunnelEngine.PayloadFinalKind.OPAQUE_PREFACE, plan.payloadKind);
+                    assertFalse(plan.engineOwnsWebSocket);
+                    assertFalse(plan.engineOwnsHttpUpgrade);
+                    payload = V2RayPayload.create(target, targetPort, effective, effective.sni, tls, 0, null);
+                }
+                engine = new LocalTunnelEngine(null, effective, target, targetPort,
+                        network, "inner.test", legacy ? "/outlet/" : "/inner", payload);
                 if (standardJavaTls) {
                     assertEquals(LocalTunnelEngine.ConnectionMode.TLS_ONLY, plan.mode);
                     assertEquals(3, ports.length);
@@ -176,6 +187,9 @@ public class XrayAcceptPayloadsIntegrationTest {
             }
             VortexVpnService.applyLayerPlanToOutboundStreamSettings(outbound, target, "inner.test", "/inner", plan);
             assertEquals(test, network, stream.network);
+            if (network.equals("xhttp")) {
+                assertEquals(standard ? null : Boolean.TRUE, stream.xHttpSettings.vortexPayloadRelay);
+            }
             assertEquals(test, standardJavaTls, effective.useTls);
             if (outer.startsWith("card-tls")) {
                 assertEquals("tls", stream.security);
@@ -199,9 +213,9 @@ public class XrayAcceptPayloadsIntegrationTest {
                     stream.xHttpSettings.downloadSettings = down;
                 }
                 var route = VortexVpnService.class.getDeclaredMethod("routeXHttpDownload",
-                        StreamSettings.class, VortexTunnelSettings.class, String.class, int.class, boolean.class);
+                        StreamSettings.class, VortexTunnelSettings.class, String.class, int.class, boolean.class, V2RayPayload.class);
                 route.setAccessible(true);
-                route.invoke(service, stream, effective, target, outerPort, true);
+                route.invoke(service, stream, effective, target, outerPort, true, payload);
                 assertNotEquals(Integer.parseInt(ports[1]), down.get("port").getAsInt());
                 assertEquals("xhttp", down.get("network").getAsString());
                 assertEquals("inner.test", down.getAsJsonObject("xhttpSettings").get("host").getAsString());
