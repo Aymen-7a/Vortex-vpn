@@ -22,6 +22,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 @RunWith(RobolectricTestRunner.class)
@@ -307,6 +309,136 @@ public class V2RayPayloadTest {
                     input(conflict + end + SWITCH), sent::add, () -> fail("No second stage"), false));
             assertEquals(409, error.httpStatusCode);
             assertEquals(1, sent.size());
+        }
+    }
+
+    private static final String INFO = "GET /status HTTP/1.1[crlf]Host: [proxy_host][crlf*2]";
+    private static final String SERVICE = "GET /stream HTTP/1.1[crlf]Host: [host][crlf]"
+            + "Connection: Upgrade[crlf]Upgrade: websocket[crlf*2]";
+    private static final String FORBIDDEN = "HTTP/1.1 403 Forbidden\r\n";
+    private static final String EMPTY = "Content-Length: 0\r\n\r\n";
+
+    @Test public void independentResourcesGetTheirOwnResponsesOnOneListener() throws Exception {
+        for (String body : new String[]{EMPTY, "Content-Type: text/plain\r\nContent-Length: 4\r\n\r\nnone",
+                "Transfer-Encoding: chunked\r\n\r\n4\r\nnone\r\n0\r\n\r\n"}) {
+            var requests = requests(route("proxy.test:443", INFO + "[delay]" + SERVICE));
+            var stream = input(FORBIDDEN + body);
+            var events = new ArrayList<String>();
+            var result = V2RayHandshake.exchange(requests, stream, part -> {
+                events.add(part);
+                if (events.size() == 3) {
+                    // This reply exists only after the distinct service request was written.
+                    stream.unread((SWITCH + "N").getBytes(StandardCharsets.US_ASCII));
+                }
+            }, () -> events.add("wait"), false);
+            assertEquals(List.of("GET /status HTTP/1.1\r\nHost: proxy.test\r\n\r\n", "wait",
+                    "GET /stream HTTP/1.1\r\nHost: server.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"), events);
+            assertEquals(2, result.requestNumber);
+            assertEquals("PENDING_CORE_AUTH", result.wsVerificationResult);
+            assertEquals('N', stream.read());
+        }
+    }
+
+    @Test public void denialOfTheActualTunnelOrSameResourceIsPermanent() throws Exception {
+        for (String template : new String[]{INFO, SERVICE + INFO, INFO + INFO, INFO + SERVICE.replace("/stream", "/status?x"),
+                INFO.replace("/status", "/") + SERVICE.replace("/stream", "/"),
+                "CONNECT [host_port] HTTP/1.1[crlf*2]" + SERVICE,
+                INFO.replace("[crlf*2]", "[crlf]Cookie: test[crlf*2]") + SERVICE,
+                INFO.replace("[crlf*2]", "[crlf]Authorization: test[crlf*2]") + SERVICE,
+                INFO.replace("[crlf*2]", "[crlf]Connection: close[crlf*2]") + SERVICE}) {
+            assertTerminal403(requests(route("proxy.test:443", template)), FORBIDDEN + EMPTY);
+        }
+        for (String endpoint : new String[]{"", "http://proxy.test", "https://proxy.test", "socks5://proxy.test"}) {
+            assertTerminal403(requests(route(endpoint, INFO + SERVICE)), FORBIDDEN + EMPTY);
+        }
+    }
+
+    @Test public void aSeparateHeaderStillNeedsItsOwnSuccessfulReply() throws Exception {
+        var requests = requests(route("proxy.test:443", INFO.replace("GET ", "HEAD ")
+                + SERVICE.replace("GET ", "CUSTOM ")));
+        var stream = input(FORBIDDEN + "Content-Length: 42\r\n\r\n");
+        var sent = new ArrayList<String>();
+        var refusal = assertThrows(TunnelException.class, () -> V2RayHandshake.exchange(requests, stream,
+                part -> {
+                    sent.add(part);
+                    if (sent.size() == 2) {
+                        stream.unread(("HTTP/1.1 403 private.test\r\n" + EMPTY).getBytes(StandardCharsets.US_ASCII));
+                    }
+                }, () -> fail("No delay requested"), false));
+        assertEquals(2, sent.size());
+        assertTrue(sent.get(1).startsWith("CUSTOM /stream HTTP/1.1\r\n"));
+        assertEquals(ErrorCode.PAYLOAD_HTTP_FORBIDDEN, refusal.errorCode);
+        assertTrue(refusal.getMessage().contains("2/2 HTTP 403"));
+        assertFalse(refusal.getMessage().contains("private.test"));
+    }
+
+    @Test public void blockedOrUnframedResponsesNeverTriggerASecondRequest() throws Exception {
+        var requests = requests(route("proxy.test:443", INFO + SERVICE));
+        for (String body : new String[]{"\r\n", "Content-Length: 5\r\n\r\nabc",
+                "Content-Length: 0\r\n" + EMPTY, "Connection: close\r\n" + EMPTY,
+                "Connection: keep-alive\r\nConnection: close\r\n" + EMPTY,
+                "Proxy-Authenticate: Basic\r\n" + EMPTY, "WWW-Authenticate: Basic\r\n" + EMPTY,
+                "Retry-After: 30\r\n" + EMPTY, "Location: /notice\r\n" + EMPTY,
+                "Content-Type: text/html\r\n" + EMPTY, "Content-Length: 6\r\n\r\n<html>",
+                "Content-Encoding: gzip\r\n" + EMPTY, "Transfer-Encoding: chunked\r\n" + EMPTY,
+                "Proxy-Status: test\r\n" + EMPTY, "Set-Cookie: test=1\r\n" + EMPTY, EMPTY + SWITCH}) {
+            assertTerminal403(requests, FORBIDDEN + body);
+        }
+        assertTerminal403(requests, "HTTP/1.0 403 Forbidden\r\n" + EMPTY);
+        var legacy = assertThrows(TunnelException.class, () -> V2RayHandshake.exchange(requests,
+                input(FORBIDDEN + EMPTY), ignored -> {}, () -> {}, false, false, n -> fail()));
+        assertEquals(ErrorCode.PROXY_CONNECT_REJECTED, legacy.errorCode);
+    }
+
+    private static void assertTerminal403(V2RayPayload.Requests requests, String response) {
+        var sent = new ArrayList<String>();
+        var denial = assertThrows(TunnelException.class, () -> V2RayHandshake.exchange(requests,
+                input(response), sent::add, () -> fail("No second request"), false, true, n -> fail()));
+        assertEquals(1, sent.size());
+        assertEquals(403, denial.httpStatusCode);
+        assertFalse(denial.errorCode.isRetryable());
+        assertFalse(denial.getMessage().contains("proxy.test"));
+    }
+
+    @Test public void finalDenialStopsReplaysFromTheCoreUntilANewSession() throws Exception {
+        InetAddress local = InetAddress.getByName("127.0.0.1");
+        try (var listener = new ServerSocket(0, 3, local)) {
+            listener.setSoTimeout(4000);
+            var vt = new VortexTunnelSettings();
+            vt.usePayload = vt.useProxy = true;
+            vt.remoteProxy = "127.0.0.1:" + listener.getLocalPort();
+            vt.customPayload = SERVICE + "[rotate]" + INFO;
+            var route = V2RayPayload.create("server.test", 443, vt, "", false, 0, null);
+            var engine = new LocalTunnelEngine(null, vt, route.host, route.port, "ws", "", "/", route);
+            var errors = new LinkedBlockingQueue<ErrorCode>();
+            engine.setEventListener(new LocalTunnelEngine.TunnelEventListener() {
+                @Override public void onHandshakeFailure(ErrorCode reason, String message) {
+                    errors.add(reason);
+                }
+            });
+            try {
+                int port = engine.start();
+                try (var client = new Socket(local, port); var peer = listener.accept()) {
+                    peer.setSoTimeout(3000);
+                    client.setSoTimeout(3000);
+                    assertTrue(LocalTunnelEngine.readSingleHttpHeader(peer.getInputStream()).startsWith("GET /stream "));
+                    peer.getOutputStream().write((FORBIDDEN + EMPTY).getBytes(StandardCharsets.US_ASCII));
+                    assertEquals(ErrorCode.PAYLOAD_HTTP_FORBIDDEN, errors.poll(2, TimeUnit.SECONDS));
+                    assertEquals(-1, client.getInputStream().read());
+                }
+                try (var repeated = new Socket(local, port)) {
+                    repeated.setSoTimeout(3000);
+                    assertEquals(-1, repeated.getInputStream().read());
+                }
+                listener.setSoTimeout(300);
+                assertThrows(SocketTimeoutException.class, listener::accept);
+                assertFalse(engine.hasPayloadHandoff());
+                assertEquals(0, engine.getTotalBytesUplink());
+                assertEquals(0, engine.getTotalBytesDownlink());
+                assertTrue(errors.isEmpty());
+            } finally {
+                engine.stop();
+            }
         }
     }
 

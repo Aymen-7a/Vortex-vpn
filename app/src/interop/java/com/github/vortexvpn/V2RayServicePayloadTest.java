@@ -76,6 +76,21 @@ public class V2RayServicePayloadTest {
     }
 
     @ConscryptMode(ConscryptMode.Mode.OFF)
+    @Test public void independentResourcesStillRequireNativeTrafficAndAuthenticatedHttps() throws Exception {
+        String text = "GET /first HTTP/1.1[crlf]Host: [proxy_host][crlf*2]"
+                + CUSTOM.replace("outer.test", "[proxy_host]");
+        for (String transport : new String[]{"ws", "httpupgrade", "xhttp", "grpc", "splithttp"}) {
+            for (boolean listenerTls : new boolean[]{true, false}) {
+                exercise("vless", transport, true, true, text, transport.equals("splithttp"),
+                        false, listenerTls, "separate-resources", "success");
+            }
+        }
+        for (String proof : new String[]{"unexpected", "mismatch", "no-stats"}) {
+            exercise("vless", "ws", false, true, text, false, false, true, "separate-resources", proof);
+        }
+    }
+
+    @ConscryptMode(ConscryptMode.Mode.OFF)
     @Test public void listenerAndNativeServerUseSeparateVerifiedTlsSessions() throws Exception {
         String text = "GET /first HTTP/1.1[crlf]Host: [sni][crlf*2]" + CUSTOM;
         for (String transport : new String[]{"ws", "httpupgrade", "xhttp", "grpc", "splithttp"}) {

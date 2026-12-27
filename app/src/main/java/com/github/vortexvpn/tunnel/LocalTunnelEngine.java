@@ -481,6 +481,7 @@ public class LocalTunnelEngine {
     // must not continually extend the verifier's deadline.
     private final AtomicInteger payloadMilestone = new AtomicInteger();
     private final AtomicLong payloadRetryAfterMs = new AtomicLong();
+    private final AtomicBoolean payloadForbidden = new AtomicBoolean();
     private final AtomicBoolean tunnelVerified = new AtomicBoolean(false);
     private final AtomicBoolean firstConnectLogged = new AtomicBoolean(false);
     private final AtomicBoolean reconnectingPaused = new AtomicBoolean(false);
@@ -624,6 +625,11 @@ public class LocalTunnelEngine {
 
     public boolean isAdaptivePayload() {
         return customV2Ray != null && VortexTunnelSettings.hasNativeHttpTransport(transportNetwork);
+    }
+
+    private boolean payloadStartupBlocked() {
+        return isAdaptivePayload() && !tunnelVerified.get()
+                && (payloadForbidden.get() || payloadRetryAfterMs.get() > 0);
     }
 
     public int getPayloadMilestone() {
@@ -1431,6 +1437,7 @@ public class LocalTunnelEngine {
         firstHandshakeCompleted.set(false);
         payloadMilestone.set(0);
         payloadRetryAfterMs.set(0L);
+        payloadForbidden.set(false);
         tunnelVerified.set(false);
         firstConnectLogged.set(false);
         reconnectingPaused.set(false);
@@ -1510,7 +1517,7 @@ public class LocalTunnelEngine {
         while (isRunning && serverSocket != null && !serverSocket.isClosed()) {
             try {
                 Socket clientSocket = serverSocket.accept();
-                if (!isRunning || reconnectingPaused.get()) {
+                if (!isRunning || reconnectingPaused.get() || payloadStartupBlocked()) {
                     closeQuietly(clientSocket);
                     if (!isRunning) break;
                     continue;
@@ -1584,8 +1591,7 @@ public class LocalTunnelEngine {
             }
             permitAcquired = true;
 
-            if (!isRunning || reconnectingPaused.get()
-                    || (isAdaptivePayload() && !tunnelVerified.get() && payloadRetryAfterMs.get() > 0)) {
+            if (!isRunning || reconnectingPaused.get() || payloadStartupBlocked()) {
                 return;
             }
 
@@ -1652,6 +1658,7 @@ public class LocalTunnelEngine {
 
             if (relaySocket == null) {
                 for (int attempt = 0; attempt < maxHandshakeAttempts; attempt++) {
+                    if (payloadStartupBlocked()) return;
                     usedAttempt = attempt + 1;
                     try {
                         V2RayPayload.Requests requests = customV2Ray == null ? null :
@@ -1704,6 +1711,7 @@ public class LocalTunnelEngine {
                             payloadMilestone.accumulateAndGet(2, Math::max);
                             transitionState(TunnelState.PROXY_TUNNEL_ESTABLISHED);
                         }
+                        if (payloadStartupBlocked()) return;
                         notifyPhase("TRANSPORT_HANDSHAKE");
                         transitionState(TunnelState.HTTP_HANDSHAKE);
                         relaySocket.setSoTimeout(httpHandshakeTimeoutMs);
@@ -2123,9 +2131,13 @@ public class LocalTunnelEngine {
             consecutiveFailures.incrementAndGet();
         }
 
-        // Gate failure notifications to a single event per cycle to prevent multi-thread log storms,
-        // without setting reconnectingPaused=true so concurrent verification/relay streams can still proceed.
-        if (!reconnectNotified.compareAndSet(false, true)) {
+        // A terminal refusal must supersede any earlier transient notification.
+        // Close new local dials until the user starts a new session. This does
+        // not touch a verified session or another transport's retry policy.
+        if (code == ErrorCode.PAYLOAD_HTTP_FORBIDDEN) {
+            if (!payloadForbidden.compareAndSet(false, true)) return;
+            reconnectNotified.set(true);
+        } else if (!reconnectNotified.compareAndSet(false, true)) {
             return;
         }
 

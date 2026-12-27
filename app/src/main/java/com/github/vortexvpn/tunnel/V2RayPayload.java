@@ -130,13 +130,24 @@ public final class V2RayPayload {
     List<String> candidates() { return template.candidates(); }
     int nextTurn() { return sequence.getAndIncrement(); }
 
-    static final class Requests {
+    final class Requests {
         final List<String> stages;
         final boolean forwardConnect;
 
         Requests(List<String> stages, boolean forwardConnect) {
             this.stages = stages;
             this.forwardConnect = forwardConnect;
+        }
+
+        boolean anonymousListener() {
+            return proxy != null && proxy.type == V2RayProxy.Type.LISTENER && proxy.authorization.isEmpty();
+        }
+
+        boolean configuredHost(String authority) {
+            if (authority == null || !anonymousListener()) return false;
+            return authority.equalsIgnoreCase(host) || authority.equalsIgnoreCase(formatHostPort(host, port))
+                    || authority.equalsIgnoreCase(proxy.host) || authority.equalsIgnoreCase(formatHostPort(proxy.host, proxy.port))
+                    || authority.equalsIgnoreCase(sni) || authority.equalsIgnoreCase(formatHostPort(sni, proxy.port));
         }
     }
 

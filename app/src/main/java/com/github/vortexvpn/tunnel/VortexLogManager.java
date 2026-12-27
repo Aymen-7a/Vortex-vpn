@@ -50,7 +50,8 @@ public class VortexLogManager {
         RECONNECT_SCHEDULED(true),
         TUNNEL_DEGRADED(true),
         RESOURCE_EXHAUSTED(true),
-        UNSUPPORTED_COMBINATION(false);
+        UNSUPPORTED_COMBINATION(false),
+        PAYLOAD_HTTP_FORBIDDEN(false);
 
         private final boolean retryable;
 

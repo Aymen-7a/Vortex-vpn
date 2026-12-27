@@ -1,6 +1,7 @@
 package com.github.vortexvpn.tunnel;
 
 import static com.github.vortexvpn.tunnel.LocalTunnelEngine.rejectedStage;
+import static com.github.vortexvpn.tunnel.VortexLogManager.ErrorCode.PAYLOAD_HTTP_FORBIDDEN;
 import static com.github.vortexvpn.tunnel.VortexLogManager.ErrorCode.PROXY_CONNECT_REJECTED;
 
 import com.github.vortexvpn.tunnel.LocalTunnelEngine.HandshakeResult;
@@ -41,12 +42,21 @@ final class V2RayHandshake {
                 header = LocalTunnelEngine.readSingleHttpHeader(in);
                 code = LocalTunnelEngine.responseStatus(header);
                 if (++information > 9 || LocalTunnelEngine.closesConnection(header)) {
+                    if (code == 403 && nativeHttp) throw forbidden(i, requests.stages.size(), verbose, "connection not reusable");
                     if (verbose) VortexLogManager.log("Payload", "Stage " + (i + 1)
                             + " response " + code + " cannot continue on this socket");
                     throw rejectedStage(code, header);
                 }
             } while (code < 200 && code != 101);
             if (verbose) VortexLogManager.log("Payload", "Stage " + (i + 1) + " response " + code);
+            if (nativeHttp && code == 403) {
+                String stop = resourceDenial(requests, i, request, header, in);
+                if (stop != null) throw forbidden(i, requests.stages.size(), verbose, stop);
+                if (verbose) VortexLogManager.log("Payload",
+                        "HTTP 403 on first resource only. Service request still pending");
+                stageCompleted.accept(i + 1);
+                continue;
+            }
             // The listener strips exactly one header. Do not send a second one
             // after it has opened the stream, including when a proxy URI points
             // directly at that listener and its CONNECT already received 101.
@@ -98,6 +108,84 @@ final class V2RayHandshake {
 
     private static boolean validConnect(int code) {
         return code / 100 == 2 && code != 204 && code != 205 && code != 206;
+    }
+
+    private static TunnelException forbidden(int index, int total, boolean verbose, String reason) {
+        String message = "Stage " + (index + 1) + "/" + total + " HTTP 403 (" + reason + ")";
+        if (verbose) VortexLogManager.log("Payload", message);
+        return new TunnelException(PAYLOAD_HTTP_FORBIDDEN, message, 403, 0);
+    }
+
+    // A GET for a separate resource is not a request to open the tunnel. Keep
+    // its refusal scoped to that resource. Never repeat it, invent a fallback,
+    // follow a redirect, or search for a successful status inside its body.
+    private static String resourceDenial(V2RayPayload.Requests requests, int index, String request,
+                                         String header, InputStream in) {
+        if (index != 0 || requests.stages.size() < 2 || !requests.anonymousListener()) {
+            return "service or proxy refused";
+        }
+        try {
+            String next = V2RayTemplate.unmarked(requests.stages.get(1));
+            String path = resourcePath(requests, request, true);
+            String service = resourcePath(requests, next, false);
+            if (path == null || service == null || path.equalsIgnoreCase(service)) {
+                return "no independent request";
+            }
+            if (hasAny(header, "Proxy-Authenticate", "WWW-Authenticate", "Proxy-Status", "Retry-After",
+                    "Location", "Refresh", "Set-Cookie", "CF-Mitigated")) {
+                return "access policy or challenge";
+            }
+            String type = unique(header, "Content-Type");
+            if (type != null && type.toLowerCase(Locale.ROOT).contains("html")) return "HTML error page";
+            if (!header.startsWith("HTTP/1.1 ") || hasAny(header, "Upgrade", "Content-Encoding", "Trailer")) {
+                return "unsupported HTTP response";
+            }
+            // Fail closed on duplicate connection directives as well as close.
+            if (!persistent(header)) return "connection not reusable";
+            boolean head = request.startsWith("HEAD ");
+            if (!head && !hasAny(header, "Content-Length", "Transfer-Encoding")) return "unknown body length";
+            drainIntermediate(in, header, 403, head);
+            // Nothing has been sent for the second request yet. Buffered data
+            // cannot be the reply to it, even if it looks like a valid 101.
+            if (in.available() != 0) return "unexpected data after response";
+            return null;
+        } catch (IOException unsafe) {
+            return "incomplete or unsafe response";
+        }
+    }
+
+    private static String resourcePath(V2RayPayload.Requests requests, String request, boolean preliminary)
+            throws TunnelException {
+        int end = request.indexOf("\r\n");
+        if (end < 0) return null;
+        String[] parts = request.substring(0, end).split(" ", -1);
+        if (parts.length != 3 || !parts[2].equals("HTTP/1.1") || !parts[0].matches("[A-Za-z][A-Za-z0-9_-]*")
+                || parts[0].equalsIgnoreCase("CONNECT") || !requests.configuredHost(unique(request, "Host"))
+                || hasAny(request, "Authorization", "Proxy-Authorization", "Cookie", "Content-Length",
+                          "Transfer-Encoding", "Expect", "Proxy-Connection")) return null;
+        if (preliminary && (!(parts[0].equals("GET") || parts[0].equals("HEAD")) || !persistent(request)
+                || hasAny(request, "Upgrade", "Sec-WebSocket-Key"))) return null;
+        int query = parts[1].indexOf('?');
+        String path = query < 0 ? parts[1] : parts[1].substring(0, query);
+        return path.matches("/[A-Za-z0-9._~/-]*") && !path.contains("//")
+                && !path.contains("/.") ? path : null;
+    }
+
+    private static boolean persistent(String header) throws TunnelException {
+        String value = unique(header, "Connection");
+        String proxy = unique(header, "Proxy-Connection");
+        return (value == null || value.equalsIgnoreCase("keep-alive"))
+                && (proxy == null || proxy.equalsIgnoreCase("keep-alive"));
+    }
+
+    private static boolean hasAny(String text, String... names) throws TunnelException {
+        for (String line : text.substring(text.indexOf("\r\n") + 2).split("\r\n")) {
+            int colon = line.indexOf(':');
+            if (colon < 1 || line.charAt(0) <= ' ') throw invalid();
+            String field = line.substring(0, colon).trim();
+            for (String name : names) if (field.equalsIgnoreCase(name)) return true;
+        }
+        return false;
     }
 
     private static HandshakeResult ready(int status, int index, String headers) {

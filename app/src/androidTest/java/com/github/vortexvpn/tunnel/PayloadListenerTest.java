@@ -33,14 +33,22 @@ import javax.security.auth.x500.X500Principal;
 @RunWith(AndroidJUnit4.class)
 public class PayloadListenerTest {
     @Test public void stagedConflictOverPlainTcp() throws Exception {
-        exercise(false);
+        exercise(false, "409 Conflict");
     }
 
     @Test public void stagedConflictInsideVerifiedListenerTls() throws Exception {
-        exercise(true);
+        exercise(true, "409 Conflict");
     }
 
-    private static void exercise(boolean tls) throws Exception {
+    @Test public void independentResourcesOverPlainTcp() throws Exception {
+        exercise(false, "403 Forbidden");
+    }
+
+    @Test public void independentResourcesInsideVerifiedListenerTls() throws Exception {
+        exercise(true, "403 Forbidden");
+    }
+
+    private static void exercise(boolean tls, String status) throws Exception {
         assertEquals(35, Build.VERSION.SDK_INT);
         InetAddress local = InetAddress.getByName("127.0.0.1");
         SSLContext context = tls ? loopbackContext() : null;
@@ -73,7 +81,7 @@ public class PayloadListenerTest {
                 client.getOutputStream().write(0x16);
                 assertEquals("GET /first HTTP/1.1\r\nHost: outer.test\r\n\r\n",
                         LocalTunnelEngine.readSingleHttpHeader(peer.getInputStream()));
-                peer.getOutputStream().write("HTTP/1.1 409 Conflict\r\nContent-Length: 3\r\n\r\none"
+                peer.getOutputStream().write(("HTTP/1.1 " + status + "\r\nContent-Length: 3\r\n\r\none")
                         .getBytes(StandardCharsets.US_ASCII));
                 assertEquals("GET /second HTTP/1.1\r\nHost: inner.test\r\n\r\n",
                         LocalTunnelEngine.readSingleHttpHeader(peer.getInputStream()));

@@ -86,8 +86,12 @@ func relay(front net.Conn, backend string, accepted *atomic.Int32, outer string)
 	switch outer {
 	case "standard":
 		request, response = "", ""
-	case "staged-409", "staged-200":
+	case "staged-409", "staged-200", "separate-resources":
 		first := "GET /first HTTP/1.1\r\nHost: outer.test\r\n\r\n"
+		if outer == "separate-resources" {
+			first = strings.Replace(first, "outer.test", "127.0.0.1", 1)
+			request = strings.Replace(request, "outer.test", "127.0.0.1", 1)
+		}
 		got := make([]byte, len(first))
 		if _, err := io.ReadFull(front, got); err != nil || string(got) != first {
 			return errors.New("wrong first header")
@@ -95,6 +99,10 @@ func relay(front net.Conn, backend string, accepted *atomic.Int32, outer string)
 		status := "409 Conflict"
 		if outer == "staged-200" {
 			status = "200 OK"
+		} else if outer == "separate-resources" {
+			// Only /first is refused. /prelude is a separate, public
+			// resource on the same loopback listener.
+			status = "403 Forbidden"
 		}
 		if _, err := io.WriteString(front, "HTTP/1.1 "+status+"\r\nContent-Length: 3\r\n\r\none"); err != nil {
 			return err
