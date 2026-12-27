@@ -43,6 +43,9 @@ func serveSSH(mode string) error {
 		}
 		return nil, nil
 	}}
+	config.BannerCallback = func(ssh.ConnMetadata) string {
+		return "<b>Welcome</b><br>مرحباً\r\n"
+	}
 	config.AddHostKey(signer)
 	if err = json.NewEncoder(os.Stdout).Encode(map[string]any{"port": listener.Addr().(*net.TCPAddr).Port, "password": password}); err != nil {
 		return err

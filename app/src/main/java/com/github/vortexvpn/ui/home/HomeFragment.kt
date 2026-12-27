@@ -48,8 +48,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -60,9 +62,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.scale
@@ -70,10 +76,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.ViewModelProvider
 import kotlinx.coroutines.delay
@@ -109,11 +118,13 @@ class HomeFragment : Fragment() {
     }
 
     private var binder: VortexVpnService.VortexVpnBinder? = null
+    private var notices by mutableStateOf<VortexVpnService.ConnectionNotices?>(null)
 
     private val vpnStatusListener = object : VortexVpnService.VPNStateListener {
         override fun onStateChanged(state: VortexVpnService.VPNState) {
             Log.i(TAG, "onStatusChanged $state")
             viewModel.updateVpnState(state)
+            notices = if (state == VortexVpnService.VPNState.CONNECTED) binder?.connectionNotices else null
         }
 
         override fun onMessage(msg: String) {
@@ -131,12 +142,13 @@ class HomeFragment : Fragment() {
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, service: IBinder) {
             binder = service as VortexVpnService.VortexVpnBinder
-            viewModel.updateVpnState(binder!!.state)
             binder!!.addListener(vpnStatusListener)
+            vpnStatusListener.onStateChanged(binder!!.state)
         }
 
         override fun onServiceDisconnected(name: ComponentName) {
             binder = null
+            notices = null
         }
     }
 
@@ -152,6 +164,8 @@ class HomeFragment : Fragment() {
     override fun onStop() {
         super.onStop()
         binder?.removeListener(vpnStatusListener)
+        binder = null
+        notices = null
         requireContext().unbindService(connection)
     }
 
@@ -230,6 +244,7 @@ class HomeFragment : Fragment() {
                         )
                     }
 
+                    ConnectionMessages(vpnState)
                     Spacer(modifier = Modifier.height(16.dp))
 
                     SelectedProfileCard(
@@ -327,6 +342,7 @@ class HomeFragment : Fragment() {
                             )
                         }
 
+                        ConnectionMessages(vpnState)
                         Spacer(modifier = Modifier.height(24.dp))
 
                         SelectedProfileCard(
@@ -345,6 +361,13 @@ class HomeFragment : Fragment() {
                     .padding(bottom = 16.dp, start = 24.dp, end = 24.dp)
             )
         }
+    }
+
+    @Composable
+    private fun ConnectionMessages(state: VortexVpnService.VPNState) {
+        if (state != VortexVpnService.VPNState.CONNECTED) return
+        val current = notices ?: return
+        ConnectionNoticeCard(current.ssh, current.proxy)
     }
 
     @Composable
@@ -726,5 +749,46 @@ class HomeFragment : Fragment() {
         intent2.action = VortexVpnService.ACTION_START
         intent2.putExtra("always-on", false)
         requireContext().startForegroundService(intent2)
+    }
+}
+
+@Composable
+internal fun ConnectionNoticeCard(ssh: String, proxy: String) {
+    val entries = listOf(
+        R.string.ssh_server_notice to ssh,
+        R.string.proxy_server_notice to proxy
+    ).filter { it.second.isNotEmpty() }
+    if (entries.isEmpty()) return
+    var expanded by remember(ssh, proxy) { mutableStateOf(false) }
+    Card(
+        onClick = { expanded = true },
+        modifier = Modifier.fillMaxWidth().padding(top = 10.dp)
+    ) {
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+            entries.forEach { (title, text) ->
+                Text(stringResource(title), style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary)
+                Text(text, style = MaterialTheme.typography.bodyMedium, maxLines = 2,
+                    overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
+    if (expanded) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { expanded = false },
+            properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    entries.forEach { (title, text) ->
+                        Text(stringResource(title), style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.primary)
+                        Text(text, modifier = Modifier.padding(vertical = 8.dp))
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { expanded = false }) { Text(stringResource(android.R.string.ok)) }
+            }
+        )
     }
 }

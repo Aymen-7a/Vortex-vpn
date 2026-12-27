@@ -483,6 +483,7 @@ public class LocalTunnelEngine {
     private final AtomicLong payloadRetryAfterMs = new AtomicLong();
     private final AtomicBoolean payloadForbidden = new AtomicBoolean();
     private final AtomicBoolean tunnelVerified = new AtomicBoolean(false);
+    private volatile String proxyNotice = "";
     private final AtomicBoolean firstConnectLogged = new AtomicBoolean(false);
     private final AtomicBoolean reconnectingPaused = new AtomicBoolean(false);
     private final AtomicBoolean reconnectNotified = new AtomicBoolean(false);
@@ -541,6 +542,7 @@ public class LocalTunnelEngine {
         public final String responseLayer;
         public final String wsVerificationResult;
         public final int requestNumber;
+        private final String notice;
 
         public HandshakeResult(boolean isWebSocketFramed, int finalStatusCode) {
             this(isWebSocketFramed, finalStatusCode, "HTTP/1.1", "ORIGIN", isWebSocketFramed ? "RFC6455_VERIFIED" : "RAW_STREAM");
@@ -552,6 +554,13 @@ public class LocalTunnelEngine {
 
         HandshakeResult(boolean isWebSocketFramed, int finalStatusCode, String httpVersion,
                         String responseLayer, String wsVerificationResult, int requestNumber) {
+            this(isWebSocketFramed, finalStatusCode, httpVersion, responseLayer, wsVerificationResult,
+                    requestNumber, null);
+        }
+
+        HandshakeResult(boolean isWebSocketFramed, int finalStatusCode, String httpVersion,
+                        String responseLayer, String wsVerificationResult, int requestNumber, String validatedHeader) {
+            this.notice = isWebSocketFramed ? "" : TunnelNotice.proxy(validatedHeader);
             this.requestNumber = requestNumber;
             this.isWebSocketFramed = isWebSocketFramed;
             this.finalStatusCode = finalStatusCode;
@@ -816,6 +825,10 @@ public class LocalTunnelEngine {
 
     public boolean isTunnelVerified() {
         return tunnelVerified.get();
+    }
+
+    public String getVerifiedProxyNotice() {
+        return isRunning && tunnelVerified.get() ? proxyNotice : "";
     }
 
     public TunnelState getTunnelState() {
@@ -1434,6 +1447,7 @@ public class LocalTunnelEngine {
                 rejectedConnections
         );
         isRunning = true;
+        proxyNotice = "";
         firstHandshakeCompleted.set(false);
         payloadMilestone.set(0);
         payloadRetryAfterMs.set(0L);
@@ -1479,6 +1493,7 @@ public class LocalTunnelEngine {
     public void stop() {
         transitionState(TunnelState.CLOSING);
         isRunning = false;
+        proxyNotice = "";
         reconnectingPaused.set(true);
         drainWarmPool();
         ServerSocket srv = serverSocket;
@@ -1802,7 +1817,7 @@ public class LocalTunnelEngine {
                                     : proxyHandshakeTimeoutMs;
                             remoteSocket.setSoTimeout(probeProxyTimeoutMs);
                             try {
-                                performHttpProxyConnect(remoteSocket, proxyInfo, serverHost, serverPort, shouldLogVerbose);
+                                finalHsResult = performHttpProxyConnect(remoteSocket, proxyInfo, serverHost, serverPort, shouldLogVerbose);
                                 transitionState(TunnelState.PROXY_TUNNEL_ESTABLISHED);
                             } catch (Exception proxyConnectErr) {
                                 if (dedicatedStream()) throw proxyConnectErr;
@@ -1943,7 +1958,7 @@ public class LocalTunnelEngine {
                             notifyPhase("PROXY_HANDSHAKE");
                             transitionState(TunnelState.PROXY_AUTHENTICATION);
                             remoteSocket.setSoTimeout(proxyHandshakeTimeoutMs);
-                            performHttpProxyConnect(remoteSocket, proxyInfo, serverHost, serverPort, shouldLogVerbose);
+                            finalHsResult = performHttpProxyConnect(remoteSocket, proxyInfo, serverHost, serverPort, shouldLogVerbose);
                             transitionState(TunnelState.PROXY_TUNNEL_ESTABLISHED);
                         }
                         OutputStream remoteOut = wrapFragmentingOutputStreamIfNeeded(remoteSocket.getOutputStream(), true);
@@ -2069,6 +2084,7 @@ public class LocalTunnelEngine {
         reconnectingPaused.set(false);
         reconnectNotified.set(false);
         boolean wasFirst = firstHandshakeCompleted.compareAndSet(false, true);
+        if (wasFirst && isRunning && hsResult != null) proxyNotice = hsResult.notice;
         if (wasFirst || shouldLogVerbose) {
             VortexLogManager.DiagnosticRecord rec = new VortexLogManager.DiagnosticRecord();
             rec.connectionId = connId;
@@ -2239,7 +2255,7 @@ public class LocalTunnelEngine {
                             : proxyHandshakeTimeoutMs;
                     remoteSocket.setSoTimeout(probeProxyTimeoutMs);
                     try {
-                        performHttpProxyConnect(remoteSocket, proxyInfo, serverHost, serverPort, shouldLogVerbose);
+                        finalHsResult = performHttpProxyConnect(remoteSocket, proxyInfo, serverHost, serverPort, shouldLogVerbose);
                     } catch (Exception proxyConnectErr) {
                         closeQuietly(remoteSocket);
                         activeSockets.remove(remoteSocket);
@@ -2321,7 +2337,7 @@ public class LocalTunnelEngine {
                 PushbackInputStream remoteIn = new PushbackInputStream(remoteSocket.getInputStream(), 65536);
                 if (hasProxy && !proxyInfo.isSocks5) {
                     remoteSocket.setSoTimeout(proxyHandshakeTimeoutMs);
-                    performHttpProxyConnect(remoteSocket, proxyInfo, serverHost, serverPort, shouldLogVerbose);
+                    finalHsResult = performHttpProxyConnect(remoteSocket, proxyInfo, serverHost, serverPort, shouldLogVerbose);
                 }
                 OutputStream remoteOut = wrapFragmentingOutputStreamIfNeeded(remoteSocket.getOutputStream(), true);
                 relaySocket = remoteSocket;
@@ -2726,7 +2742,7 @@ public class LocalTunnelEngine {
         dnsCache.clear();
     }
 
-    private void performHttpProxyConnect(Socket socket, RemoteProxyInfo proxyInfo, String targetHost, int targetPort, boolean shouldLogVerbose) throws IOException {
+    private HandshakeResult performHttpProxyConnect(Socket socket, RemoteProxyInfo proxyInfo, String targetHost, int targetPort, boolean shouldLogVerbose) throws IOException {
         if (targetHost.indexOf('\r') >= 0 || targetHost.indexOf('\n') >= 0) {
             throw new TunnelException(ErrorCode.PROXY_CONNECT_REJECTED, "Invalid CONNECT destination");
         }
@@ -2752,12 +2768,12 @@ public class LocalTunnelEngine {
             if (status / 100 != 2 || closesConnection(header)) {
                 throw rejectedStage(status, header);
             }
-            return;
+            return new HandshakeResult(false, status, header.substring(0, 8), "PROXY", "PENDING_CORE_AUTH", 1, header);
         }
 
         PushbackInputStream proxyIn = new PushbackInputStream(socket.getInputStream(), 65536);
         FormattedPayloadResult fp = new FormattedPayloadResult(connectStr, 1, PayloadFinalKind.HTTP_CONNECT, null);
-        consumeHttpHandshakeResponses(proxyIn, fp, shouldLogVerbose);
+        return consumeHttpHandshakeResponses(proxyIn, fp, shouldLogVerbose);
     }
 
     private void performSocks5Handshake(Socket socket, RemoteProxyInfo proxyInfo, String targetHost, int targetPort, boolean shouldLogVerbose) throws IOException {
@@ -3729,7 +3745,9 @@ public class LocalTunnelEngine {
     static int responseStatus(String headers) throws TunnelException {
         int end = headers.indexOf("\r\n");
         String first = end < 0 ? "" : headers.substring(0, end);
-        if (!first.matches("HTTP/1\\.[01] [1-5][0-9][0-9](?:[ \\t].*)?")) {
+        // The reason phrase is opaque octets, including UTF-8 bytes that map
+        // to Unicode line separators when read through ISO-8859-1.
+        if (!first.matches("HTTP/1\\.[01] [1-5][0-9][0-9](?:[ \\t][\\t\\x20-\\x7e\\x80-\\xff]*)?")) {
             throw new TunnelException(ErrorCode.PROXY_CONNECT_REJECTED, "Malformed HTTP status line");
         }
         return Integer.parseInt(first.substring(9, 12));
@@ -3755,7 +3773,7 @@ public class LocalTunnelEngine {
         int status = responseStatus(headers);
         if (verbose) VortexLogManager.log("Payload", "Preface response " + status);
         validatePrefaceResponse(headers, status);
-        return new HandshakeResult(false, status, "HTTP/1.1", "PAYLOAD", "PENDING_CORE_AUTH");
+        return new HandshakeResult(false, status, "HTTP/1.1", "PAYLOAD", "PENDING_CORE_AUTH", 1, headers);
     }
 
     static void validatePrefaceResponse(String headers, int status) throws TunnelException {
@@ -3852,7 +3870,7 @@ public class LocalTunnelEngine {
                     inspectBufferedPostHandshakeStreamForContamination(in, 101);
                 }
                 lastWsVerifyStatus = useRfc6455Framing ? "RFC6455_VERIFIED" : "RAW_101_UPGRADE";
-                return new HandshakeResult(useRfc6455Framing, 101, lastHttpVer, responseLayer, lastWsVerifyStatus);
+                return new HandshakeResult(useRfc6455Framing, 101, lastHttpVer, responseLayer, lastWsVerifyStatus, 1, headerStr);
             }
             boolean isLastRequest = r == expectedRequests - 1;
             boolean rejectedWebSocket = useRfc6455Framing && (isLastRequest || statusCode >= 300);
@@ -3878,7 +3896,7 @@ public class LocalTunnelEngine {
                     if (!waitForNextHttpHeader(remoteSocket, in, 350)) {
                         inspectBufferedPostHandshakeStreamForContamination(in, 200);
                         lastWsVerifyStatus = "TUNNEL_200_EARLY";
-                        return new HandshakeResult(false, 200, lastHttpVer, responseLayer, lastWsVerifyStatus);
+                        return new HandshakeResult(false, 200, lastHttpVer, responseLayer, lastWsVerifyStatus, 1, headerStr);
                     }
                 }
                 continue;
@@ -3908,7 +3926,7 @@ public class LocalTunnelEngine {
                 }
                 inspectBufferedPostHandshakeStreamForContamination(in, statusCode);
                 lastWsVerifyStatus = isConnectMethod ? "CONNECT_200_OK" : "TUNNEL_200_OK";
-                return new HandshakeResult(false, 200, lastHttpVer, responseLayer, lastWsVerifyStatus);
+                return new HandshakeResult(false, 200, lastHttpVer, responseLayer, lastWsVerifyStatus, 1, headerStr);
             }
 
             // 204 No Content, 205 Reset Content, 206 Partial Content do NOT establish a tunnel

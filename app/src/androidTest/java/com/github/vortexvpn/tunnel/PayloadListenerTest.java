@@ -48,7 +48,19 @@ public class PayloadListenerTest {
         exercise(true, "403 Forbidden");
     }
 
+    @Test public void framedPageOverPlainTcp() throws Exception {
+        exercise(false, "403 Forbidden", true);
+    }
+
+    @Test public void framedPageInsideVerifiedListenerTls() throws Exception {
+        exercise(true, "403 Forbidden", true);
+    }
+
     private static void exercise(boolean tls, String status) throws Exception {
+        exercise(tls, status, false);
+    }
+
+    private static void exercise(boolean tls, String status, boolean page) throws Exception {
         assertEquals(35, Build.VERSION.SDK_INT);
         InetAddress local = InetAddress.getByName("127.0.0.1");
         SSLContext context = tls ? loopbackContext() : null;
@@ -81,8 +93,11 @@ public class PayloadListenerTest {
                 client.getOutputStream().write(0x16);
                 assertEquals("GET /first HTTP/1.1\r\nHost: outer.test\r\n\r\n",
                         LocalTunnelEngine.readSingleHttpHeader(peer.getInputStream()));
-                peer.getOutputStream().write(("HTTP/1.1 " + status + "\r\nContent-Length: 3\r\n\r\none")
-                        .getBytes(StandardCharsets.US_ASCII));
+                String body = page ? "<html><body>403 Forbidden</body></html>" : "one";
+                String type = page ? "Content-Type: text/html; charset=UTF-8\r\n" : "";
+                peer.getOutputStream().write(("HTTP/1.1 " + status + "\r\n" + type
+                        + "Content-Length: " + body.length() + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+                peer.getOutputStream().write(body.getBytes(StandardCharsets.US_ASCII));
                 assertEquals("GET /second HTTP/1.1\r\nHost: inner.test\r\n\r\n",
                         LocalTunnelEngine.readSingleHttpHeader(peer.getInputStream()));
                 peer.getOutputStream().write(("HTTP/1.1 101 Switching Protocols\r\n"

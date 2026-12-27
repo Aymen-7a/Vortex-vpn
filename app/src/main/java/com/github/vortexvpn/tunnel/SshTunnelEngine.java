@@ -245,6 +245,11 @@ public class SshTunnelEngine {
 
     public ErrorCode failure() { return failure; }
 
+    // sshSession is assigned only after JSch has completed authentication.
+    public String getServerNotice() {
+        return isRunning ? JschConfigHelper.authenticatedNotice(sshSession) : "";
+    }
+
     public boolean waitForInitialHandshake(long maxWaitMs) {
         try {
             if (!initialHandshakeLatch.await(Math.max(0L, maxWaitMs), java.util.concurrent.TimeUnit.MILLISECONDS)) {

@@ -91,6 +91,21 @@ public class V2RayServicePayloadTest {
     }
 
     @ConscryptMode(ConscryptMode.Mode.OFF)
+    @Test public void independentStaticPageRequiresNativeTrafficAndAuthenticatedHttps() throws Exception {
+        String text = "GET /first HTTP/1.1[crlf]Host: [proxy_host][crlf*2]"
+                + CUSTOM.replace("outer.test", "[proxy_host]");
+        for (String transport : new String[]{"ws", "httpupgrade", "xhttp", "grpc", "splithttp"}) {
+            for (boolean listenerTls : new boolean[]{true, false}) {
+                exercise("vless", transport, true, true, text, transport.equals("splithttp"),
+                        false, listenerTls, "resource-page", "success");
+            }
+        }
+        for (String proof : new String[]{"unexpected", "mismatch", "no-stats"}) {
+            exercise("vless", "ws", false, true, text, false, false, true, "resource-page", proof);
+        }
+    }
+
+    @ConscryptMode(ConscryptMode.Mode.OFF)
     @Test public void listenerAndNativeServerUseSeparateVerifiedTlsSessions() throws Exception {
         String text = "GET /first HTTP/1.1[crlf]Host: [sni][crlf*2]" + CUSTOM;
         for (String transport : new String[]{"ws", "httpupgrade", "xhttp", "grpc", "splithttp"}) {
@@ -273,6 +288,9 @@ public class V2RayServicePayloadTest {
                 boolean verified = proof.equals("success") || proof.equals("fallback");
                 assertEquals(verified, engine.isTunnelVerified());
                 assertEquals(verified, engine.isKeyExchangeVerified());
+                if ("resource-page".equals(outer)) {
+                    assertEquals(verified ? "Payload" : "", engine.getVerifiedProxyNotice());
+                }
             }
         } finally {
             peer.destroyForcibly();

@@ -90,8 +90,15 @@ public final class JschConfigHelper {
         session.setUserInfo(new InteractivePasswordUserInfo(safePass));
     }
 
+    static String authenticatedNotice(Session session) {
+        if (session == null || !session.isConnected()
+                || !(session.getUserInfo() instanceof InteractivePasswordUserInfo info)) return "";
+        return info.notice;
+    }
+
     private static final class InteractivePasswordUserInfo implements UserInfo, UIKeyboardInteractive {
         private final String password;
+        private volatile String notice = "";
 
         InteractivePasswordUserInfo(String password) {
             this.password = password;
@@ -126,6 +133,11 @@ public final class JschConfigHelper {
         public void showMessage(String message) {
             if (message != null && !message.isEmpty()) {
                 VortexLogManager.log("SSH", "Received server banner");
+                if (!notice.isEmpty()) return;
+                String text = TunnelNotice.plain(message);
+                if (password.isEmpty() || (!message.contains(password) && !text.contains(password))) {
+                    notice = text;
+                }
             }
         }
 

@@ -10,8 +10,10 @@ import com.github.vortexvpn.tunnel.LocalTunnelEngine.TunnelException;
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.function.IntConsumer;
+import java.util.regex.Pattern;
 
 /** Negotiate only the outer HTTP hop. The native client still must authenticate and pass data. */
 final class V2RayHandshake {
@@ -135,8 +137,6 @@ final class V2RayHandshake {
                     "Location", "Refresh", "Set-Cookie", "CF-Mitigated")) {
                 return "access policy or challenge";
             }
-            String type = unique(header, "Content-Type");
-            if (type != null && type.toLowerCase(Locale.ROOT).contains("html")) return "HTML error page";
             if (!header.startsWith("HTTP/1.1 ") || hasAny(header, "Upgrade", "Content-Encoding", "Trailer")) {
                 return "unsupported HTTP response";
             }
@@ -149,8 +149,15 @@ final class V2RayHandshake {
             // cannot be the reply to it, even if it looks like a valid 101.
             if (in.available() != 0) return "unexpected data after response";
             return null;
+        } catch (java.io.EOFException truncated) {
+            return "truncated response body";
+        } catch (java.net.SocketTimeoutException timeout) {
+            return "response body timed out";
         } catch (IOException unsafe) {
-            return "incomplete or unsafe response";
+            if (unsafe instanceof TunnelException failure && failure.errorCode == PAYLOAD_HTTP_FORBIDDEN) {
+                return "policy or unrecognized resource page";
+            }
+            return "invalid response framing or content";
         }
     }
 
@@ -190,7 +197,7 @@ final class V2RayHandshake {
 
     private static HandshakeResult ready(int status, int index, String headers) {
         return new HandshakeResult(false, status, headers.substring(0, 8),
-                "PAYLOAD_" + (index + 1), "PENDING_CORE_AUTH", index + 1);
+                "PAYLOAD_" + (index + 1), "PENDING_CORE_AUTH", index + 1, headers);
     }
 
     private static TunnelException invalid() {
@@ -222,8 +229,14 @@ final class V2RayHandshake {
         String encoding = unique(headers, "Transfer-Encoding");
         String size = unique(headers, "Content-Length");
         String type = unique(headers, "Content-Type");
-        if (type != null && type.toLowerCase(Locale.ROOT).contains("text/html")) throw invalid();
-        if (size != null && encoding != null) throw invalid();
+        // Only resourceDenial can pass 403 here, after checking the listener,
+        // request pair, access controls and persistence. A page is never a
+        // tunnel response, nor evidence of a native handshake.
+        boolean page = type != null && type.toLowerCase(Locale.ROOT).contains("html");
+        if (page && (status != 403 || !type.split(";", 2)[0].trim().equalsIgnoreCase("text/html"))) {
+            throw invalid();
+        }
+        if (encoding != null && (size != null || !encoding.equalsIgnoreCase("chunked"))) throw invalid();
         if (head) return;
         if (status == 204 || status == 205) {
             checkEmptyTunnelResponse(headers);
@@ -232,16 +245,17 @@ final class V2RayHandshake {
         DataInputStream data = new DataInputStream(in);
         byte[] buffer;
         int used = 0;
-        if (encoding != null && encoding.equalsIgnoreCase("chunked")) {
+        if (encoding != null) {
             buffer = new byte[LocalTunnelEngine.MAX_STAGE_BODY_DRAIN_BYTES];
             for (int chunks = 0; ; chunks++) {
                 if (chunks > 256) throw invalid();
-                String hex = line(data).split(";", 2)[0].trim();
+                String chunk = line(data);
+                String hex = status == 403 ? chunk : chunk.split(";", 2)[0].trim();
                 if (!hex.matches("[0-9a-fA-F]{1,6}")) throw invalid();
                 int n = Integer.parseInt(hex, 16);
                 if (n == 0) {
                     int trailers = 0;
-                    while (!line(data).isEmpty()) if (++trailers > 32) throw invalid();
+                    while (!line(data).isEmpty()) if (status == 403 || ++trailers > 32) throw invalid();
                     break;
                 }
                 if (n > buffer.length - used) throw invalid();
@@ -253,11 +267,53 @@ final class V2RayHandshake {
             if (size == null || !size.matches("[0-9]{1,6}")) throw invalid();
             used = Integer.parseInt(size);
             if (used > LocalTunnelEngine.MAX_STAGE_BODY_DRAIN_BYTES) throw invalid();
-            if (used == 0) return;
             buffer = new byte[used];
             data.readFully(buffer, 0, used);
         }
-        if (used > 0 && LocalTunnelEngine.isContaminatedChallengeOrHtmlPayload(buffer, 0, used)) throw invalid();
+        if (status == 403) {
+            String text = new String(buffer, 0, used, StandardCharsets.ISO_8859_1).toLowerCase(Locale.ROOT);
+            if (text.indexOf('\0') >= 0 || text.contains("http/") || text.contains("challenge")
+                    || text.contains("captcha") || text.contains("cf-chl-") || text.contains("access denied")
+                    || text.contains("blocked") || text.contains("authentication required")
+                    || (page && !staticResourcePage(text.trim()))) {
+                throw new TunnelException(PAYLOAD_HTTP_FORBIDDEN, "Unrecognized resource page", 403, 0);
+            }
+        }
+        if (!page && used > 0 && LocalTunnelEngine.isContaminatedChallengeOrHtmlPayload(buffer, 0, used)) {
+            throw invalid();
+        }
+    }
+
+    // Discard only a bounded, inert status document. Never render it, follow
+    // links, handle challenges or treat bytes inside the document as HTTP.
+    private static final Pattern NON_STATIC_TAG = Pattern.compile(
+            "<(?!/?(?:html|head|title|body|center|h[1-6]|p|hr|br|b|strong|div|span|pre|small|em)\\s*/?>"
+                    + "|!doctype\\s+html\\s*>|!--)");
+
+    private static final Pattern PRESENTATION = Pattern.compile(
+            "\\s(?:lang|dir|bgcolor|align|color)=(?:\"[#a-z0-9-]{1,32}\"|'[#a-z0-9-]{1,32}')");
+
+    private static boolean staticResourcePage(String page) {
+        String text = PRESENTATION.matcher(page).replaceAll("");
+        if (NON_STATIC_TAG.matcher(text).find()) return false;
+        String doctype = "<!doctype html>";
+        if (text.startsWith(doctype)) text = text.substring(doctype.length()).trim();
+        // Some HTTP servers append padding comments to short status pages.
+        int end = text.indexOf("</html>");
+        if (!text.startsWith("<html>") || end <= 6) return false;
+        int pos = end + 7;
+        while (pos < text.length()) {
+            if (Character.isWhitespace(text.charAt(pos))) {
+                pos++;
+            } else if (text.startsWith("<!--", pos)) {
+                int close = text.indexOf("-->", pos + 4);
+                if (close < 0) return false;
+                pos = close + 3;
+            } else {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static String line(DataInputStream data) throws IOException {

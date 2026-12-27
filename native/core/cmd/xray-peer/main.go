@@ -86,9 +86,9 @@ func relay(front net.Conn, backend string, accepted *atomic.Int32, outer string)
 	switch outer {
 	case "standard":
 		request, response = "", ""
-	case "staged-409", "staged-200", "separate-resources":
+	case "staged-409", "staged-200", "separate-resources", "resource-page":
 		first := "GET /first HTTP/1.1\r\nHost: outer.test\r\n\r\n"
-		if outer == "separate-resources" {
+		if outer == "separate-resources" || outer == "resource-page" {
 			first = strings.Replace(first, "outer.test", "127.0.0.1", 1)
 			request = strings.Replace(request, "outer.test", "127.0.0.1", 1)
 		}
@@ -104,7 +104,14 @@ func relay(front net.Conn, backend string, accepted *atomic.Int32, outer string)
 			// resource on the same loopback listener.
 			status = "403 Forbidden"
 		}
-		if _, err := io.WriteString(front, "HTTP/1.1 "+status+"\r\nContent-Length: 3\r\n\r\none"); err != nil {
+		reply := "HTTP/1.1 " + status + "\r\nContent-Length: 3\r\n\r\none"
+		if outer == "resource-page" {
+			// A public loopback service shares a persistent listener with
+			// an unavailable static page. Each request gets its own reply.
+			page := "<html><head><title>403 Forbidden</title></head><body><h1>403 Forbidden</h1></body></html>"
+			reply = fmt.Sprintf("HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\nContent-Length: %d\r\n\r\n%s", len(page), page)
+		}
+		if _, err := io.WriteString(front, reply); err != nil {
 			return err
 		}
 	case "http":

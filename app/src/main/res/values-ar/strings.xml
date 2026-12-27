@@ -342,6 +342,8 @@
     <string name="no_matching_proxies_subtitle">جرّب البحث بكلمة أخرى أو تغيير التصنيف المحدد</string>
 
     <!-- Cellular Resilience, Airplane Mode IP Hunting & Bottom Status Bar -->
+    <string name="ssh_server_notice">رسالة خادم SSH</string>
+    <string name="proxy_server_notice">رسالة البروكسي</string>
     <string name="quick_popup_connected_title">تم الاتصال بنجاح</string>
     <string name="quick_popup_connected_subtitle">النفق نشط وجاهز لتمرير البيانات</string>
     <string name="quick_popup_failed_retrying_title">فشل الاتصال — جارٍ إعادة المحاولة…</string>

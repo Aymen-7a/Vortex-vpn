@@ -226,6 +226,8 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     private volatile OpenVpnTunnelEngine selectedOpenVpn;
     private volatile int selectedOpenVpnSlot = -1;
     private volatile SshTunnelEngine selectedSsh;
+    private volatile boolean allowSelectedNotices;
+    private volatile ConnectionNotices connectionNotices;
     private volatile ErrorCode setupFailure;
     private volatile long sessionGeneration;
     private final Object verifierLock = new Object();
@@ -1628,7 +1630,31 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         }
     }
 
+    /** A local binder snapshot, never a log entry, notification or saved profile field. */
+    public static final class ConnectionNotices {
+        public final String ssh;
+        public final String proxy;
+
+        private ConnectionNotices(String ssh, String proxy) {
+            this.ssh = ssh;
+            this.proxy = proxy;
+        }
+    }
+
+    private ConnectionNotices selectedNotices() {
+        if (!allowSelectedNotices) return null;
+        SshTunnelEngine ssh = selectedSsh;
+        String banner = ssh == null ? "" : ssh.getServerNotice();
+        String proxy = "";
+        for (LocalTunnelEngine relay : selectedRelays) {
+            proxy = relay.getVerifiedProxyNotice();
+            if (!proxy.isEmpty()) break;
+        }
+        return banner.isEmpty() && proxy.isEmpty() ? null : new ConnectionNotices(banner, proxy);
+    }
+
     private void setStateRaw(VPNState newState) {
+        connectionNotices = newState == VPNState.CONNECTED ? selectedNotices() : null;
         Log.w(TAG, "state: " + newState.name());
         if (newState == VPNState.ESTABLISHING_VPN) {
             VortexLogManager.log("VPN", "Establishing VPN tunnel...");
@@ -1854,6 +1880,8 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         }
         OpenVpnTunnelEngine ovpn = selectedOpenVpn;
         if (ovpn != null) ovpn.stop();
+        allowSelectedNotices = false;
+        connectionNotices = null;
         selectedRelays = Collections.emptyList();
         selectedOpenVpn = null;
         selectedOpenVpnSlot = -1;
@@ -3127,7 +3155,12 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                     config.outbounds.add(outbound);
                 }
 
-                if (idx == 0) selectedRelays = new ArrayList<>(activeTunnelEngines);
+                if (idx == 0) {
+                    selectedRelays = new ArrayList<>(activeTunnelEngines);
+                    allowSelectedNotices = ("ssh".equals(proxy.protocol) || V2RayPayload.supports(proxy.protocol))
+                            && !com.github.vortexvpn.service.sharing.LockedProfileVault.isLockedConfig(proxy.config)
+                            && !com.github.vortexvpn.service.sharing.LockedProfileVault.isLockedConfig(catchAll.config);
+                }
                 idx++;
             }
 
@@ -4569,6 +4602,10 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     }
 
     public class VortexVpnBinder extends Binder {
+
+        public ConnectionNotices getConnectionNotices() {
+            return connectionNotices;
+        }
 
         public VPNState getState() {
             return VortexVpnService.this.vpnState;

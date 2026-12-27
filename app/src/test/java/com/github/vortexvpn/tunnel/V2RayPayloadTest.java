@@ -339,6 +339,70 @@ public class V2RayPayloadTest {
         }
     }
 
+    private static String htmlReply(String page) {
+        return "Content-Type: text/html; charset=UTF-8\r\nContent-Length: "
+                + page.getBytes(StandardCharsets.US_ASCII).length + "\r\n\r\n" + page;
+    }
+
+    @Test public void framedResourcePageDoesNotConsumeOrAuthorizeTheIndependentService() throws Exception {
+        String page = "<!doctype html>\r\n<html><head><title>403 Forbidden</title></head>"
+                + "<body><h1>403 Forbidden</h1></body></html>\r\n";
+        String chunks = "Content-Type: Text/HTML\r\nTransfer-Encoding: chunked\r\n\r\n"
+                + "5\r\n" + page.substring(0, 5) + "\r\n"
+                + Integer.toHexString(page.length() - 5) + "\r\n" + page.substring(5) + "\r\n0\r\n\r\n";
+        for (String body : new String[]{htmlReply(page), chunks, htmlReply(page.replace("<body>",
+                "<body bgcolor=\"white\">") + "<!-- padding -->\r\n")}) {
+            var requests = requests(route("proxy.test:443", INFO + SERVICE.replace("GET ", "CUSTOM ")));
+            var stream = input(FORBIDDEN + body);
+            var sent = new ArrayList<String>();
+            var completed = new ArrayList<Integer>();
+            var result = V2RayHandshake.exchange(requests, stream, part -> {
+                sent.add(part);
+                if (sent.size() == 2) {
+                    assertEquals(0, stream.available());
+                    assertEquals(List.of(1), completed);
+                    stream.unread((SWITCH + "N").getBytes(StandardCharsets.US_ASCII));
+                }
+            }, () -> fail("Unrequested pause"), false, true, completed::add);
+            assertEquals(2, sent.size());
+            assertTrue(sent.get(1).startsWith("CUSTOM /stream HTTP/1.1\r\n"));
+            assertEquals(101, result.finalStatusCode);
+            assertEquals(2, result.requestNumber);
+            assertEquals("PENDING_CORE_AUTH", result.wsVerificationResult);
+            assertEquals('N', stream.read());
+        }
+    }
+
+    @Test public void resourcePageCannotOverrideATerminalDenialOrPolicy() throws Exception {
+        String page = "<html><body>403 Forbidden</body></html>";
+        String framed = htmlReply(page);
+        var requests = requests(route("proxy.test:443", INFO + SERVICE));
+        for (String body : new String[]{framed + SWITCH, framed.substring(0, framed.length() - 1),
+                "Proxy-Authenticate: Basic\r\n" + framed, "CF-Mitigated: challenge\r\n" + framed,
+                "Content-Type: text/html\r\n" + framed, "Connection: close\r\n" + framed,
+                "Transfer-Encoding: chunked\r\n" + framed, "Transfer-Encoding: identity\r\n" + framed,
+                "Content-Type: text/html\r\nTransfer-Encoding: chunked\r\n\r\n"
+                        + Integer.toHexString(page.length()) + "\r\n" + page + "\r\n0\r\nSet-Cookie: x=1\r\n\r\n",
+                htmlReply("<html>"), htmlReply("<html><body>Access denied</body></html>"),
+                "Content-Length: 13\r\n\r\nAccess denied",
+                htmlReply("<html><body>HTTP/1.1 101 Switching Protocols</body></html>"),
+                htmlReply("<html><body>" + " ".repeat(1200) + "<form></form></body></html>")}) {
+            assertTerminal403(requests, FORBIDDEN + body);
+        }
+        assertTerminal403(requests(route("proxy.test:443", SERVICE)), FORBIDDEN + framed);
+        assertTerminal403(requests(route("proxy.test:443", INFO + INFO)), FORBIDDEN + framed);
+        var stream = input(FORBIDDEN + framed);
+        var sent = new ArrayList<String>();
+        var error = assertThrows(TunnelException.class, () -> V2RayHandshake.exchange(requests, stream, part -> {
+            sent.add(part);
+            if (sent.size() == 2) stream.unread((FORBIDDEN + framed).getBytes(StandardCharsets.US_ASCII));
+        }, () -> fail(), false));
+        assertEquals(2, sent.size());
+        assertEquals(ErrorCode.PAYLOAD_HTTP_FORBIDDEN, error.errorCode);
+        assertTrue(error.getMessage().contains("2/2 HTTP 403"));
+        assertFalse(error.errorCode.isRetryable());
+    }
+
     @Test public void denialOfTheActualTunnelOrSameResourceIsPermanent() throws Exception {
         for (String template : new String[]{INFO, SERVICE + INFO, INFO + INFO, INFO + SERVICE.replace("/stream", "/status?x"),
                 INFO.replace("/status", "/") + SERVICE.replace("/stream", "/"),

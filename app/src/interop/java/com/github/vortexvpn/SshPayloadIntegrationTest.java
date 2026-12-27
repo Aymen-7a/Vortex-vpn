@@ -2,8 +2,11 @@ package com.github.vortexvpn;
 
 import static org.junit.Assert.*;
 
+import com.github.vortexvpn.service.VortexVpnService;
+import com.github.vortexvpn.service.VortexVpnService.VPNState;
 import com.github.vortexvpn.tunnel.LocalTunnelEngine;
 import com.github.vortexvpn.tunnel.SshTunnelEngine;
+import com.github.vortexvpn.tunnel.VortexLogManager;
 import com.github.vortexvpn.tunnel.VortexLogManager.ErrorCode;
 import com.github.vortexvpn.tunnel.VortexTunnelSettings;
 import com.github.vortexvpn.xrayconfig.SshSettings;
@@ -23,6 +26,7 @@ import java.net.Proxy;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 @RunWith(RobolectricTestRunner.class)
@@ -36,6 +40,7 @@ public class SshPayloadIntegrationTest {
     @Test public void missingServerBannerIsATransportError() throws Exception { exercise("closed"); }
 
     private static void exercise(String mode) throws Exception {
+        VortexLogManager.clear();
         ProcessBuilder builder = new ProcessBuilder(System.getenv("VORTEX_INTEROP_PEER"));
         builder.environment().clear();
         builder.environment().put("VORTEX_TEST_SSH", mode);
@@ -70,10 +75,13 @@ public class SshPayloadIntegrationTest {
                 assertFalse(ssh.waitForInitialHandshake(10000));
                 assertEquals("reject".equals(mode) ? ErrorCode.SSH_AUTH_REJECTED
                         : ErrorCode.SSH_TRANSPORT_FAILED, ssh.failure());
+                assertEquals("", ssh.getServerNotice());
                 return;
             }
             assertTrue(mode, ssh.waitForInitialHandshake(10000));
             assertNull(ssh.failure());
+            assertEquals("Welcome\nمرحباً", ssh.getServerNotice());
+            if (relay != null) assertEquals("", relay.getVerifiedProxyNotice());
             Proxy proxy = new Proxy(Proxy.Type.SOCKS, new InetSocketAddress("127.0.0.1", socksPort));
             try (Socket conn = new Socket(proxy)) {
                 conn.connect(InetSocketAddress.createUnresolved("echo.test", 7341), 5000);
@@ -85,12 +93,49 @@ public class SshPayloadIntegrationTest {
                 new DataInputStream(conn.getInputStream()).readFully(reply);
                 assertArrayEquals(mode, message, reply);
                 assertTrue(ssh.isAnySessionConnected());
+                if (relay != null) {
+                    assertTrue(relay.getTotalBytesUplink() > 0 && relay.getTotalBytesDownlink() > 0);
+                    relay.markTunnelVerified();
+                    assertEquals("Payload", relay.getVerifiedProxyNotice());
+                }
+                checkBoundMessages(ssh, relay);
             }
         } finally {
             if (ssh != null) ssh.stop();
             if (relay != null) relay.stop();
             peer.getOutputStream().close();
             if (!peer.waitFor(2, TimeUnit.SECONDS)) peer.destroyForcibly();
+            if (ssh != null) assertEquals("", ssh.getServerNotice());
+            if (relay != null) assertEquals("", relay.getVerifiedProxyNotice());
+            String logs = String.join("\n", VortexLogManager.getLogs());
+            assertFalse(logs.contains("Welcome") || logs.contains("مرحباً") || logs.contains("<b>Payload"));
         }
+    }
+
+    private static void checkBoundMessages(SshTunnelEngine ssh, LocalTunnelEngine relay) throws Exception {
+        var service = new VortexVpnService();
+        var binder = (VortexVpnService.VortexVpnBinder) service.onBind(null);
+        var selected = VortexVpnService.class.getDeclaredField("selectedSsh");
+        selected.setAccessible(true);
+        selected.set(service, ssh);
+        var relays = VortexVpnService.class.getDeclaredField("selectedRelays");
+        relays.setAccessible(true);
+        relays.set(service, relay == null ? List.of() : List.of(relay));
+        var allowed = VortexVpnService.class.getDeclaredField("allowSelectedNotices");
+        allowed.setAccessible(true);
+        var state = VortexVpnService.class.getDeclaredMethod("setStateRaw", VPNState.class);
+        state.setAccessible(true);
+        state.invoke(service, VPNState.CONNECTED);
+        assertNull(binder.getConnectionNotices());
+        allowed.setBoolean(service, true);
+        state.invoke(service, VPNState.ESTABLISHING_VPN);
+        assertNull(binder.getConnectionNotices());
+        state.invoke(service, VPNState.CONNECTED);
+        var notices = binder.getConnectionNotices();
+        assertNotNull(notices);
+        assertEquals("Welcome\nمرحباً", notices.ssh);
+        assertEquals(relay == null ? "" : "Payload", notices.proxy);
+        state.invoke(service, VPNState.DISCONNECTED);
+        assertNull(binder.getConnectionNotices());
     }
 }
