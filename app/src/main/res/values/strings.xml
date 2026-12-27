@@ -379,4 +379,5 @@
     <string name="no_action">No</string>
     <string name="wireguard_interface_import_notice">WireGuard uses the VPN app settings for DNS. The local listen port is assigned automatically.</string>
     <string name="download_profile_from_host">Download the profile from %1$s?</string>
+    <string name="tls_alpn_presets">Choose TLS ALPN protocols</string>
 </resources>

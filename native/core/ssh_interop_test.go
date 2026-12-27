@@ -65,7 +65,11 @@ func serveSSH(mode string) error {
 
 func sshEcho(c net.Conn, mode string, config *ssh.ServerConfig) {
 	defer c.Close()
-	c.SetDeadline(time.Now().Add(25 * time.Second))
+	limit := 25 * time.Second
+	if mode == "legacy" && os.Getenv("VORTEX_CI_IDLE_PROOF") == "true" {
+		limit = 7 * time.Minute
+	}
+	c.SetDeadline(time.Now().Add(limit))
 	if mode == "closed" {
 		return
 	}
@@ -100,7 +104,16 @@ func sshEcho(c net.Conn, mode string, config *ssh.ServerConfig) {
 		return
 	}
 	defer server.Close()
-	go ssh.DiscardRequests(reqs)
+	go func() {
+		for req := range reqs {
+			if req.Type == "keepalive@jcraft.com" && req.WantReply {
+				_, _ = io.WriteString(os.Stdout, "SSH_KEEPALIVE\n")
+			}
+			if req.WantReply {
+				_ = req.Reply(false, nil)
+			}
+		}
+	}()
 	for ch := range channels {
 		var request struct {
 			Host       string

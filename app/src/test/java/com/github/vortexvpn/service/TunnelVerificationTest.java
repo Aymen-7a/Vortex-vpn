@@ -2,6 +2,7 @@ package com.github.vortexvpn.service;
 
 import static org.junit.Assert.*;
 
+import com.github.vortexvpn.tunnel.HeartbeatChecks;
 import com.github.vortexvpn.tunnel.LocalTunnelEngine;
 import com.github.vortexvpn.tunnel.OpenVpnTunnelEngine;
 import com.github.vortexvpn.tunnel.V2RayPayload;
@@ -28,6 +29,136 @@ import java.util.concurrent.TimeUnit;
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 33, application = android.app.Application.class)
 public class TunnelVerificationTest {
+    @Test public void activeTrafficCannotDeferTheSelectedProofForever() {
+        var traffic = new VortexVpnService.HeartbeatTraffic();
+        traffic.lastProofAt = 100;
+        traffic.update(55, 66, 0, 0, 30000);
+        assertTrue(traffic.recentlyActive(30099, 8000, 0));
+        assertFalse(traffic.recentlyActive(30100, 8000, 0));
+        traffic.lastProofAt = 30300;
+        assertTrue(traffic.recentlyActive(30301, 8000, 0));
+        assertFalse(traffic.recentlyActive(30301, 8000, 1));
+    }
+
+    @Test public void heartbeatSchedulerCoalescesBurstsAndInvalidatesPreviousNetwork() {
+        var queue = new java.util.ArrayDeque<Runnable>();
+        var checks = new HeartbeatChecks(queue::add);
+        var events = new java.util.ArrayList<String>();
+        checks.request(false, active -> {
+            assertTrue(checks.current(active));
+            events.add("probe");
+            checks.request(false, ignored -> fail("overlapping probe"));
+            checks.request(true, ignored -> fail("intermediate network"));
+            assertFalse(checks.current(active));
+            checks.request(true, refreshed -> {
+                assertTrue(checks.current(refreshed));
+                events.add("refresh");
+            });
+        });
+        for (int i = 0; i < 50; i++) checks.request(false, ignored -> fail("timer pileup"));
+        assertEquals(1, queue.size());
+        queue.remove().run();
+        assertTrue(queue.isEmpty());
+        assertEquals(List.of("probe", "refresh"), events);
+    }
+
+    @Test public void cancelledAndRejectedPulsesCannotBlockANewSession() {
+        var queue = new java.util.ArrayDeque<Runnable>();
+        var reject = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var checks = new HeartbeatChecks(task -> {
+            if (reject.getAndSet(false)) throw new java.util.concurrent.RejectedExecutionException();
+            queue.add(task);
+        });
+        checks.request(false, ticket -> fail());
+        checks.request(false, ticket -> fail());
+        checks.invalidate();
+        queue.remove().run();
+        checks.request(false, ticket -> { throw new IllegalStateException(); });
+        queue.remove().run();
+        boolean[] ran = {false};
+        checks.request(false, ticket -> ran[0] = checks.current(ticket));
+        queue.remove().run();
+        assertTrue(ran[0]);
+    }
+
+    private static com.google.gson.JsonObject runtime(String json) {
+        var config = new Gson().fromJson(json, com.google.gson.JsonObject.class);
+        VortexVpnService.sanitizeXrayV26RemovedFields(config);
+        return config;
+    }
+
+    @Test public void nonDefaultLevelsInheritIdleAndHalfCloseButKeepOverrides() {
+        var json = runtime("{'policy':{'levels':{'0':{'connIdle':86400,'downlinkOnly':120},'4':{'connIdle':700}}},"
+                + "'outbounds':[{'protocol':'vless','settings':{'vnext':[{'users':[{'level':7}]}]}},"
+                + "{'protocol':'trojan','settings':{'servers':[{'level':4}]}}]}");
+        var levels = json.getAsJsonObject("policy").getAsJsonObject("levels");
+        assertEquals(86400, levels.getAsJsonObject("7").get("connIdle").getAsInt());
+        assertEquals(120, levels.getAsJsonObject("7").get("downlinkOnly").getAsInt());
+        assertEquals(700, levels.getAsJsonObject("4").get("connIdle").getAsInt());
+        assertNotSame(levels.get("0"), levels.get("7"));
+    }
+
+    @Test public void chainAndXhttpDownloadKeepTheirOwnSocketOptions() {
+        var json = runtime("{'outbounds':[{'protocol':'vless','streamSettings':{'network':'xhttp',"
+                + "'sockopt':{'dialerProxy':'route','tcpKeepAliveIdle':12},"
+                + "'xHttpSettings':{'extra':{'downloadSettings':{'sockopt':{'tcpUserTimeout':15000}}}}}}]}");
+        var ss = json.getAsJsonArray("outbounds").get(0).getAsJsonObject().getAsJsonObject("streamSettings");
+        var sock = ss.getAsJsonObject("sockopt");
+        assertEquals("route", sock.get("dialerProxy").getAsString());
+        assertEquals(12, sock.get("tcpKeepAliveIdle").getAsInt());
+        assertEquals(4, sock.get("tcpKeepAliveInterval").getAsInt());
+        assertEquals(20000, sock.get("tcpUserTimeout").getAsInt());
+        var down = ss.getAsJsonObject("xHttpSettings").getAsJsonObject("extra")
+                .getAsJsonObject("downloadSettings").getAsJsonObject("sockopt");
+        assertEquals(15000, down.get("tcpUserTimeout").getAsInt());
+        assertEquals(8, down.get("tcpKeepAliveIdle").getAsInt());
+        assertEquals(4, down.get("tcpKeepAliveInterval").getAsInt());
+    }
+
+    @Test public void explicitGrpcTimersAndDisabledTcpKeepaliveArePreserved() {
+        var json = runtime("{'outbounds':[{'protocol':'vmess','streamSettings':{'network':'grpc',"
+                + "'sockopt':{'tcpKeepAliveIdle':-1},'grpcSettings':{'idle_timeout':450,"
+                + "'health_check_timeout':23,'permit_without_stream':true}}}]}");
+        var ss = json.getAsJsonArray("outbounds").get(0).getAsJsonObject().getAsJsonObject("streamSettings");
+        var grpc = ss.getAsJsonObject("grpcSettings");
+        assertEquals(450, grpc.get("idle_timeout").getAsInt());
+        assertEquals(23, grpc.get("health_check_timeout").getAsInt());
+        assertTrue(grpc.get("permit_without_stream").getAsBoolean());
+        assertEquals(-1, ss.getAsJsonObject("sockopt").get("tcpKeepAliveIdle").getAsInt());
+        assertFalse(ss.getAsJsonObject("sockopt").has("tcpKeepAliveInterval"));
+    }
+
+    @Test public void quicAndWireguardKeepaliveRespectUserValues() {
+        for (int seconds : new int[]{-1, 0, 25}) {
+            String setting = seconds < 0 ? "" : "'keepAlivePeriod':" + seconds;
+            var config = runtime("{'outbounds':[{'protocol':'hysteria','streamSettings':"
+                    + "{'network':'hysteria','finalmask':{'quicParams':{" + setting + "}}}}]}");
+            var quic = config.getAsJsonArray("outbounds").get(0).getAsJsonObject()
+                    .getAsJsonObject("streamSettings").getAsJsonObject("finalmask").getAsJsonObject("quicParams");
+            assertEquals(seconds < 0 ? 10 : seconds, quic.get("keepAlivePeriod").getAsInt());
+        }
+        assertEquals(25, new com.github.vortexvpn.xrayconfig.WireguardPeer().keepAlive);
+        assertEquals(0, new Gson().fromJson("{'keepAlive':0}",
+                com.github.vortexvpn.xrayconfig.WireguardPeer.class).keepAlive);
+    }
+
+    @Test public void mixedAlpnOffersTcpAlternativesForThePrefaceOnly() throws Exception {
+        var config = new Gson().fromJson("{'network':'xhttp','security':'tls',"
+                + "'tlsSettings':{'alpn':['h3','h2','http/1.1']}}", StreamSettings.class);
+        String[] source = config.tlsSettings.alpn;
+        VortexVpnService.preparePrefaceTransport(config);
+        assertArrayEquals(new String[]{"h2","http/1.1"}, config.tlsSettings.alpn);
+        assertEquals("h3", source[0]);
+    }
+
+    @Test public void h3OnlyCannotBeSentOverATcpRelay() {
+        var config = new Gson().fromJson("{'network':'xhttp','security':'tls',"
+                + "'tlsSettings':{'alpn':['h3']}}", StreamSettings.class);
+        var error = assertThrows(LocalTunnelEngine.TunnelException.class,
+                () -> VortexVpnService.preparePrefaceTransport(config));
+        assertEquals(ErrorCode.UNSUPPORTED_COMBINATION, error.errorCode);
+    }
+
     private static final PayloadStartup.Progress IDLE =
             new PayloadStartup.Progress(0, false, false, 0, 0, 0);
 

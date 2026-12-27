@@ -44,6 +44,8 @@ public class SshPayloadIntegrationTest {
         ProcessBuilder builder = new ProcessBuilder(System.getenv("VORTEX_INTEROP_PEER"));
         builder.environment().clear();
         builder.environment().put("VORTEX_TEST_SSH", mode);
+        boolean longIdle = "legacy".equals(mode) && "true".equals(System.getenv("VORTEX_CI_IDLE_PROOF"));
+        if (longIdle) builder.environment().put("VORTEX_CI_IDLE_PROOF", "true");
         Process peer = builder.start();
         LocalTunnelEngine relay = null;
         SshTunnelEngine ssh = null;
@@ -93,6 +95,21 @@ public class SshPayloadIntegrationTest {
                 new DataInputStream(conn.getInputStream()).readFully(reply);
                 assertArrayEquals(mode, message, reply);
                 assertTrue(ssh.isAnySessionConnected());
+                // A live SOCKS listener alone says nothing about the remote SSH session.
+                int ticks = longIdle ? 33 : 1;
+                for (int tick = 0; tick < ticks; tick++) {
+                    if (longIdle) TimeUnit.SECONDS.sleep(VortexVpnService.ANTI_IDLE_PULSE_INTERVAL_SECONDS);
+                    ssh.requestMaintenance(false);
+                    long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                    while (!reader.ready() && System.nanoTime() < until) Thread.sleep(10);
+                    assertTrue("SSH peer did not receive a keepalive", reader.ready());
+                    assertEquals("SSH_KEEPALIVE", reader.readLine());
+                }
+                new SecureRandom().nextBytes(message);
+                conn.getOutputStream().write(message);
+                conn.getOutputStream().flush();
+                new DataInputStream(conn.getInputStream()).readFully(reply);
+                assertArrayEquals(mode, message, reply);
                 if (relay != null) {
                     assertTrue(relay.getTotalBytesUplink() > 0 && relay.getTotalBytesDownlink() > 0);
                     relay.markTunnelVerified();

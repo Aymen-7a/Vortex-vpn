@@ -35,6 +35,7 @@ public class VortexTunnelSettings {
 
     @Expose
     public String sni = "";
+    public transient String[] streamAlpn;
 
     @Expose
     public String tlsVersion = "Default";

@@ -59,6 +59,8 @@ public class SshTunnelEngine {
     private ServerSocket socksServerSocket;
     private Thread acceptThread;
     private ExecutorService threadPool;
+    private volatile ExecutorService maintenanceWorker;
+    private volatile HeartbeatChecks maintenance;
     private volatile boolean isRunning = false;
 
     private final Session[] sessionCylinders = new Session[MAX_SSH_CYLINDERS];
@@ -292,6 +294,12 @@ public class SshTunnelEngine {
                 256,
                 null
         );
+        maintenanceWorker = java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+            Thread thread = new Thread(r, "SSH-Heartbeat");
+            thread.setDaemon(true);
+            return thread;
+        });
+        maintenance = new HeartbeatChecks(maintenanceWorker);
         isRunning = true;
 
         VortexLogManager.log("SSH", "Starting V8 SSH SOCKS5 bridge on 127.0.0.1:" + localPort);
@@ -319,6 +327,12 @@ public class SshTunnelEngine {
      */
     public void abortInFlightHandshake() {
         isRunning = false;
+        HeartbeatChecks checks = maintenance;
+        maintenance = null;
+        if (checks != null) checks.invalidate();
+        ExecutorService worker = maintenanceWorker;
+        maintenanceWorker = null;
+        if (worker != null) worker.shutdownNow();
         initialHandshakeLatch.countDown();
         synchronized (activeSockets) {
             for (Socket s : activeSockets) {
@@ -463,8 +477,10 @@ public class SshTunnelEngine {
             }
         });
 
-        session.setServerAliveInterval(8000);
-        session.setServerAliveCountMax(8);
+        // The service sends an SSH global request every 10 seconds. Use
+        // JSch's read timeout as a fallback only if those replies stop.
+        session.setServerAliveInterval(20000);
+        session.setServerAliveCountMax(3);
         connectingSession = session;
         try {
             session.connect(15000);
@@ -622,6 +638,17 @@ public class SshTunnelEngine {
         }
     }
 
+    // Never block the VPN scheduler behind a slow SSH handshake or socket write.
+    public void requestMaintenance(boolean heal) {
+        HeartbeatChecks checks = maintenance;
+        if (!isRunning || checks == null) return;
+        checks.request(heal, ticket -> {
+            if (!isRunning || maintenance != checks || !checks.current(ticket)) return;
+            if (heal) softHealSessionPool();
+            else sendAntiIdlePulse();
+        });
+    }
+
     /**
      * Zero-downtime soft-heal of the SSH session pool:
      * Evicts any disconnected sessions, resets the failure cooldown, and ensures at least one
@@ -659,11 +686,6 @@ public class SshTunnelEngine {
         try {
             synchronized (activeSockets) {
                 activeSockets.removeIf(s -> s == null || s.isClosed());
-                for (Socket s : activeSockets) {
-                    if (s.isConnected()) {
-                        LocalTunnelEngine.configureTcpKeepAlive(s);
-                    }
-                }
             }
             boolean anyAlive = false;
             synchronized (sessionLock) {

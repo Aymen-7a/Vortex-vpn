@@ -32,6 +32,25 @@ import javax.security.auth.x500.X500Principal;
 /** Local-only check of the actual Android socket provider and relay. */
 @RunWith(AndroidJUnit4.class)
 public class PayloadListenerTest {
+    @Test public void keepaliveLeavesConnectedSocketUsableWithoutInjectingBytes() throws Exception {
+        InetAddress loopback = InetAddress.getByName("127.0.0.1");
+        try (ServerSocket server = new ServerSocket(0, 1, loopback);
+             Socket client = new Socket(loopback, server.getLocalPort());
+             Socket peer = server.accept()) {
+            client.setSoTimeout(2500);
+            peer.setSoTimeout(2500);
+            for (int i = 0; i < 10; i++) LocalTunnelEngine.configureTcpKeepAlive(client);
+            assertTrue(client.getKeepAlive());
+            assertTrue(client.getTcpNoDelay());
+            client.getOutputStream().write(123);
+            assertEquals(123, peer.getInputStream().read());
+            peer.getOutputStream().write(234);
+            assertEquals(234, client.getInputStream().read());
+            client.shutdownOutput();
+            assertEquals(-1, peer.getInputStream().read());
+        }
+    }
+
     @Test public void stagedConflictOverPlainTcp() throws Exception {
         exercise(false, "409 Conflict");
     }

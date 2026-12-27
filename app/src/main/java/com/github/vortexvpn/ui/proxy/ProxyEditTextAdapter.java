@@ -34,6 +34,36 @@ public class ProxyEditTextAdapter extends RecyclerView.Adapter<RecyclerView.View
     private final static String TAG = "ProxyEditTextAdapter";
 
     private final ArrayList<Input> inputs;
+    static final List<String> TLS_ALPN_PRESETS = List.of(
+            "h3", "h2", "http/1.1", "h3,h2,http/1.1", "h3,h2", "h2,http/1.1");
+
+    private final java.util.Map<String, List<Input>> networkDrafts = new java.util.HashMap<>();
+    private String currentNetwork = "tcp";
+
+    /** Keep one independent draft per transport. Replaying the select
+     * callbacks would rebuild nested XHTTP inputs and erase their values. */
+    boolean switchNetworkFields(String network) {
+        if (currentNetwork.equals(network)) return true;
+        List<Input> draft = new ArrayList<>();
+        int position = -1;
+        for (int i = 0; i < inputs.size(); ++i) {
+            Input input = inputs.get(i);
+            if ("NETWORK".equals(input.key)) position = i;
+            if (input.key.startsWith("NETWORK_")) draft.add(input);
+        }
+        if (position < 0) return true;
+        networkDrafts.put(currentNetwork, draft);
+        currentNetwork = network;
+        removeInputByPrefix("NETWORK_");
+        List<Input> saved = networkDrafts.remove(network);
+        if (saved == null) return false;
+        if (!saved.isEmpty()) {
+            inputs.addAll(position + 1, saved);
+            notifyItemRangeInserted(position + 1, saved.size());
+        }
+        return true;
+    }
+
     private BiConsumer<String, String> onInputChanged;
 
     public ProxyEditTextAdapter() {
@@ -239,6 +269,12 @@ public class ProxyEditTextAdapter extends RecyclerView.Adapter<RecyclerView.View
                     ClipData clip = ClipData.newPlainText("", input.value);
                     clipman.setPrimaryClip(clip);
                 });
+            } else if (holder.editText.getInputType() == InputType.TYPE_NULL) {
+                // A read-only row may have used this same holder.
+                holder.editText.setOnClickListener(null);
+                holder.editText.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+                holder.editText.setFocusableInTouchMode(true);
+                holder.editText.setFocusable(true);
             }
 
             holder.onTextChanged = () -> {
@@ -256,6 +292,20 @@ public class ProxyEditTextAdapter extends RecyclerView.Adapter<RecyclerView.View
 
             if (input instanceof TextInputGen) {
                 holder.layout.setEndIconOnClickListener(((TextInputGen) input).onClickListener);
+            } else if ("SECURITY_TLS_ALPN".equals(input.key)) {
+                holder.layout.setEndIconMode(TextInputLayout.END_ICON_CUSTOM);
+                holder.layout.setEndIconDrawable(android.R.drawable.arrow_down_float);
+                holder.layout.setEndIconContentDescription(R.string.tls_alpn_presets);
+                holder.layout.setEndIconOnClickListener(v ->
+                        new com.google.android.material.dialog.MaterialAlertDialogBuilder(v.getContext())
+                                .setTitle(R.string.tls_alpn_presets)
+                                .setItems(TLS_ALPN_PRESETS.toArray(new String[0]), (dialog, which) -> {
+                                    if (inputs.contains(input)) setValue(input.key, TLS_ALPN_PRESETS.get(which));
+                                }).show());
+            } else {
+                holder.layout.setEndIconOnClickListener(null);
+                holder.layout.setEndIconMode(TextInputLayout.END_ICON_NONE);
+                holder.layout.setEndIconContentDescription((CharSequence) null);
             }
         }
 

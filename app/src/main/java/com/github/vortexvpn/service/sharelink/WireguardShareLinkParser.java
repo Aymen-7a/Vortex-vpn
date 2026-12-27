@@ -129,7 +129,7 @@ public class WireguardShareLinkParser extends BaseVMessVLessParser {
                     : cleanAllowed.toArray(new String[0]);
 
             String keepAliveParam = firstNonEmpty(query.get("keepalive"), query.get("persistentkeepalive"));
-            peer.keepAlive = keepAliveParam.isEmpty() ? 25 : parseInteger(keepAliveParam, 0, 65535, "keepalive");
+            peer.keepAlive = keepAliveParam.isEmpty() ? WireguardPeer.DEFAULT_KEEPALIVE_SECONDS : parseInteger(keepAliveParam, 0, 65535, "keepalive");
 
             outbound.settings.peers.add(peer);
 

@@ -27,6 +27,135 @@ import org.robolectric.annotation.Config;
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 33, application = android.app.Application.class)
 public class PayloadModeControlTest {
+    private static String vlessConfig(String stream) {
+        return """
+                {"protocol":"vless","settings":{"vnext":[{"address":"server.test","port":443,
+                  "users":[{"id":"test","encryption":"none"}]}]},
+                  "streamSettings":%s,"vortexTunnel":{"sni":"outer.test","useTls":true,"allowInsecure":false}}
+                """.formatted(stream);
+    }
+
+    private static void withEditor(String config, java.util.function.Consumer<VlessActivity> action) {
+        Intent open = new Intent().putExtra("INLINE", true).putExtra("CONFIG", config);
+        try (var controller = Robolectric.buildActivity(VlessActivity.class, open)) {
+            var editor = controller.get();
+            editor.setTheme(R.style.Theme_VortexVPN);
+            controller.create();
+            action.accept(editor);
+        }
+    }
+
+    @Test public void matchingValuesNeverLinkTheThreeHostFields() {
+        String config = vlessConfig("""
+                {"network":"ws","wsSettings":{"host":"server.test","path":"/echo"},
+                "security":"tls","tlsSettings":{"serverName":"server.test","allowInsecure":false}}
+                """);
+        String[] result = {""};
+        withEditor(config, editor -> {
+            var inputs = editor.adapter;
+            EditText card = editor.findViewById(R.id.edit_sni);
+            card.setText("server.test");
+            inputs.setValue("ADDRESS", "other.test");
+            assertEquals("server.test", card.getText().toString());
+            assertEquals("server.test", inputs.getValue("NETWORK_WS_HOST"));
+            assertEquals("server.test", inputs.getValue("SECURITY_TLS_SNI"));
+            card.setText("listener.test");
+            assertEquals("server.test", inputs.getValue("SECURITY_TLS_SNI"));
+            inputs.setValue("SECURITY_TLS_SNI", "native.test");
+            inputs.setValue("NETWORK_WS_HOST", "http.test");
+            assertEquals("listener.test", card.getText().toString());
+            result[0] = new Gson().toJson(editor.buildOutboundConfig(inputs));
+        });
+        withEditor(result[0], editor -> {
+            assertEquals("other.test", editor.adapter.getValue("ADDRESS"));
+            assertEquals("http.test", editor.adapter.getValue("NETWORK_WS_HOST"));
+            assertEquals("native.test", editor.adapter.getValue("SECURITY_TLS_SNI"));
+            assertEquals("listener.test", ((EditText) editor.findViewById(R.id.edit_sni)).getText().toString());
+        });
+    }
+
+    @Test public void clearingANativeNameAndAlpnSurvivesReopening() {
+        String[] saved = {vlessConfig("""
+                {"security":"tls","tlsSettings":{"serverName":"origin.test","alpn":["h2"]}}
+                """)};
+        withEditor(saved[0], editor -> {
+            var inputs = editor.adapter;
+            assertEquals("tcp", inputs.getValue("NETWORK"));
+            inputs.setValue("SECURITY_TLS_SNI", "");
+            inputs.setValue("SECURITY_TLS_ALPN", "");
+            saved[0] = new Gson().toJson(editor.buildOutboundConfig(inputs));
+        });
+        withEditor(saved[0], editor -> {
+            assertEquals("", editor.adapter.getValue("SECURITY_TLS_SNI"));
+            assertEquals("", editor.adapter.getValue("SECURITY_TLS_ALPN"));
+            assertEquals("outer.test", ((EditText) editor.findViewById(R.id.edit_sni)).getText().toString());
+        });
+    }
+
+    @Test public void explicitGrpcKeepaliveAndAuthoritySurviveChangingTransportAndReturning() {
+        String config = vlessConfig("""
+                {"network":"grpc","security":"tls","grpcSettings":{"authority":"authority.test",
+                "idle_timeout":360,"health_check_timeout":23,"permit_without_stream":false}}
+                """);
+        withEditor(config, editor -> {
+            var inputs = editor.adapter;
+            inputs.setValue("NETWORK", "ws");
+            inputs.setValue("NETWORK_WS_HOST", "ws.test");
+            inputs.setValue("NETWORK", "grpc");
+            var out = editor.buildOutboundConfig(inputs);
+            assertEquals("authority.test", out.streamSettings.grpcSettings.authority);
+            assertEquals(Integer.valueOf(360), out.streamSettings.grpcSettings.idleTimeout);
+            assertEquals(Integer.valueOf(23), out.streamSettings.grpcSettings.healthCheckTimeout);
+            assertEquals(Boolean.FALSE, out.streamSettings.grpcSettings.permitWithoutStream);
+            assertEquals(Boolean.FALSE, out.streamSettings.tlsSettings.allowInsecure);
+            inputs.setValue("NETWORK", "ws");
+            assertEquals("ws.test", inputs.getValue("NETWORK_WS_HOST"));
+        });
+    }
+
+    @Test public void alpnPresetsAndCustomTextRoundTripInUserOrder() {
+        assertEquals(java.util.List.of("h3", "h2", "http/1.1", "h3,h2,http/1.1", "h3,h2", "h2,http/1.1"),
+                ProxyEditTextAdapter.TLS_ALPN_PRESETS);
+        withEditor(vlessConfig("{\"network\":\"tcp\",\"security\":\"tls\"}"), editor -> {
+            var inputs = editor.adapter;
+            var options = new java.util.ArrayList<>(ProxyEditTextAdapter.TLS_ALPN_PRESETS);
+            options.add("custom.test,h2");
+            for (String value : options) {
+                inputs.setValue("SECURITY_TLS_ALPN", value);
+                assertArrayEquals(value.split(","), editor.buildOutboundConfig(inputs).streamSettings.tlsSettings.alpn);
+            }
+        });
+    }
+
+    @Test public void tlsDraftRetainsFingerprintValidationAndExplicitEmptyName() {
+        withEditor(vlessConfig("{\"network\":\"tcp\",\"security\":\"tls\"}"), editor -> {
+            var inputs = editor.adapter;
+            inputs.setValue("SECURITY_TLS_FINGERPRINT", "firefox");
+            inputs.setValue("SECURITY_TLS_PINNED_PEER_CERT_SHA256", "test-pin");
+            inputs.setValue("SECURITY_TLS_VERIFY_PEER_CERT_BY_NAME", "expected.test");
+            inputs.setValue("SECURITY_TLS_ALPN", "h3,h2");
+            inputs.setValue("SECURITY", "none");
+            inputs.setValue("SECURITY", "tls");
+            assertEquals("False", inputs.getValue("SECURITY_TLS_ALLOW_INSECURE"));
+            assertEquals("firefox", inputs.getValue("SECURITY_TLS_FINGERPRINT"));
+            assertEquals("test-pin", inputs.getValue("SECURITY_TLS_PINNED_PEER_CERT_SHA256"));
+            assertEquals("expected.test", inputs.getValue("SECURITY_TLS_VERIFY_PEER_CERT_BY_NAME"));
+            assertEquals("h3,h2", inputs.getValue("SECURITY_TLS_ALPN"));
+            assertEquals("", inputs.getValue("SECURITY_TLS_SNI"));
+        });
+    }
+
+    @Test public void trojanDefaultSecurityCreatesEditableAlpnImmediately() {
+        try (var controller = Robolectric.buildActivity(TrojanActivity.class, new Intent().putExtra("INLINE", true))) {
+            var editor = controller.get();
+            editor.setTheme(R.style.Theme_VortexVPN);
+            controller.create();
+            assertEquals("tls", editor.adapter.getValue("SECURITY"));
+            assertTrue(editor.adapter.exists("SECURITY_TLS_ALPN"));
+            assertTrue(editor.adapter.exists("SECURITY_TLS_SNI"));
+        }
+    }
+
     @Test public void v2rayEditor() throws Exception {
         exercise(R.layout.activity_proxy);
         for (String transport : new String[]{"ws", "httpupgrade", "xhttp", "grpc"}) {
@@ -237,7 +366,11 @@ public class PayloadModeControlTest {
                 if (!inputs.getValue("NETWORK_XHTTP_EXTRA").equals(mode)) {
                     inputs.setValue("NETWORK_XHTTP_EXTRA", mode);
                 }
+                inputs.setValue("NETWORK", "ws");
+                inputs.setValue("NETWORK", "xhttp");
+                assertEquals(mode, inputs.getValue("NETWORK_XHTTP_EXTRA"));
                 XHttpSettings up = activity.buildOutboundConfig(inputs).streamSettings.xHttpSettings;
+                assertEquals("packet-up", up.mode);
                 assertEquals("/send", up.path);
                 XHttpExtraSettings extra = new Gson().fromJson(up.extra, XHttpExtraSettings.class);
                 assertEquals("30-40", extra.xPaddingBytes);
