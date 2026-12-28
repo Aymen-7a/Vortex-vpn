@@ -350,12 +350,14 @@ public class V2RayServicePayloadTest {
         // Carry the actual inbound counters across the test process boundary.
         var up = field("verifierUp");
         var down = field("verifierDown");
+        var holdSnapshot = new java.util.concurrent.atomic.AtomicBoolean();
         field("ipcWriter").set(service, new OutputStream() {
             @Override public void write(int b) throws IOException { writer.write(b); }
             @Override public void flush() throws IOException {
                 writer.flush();
                 String[] stats = readPeerEvent(reader, "stats");
                 assertEquals("stats", stats[0]);
+                if (holdSnapshot.getAndSet(false)) return;
                 try {
                     up.setLong(service, Long.parseLong(stats[1]));
                     down.setLong(service, Long.parseLong(stats[2]));
@@ -413,8 +415,40 @@ public class V2RayServicePayloadTest {
                 assertEquals(beforeDown, down.getLong(service));
                 assertTrue((boolean) pulse.invoke(service, port, 0L, targets));
                 assertTrue(up.getLong(service) > beforeUp && down.getLong(service) > beforeDown);
+                Object channel = field("heartbeatRoute").get(service);
+                assertNotNull(channel);
+                beforeUp = up.getLong(service);
+                beforeDown = down.getLong(service);
+                // Drop only the first counter update after a complete response.
+                // The next snapshot must prove both directions on the same connection.
+                holdSnapshot.set(true);
+                assertTrue((boolean) pulse.invoke(service, port, 0L, new String[]{"proof.test"}));
+                assertFalse(holdSnapshot.get());
+                assertSame(channel, field("heartbeatRoute").get(service));
+                assertTrue(up.getLong(service) > beforeUp && down.getLong(service) > beforeDown);
+                // Simulate the peer retiring keep-alive. A new authenticated
+                // route is required, with fresh counters on the same core.
+                var wire = channel.getClass().getDeclaredField("wire");
+                wire.setAccessible(true);
+                ((java.net.Socket) wire.get(channel)).close();
+                assertTrue((boolean) pulse.invoke(service, port, 0L, new String[]{"proof.test"}));
+                assertNotSame(channel, field("heartbeatRoute").get(service));
+                if (mode.equals("fallback")) {
+                    // A valid 204 on the live TLS stream with only old counters
+                    // must fail even when the Android test clock is paused.
+                    field("ipcWriter").set(service, null);
+                    long staleUp = up.getLong(service), staleDown = down.getLong(service);
+                    assertFalse((boolean) pulse.invoke(service, port, 0L, new String[]{"proof.test"}));
+                    assertEquals(staleUp, up.getLong(service));
+                    assertEquals(staleDown, down.getLong(service));
+                    assertNull(field("heartbeatRoute").get(service));
+                }
                 active.close();
                 assertFalse((boolean) pulse.invoke(service, port, 0L, targets));
+                var stop = VortexVpnService.class.getDeclaredMethod("stopKeepAliveHeartbeat");
+                stop.setAccessible(true);
+                stop.invoke(service);
+                assertNull(field("heartbeatRoute").get(service));
             }
             writer.write("stop\n".getBytes(StandardCharsets.US_ASCII));
             writer.flush();

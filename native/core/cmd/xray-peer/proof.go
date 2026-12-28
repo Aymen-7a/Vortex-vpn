@@ -51,15 +51,24 @@ func (p *proofServer) serve(link *transport.Link) {
 	wire := cnc.NewConnection(cnc.ConnectionInputMulti(link.Writer), cnc.ConnectionOutputMulti(link.Reader))
 	secure := tls.Server(wire, p.config)
 	defer secure.Close()
-	req, err := http.ReadRequest(bufio.NewReader(secure))
-	if err != nil {
-		return
+	reader := bufio.NewReader(secure)
+	for {
+		req, err := http.ReadRequest(reader)
+		if err != nil {
+			return
+		}
+		req.Body.Close()
+		if req.Method != "GET" || req.URL.Path != "/generate_204" || req.Host != "proof.test" {
+			return
+		}
+		how := "keep-alive"
+		if req.Close {
+			how = "close"
+		}
+		if _, err := io.WriteString(secure, "HTTP/1.1 "+p.reply+"\r\nConnection: "+how+"\r\nContent-Length: 0\r\n\r\n"); err != nil || req.Close {
+			return
+		}
 	}
-	defer req.Body.Close()
-	if req.Method != "GET" || req.URL.Path != "/generate_204" || req.Host != "proof.test" {
-		return
-	}
-	_, _ = io.WriteString(secure, "HTTP/1.1 "+p.reply+"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
 }
 
 // Use the actual authenticated Xray SOCKS inbound and its counters. Only the

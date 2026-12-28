@@ -33,7 +33,6 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -46,6 +45,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -81,7 +81,7 @@ public class LocalTunnelEngine {
     private static final int HANDSHAKE_READ_TIMEOUT_MS = 12_000;
     public static final int DEFAULT_RELAY_IDLE_TIMEOUT_MS = 180_000;
     public static final int LONG_LIVED_RELAY_IDLE_TIMEOUT_MS = 300_000;
-    public static final int DEFAULT_MAX_IDLE_RENEWALS = 72; // Up to 6 hours for idle SSH/OpenVPN/WS/Gaming TCP streams
+    public static final int DEFAULT_MAX_IDLE_RENEWALS = 480; // At least 24 h at the shortest default relay timeout.
     public static final long WS_KEEPALIVE_INTERVAL_MS = 10_000L;
     public static final long WS_ADAPTIVE_MIN_KEEPALIVE_MS = 6_000L;
     public static final long MAX_WARM_CONNECTION_AGE_MS = 10_000L;
@@ -93,7 +93,10 @@ public class LocalTunnelEngine {
     public static final int KERNEL_TCP_KEEPCNT = 3;
     public static final int KERNEL_TCP_USER_TIMEOUT_MS = 20_000;
     private static final Pattern CONNECTION_HEADER = Pattern.compile("(?im)^Connection:[ \\t]*([^\\r\\n]*)");
-    private static final Pattern SPLITS = Pattern.compile("(?i)\\[(?:split|delay_split|instant_split)\\]");
+    private static final String SPLIT_TOKEN =
+            "\\[(?:split|splitnodelay|instant_split|delay|delay_split|split_delay)\\]";
+    private static final Pattern SPLITS = Pattern.compile("(?i)" + SPLIT_TOKEN);
+    private static final Pattern RANGE = Pattern.compile("([0-9]{1,10})(?:\\s*-\\s*([0-9]{1,10}))?");
     private static final Pattern PROXY_CREDENTIAL = Pattern.compile("(?im)^[ \\t]*Proxy-Authorization[ \\t]*:");
     private static final int MAX_HTTP_HEADER_BYTES = 65_536;
     private static final long MAX_WS_FRAME_PAYLOAD_BYTES = 16L * 1024L * 1024L;
@@ -1168,16 +1171,7 @@ public class LocalTunnelEngine {
                         "Proxy mode is enabled but remote proxy address is invalid");
             }
         }
-        if (useFragment) {
-            int minLen = parseRangeMin(vt.fragmentLength, -1);
-            int maxLen = parseRangeMax(vt.fragmentLength, -1);
-            int minInt = parseRangeMin(vt.fragmentInterval, -1);
-            int maxInt = parseRangeMax(vt.fragmentInterval, -1);
-            if (minLen < 1 || maxLen < minLen || maxLen > 16384 || minInt < 0 || maxInt < minInt || maxInt > 5000) {
-                throw new TunnelException(ErrorCode.PAYLOAD_INVALID,
-                        "Invalid fragmentation parameters: length=" + vt.fragmentLength + ", interval=" + vt.fragmentInterval);
-            }
-        }
+        if (useFragment) validateFragmentSettings(vt);
 
         boolean localProtocol = "ssh".equals(proto) || "openvpn".equals(proto)
                 || "ssh".equals(net) || "openvpn".equals(net);
@@ -1342,7 +1336,7 @@ public class LocalTunnelEngine {
 
     public static boolean isHttpRequestBlock(String block) {
         if (block == null) return false;
-        String clean = block.replaceAll("(?i)\\[(?:split|delay_split|instant_split)\\]", "").trim();
+        String clean = SPLITS.matcher(block).replaceAll("").trim();
         if (clean.isEmpty()) return false;
         String firstLine = clean.contains("\r\n") ? clean.substring(0, clean.indexOf("\r\n")).trim()
                 : (clean.contains("\n") ? clean.substring(0, clean.indexOf("\n")).trim() : clean);
@@ -1356,7 +1350,7 @@ public class LocalTunnelEngine {
 
     public static String extractRequestMethod(String block) {
         if (block == null) return "GET";
-        String clean = block.replaceAll("(?i)\\[(?:split|delay_split|instant_split)\\]", "").trim();
+        String clean = SPLITS.matcher(block).replaceAll("").trim();
         if (clean.isEmpty()) return "GET";
         String firstLine = clean.contains("\r\n") ? clean.substring(0, clean.indexOf("\r\n")).trim()
                 : (clean.contains("\n") ? clean.substring(0, clean.indexOf("\n")).trim() : clean);
@@ -1394,11 +1388,7 @@ public class LocalTunnelEngine {
                 .replace("\n", "\r\n")
                 .replaceAll("\\r\\n[ \\t]+\\r\\n", "\r\n\r\n");
 
-        normalized = Pattern.compile("(?i)(\\r\\n|\\[split\\]|\\[delay_split\\]|\\[instant_split\\]|\\s)+$")
-                .matcher(normalized)
-                .replaceFirst("");
-
-        String withoutSplits = normalized.replaceAll("(?i)\\[(?:split|delay_split|instant_split)\\]", "");
+        String withoutSplits = SPLITS.matcher(normalized).replaceAll("").trim();
         String[] blocks = withoutSplits.split("\\r\\n\\r\\n");
         String cleanFinal = withoutSplits.trim();
         for (int i = blocks.length - 1; i >= 0; i--) {
@@ -2430,10 +2420,15 @@ public class LocalTunnelEngine {
             socket.setKeepAlive(true);
         } catch (Exception ignored) {
         }
-        try {
-            socket.setReceiveBufferSize(targetBufSize);
-            socket.setSendBufferSize(targetBufSize);
-        } catch (Exception ignored) {
+        // Explicit SO_RCVBUF/SO_SNDBUF disable Linux's TCP window
+        // autotuning. Keep the fixed sizes on short local hops and when the
+        // user selected turbo, not on normal high-latency cellular links.
+        if (muxTurbo || (socket.getInetAddress() != null && socket.getInetAddress().isLoopbackAddress())) {
+            try {
+                socket.setReceiveBufferSize(targetBufSize);
+                socket.setSendBufferSize(targetBufSize);
+            } catch (Exception ignored) {
+            }
         }
         try {
             // IPTOS_LOWDELAY (0x10) | IPTOS_THROUGHPUT (0x08) = 0x18 for Wi-Fi WMM & cellular low-latency queuing
@@ -3114,8 +3109,7 @@ public class LocalTunnelEngine {
             methods.add("GET");
             return methods;
         }
-        String clean = formattedPayload
-                .replaceAll("(?i)(\\[split\\]|\\[delay_split\\]|\\[instant_split\\])", "")
+        String clean = SPLITS.matcher(formattedPayload).replaceAll("")
                 .replaceAll("\\r\\n[ \\t]+\\r\\n", "\r\n\r\n");
         String[] blocks = clean.split("\\r\\n\\r\\n");
         for (String block : blocks) {
@@ -3216,19 +3210,18 @@ public class LocalTunnelEngine {
 
         // Check if the payload ends with a split marker inside the final CRLFCRLF (e.g. "Upgrade: Websocket\r\n[split]\r\n")
         String endTerminatorSplitTag = "";
-        Matcher endSplitMatcher = Pattern.compile("(?i)(?<!\\r\\n)\\r\\n(\\[(?:split|delay_split|instant_split)\\])\\r\\n\\s*$").matcher(p);
+        Matcher endSplitMatcher = Pattern.compile("(?i)(?<!\\r\\n)\\r\\n(" + SPLIT_TOKEN + ")\\r\\n\\s*$").matcher(p);
         if (endSplitMatcher.find()) {
             endTerminatorSplitTag = endSplitMatcher.group(1);
         }
 
         // Strip trailing CRLFs and trailing split tags at the very end of the payload
-        Pattern trailingSplitOrCrlf = Pattern.compile("(?i)(\\r\\n|\\[split\\]|\\[delay_split\\]|\\[instant_split\\]|\\s)+$");
-        p = trailingSplitOrCrlf.matcher(p).replaceFirst("");
+        p = trimTrailingSplits(p);
 
         // Locate the start of the final HTTP request block (after the last \r\n\r\n or \r\n[split]\r\n).
         // If a trailing block is NOT a full HTTP request (e.g., "[split]HTTP/1.1" at the end of Payload ENHANCED),
         // preserve it in trailingNonRequestSuffix and target the real preceding HTTP request block as finalBlock!
-        Pattern reqBoundary = Pattern.compile("(?i)\\r\\n(?:\\s*\\[(?:split|delay_split|instant_split)\\]\\s*)*\\r\\n");
+        Pattern reqBoundary = Pattern.compile("(?i)\\r\\n(?:[ \\t]*" + SPLIT_TOKEN + "[ \\t]*)*+\\r\\n");
         List< int[] > boundaries = new ArrayList<>();
         Matcher boundaryMatcher = reqBoundary.matcher(p);
         while (boundaryMatcher.find()) {
@@ -3398,37 +3391,48 @@ public class LocalTunnelEngine {
         return null;
     }
 
-    private void sendPayload(OutputStream out, String payload) throws IOException, InterruptedException {
+    // Strip only the suffix, without a recursive regex on a long sequence of markers.
+    private static String trimTrailingSplits(String payload) {
+        int end = payload.length();
         Matcher matcher = SPLITS.matcher(payload);
-
-        int lastIndex = 0;
-        while (matcher.find()) {
-            String segment = payload.substring(lastIndex, matcher.start());
-            String delimiter = matcher.group();
-            lastIndex = matcher.end();
-
-            if (!segment.isEmpty()) {
-                writeSegment(out, segment);
-            }
-
-            if ("[instant_split]".equalsIgnoreCase(delimiter)) {
-                out.flush();
-            } else if ("[delay_split]".equalsIgnoreCase(delimiter)) {
-                out.flush();
-                Thread.sleep(80);
-            } else {
-                // Standard [split]: flush immediately; in Max Turbo mode emit segment with 0ms delay
-                out.flush();
-                if (!isMuxTurboEnabled()) {
-                    Thread.sleep(1);
-                }
-            }
+        while (end > 0) {
+            if (Character.isWhitespace(payload.charAt(end - 1))) {
+                end--;
+            } else if (payload.charAt(end - 1) == ']') {
+                int start = payload.lastIndexOf('[', end - 1);
+                if (start < 0 || !matcher.region(start, end).matches()) break;
+                end = start;
+            } else break;
         }
+        return payload.substring(0, end);
+    }
 
-        if (lastIndex < payload.length()) {
-            writeSegment(out, payload.substring(lastIndex));
+    private void sendPayload(OutputStream out, String payload) throws IOException, InterruptedException {
+        sendPayload(out, payload, () -> Thread.sleep(1000L));
+    }
+
+    void sendPayload(OutputStream out, String payload, V2RayTemplate.Delay delay)
+            throws IOException, InterruptedException {
+        // Legacy and native profiles share write timing. Empty pieces (including a
+        // trailing marker) must never create a sleep, a write or an extra request.
+        Matcher matcher = SPLITS.matcher(payload);
+        boolean sent = false, pendingDelay = false;
+        int offset = 0;
+        while (true) {
+            boolean found = matcher.find();
+            int end = found ? matcher.start() : payload.length();
+            if (end > offset) {
+                if (sent && pendingDelay) delay.waitOneSecond();
+                writeSegment(out, payload.substring(offset, end));
+                sent = true;
+                pendingDelay = false;
+            }
+            if (!found) break;
+            String token = matcher.group();
+            pendingDelay |= "[delay]".equalsIgnoreCase(token) || "[delay_split]".equalsIgnoreCase(token)
+                    || "[split_delay]".equalsIgnoreCase(token);
+            offset = matcher.end();
         }
-        out.flush();
     }
 
     private void writeSegment(OutputStream out, String segment) throws IOException, InterruptedException {
@@ -3495,17 +3499,18 @@ public class LocalTunnelEngine {
 
     public static void sendFragmented(OutputStream out, byte[] data, VortexTunnelSettings settings) throws IOException, InterruptedException {
         int offset = 0;
-        Random rnd = new Random();
-        int minLen = Math.max(1, parseRangeMin(settings.fragmentLength, 100));
-        int maxLen = Math.max(minLen, parseRangeMax(settings.fragmentLength, 200));
-        int minInterval = Math.max(0, parseRangeMin(settings.fragmentInterval, 10));
-        int maxInterval = Math.max(minInterval, parseRangeMax(settings.fragmentInterval, 20));
+        validateFragmentSettings(settings);
+        ThreadLocalRandom rnd = ThreadLocalRandom.current();
+        int minLen = parseRangeMin(settings.fragmentLength, -1);
+        int maxLen = parseRangeMax(settings.fragmentLength, -1);
+        int minInterval = parseRangeMin(settings.fragmentInterval, -1);
+        int maxInterval = parseRangeMax(settings.fragmentInterval, -1);
         int sniSplitOffset = findTlsClientHelloSniSplitOffset(data);
 
         while (offset < data.length) {
             int span = (maxLen > minLen) ? (maxLen - minLen + 1) : 1;
             int chunkSize = minLen + rnd.nextInt(span);
-            if (offset + chunkSize > data.length) {
+            if (chunkSize > data.length - offset) {
                 chunkSize = data.length - offset;
             }
             if (sniSplitOffset > offset && offset + chunkSize > sniSplitOffset) {
@@ -3541,7 +3546,7 @@ public class LocalTunnelEngine {
         private final boolean tlsHelloMode;
         private final int startPacket;
         private final int endPacket;
-        private int packetCount = 0;
+        private long packetCount;
         private boolean tlsHelloFragmented = false;
 
         public FragmentingOutputStream(OutputStream out, VortexTunnelSettings settings) {
@@ -3562,11 +3567,12 @@ public class LocalTunnelEngine {
 
         @Override
         public synchronized void write(byte[] b, int off, int len) throws IOException {
-            if (len <= 0) return;
+            if (off < 0 || len < 0 || off > b.length - len) throw new IndexOutOfBoundsException();
+            if (len == 0) return;
             packetCount++;
             boolean shouldFragment = false;
             if (tlsHelloMode) {
-                if (!tlsHelloFragmented && (isTlsClientHelloRecord(b, off, len) || packetCount == 1)) {
+                if (!tlsHelloFragmented && isTlsClientHelloRecord(b, off, len)) {
                     shouldFragment = true;
                     tlsHelloFragmented = true;
                 }
@@ -3575,8 +3581,7 @@ public class LocalTunnelEngine {
             }
 
             if (shouldFragment && len > 1) {
-                byte[] slice = new byte[len];
-                System.arraycopy(b, off, slice, 0, len);
+                byte[] slice = off == 0 && len == b.length ? b : java.util.Arrays.copyOfRange(b, off, off + len);
                 try {
                     sendFragmented(out, slice, settings);
                 } catch (InterruptedException ie) {
@@ -3590,6 +3595,7 @@ public class LocalTunnelEngine {
 
         @Override
         public synchronized void write(int b) throws IOException {
+            packetCount++;
             out.write(b);
         }
 
@@ -4711,7 +4717,7 @@ public class LocalTunnelEngine {
         final AtomicLong streamUplinkBytes = new AtomicLong(0L);
         final AtomicLong streamDownlinkBytes = new AtomicLong(0L);
         final AtomicBoolean streamKeyExchangeRecorded = new AtomicBoolean(false);
-        final int allowedRenewals = Math.max(DEFAULT_MAX_IDLE_RENEWALS, this.maxIdleRenewals);
+        final int allowedRenewals = this.maxIdleRenewals;
 
         Thread wsKeepAlive = new Thread(() -> {
             byte[] maskKey = new byte[4];
@@ -5125,28 +5131,42 @@ public class LocalTunnelEngine {
                 .replaceAll(Matcher.quoteReplacement(replacement));
     }
 
-    public static int parseRangeMin(String rangeStr, int defaultVal) {
-        if (rangeStr == null || rangeStr.isEmpty()) return defaultVal;
-        try {
-            if (rangeStr.contains("-")) {
-                return Integer.parseInt(rangeStr.split("-")[0].trim());
-            }
-            return Integer.parseInt(rangeStr.trim());
-        } catch (Exception e) {
-            return defaultVal;
+    private static void validateFragmentSettings(VortexTunnelSettings settings) throws TunnelException {
+        if (!validRange(settings.fragmentLength, 1, 16384)
+                || !validRange(settings.fragmentInterval, 0, 5000)
+                || !validFragmentPackets(settings.fragmentPackets)) {
+            throw new TunnelException(ErrorCode.PAYLOAD_INVALID, "Invalid fragmentation range");
         }
     }
 
-    public static int parseRangeMax(String rangeStr, int defaultVal) {
-        if (rangeStr == null || rangeStr.isEmpty()) return defaultVal;
+    public static boolean validFragmentPackets(String value) {
+        String packets = value == null ? "" : value.trim();
+        return packets.isEmpty() || "tlshello".equalsIgnoreCase(packets)
+                || validRange(packets, 1, Integer.MAX_VALUE);
+    }
+
+    public static boolean validRange(String text, int min, int max) {
+        int lo = parseRangeMin(text, -1), hi = parseRangeMax(text, -1);
+        return lo >= min && hi >= lo && hi <= max;
+    }
+
+    private static int rangePart(String text, int fallback, boolean upper) {
+        if (text == null) return fallback;
+        Matcher range = RANGE.matcher(text.trim());
+        if (!range.matches()) return fallback;
         try {
-            if (rangeStr.contains("-")) {
-                return Integer.parseInt(rangeStr.split("-")[1].trim());
-            }
-            return Integer.parseInt(rangeStr.trim());
-        } catch (Exception e) {
-            return defaultVal;
+            return Integer.parseInt(range.group(upper && range.group(2) != null ? 2 : 1));
+        } catch (NumberFormatException ignored) {
+            return fallback;
         }
+    }
+
+    public static int parseRangeMin(String rangeStr, int defaultVal) {
+        return rangePart(rangeStr, defaultVal, false);
+    }
+
+    public static int parseRangeMax(String rangeStr, int defaultVal) {
+        return rangePart(rangeStr, defaultVal, true);
     }
 
     private void shutdownOutputQuietly(Socket socket) {

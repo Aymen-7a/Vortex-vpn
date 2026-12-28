@@ -198,10 +198,12 @@ public class TunnelVerificationTest {
         var traffic = new VortexVpnService.HeartbeatTraffic();
         traffic.verified("www.google.com", 1000);
         assertEquals(2, traffic.preferredTarget);
-        for (long now = 2000; now < 31_000; now += 1000) {
+        for (long now = 2000; now < 16_000; now += 1000) {
             traffic.update(now, now, 0, 0, now);
             assertTrue(traffic.recentlyActive(now, 8000, 0));
         }
+        assertFalse(traffic.recentlyActive(16_000, 8000, 0));
+        // Continue asserting the previous 30-second ceiling too.
         assertFalse(traffic.recentlyActive(31_000, 8000, 0));
         assertEquals(1000, traffic.lastProofAt);
         traffic.verified("cp.cloudflare.com", 32_000);
@@ -211,6 +213,34 @@ public class TunnelVerificationTest {
         traffic.reset();
         assertEquals(0, traffic.preferredTarget);
         assertEquals(0, traffic.lastProofAt);
+    }
+
+    @Test public void oneDayCadenceSeparatesTunneledProofFromOrdinaryTraffic() {
+        long tick = 1000L * VortexVpnService.ANTI_IDLE_PULSE_INTERVAL_SECONDS;
+        assertEquals(5000, tick);
+        assertTrue(tick >= VortexVpnService.HEARTBEAT_MIN_EVAL_INTERVAL_MS);
+        assertTrue((long) LocalTunnelEngine.DEFAULT_MAX_IDLE_RENEWALS
+                * LocalTunnelEngine.DEFAULT_RELAY_IDLE_TIMEOUT_MS >= 86_400_000L);
+        for (boolean otherTraffic : new boolean[]{false, true}) {
+            var traffic = new VortexVpnService.HeartbeatTraffic();
+            traffic.verified("www.google.com", 1000);
+            long proofs = 0;
+            for (long elapsed = tick; elapsed <= 86_400_000L; elapsed += tick) {
+                long now = 1000 + elapsed;
+                long bytes = otherTraffic ? 2 * elapsed : elapsed;
+                traffic.update(bytes, bytes, elapsed, elapsed, now);
+                assertTrue(now - traffic.lastProofAt <= 15_000);
+                boolean skip = traffic.recentlyActive(now,
+                        VortexVpnService.ANTI_IDLE_QUIET_WINDOW_MS, 0);
+                assertEquals(otherTraffic && elapsed % 15_000 != 0, skip);
+                assertFalse(traffic.recentlyActive(now, VortexVpnService.ANTI_IDLE_QUIET_WINDOW_MS, 1));
+                if (!skip) {
+                    traffic.verified("www.google.com", now, now + 250);
+                    proofs++;
+                }
+            }
+            assertEquals(otherTraffic ? 5760 : 17280, proofs);
+        }
     }
 
     @Test public void heartbeatCoalescesTicksAndSupersedesOldRouteWithoutBlocking() {

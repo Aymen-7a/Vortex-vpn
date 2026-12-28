@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/miekg/dns"
@@ -32,13 +33,8 @@ func (t *tunnel) resolve(ctx context.Context, network, host string) ([]netip.Add
 		if (kind == dns.TypeA && !v4) || (kind == dns.TypeAAAA && !v6) {
 			continue
 		}
-		for _, ns := range t.resolvers {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			if result := t.query(ctx, ns, name, kind); len(result) > 0 {
-				return result, nil
-			}
+		if result := t.lookup(ctx, dnsKey{strings.ToLower(name), kind}); len(result) > 0 {
+			return result, nil
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -47,9 +43,108 @@ func (t *tunnel) resolve(ctx context.Context, network, host string) ([]netip.Add
 	return nil, errResolution
 }
 
+// One cache per authenticated virtual interface. No names cross reconnects,
+// no negative/stale results, no external resolver and no unbounded growth.
+type dnsKey struct {
+	name string
+	kind uint16
+}
+type dnsEntry struct {
+	ready  chan struct{}
+	retry  bool // The resolving caller left before the query completed.
+	ips    []netip.Addr
+	expiry time.Time
+}
+type dnsCache struct {
+	mu      sync.Mutex
+	records map[dnsKey]*dnsEntry
+}
+
+const dnsCacheCapacity = 256
+
+func (t *tunnel) lookup(ctx context.Context, key dnsKey) []netip.Addr {
+	cache := &t.dns
+	for ctx.Err() == nil && t.ctx.Err() == nil {
+		cache.mu.Lock()
+		if cache.records == nil {
+			cache.records = make(map[dnsKey]*dnsEntry)
+		}
+		if entry := cache.records[key]; entry != nil {
+			if ready := entry.ready; ready != nil {
+				cache.mu.Unlock()
+				select {
+				case <-ctx.Done():
+					return nil
+				case <-t.ctx.Done():
+					return nil
+				case <-ready:
+					if ctx.Err() != nil || t.ctx.Err() != nil {
+						return nil
+					}
+					// Uncached results (zero TTL or failure) apply to the
+					// current transaction only. A canceled leader is retried.
+					if !entry.retry && entry.expiry.IsZero() {
+						return entry.ips
+					}
+					continue
+				}
+			}
+			if time.Now().Before(entry.expiry) {
+				cache.mu.Unlock()
+				return entry.ips
+			}
+			delete(cache.records, key)
+		}
+		if len(cache.records) >= dnsCacheCapacity {
+			for k, v := range cache.records {
+				if v.ready == nil {
+					delete(cache.records, k)
+					break
+				}
+			}
+		}
+		if len(cache.records) >= dnsCacheCapacity {
+			// All slots busy. Preserve normal resolution without caching.
+			cache.mu.Unlock()
+			ips, _ := t.lookupServers(ctx, key)
+			return ips
+		}
+		entry := &dnsEntry{ready: make(chan struct{})}
+		cache.records[key] = entry
+		cache.mu.Unlock()
+
+		ips, expiry := t.lookupServers(ctx, key)
+		cache.mu.Lock()
+		entry.retry = ctx.Err() != nil
+		entry.ips = ips
+		if len(ips) > 0 && time.Now().Before(expiry) {
+			entry.expiry = expiry
+		} else {
+			delete(cache.records, key)
+		}
+		close(entry.ready)
+		entry.ready = nil
+		cache.mu.Unlock()
+		return ips
+	}
+	return nil
+}
+
+func (t *tunnel) lookupServers(ctx context.Context, key dnsKey) ([]netip.Addr, time.Time) {
+	for _, ns := range t.resolvers {
+		if ctx.Err() != nil || t.ctx.Err() != nil {
+			break
+		}
+		if ips, expiry := t.query(ctx, ns, key.name, key.kind); len(ips) > 0 {
+			return ips, expiry
+		}
+	}
+	return nil, time.Time{}
+}
+
 // A packet sent immediately after CONNECTED can be lost while the far end
 // brings up its routes. Retry DNS only. Never replay application data.
-func (t *tunnel) query(ctx context.Context, server netip.Addr, name string, kind uint16) []netip.Addr {
+func (t *tunnel) query(ctx context.Context, server netip.Addr, name string, kind uint16) ([]netip.Addr, time.Time) {
 	for attempt := 0; attempt < 3 && ctx.Err() == nil; attempt++ {
 		tcp := attempt == 2
 		timeout := 1500 * time.Millisecond
@@ -65,18 +160,23 @@ func (t *tunnel) query(ctx context.Context, server netip.Addr, name string, kind
 		if !answer.Response || answer.Rcode != dns.RcodeSuccess || len(answer.Question) != 1 ||
 			answer.Question[0].Qclass != dns.ClassINET || answer.Question[0].Qtype != kind ||
 			!strings.EqualFold(answer.Question[0].Name, name) {
-			return nil
+			return nil, time.Time{}
 		}
 		if answer.Truncated {
 			if tcp {
-				return nil
+				return nil, time.Time{}
 			}
 			attempt = 1 // immediately retry the complete query over tunneled TCP
 			continue
 		}
-		return resolvedIPs(answer.Answer, name, kind)
+		// Use a conservative TTL covering the complete CNAME chain.
+		ttl := uint32(60)
+		for _, rr := range answer.Answer {
+			ttl = min(ttl, rr.Header().Ttl)
+		}
+		return resolvedIPs(answer.Answer, name, kind), time.Now().Add(time.Duration(ttl) * time.Second)
 	}
-	return nil
+	return nil, time.Time{}
 }
 
 func (t *tunnel) exchangeDNS(ctx context.Context, server netip.Addr, q *dns.Msg, tcp bool, timeout time.Duration) (*dns.Msg, error) {

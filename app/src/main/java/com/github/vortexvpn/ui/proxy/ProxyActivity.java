@@ -449,6 +449,7 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
             if (switchFragment != null && switchFragment.isChecked()) {
                 String fragLen = editFragLength.getText() != null ? editFragLength.getText().toString().trim() : "";
                 String fragInt = editFragInterval.getText() != null ? editFragInterval.getText().toString().trim() : "";
+                if (!validateFragmentPackets(editFragPackets)) valid = false;
                 if (!isValidNumericRange(fragLen, 1, 16384)) {
                     editFragLength.setError("Invalid range (e.g. 50-100)");
                     valid = false;
@@ -552,20 +553,14 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
     }
 
     public static boolean isValidNumericRange(String spec, int minAllowed, int maxAllowed) {
-        if (spec == null || spec.trim().isEmpty()) return false;
-        String[] parts = spec.trim().split("-");
-        try {
-            if (parts.length == 1) {
-                int v = Integer.parseInt(parts[0].trim());
-                return v >= minAllowed && v <= maxAllowed;
-            } else if (parts.length == 2) {
-                int min = Integer.parseInt(parts[0].trim());
-                int max = Integer.parseInt(parts[1].trim());
-                return min >= minAllowed && max <= maxAllowed && min <= max;
-            }
-        } catch (NumberFormatException ignored) {
-        }
-        return false;
+        return LocalTunnelEngine.validRange(spec, minAllowed, maxAllowed);
+    }
+
+    static boolean validateFragmentPackets(android.widget.EditText field) {
+        if (field == null) return true;
+        boolean valid = LocalTunnelEngine.validFragmentPackets(field.getText().toString());
+        field.setError(valid ? null : "tlshello / 1 / 1-3");
+        return valid;
     }
 
     protected boolean validateField(String key, String value) {

@@ -1,0 +1,58 @@
+--- a/src/hev-socks5-tunnel.c
++++ b/src/hev-socks5-tunnel.c
+@@ -57,6 +57,13 @@
+
+ static int run;
+ static atomic_int tsync;
++static atomic_int ready;
++
++EXPORT_SYMBOL int
++vortex_hev_ready (void)
++{
++    return atomic_load (&ready);
++}
+
+ static int tun_fd = -1;
+ static int tun_fd_local;
+@@ -888,7 +895,9 @@
+     hev_task_run (task_lwip_timer, lwip_timer_task_entry, NULL);
+
+     WRITE_ONCE (run, 1);
++    atomic_store (&ready, 1);
+     hev_task_system_run ();
++    atomic_store (&ready, 0);
+
+     return 0;
+ }
+--- a/src/hev-main.c
++++ b/src/hev-main.c
+@@ -33,7 +33,6 @@
+     const char *pid_file;
+     const char *log_file;
+     int log_level;
+-    int nofile;
+     int res;
+
+     log_file = hev_config_get_misc_log_file ();
+@@ -57,10 +56,6 @@
+     if (res < 0)
+         goto free_logger;
+
+-    nofile = hev_config_get_misc_limit_nofile ();
+-    res = set_limit_nofile (nofile);
+-    if (res < 0)
+-        LOG_I ("set limit nofile");
+
+     pid_file = hev_config_get_misc_pid_file ();
+     if (pid_file)
+--- a/src/hev-config-const.h
++++ b/src/hev-config-const.h
+@@ -14,7 +14,7 @@
+ #define MINOR_VERSION (21)
+ #define MICRO_VERSION (0)
+
+-#define UDP_BUF_SIZE 1500
++#define UDP_BUF_SIZE 8192
+ #define UDP_POOL_SIZE 512
+ #define UDP_SEND_BATCH 64
+ #define TUN_READ_BATCH 64

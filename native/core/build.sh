@@ -102,6 +102,7 @@ is_so_up_to_date() {
     "$SCRIPT_DIR/go.sum" \
     "$SCRIPT_DIR/main.go" \
     "$SCRIPT_DIR/vortexcore.go" \
+    "$SCRIPT_DIR/hev_stack.go" "$SCRIPT_DIR"/hev/* \
     "$SCRIPT_DIR/openvpn_outbound.go" "$SCRIPT_DIR"/openvpn/*.go \
     "$SCRIPT_DIR"/ovpnwire/*.go "$SCRIPT_DIR"/openvpn/native/* "$SCRIPT_DIR"/openvpn/build.sh \
     "$SCRIPT_DIR/overlays/transport_security.go" \
@@ -132,12 +133,14 @@ build_abi() {
   local out_so="${out_dir}/libvortexcore.so"
   mkdir -p "$out_dir"
 
-  if is_so_up_to_date "$out_so"; then
+  local hev_so="$out_dir/libhev-socks5-tunnel.so"
+  if is_so_up_to_date "$out_so" && [[ -s "$hev_so" ]]; then
     echo "Up-to-date libvortexcore.so for ABI ${abi_dir} (${out_so})"
     return 0
   fi
 
   rm -f "$out_so"
+  NDK="$NDK" bash "$SCRIPT_DIR/hev/build.sh" "$abi_dir" "$out_dir"
 
   echo "Building libvortexcore.so for ABI ${abi_dir} (${target_triple})..."
   export CGO_CFLAGS="-target ${target_triple}21"

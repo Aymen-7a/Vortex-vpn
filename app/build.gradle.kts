@@ -768,6 +768,8 @@ val buildVortexCore by tasks.registering {
   val cppSourceFile = layout.projectDirectory.file("src/main/cpp/vortex_shield_jni.cpp").asFile
   val cppHeaderFile = layout.projectDirectory.file("src/main/cpp/vortex_generated_polymorphic.h").asFile
   inputs.dir(File(srcDir, "overlays"))
+  inputs.dir(File(srcDir, "hev"))
+  inputs.file(File(srcDir, "hev_stack.go"))
   inputs.dir(File(srcDir, "openvpn"))
   inputs.dir(File(srcDir, "ovpnwire"))
   inputs.file(File(srcDir, "openvpn_outbound.go"))
@@ -785,6 +787,9 @@ val buildVortexCore by tasks.registering {
     File(outputRoot, "arm64-v8a/libvortexcore.so"),
     File(outputRoot, "x86_64/libvortexcore.so"),
     File(outputRoot, "armeabi-v7a/libvortexcore.so"),
+    File(outputRoot, "arm64-v8a/libhev-socks5-tunnel.so"),
+    File(outputRoot, "x86_64/libhev-socks5-tunnel.so"),
+    File(outputRoot, "armeabi-v7a/libhev-socks5-tunnel.so"),
     File(outputRoot, "arm64-v8a/libvortex_shield.so"),
     File(outputRoot, "x86_64/libvortex_shield.so"),
     File(outputRoot, "armeabi-v7a/libvortex_shield.so")
@@ -850,6 +855,8 @@ val buildVortexCore by tasks.registering {
 
     val goSrcStamp = maxOf(
       File(srcDir, "vortexcore.go").lastModified(),
+      File(srcDir, "hev_stack.go").lastModified(),
+      File(srcDir, "hev").walkTopDown().filter { it.isFile }.maxOf { it.lastModified() },
       File(srcDir, "openvpn_outbound.go").lastModified(),
       File(srcDir, "openvpn").walkTopDown().filter { it.isFile }.maxOf { it.lastModified() },
       File(srcDir, "ovpnwire").walkTopDown().filter { it.isFile }.maxOf { it.lastModified() },
@@ -867,7 +874,9 @@ val buildVortexCore by tasks.registering {
         throw GradleException("Missing NDK clang compiler for ABI $abiName at: ${ccBin.absolutePath}")
       }
       val builtSo = File(outputRoot, "$abiName/libvortexcore.so")
-      if (!builtSo.isFile || builtSo.length() <= 64L || builtSo.lastModified() < goSrcStamp) {
+      val hevSo = File(outputRoot, "$abiName/libhev-socks5-tunnel.so")
+      if (!builtSo.isFile || builtSo.length() <= 64L || builtSo.lastModified() < goSrcStamp ||
+          !hevSo.isFile || hevSo.length() <= 64L) {
         val proc = ProcessBuilder("bash", buildScript.absolutePath, abiName, "patch", outputRoot.absolutePath)
           .directory(srcDir)
           .redirectErrorStream(true)
@@ -887,13 +896,15 @@ val buildVortexCore by tasks.registering {
         }
       }
 
-      if (!builtSo.isFile || builtSo.length() <= 64L) {
-        throw GradleException("buildVortexCore did not produce a valid binary at: ${builtSo.absolutePath}")
-      }
-      val header = ByteArray(4)
-      builtSo.inputStream().use { it.read(header) }
-      if (header[0] != 0x7F.toByte() || header[1] != 'E'.code.toByte() || header[2] != 'L'.code.toByte() || header[3] != 'F'.code.toByte()) {
-        throw GradleException("Invalid ELF header in generated binary: ${builtSo.absolutePath}")
+      for (binary in listOf(builtSo, hevSo)) {
+        if (!binary.isFile || binary.length() <= 64L) {
+          throw GradleException("buildVortexCore did not produce a valid binary at: ${binary.absolutePath}")
+        }
+        val header = ByteArray(4)
+        binary.inputStream().use { it.read(header) }
+        if (header[0] != 0x7F.toByte() || header[1] != 'E'.code.toByte() || header[2] != 'L'.code.toByte() || header[3] != 'F'.code.toByte()) {
+          throw GradleException("Invalid ELF header in generated binary: ${binary.absolutePath}")
+        }
       }
 
       if (cppSourceFile.exists()) {

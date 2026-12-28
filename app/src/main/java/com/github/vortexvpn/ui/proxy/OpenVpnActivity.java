@@ -609,6 +609,7 @@ public class OpenVpnActivity extends AppCompatActivity {
             if (fragmentEnabled && editFragLength != null && editFragInterval != null) {
                 String fragLen = editFragLength.getText() != null ? editFragLength.getText().toString().trim() : "";
                 String fragInt = editFragInterval.getText() != null ? editFragInterval.getText().toString().trim() : "";
+                if (!ProxyActivity.validateFragmentPackets(editFragPackets)) return null;
                 if (!ProxyActivity.isValidNumericRange(fragLen, 1, 16384)) {
                     editFragLength.setError("Invalid range (e.g. 50-100)");
                     return null;

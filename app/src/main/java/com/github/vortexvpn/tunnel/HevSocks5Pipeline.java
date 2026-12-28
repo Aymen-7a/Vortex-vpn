@@ -119,7 +119,7 @@ public final class HevSocks5Pipeline {
      */
     @Nullable
     public static Socks5UdpPacket parseSocks5UdpPacket(@NonNull byte[] packet, int offset, int length) {
-        if (length < 10 || offset < 0 || offset + length > packet.length) {
+        if (length < 10 || offset < 0 || offset > packet.length - length) {
             return null;
         }
         int pos = offset;
@@ -241,7 +241,6 @@ public final class HevSocks5Pipeline {
             }
             byte[] resp = new byte[respLen];
             dis.readFully(resp);
-            totalUdpRelayedPackets.incrementAndGet();
             return resp;
         } catch (Exception e) {
             return null;
@@ -293,9 +292,13 @@ public final class HevSocks5Pipeline {
             controlOut.write(reply);
             controlOut.flush();
 
+            // The RFC 1928 control connection is normally silent even while
+            // UDP is flowing. Count datagrams rather than TCP read timeouts.
+            AtomicLong lastPacket = new AtomicLong(System.nanoTime());
             controlSocket.setSoTimeout(UDP_ASSOCIATE_IDLE_TIMEOUT_MS);
             final Thread udpWorker = new Thread(() -> {
-                byte[] recvBuf = new byte[4096];
+                byte[] recvBuf = new byte[8192 + 262];
+                java.net.SocketAddress sender = null;
                 while (!controlSocket.isClosed() && !udpRelay.isClosed()) {
                     try {
                         DatagramPacket dp = new DatagramPacket(recvBuf, recvBuf.length);
@@ -304,12 +307,18 @@ public final class HevSocks5Pipeline {
                         if (frame == null || frame.data.length == 0) {
                             continue;
                         }
+                        if (!dp.getAddress().isLoopbackAddress()) continue;
+                        // DatagramSocket.connect may discard packets already
+                        // queued by the sender. Pin the source without reconnecting.
+                        if (sender == null) sender = dp.getSocketAddress();
+                        if (!sender.equals(dp.getSocketAddress())) continue;
+                        lastPacket.set(System.nanoTime());
                         byte[] respPayload = forwarder.forwardDatagram(frame.host, frame.port, frame.data, 5_000);
                         if (respPayload != null && respPayload.length > 0) {
-                            totalUdpRelayedPackets.incrementAndGet();
                             byte[] wrapped = buildSocks5UdpPacket(frame.host, frame.port, respPayload, 0, respPayload.length);
                             DatagramPacket outDp = new DatagramPacket(wrapped, wrapped.length, dp.getAddress(), dp.getPort());
                             udpRelay.send(outDp);
+                            totalUdpRelayedPackets.incrementAndGet();
                         }
                     } catch (SocketTimeoutException ignored) {
                     } catch (Exception e) {
@@ -322,8 +331,13 @@ public final class HevSocks5Pipeline {
 
             byte[] sink = new byte[16];
             try {
-                while (controlIn.read(sink) != -1) {
-                    // Wait for EOF on TCP control socket
+                while (udpWorker.isAlive() && !controlSocket.isClosed()) {
+                    try {
+                        if (controlIn.read(sink) == -1) break;
+                    } catch (SocketTimeoutException quiet) {
+                        long quietMs = (System.nanoTime() - lastPacket.get()) / 1_000_000L;
+                        if (quietMs >= UDP_ASSOCIATE_IDLE_TIMEOUT_MS) break;
+                    }
                 }
             } catch (IOException ignored) {
             }
@@ -356,13 +370,14 @@ public final class HevSocks5Pipeline {
     }
 
     public static int readCoalescedBurst(@NonNull InputStream in, @NonNull byte[] buffer, int maxCoalesceBytes) throws IOException {
+        if (buffer.length == 0) return 0;
         int limit = Math.max(1, Math.min(buffer.length, maxCoalesceBytes));
-        int initialReadMax = buffer.length;
+        int initialReadMax = limit;
         if (in instanceof java.io.PushbackInputStream) {
             try {
                 int avail = in.available();
                 if (avail > 0) {
-                    initialReadMax = Math.min(buffer.length, avail);
+                    initialReadMax = Math.min(limit, avail);
                 }
             } catch (IOException ignored) {
             }
@@ -382,7 +397,7 @@ public final class HevSocks5Pipeline {
             if (avail <= 0) {
                 break;
             }
-            int toRead = Math.min(avail, buffer.length - total);
+            int toRead = Math.min(avail, limit - total);
             int r = in.read(buffer, total, toRead);
             if (r <= 0) {
                 break;

@@ -13,8 +13,13 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.net.DatagramPacket;
-import java.net.DatagramSocket;
+import java.io.BufferedInputStream;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.RejectedExecutionException;
+
+import com.github.vortexvpn.xrayconfig.Socks5Settings;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -38,17 +43,13 @@ public class SshTunnelEngine {
 
     private static final String TAG = "SshTunnelEngine";
 
-    /**
-     * V8 Multi-Cylinder SSH Session Pool size:
-     * OpenSSH servers enforce `MaxSessions 10` per TCP connection by default.
-     * By multiplexing across up to 4 parallel SSH sessions ("cylinders") with least-loaded
-     * channel dispatch, Vortex VPN supports up to 40 concurrent direct-tcpip channels without
-     * channel starvation or head-of-line window stalls.
-     */
+    // Spread direct-tcpip channels across a bounded pool only under load.
+    // OpenSSH MaxSessions refers to shell/subsystem sessions, not forwarding.
     public static final int MAX_SSH_CYLINDERS = 4;
     public static final int CHANNELS_PER_CYLINDER_THRESHOLD = 6;
-    public static final int SSH_SEND_BUFFER_BYTES = 262_144;
-    public static final int SSH_RECV_BUFFER_BYTES = 524_288;
+    static final int MAX_CHANNEL_INPUT_BYTES = 512 * 1024;
+    private static final int LOCAL_GREETING_TIMEOUT_MS = 8_000;
+    private static final int REPLY_GRACE_SECONDS = 120;
     private static final long RECONNECT_COOLDOWN_MS = 300L;
 
     private final SocketProtect socketProtect;
@@ -89,6 +90,12 @@ public class SshTunnelEngine {
     private volatile Session connectingSession;
     private long lastFailureTimeMs = 0L;
     private volatile ErrorCode failure;
+    private final ScheduledThreadPoolExecutor deadlines = new ScheduledThreadPoolExecutor(1, r -> {
+        Thread thread = new Thread(r, "SSH-Deadlines");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private String localToken;
     private final Object sessionLock = new Object();
     private final Set<Socket> activeSockets = Collections.synchronizedSet(new HashSet<>());
 
@@ -107,6 +114,7 @@ public class SshTunnelEngine {
         for (int i = 0; i < MAX_SSH_CYLINDERS; i++) {
             cylinderActiveChannels[i] = new AtomicInteger(0);
         }
+        deadlines.setRemoveOnCancelPolicy(true);
         JschConfigHelper.ensureInitialized();
     }
 
@@ -297,7 +305,20 @@ public class SshTunnelEngine {
         return Math.max(0, activeRelayStreams.get());
     }
 
+    // The production relay and the native SOCKS outbound share a short-lived
+    // loopback credential. Never reuse the server's credentials here.
+    public synchronized int start(Socks5Settings outbound) throws IOException {
+        if (outbound == null || isRunning) throw new IOException("Invalid SSH relay start");
+        localToken = java.util.UUID.randomUUID().toString();
+        outbound.user = "vortex";
+        outbound.pass = localToken;
+        return start();
+    }
+
     public synchronized int start() throws IOException {
+        if (isRunning || deadlines.isShutdown() || (socketProtect != null && localToken == null)) {
+            throw new IOException("SSH relay not ready for a new session");
+        }
         socksServerSocket = new ServerSocket();
         socksServerSocket.setReuseAddress(true);
         socksServerSocket.bind(new InetSocketAddress("127.0.0.1", 0), 256);
@@ -339,6 +360,7 @@ public class SshTunnelEngine {
         isRunning = false;
         maintenance.close();
         maintenanceWorker.shutdownNow();
+        deadlines.shutdownNow();
         initialHandshakeLatch.countDown();
         synchronized (activeSockets) {
             for (Socket s : activeSockets) {
@@ -431,6 +453,9 @@ public class SshTunnelEngine {
         JSch jsch = new JSch();
         Session session = jsch.getSession(user, connectHost, connectPort);
         JschConfigHelper.configureSession(session, pass);
+        // JSch starts at 32 KiB. Allow a busy channel to grow on demand so
+        // one delayed socket writer need not block the common SSH reader.
+        session.setConfig("max_input_buffer_size", Integer.toString(MAX_CHANNEL_INPUT_BYTES));
 
         session.setSocketFactory(new SocketFactory() {
             @Override
@@ -459,11 +484,6 @@ public class SshTunnelEngine {
                     }
                     socket.connect(new InetSocketAddress(addr, port), 10000);
                     LocalTunnelEngine.configureHighSpeedSocket(socket);
-                    try {
-                        socket.setSendBufferSize(SSH_SEND_BUFFER_BYTES);
-                        socket.setReceiveBufferSize(SSH_RECV_BUFFER_BYTES);
-                    } catch (Exception ignored) {
-                    }
                     return socket;
                 } catch (IOException e) {
                     activeSockets.remove(socket);
@@ -474,7 +494,7 @@ public class SshTunnelEngine {
 
             @Override
             public InputStream getInputStream(Socket socket) throws IOException {
-                return createLazySshBannerStream(socket.getInputStream());
+                return createLazySshBannerStream(new BufferedInputStream(socket.getInputStream(), 32 * 1024));
             }
 
             @Override
@@ -483,7 +503,7 @@ public class SshTunnelEngine {
             }
         });
 
-        // The service sends an SSH global request every 10 seconds. Reserve
+        // The service sends an SSH global request every five seconds. Reserve
         // JSch's read-timeout probe for a lost reply or a delayed timer tick.
         session.setServerAliveInterval(20_000);
         session.setServerAliveCountMax(3);
@@ -509,7 +529,30 @@ public class SshTunnelEngine {
         return acquireLeastLoadedCylinder(null);
     }
 
-    private Session acquireLeastLoadedCylinder(int outSlotIndex[]) throws Exception {
+    private static final class Reservation {
+        int index = -1;
+        Session owner;
+    }
+
+    private void reserve(Reservation reservation, int index) {
+        if (reservation == null) return;
+        reservation.index = index;
+        reservation.owner = sessionCylinders[index];
+        cylinderActiveChannels[index].incrementAndGet();
+    }
+
+    private void release(Reservation reservation) {
+        synchronized (sessionLock) {
+            int index = reservation.index;
+            if (index >= 0 && sessionCylinders[index] == reservation.owner) {
+                cylinderActiveChannels[index].updateAndGet(n -> Math.max(0, n - 1));
+            }
+            reservation.index = -1;
+            reservation.owner = null;
+        }
+    }
+
+    private Session acquireLeastLoadedCylinder(Reservation reservation) throws Exception {
         synchronized (sessionLock) {
             int bestIndex = -1;
             int lowestChannels = Integer.MAX_VALUE;
@@ -538,9 +581,7 @@ public class SshTunnelEngine {
 
             if (bestIndex >= 0) {
                 sshSession = sessionCylinders[bestIndex];
-                if (outSlotIndex != null && outSlotIndex.length > 0) {
-                    outSlotIndex[0] = bestIndex;
-                }
+                reserve(reservation, bestIndex);
                 // Scale out an extra SSH cylinder in background only when active channel load crosses threshold
                 // so single-user SSH accounts (MaxLogins 1) are never kicked by an eager second login.
                 if (lowestChannels >= CHANNELS_PER_CYLINDER_THRESHOLD && connectedCount < MAX_SSH_CYLINDERS) {
@@ -566,9 +607,7 @@ public class SshTunnelEngine {
                     sshSession = primary;
                     lastFailureTimeMs = 0L;
                     failure = null;
-                    if (outSlotIndex != null && outSlotIndex.length > 0) {
-                        outSlotIndex[0] = 0;
-                    }
+                    reserve(reservation, 0);
                     return primary;
                 } catch (Exception e) {
                     lastErr = e;
@@ -682,23 +721,27 @@ public class SshTunnelEngine {
             synchronized (activeSockets) {
                 activeSockets.removeIf(s -> s == null || s.isClosed());
             }
+            // A blocked SSH write must never hold the lock needed by all
+            // channel opens. Do not clear a newer session after a stale error.
             boolean anyAlive = false;
+            Session[] live;
             synchronized (sessionLock) {
-                for (int i = 0; i < MAX_SSH_CYLINDERS; i++) {
-                    Session s = sessionCylinders[i];
-                    if (s != null && s.isConnected()) {
-                        try {
-                            s.sendKeepAliveMsg();
-                            anyAlive = true;
-                        } catch (Exception dead) {
-                            try {
-                                s.disconnect();
-                            } catch (Exception ignored) {
-                            }
+                live = sessionCylinders.clone();
+            }
+            for (int i = 0; i < live.length; i++) {
+                Session s = live[i];
+                if (s == null || !s.isConnected()) continue;
+                try {
+                    s.sendKeepAliveMsg();
+                    anyAlive = true;
+                } catch (Exception dead) {
+                    synchronized (sessionLock) {
+                        if (sessionCylinders[i] == s) {
                             sessionCylinders[i] = null;
                             cylinderActiveChannels[i].set(0);
                         }
                     }
+                    s.disconnect();
                 }
             }
             if (anyAlive) {
@@ -721,16 +764,24 @@ public class SshTunnelEngine {
                 Socket client = socksServerSocket.accept();
                 LocalTunnelEngine.configureHighSpeedSocket(client);
                 activeSockets.add(client);
-                if (threadPool != null && !threadPool.isShutdown()) {
-                    threadPool.submit(() -> {
-                        try {
-                            handleSocks5Client(client);
-                        } finally {
-                            closeQuietly(client);
-                            activeSockets.remove(client);
-                        }
-                    });
+                ExecutorService pool = threadPool;
+                try {
+                    if (pool != null && !pool.isShutdown()) {
+                        pool.execute(() -> {
+                            try {
+                                handleSocks5Client(client);
+                            } finally {
+                                closeQuietly(client);
+                                activeSockets.remove(client);
+                            }
+                        });
+                        continue;
+                    }
+                } catch (RejectedExecutionException full) {
+                    // Close this request, keep accepting after saturation.
                 }
+                activeSockets.remove(client);
+                closeQuietly(client);
             } catch (IOException e) {
                 if (!isRunning) break;
                 Log.e(TAG, "Accept error");
@@ -740,11 +791,12 @@ public class SshTunnelEngine {
 
     private void handleSocks5Client(Socket client) {
         ChannelDirectTCPIP channel = null;
-        int[] slotHolder = new int[]{-1};
+        Reservation lease = new Reservation();
         try {
             InputStream in = client.getInputStream();
             OutputStream out = client.getOutputStream();
 
+            client.setSoTimeout(LOCAL_GREETING_TIMEOUT_MS);
             // 1. SOCKS5 Greeting
             int ver = in.read();
             if (ver != 0x05) {
@@ -755,13 +807,17 @@ public class SshTunnelEngine {
             byte[] methods = new byte[nMethods];
             readFully(in, methods, nMethods);
 
-            // Reply: SOCKS5 No Auth (0x05, 0x00)
-            out.write(new byte[]{0x05, 0x00});
+            int method = localToken == null ? 0 : 2;
+            boolean offered = false;
+            for (byte m : methods) if (m == method) offered = true;
+            out.write(new byte[]{5, (byte) (offered ? method : 255)});
             out.flush();
+            if (!offered || (method == 2 && !authenticateLocal(in, out))) return;
 
             // 2. SOCKS5 Request
             byte[] reqHeader = new byte[4];
             readFully(in, reqHeader, 4);
+            if (reqHeader[0] != 5 || reqHeader[2] != 0) return;
             int cmd = reqHeader[1] & 0xFF;
             int atyp = reqHeader[3] & 0xFF;
 
@@ -790,10 +846,12 @@ public class SshTunnelEngine {
             readFully(in, portBytes, 2);
             int destPort = ((portBytes[0] & 0xFF) << 8) | (portBytes[1] & 0xFF);
 
-            // Support RFC 1928 SOCKS5 UDP ASSOCIATE (0x03) via HevSocks5Pipeline
+            client.setSoTimeout(0);
+            // Support tunneled DNS via RFC 1928 UDP ASSOCIATE.
             if (cmd == HevSocks5Pipeline.SOCKS5_CMD_UDP_ASSOCIATE) {
-                HevSocks5Pipeline.handleSocks5UdpAssociate(client, out, in, (udpHost, udpPort, payload, timeoutMs) ->
-                        forwardUdpDatagramViaSshOrProtectedSocket(udpHost, udpPort, payload, timeoutMs));
+                try (DnsRelay dns = new DnsRelay()) {
+                    HevSocks5Pipeline.handleSocks5UdpAssociate(client, out, in, dns);
+                }
                 return;
             }
 
@@ -809,10 +867,7 @@ public class SshTunnelEngine {
             Exception lastOpenEx = null;
             for (int attempt = 0; attempt < 2; attempt++) {
                 try {
-                    Session session = acquireLeastLoadedCylinder(slotHolder);
-                    if (slotHolder[0] >= 0) {
-                        cylinderActiveChannels[slotHolder[0]].incrementAndGet();
-                    }
+                    Session session = acquireLeastLoadedCylinder(lease);
                     channel = (ChannelDirectTCPIP) session.openChannel("direct-tcpip");
                     channel.setHost(destHost);
                     channel.setPort(destPort);
@@ -833,18 +888,7 @@ public class SshTunnelEngine {
                         }
                         channel = null;
                     }
-                    if (slotHolder[0] >= 0) {
-                        cylinderActiveChannels[slotHolder[0]].decrementAndGet();
-                        synchronized (sessionLock) {
-                            Session failedSess = sessionCylinders[slotHolder[0]];
-                            if (failedSess != null && !failedSess.isConnected()) {
-                                sessionCylinders[slotHolder[0]] = null;
-                                cylinderActiveChannels[slotHolder[0]].set(0);
-                            }
-                            lastFailureTimeMs = 0L;
-                        }
-                        slotHolder[0] = -1;
-                    }
+                    release(lease);
                 }
             }
             if (lastOpenEx != null || channel == null || chanIn == null || chanOut == null) {
@@ -860,16 +904,22 @@ public class SshTunnelEngine {
             final ChannelDirectTCPIP finalChannel = channel;
             final InputStream finalIn = in;
             final OutputStream finalChanOut = chanOut;
+            java.util.concurrent.atomic.AtomicReference<ScheduledFuture<?>> pendingClose =
+                    new java.util.concurrent.atomic.AtomicReference<>();
             Thread t1 = new Thread(() -> {
                 try {
                     HevSocks5Pipeline.pumpAdaptiveCoalesced(finalIn, finalChanOut, totalBytesUplink);
-                } catch (IOException ignored) {
-                } finally {
-                    try {
-                        finalChannel.disconnect();
-                    } catch (Exception ignored) {
+                    // A client FIN is a half-close. Send SSH EOF and allow the
+                    // remote peer to finish its reply before disconnecting.
+                    finalChanOut.close();
+                    if (finalChannel.isConnected() && !client.isClosed()) {
+                        pendingClose.set(deadlines.schedule(finalChannel::disconnect,
+                                REPLY_GRACE_SECONDS, TimeUnit.SECONDS));
+                        if (client.isClosed()) pendingClose.get().cancel(false);
                     }
+                } catch (IOException | RejectedExecutionException failed) {
                     closeQuietly(client);
+                    finalChannel.disconnect();
                 }
             }, "SSH-ClientToRemote");
             t1.setDaemon(true);
@@ -908,14 +958,14 @@ public class SshTunnelEngine {
                 closeQuietly(client);
             }
 
+            ScheduledFuture<?> timer = pendingClose.get();
+            if (timer != null) timer.cancel(false);
             t1.join(2500);
 
         } catch (Exception e) {
             Log.e(TAG, "SSH SOCKS5 forward error");
         } finally {
-            if (slotHolder[0] >= 0) {
-                cylinderActiveChannels[slotHolder[0]].updateAndGet(v -> Math.max(0, v - 1));
-            }
+            release(lease);
             if (channel != null) {
                 try {
                     channel.disconnect();
@@ -926,60 +976,94 @@ public class SshTunnelEngine {
         }
     }
 
-    private byte[] forwardUdpDatagramViaSshOrProtectedSocket(
-            String destHost,
-            int destPort,
-            byte[] payload,
-            int timeoutMs
-    ) throws IOException {
-        // For DNS (port 53) or length-prefixed UDP-over-TCP over SSH channel, tunnel inside direct-tcpip first
-        ChannelDirectTCPIP udpChannel = null;
-        int[] slot = new int[]{-1};
-        try {
-            Session session = acquireLeastLoadedCylinder(slot);
-            if (slot[0] >= 0) {
-                cylinderActiveChannels[slot[0]].incrementAndGet();
-            }
-            udpChannel = (ChannelDirectTCPIP) session.openChannel("direct-tcpip");
-            udpChannel.setHost(destHost);
-            udpChannel.setPort(destPort);
-            udpChannel.setOrgIPAddress("127.0.0.1");
-            udpChannel.setOrgPort(0);
-            InputStream cIn = udpChannel.getInputStream();
-            OutputStream cOut = udpChannel.getOutputStream();
-            udpChannel.connect(Math.min(5000, timeoutMs));
-            byte[] resp = HevSocks5Pipeline.forwardUdpPayloadOverTcpStream(cOut, cIn, payload);
-            if (resp != null && resp.length > 0) {
-                return resp;
-            }
-        } catch (Exception ignored) {
-        } finally {
-            if (slot[0] >= 0) {
-                cylinderActiveChannels[slot[0]].updateAndGet(v -> Math.max(0, v - 1));
-            }
-            if (udpChannel != null) {
+    private boolean authenticateLocal(InputStream in, OutputStream out) throws IOException {
+        if (in.read() != 1) return false;
+        int n = in.read();
+        if (n <= 0) return false;
+        byte[] name = new byte[n];
+        readFully(in, name, n);
+        n = in.read();
+        if (n <= 0) return false;
+        byte[] pass = new byte[n];
+        readFully(in, pass, n);
+        boolean valid = "vortex".equals(new String(name, StandardCharsets.US_ASCII))
+                && java.security.MessageDigest.isEqual(localToken.getBytes(StandardCharsets.US_ASCII), pass);
+        out.write(new byte[]{1, (byte) (valid ? 0 : 1)});
+        out.flush();
+        return valid;
+    }
+
+    // SSH direct-tcpip is a byte stream, not a general UDP gateway. Only
+    // DNS has a defined TCP mapping here. Never retry a failed request on
+    // a protected direct socket outside the configured SSH route.
+    // Reuse a DNS-over-TCP channel only within one authenticated association
+    // and only for the same resolver. Never mix replies from unrelated apps.
+    private final class DnsRelay implements HevSocks5Pipeline.UdpDatagramForwarder, AutoCloseable {
+        private final Reservation lease = new Reservation();
+        private ChannelDirectTCPIP channel;
+        private InputStream input;
+        private OutputStream output;
+        private String resolver;
+        private boolean closed;
+
+        @Override public synchronized byte[] forwardDatagram(String host, int port, byte[] payload, int timeoutMs) {
+            if (closed || port != 53 || payload.length < 12 || !isRunning || (payload[2] & 0x80) != 0) return null;
+            // A resolver can close an otherwise healthy SSH channel between
+            // queries. Only an ordinary read-only DNS query may be retried.
+            boolean reuse = channel != null && host.equals(resolver)
+                    && channel.isConnected() && !channel.isEOF();
+            if (!reuse) reset();
+            long until = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+            int attempts = reuse && (payload[2] & 0x78) == 0 ? 2 : 1;
+            for (int i = 0; i < attempts && isRunning; i++) {
+                ScheduledFuture<?> timer = null;
+                boolean keep = false;
                 try {
-                    udpChannel.disconnect();
-                } catch (Exception ignored) {
+                    if (channel == null) {
+                        Session session = acquireLeastLoadedCylinder(lease);
+                        channel = (ChannelDirectTCPIP) session.openChannel("direct-tcpip");
+                        resolver = host;
+                        channel.setHost(host);
+                        channel.setPort(53);
+                        channel.setOrgIPAddress("127.0.0.1");
+                        channel.setOrgPort(0);
+                        input = channel.getInputStream();
+                        output = channel.getOutputStream();
+                    }
+                    int left = (int) TimeUnit.NANOSECONDS.toMillis(until - System.nanoTime());
+                    if (left <= 0) return null;
+                    timer = deadlines.schedule(channel::disconnect, left, TimeUnit.MILLISECONDS);
+                    if (!reuse || i > 0) channel.connect(left);
+                    byte[] answer = HevSocks5Pipeline.forwardUdpPayloadOverTcpStream(output, input, payload);
+                    if (answer != null) {
+                        if (answer.length < 12 || payload[0] != answer[0] || payload[1] != answer[1]
+                                || (answer[2] & 0x80) == 0) return null;
+                        keep = timer.cancel(false) && isRunning && channel.isConnected() && !channel.isEOF();
+                        return answer;
+                    }
+                } catch (Exception failed) {
+                    if (closed || !isRunning) return null;
+                } finally {
+                    if (timer != null) timer.cancel(false);
+                    if (!keep) reset();
                 }
             }
+            return null;
         }
 
-        // Protected UDP datagram fallback
-        try (DatagramSocket dg = new DatagramSocket()) {
-            if (socketProtect != null) {
-                socketProtect.protectDatagramSocket(dg);
-            }
-            dg.setSoTimeout(Math.max(1000, timeoutMs));
-            InetAddress targetAddr = LocalTunnelEngine.resolveHostAddress(destHost, socketProtect);
-            DatagramPacket req = new DatagramPacket(payload, payload.length, targetAddr, destPort);
-            dg.send(req);
-            byte[] recv = new byte[4096];
-            DatagramPacket resp = new DatagramPacket(recv, recv.length);
-            dg.receive(resp);
-            byte[] out = new byte[resp.getLength()];
-            System.arraycopy(resp.getData(), resp.getOffset(), out, 0, resp.getLength());
-            return out;
+        private void reset() {
+            if (channel == null && lease.index < 0) return;
+            if (channel != null) channel.disconnect();
+            channel = null;
+            input = null;
+            output = null;
+            resolver = null;
+            release(lease);
+        }
+
+        @Override public synchronized void close() {
+            closed = true;
+            reset();
         }
     }
 

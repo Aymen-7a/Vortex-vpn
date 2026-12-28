@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -121,7 +122,8 @@ func sshEcho(c net.Conn, mode string, config *ssh.ServerConfig) {
 			Origin     string
 			OriginPort uint32
 		}
-		if ch.ChannelType() != "direct-tcpip" || ssh.Unmarshal(ch.ExtraData(), &request) != nil || request.Host != "echo.test" || request.Port != 7341 {
+		if ch.ChannelType() != "direct-tcpip" || ssh.Unmarshal(ch.ExtraData(), &request) != nil ||
+			!(((request.Host == "echo.test" || request.Host == "finish.test") && request.Port == 7341) || (request.Host == "dns.test" && request.Port == 53)) {
 			ch.Reject(ssh.Prohibited, "only the virtual echo service is available")
 			continue
 		}
@@ -130,6 +132,39 @@ func sshEcho(c net.Conn, mode string, config *ssh.ServerConfig) {
 			return
 		}
 		go ssh.DiscardRequests(requests)
-		go func() { defer stream.Close(); _, _ = io.Copy(stream, stream) }()
+		go func() {
+			defer stream.Close()
+			switch request.Host {
+			case "finish.test":
+				data, err := io.ReadAll(io.LimitReader(stream, 2<<20))
+				if err == nil {
+					_, _ = stream.Write(data)
+				}
+			case "dns.test":
+				// Close after the second query to exercise both reuse and renewal.
+				for i := 0; i < 2; i++ {
+					var size uint16
+					if binary.Read(stream, binary.BigEndian, &size) != nil || size < 12 || size > 4096 {
+						return
+					}
+					query := make([]byte, size)
+					if _, err := io.ReadFull(stream, query); err != nil {
+						return
+					}
+					if i == 1 {
+						_, _ = io.WriteString(os.Stdout, "SSH_DNS_REUSED\n")
+					}
+					query[2] |= 128
+					if binary.Write(stream, binary.BigEndian, size) != nil {
+						return
+					}
+					if _, err := stream.Write(query); err != nil {
+						return
+					}
+				}
+			default:
+				_, _ = io.Copy(stream, stream)
+			}
+		}()
 	}
 }

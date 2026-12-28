@@ -1783,10 +1783,10 @@ public class TunnelEngineOverhaulTest {
                 6_000L, LocalTunnelEngine.WS_ADAPTIVE_MIN_KEEPALIVE_MS);
         assertEquals("Kernel TCP_KEEPIDLE must be 8s", 8, LocalTunnelEngine.KERNEL_TCP_KEEPIDLE_SECONDS);
         assertEquals("Kernel TCP_KEEPINTVL must be 4s", 4, LocalTunnelEngine.KERNEL_TCP_KEEPINTVL_SECONDS);
-        assertEquals("Service anti-idle pulse interval must be 10s",
-                10L, VortexVpnService.ANTI_IDLE_PULSE_INTERVAL_SECONDS);
-        assertEquals("Service anti-idle quiet window must be 8s (8000ms)",
-                8_000L, VortexVpnService.ANTI_IDLE_QUIET_WINDOW_MS);
+        assertEquals("Service anti-idle pulse interval must be 5s",
+                5L, VortexVpnService.ANTI_IDLE_PULSE_INTERVAL_SECONDS);
+        assertEquals("Service anti-idle quiet window must be 4s (4000ms)",
+                4_000L, VortexVpnService.ANTI_IDLE_QUIET_WINDOW_MS);
 
         byte[] acquired = LocalTunnelEngine.acquireRelayBuffer();
         assertEquals(65_536, acquired.length);
@@ -2740,8 +2740,8 @@ public class TunnelEngineOverhaulTest {
     @Test
     public void testAntiIdleTunnelSustainerAndMinorFluctuationVsNearTotalDisconnectionReconnect() {
         // 1. Verify Anti-Idle Sustainer and Transient Grace Window constants
-        assertEquals(10L, VortexVpnService.ANTI_IDLE_PULSE_INTERVAL_SECONDS);
-        assertEquals(8_000L, VortexVpnService.ANTI_IDLE_QUIET_WINDOW_MS);
+        assertEquals(5L, VortexVpnService.ANTI_IDLE_PULSE_INTERVAL_SECONDS);
+        assertEquals(4_000L, VortexVpnService.ANTI_IDLE_QUIET_WINDOW_MS);
         assertEquals(3_500L, VortexVpnService.TRANSIENT_NETWORK_LOSS_GRACE_MS);
         assertEquals(250L, VortexVpnService.NEAR_TOTAL_RECONNECT_IMMEDIATE_DELAY_MS);
         assertEquals(4_500L, VortexVpnService.HEARTBEAT_MIN_EVAL_INTERVAL_MS);

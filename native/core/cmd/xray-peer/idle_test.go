@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"testing"
 	"time"
 
@@ -20,17 +21,29 @@ import (
 // One authenticated stream per case. No application request, socket replacement
 // or Java preface relay is allowed between the two exchanges.
 func TestStandardIdleTransports(t *testing.T) {
+	// Optional extended local runs may only lengthen the CI matrix.
+	var extended time.Duration
+	switch os.Getenv("VORTEX_LONG_IDLE_HOURS") {
+	case "":
+	case "5":
+		extended = 5 * time.Hour
+	case "10":
+		extended = 10 * time.Hour
+	default:
+		t.Fatal("expected 5 or 10 hours")
+	}
 	for _, protocol := range []string{"vless", "vmess", "trojan"} {
 		for _, network := range []string{"tcp", "ws", "httpupgrade", "xhttp", "grpc"} {
 			for _, security := range []string{"none", "tls"} {
 				t.Run(protocol+"-"+network+"-"+security, func(t *testing.T) {
-					client := startIdlePeers(t, protocol, network, security)
+					client := startIdlePeers(t, protocol, network, security, extended)
 					t.Parallel()
 					idle := 335 * time.Second
 					if network == "grpc" {
 						// Exercise three client keepalives under grpc-go's default enforcement policy.
 						idle = 16 * time.Minute
 					}
+					idle = max(idle, extended)
 					ctx, cancel := context.WithTimeout(t.Context(), idle+25*time.Second)
 					defer cancel()
 					dest := xnet.TCPDestination(xnet.DomainAddress("echo.test"), 7341)
@@ -79,7 +92,7 @@ func TestStandardIdleTransports(t *testing.T) {
 	}
 }
 
-func startIdlePeers(t *testing.T, protocol, network, security string) *core.Instance {
+func startIdlePeers(t *testing.T, protocol, network, security string, extended time.Duration) *core.Instance {
 	t.Helper()
 	stream := object{"network": network, "security": security,
 		"sockopt": object{"tcpKeepAliveIdle": 8, "tcpKeepAliveInterval": 4, "tcpUserTimeout": 20000}}
@@ -120,7 +133,7 @@ func startIdlePeers(t *testing.T, protocol, network, security string) *core.Inst
 		user["password"], clientSettings["password"] = token.String(), token.String()
 	}
 	server, err := start(object{
-		"policy": object{"levels": object{"0": object{"connIdle": 3600}}},
+		"policy": object{"levels": object{"0": object{"connIdle": max(3600, int(extended.Seconds())+120)}}},
 		"inbounds": []object{{"listen": "127.0.0.1", "port": endpoint.Port, "protocol": protocol,
 			"settings": serverSettings, "streamSettings": incoming}},
 	})

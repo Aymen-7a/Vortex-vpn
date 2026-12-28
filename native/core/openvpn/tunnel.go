@@ -30,6 +30,7 @@ type tunnel struct {
 	stack     *stack.Stack
 	ep        *channel.Endpoint
 	resolvers []netip.Addr
+	dns       dnsCache
 	v4, v6    bool
 }
 
@@ -136,23 +137,6 @@ func (t *tunnel) receive() {
 		p := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(buf[:n])})
 		t.ep.InjectInbound(proto, p)
 		p.DecRef()
-	}
-}
-
-func (t *tunnel) send() {
-	defer t.cancel()
-	for {
-		p := t.ep.ReadContext(t.ctx)
-		if p == nil {
-			return
-		}
-		v := p.ToView()
-		p.DecRef()
-		_, err := t.conn.Write(v.AsSlice())
-		v.Release()
-		if err != nil {
-			return
-		}
 	}
 }
 

@@ -47,8 +47,33 @@ func vortexProtect(h C.uintptr_t, fd C.int) C.int {
 	if c.stopped.Load() || fd < 0 {
 		return 0
 	}
+	tuneTransport(int(fd))
 	// Java protects the outer socket of a wrapped loopback connection.
 	return boolInt(c.config.Wrapped || c.protect(int(fd)))
+}
+
+// Kernel keepalives cover an idle outer TCP connection independently of
+// OpenVPN control packets. Do not pin TCP windows or override negotiated pings.
+func tuneTransport(fd int) {
+	kind, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_TYPE)
+	if err != nil {
+		return
+	}
+	switch kind {
+	case unix.SOCK_STREAM:
+		_ = unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_NODELAY, 1)
+		_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_KEEPALIVE, 1)
+		_ = unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_KEEPIDLE, 8)
+		_ = unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_KEEPINTVL, 4)
+		_ = unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_KEEPCNT, 3)
+	case unix.SOCK_DGRAM:
+		// Let the OS clamp the request. Do not shrink larger platform queues.
+		for _, option := range []int{unix.SO_SNDBUF, unix.SO_RCVBUF} {
+			if n, e := unix.GetsockoptInt(fd, unix.SOL_SOCKET, option); e == nil && n < 512*1024 {
+				_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, option, 512*1024)
+			}
+		}
+	}
 }
 
 //export vortexStopped
@@ -68,6 +93,8 @@ func vortexAttach(h C.uintptr_t, addresses, resolvers *C.char, mtu C.int) C.int 
 	if err != nil {
 		return -1
 	}
+	tuneTransport(pair[0])
+	tuneTransport(pair[1])
 	t, err := newTunnel(pair[1], C.GoString(addresses), C.GoString(resolvers), int(mtu))
 	if err != nil || !c.attach(t) {
 		unix.Close(pair[0])

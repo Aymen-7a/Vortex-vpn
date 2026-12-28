@@ -1,0 +1,29 @@
+--- a/proxy/tun/handler.go
++++ b/proxy/tun/handler.go
+@@ -26 +26,5 @@
++// PlatformStack is installed once by the embedding program before core.New.
++// It owns packet I/O only. The handler retains policy, sniffing and routing.
++var PlatformStack func(*Config, ConnectionHandler) (Stack, error)
++
+ // Handler is managing object that tie together tun interface, ip stack and dispatch connections to the routing
+@@ -85 +89,13 @@
+-func (t *Handler) Start() error {
++func (t *Handler) Start() error {
++	if PlatformStack != nil {
++		s, err := PlatformStack(t.config, t)
++		if err != nil {
++			return err
++		}
++		if err := s.Start(); err != nil {
++			_ = s.Close()
++			return err
++		}
++		t.stack = s
++		return nil
++	}
+@@ -174 +190,4 @@
+-	if t.uplinkCounter != nil || t.downlinkCounter != nil {
++	// Do not hide packet-aware buf.Reader / buf.Writer behind net.Conn.
++	if c, ok := conn.(interface{ SetTrafficCounters(stats.Counter, stats.Counter) }); ok {
++		c.SetTrafficCounters(t.uplinkCounter, t.downlinkCounter)
++	} else if t.uplinkCounter != nil || t.downlinkCounter != nil {

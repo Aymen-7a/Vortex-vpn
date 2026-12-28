@@ -104,6 +104,159 @@ func TestDNSLossAndTruncationUseOnlyVirtualInterface(t *testing.T) {
 	}
 }
 
+// Signal when a lookup has reached the wait for the in-flight response.
+type dnsWaiterContext struct {
+	context.Context
+	waiting chan struct{}
+}
+
+func (c dnsWaiterContext) Done() <-chan struct{} {
+	select {
+	case c.waiting <- struct{}{}:
+	default:
+	}
+	return c.Context.Done()
+}
+
+func TestOpenVPNConcurrentTunnelDNSAndTTL(t *testing.T) {
+	client, server := pairedTunnels(t)
+	addr := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4([4]byte{10, 77, 0, 1}), Port: 53}
+	ns, err := gonet.DialUDP(server.stack, &addr, nil, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ns.Close()
+	var packets atomic.Int32
+	started, allow := make(chan struct{}), make(chan struct{})
+	zeroStarted, zeroAllow := make(chan struct{}), make(chan struct{})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	go func() {
+		b := make([]byte, 1500)
+		for {
+			n, from, err := ns.ReadFrom(b)
+			if err != nil {
+				return
+			}
+			q := new(dns.Msg)
+			if q.Unpack(b[:n]) != nil || len(q.Question) != 1 {
+				return
+			}
+			count := packets.Add(1)
+			if count == 4 {
+				close(zeroStarted)
+				select {
+				case <-zeroAllow:
+				case <-ctx.Done():
+					return
+				}
+			}
+			if count == 1 {
+				close(started)
+				select {
+				case <-allow:
+				case <-ctx.Done():
+					return
+				}
+			}
+			reply := new(dns.Msg).SetReply(q)
+			var ttl uint32 = 3600
+			if count > 1 {
+				ttl = 0
+			}
+			reply.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: ttl}, A: net.IPv4(192, 0, 2, byte(count))}}
+			msg, err := reply.Pack()
+			if err != nil {
+				return
+			}
+			if _, err = ns.WriteTo(msg, from); err != nil {
+				return
+			}
+		}
+	}()
+	const count = 24
+	results := make(chan bool, count)
+	for i := 0; i < count; i++ {
+		go func() {
+			a, e := client.resolve(ctx, "tcp4", "Echo.test")
+			results <- e == nil && len(a) == 1 && a[0] == netip.MustParseAddr("192.0.2.1")
+		}()
+	}
+	select {
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	case <-started:
+	}
+	canceled, stop := context.WithCancel(ctx)
+	stop()
+	if _, err = client.resolve(canceled, "tcp4", "echo.test."); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	close(allow)
+	for i := 0; i < count; i++ {
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case ok := <-results:
+			if !ok {
+				t.Fatal("lookup failed")
+			}
+		}
+	}
+	if _, err = client.resolve(ctx, "udp4", "ECHO.TEST."); err != nil || packets.Load() != 1 {
+		t.Fatal("duplicate resolution", packets.Load(), err)
+	}
+	key := dnsKey{"echo.test.", dns.TypeA}
+	client.dns.mu.Lock()
+	entry := client.dns.records[key]
+	if entry == nil || time.Until(entry.expiry) > time.Minute || !entry.expiry.After(time.Now()) {
+		client.dns.mu.Unlock()
+		t.Fatal("invalid DNS cache lifetime")
+	}
+	entry.expiry = time.Now().Add(-time.Second)
+	client.dns.mu.Unlock()
+	for i := 2; i <= 3; i++ {
+		a, e := client.resolve(ctx, "tcp4", "echo.test")
+		if e != nil || len(a) != 1 || a[0].As4()[3] != byte(i) || packets.Load() != int32(i) {
+			t.Fatal("expired or zero TTL entry reused")
+		}
+	}
+	// A zero-TTL answer belongs to this transaction, including its waiter.
+	// An unrelated later lookup must ask the resolver again.
+	lookup := func(c context.Context) {
+		a, e := client.resolve(c, "tcp4", "echo.test")
+		results <- e == nil && len(a) == 1 && a[0] == netip.MustParseAddr("192.0.2.4")
+	}
+	go lookup(ctx)
+	select {
+	case <-zeroStarted:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	waiting := make(chan struct{}, 1)
+	go lookup(dnsWaiterContext{ctx, waiting})
+	select {
+	case <-waiting:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	close(zeroAllow)
+	for range 2 {
+		select {
+		case ok := <-results:
+			if !ok {
+				t.Fatal("concurrent zero-TTL answer lost")
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	a, e := client.resolve(ctx, "udp4", "echo.test")
+	if e != nil || len(a) != 1 || a[0].As4()[3] != 5 || packets.Load() != 5 {
+		t.Fatal("zero-TTL result escaped the original transaction")
+	}
+}
+
 func TestVirtualTunnelAddressFamiliesAndCancellation(t *testing.T) {
 	client, server := pairedTunnels(t)
 	for _, tc := range []struct {

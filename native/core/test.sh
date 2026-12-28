@@ -29,9 +29,15 @@ if [[ "$mode" == --soak ]]; then
         -run '^TestOpenVPNIdleChannels$' -v .
     exit
 fi
-packages=(. ./openvpn ./cmd/xray-peer ./ovpnwire ./overlays/xhttp)
+packages=(. ./openvpn ./cmd/xray-peer ./ovpnwire ./overlays/xhttp ./hev gvisor.dev/gvisor/pkg/tcpip/transport/tcp)
 host_go vet "${modules[@]}" -tags interop "${packages[@]}"
 host_go test "${modules[@]}" -count=1 -timeout 2m -tags interop -v "${packages[@]}"
+# Exercise the packaged stack with the same adjacent library layout as Android.
+# Keep the existing untagged integration suite intact.
+bash hev/build.sh host "$work"
+host_go vet "${modules[@]}" -tags interop,vortex_hev . ./hev
+host_go test "${modules[@]}" -tags interop,vortex_hev -c -o "$work/hev-stack.test" .
+"$work/hev-stack.test" -test.v -test.timeout=2m -test.run='^TestHev'
 if [[ "$mode" == --linux-only ]]; then exit 0; fi
 export VORTEX_INTEROP_PEER="$work/interop-peer"
 export VORTEX_XRAY_PEER="$work/xray-peer"

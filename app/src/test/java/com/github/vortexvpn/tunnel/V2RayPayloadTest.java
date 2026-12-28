@@ -107,6 +107,103 @@ public class V2RayPayloadTest {
                 V2RayPayload.validate("[server]", 443, "", "", false, ONE));
     }
 
+    @Test public void legacyWritesHonorAllSplitAliasesBetweenNonEmptySegments() throws Exception {
+        var settings = new VortexTunnelSettings();
+        settings.usePayload = true;
+        settings.customPayload = "[delay]a[split]b[splitNoDelay]c[instant_split]d"
+                + "[delay]e[DELAY_split][split]f[split_delay]g[delay]";
+        var engine = new LocalTunnelEngine(null, settings, "server.test", 443, "tcp", "", "");
+        List<String> events = new ArrayList<>();
+        var out = new ByteArrayOutputStream() {
+            @Override public void write(byte[] b, int off, int len) {
+                events.add(new String(b, off, len, StandardCharsets.UTF_8));
+                super.write(b, off, len);
+            }
+        };
+        engine.sendPayload(out, settings.customPayload, () -> events.add("wait"));
+        assertEquals(List.of("a", "b", "c", "d", "wait", "e", "wait", "f", "wait", "g"), events);
+        assertEquals("abcdefg", out.toString("UTF-8"));
+        assertEquals(List.of("GET", "HEAD"), LocalTunnelEngine.extractRequestMethods(
+                "GET / HTTP/1.1\r\n[splitNoDelay]\r\n[delay]HEAD / HTTP/1.1\r\n[split_delay]\r\n"));
+        assertThrows(InterruptedException.class,
+                () -> engine.sendPayload(out, "h[delay]i", () -> { throw new InterruptedException(); }));
+        assertEquals("abcdefgh", out.toString("UTF-8"));
+    }
+
+    @Test public void packetRangeCountsSingleByteWritesAndNeverChangesUnselectedData() throws Exception {
+        var settings = new VortexTunnelSettings();
+        settings.fragmentEnabled = true;
+        settings.fragmentPackets = "2-3";
+        settings.fragmentLength = "3";
+        settings.fragmentInterval = "0";
+        List<Integer> sizes = new ArrayList<>();
+        var out = new ByteArrayOutputStream() {
+            @Override public void write(byte[] b, int off, int len) {
+                sizes.add(len);
+                super.write(b, off, len);
+            }
+        };
+        var writer = new LocalTunnelEngine.FragmentingOutputStream(out, settings);
+        byte[] bytes = "0123456789".getBytes(StandardCharsets.UTF_8);
+        writer.write('A');
+        writer.write(bytes, 2, 0);
+        writer.write(bytes, 1, 8);
+        writer.write(bytes, 3, 5);
+        writer.write(bytes);
+        assertEquals(List.of(3, 3, 2, 3, 2, 10), sizes);
+        assertEquals("A12345678345670123456789", out.toString("UTF-8"));
+        assertThrows(IndexOutOfBoundsException.class, () -> writer.write(bytes, 7, 5));
+        sizes.clear();
+        settings.fragmentPackets = "tlshello";
+        new LocalTunnelEngine.FragmentingOutputStream(out, settings).write(bytes);
+        assertEquals(List.of(10), sizes);
+    }
+
+    @Test public void payloadFragmentationIsIndependentOfExplicitWriteBoundaries() throws Exception {
+        var settings = new VortexTunnelSettings();
+        settings.fragmentEnabled = true;
+        settings.usePayload = true;
+        settings.customPayload = "Aبcd[split]12345";
+        settings.fragmentLength = "2-2";
+        settings.fragmentInterval = "0";
+        List<Integer> sizes = new ArrayList<>();
+        var out = new ByteArrayOutputStream() {
+            @Override public void write(byte[] b, int off, int len) {
+                sizes.add(len);
+                super.write(b, off, len);
+            }
+        };
+        for (boolean split : new boolean[]{true, false}) {
+            settings.payloadFragmentation = split;
+            var engine = new LocalTunnelEngine(null, settings, "server.test", 443, "tcp", "", "");
+            engine.sendPayload(out, settings.customPayload, () -> fail("unexpected delay"));
+            assertEquals(split ? List.of(2, 2, 1, 2, 2, 1) : List.of(5, 5), sizes);
+            assertEquals("Aبcd12345", out.toString("UTF-8"));
+            out.reset();
+            sizes.clear();
+        }
+    }
+
+    @Test public void malformedFragmentRangesFailBeforeOpeningAnySocket() throws Exception {
+        var settings = new VortexTunnelSettings();
+        settings.fragmentEnabled = true;
+        for (String invalid : List.of("0", "1-", "-2", "3-1", "1-2-3", "5x", "99999999999999999999")) {
+            settings.fragmentPackets = invalid;
+            assertThrows(TunnelException.class,
+                    () -> LocalTunnelEngine.buildLayerPlan("vless", "tcp", "none", settings));
+        }
+        settings.fragmentPackets = "TLSHELLO";
+        settings.fragmentInterval = "3-5001";
+        assertThrows(TunnelException.class,
+                () -> LocalTunnelEngine.buildLayerPlan("ssh", "tcp", "none", settings));
+        settings.fragmentInterval = "0";
+        settings.fragmentLength = "12-13-";
+        assertThrows(TunnelException.class,
+                () -> LocalTunnelEngine.buildLayerPlan("openvpn", "tcp", "none", settings));
+        settings.fragmentLength = " 1 - 16384 ";
+        assertTrue(LocalTunnelEngine.buildLayerPlan("vless", "tcp", "tls", settings).useFragment);
+    }
+
     @Test public void splitIsAWriteBoundaryAndDelayOccursOnlyBetweenParts() throws Exception {
         var route = route("", "[delay]a[split]b[splitNoDelay]c[instant_split]d"
                 + "[delay]e[DELAY_split]f[split_delay]g[crlf][split][crlf][delay]");

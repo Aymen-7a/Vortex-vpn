@@ -500,7 +500,14 @@ func TestOpenVPNVerifiedSocksRoute(t *testing.T) {
 	check(t, conn.SetDeadline(time.Now().Add(10*time.Second)))
 	const size = 16385
 	check(t, exchangeVPN(conn, size))
+	// CounterConnection adds bytes after Write returns. The loopback reader
+	// can finish before the writer gets scheduled to record its final chunk.
 	up, down, vu, vd, valid := trafficStats()
+	deadline := time.Now().Add(time.Second)
+	for valid && up == vu && down == vd && (vu < size || vd < size) && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+		up, down, vu, vd, valid = trafficStats()
+	}
 	if !valid || vu < size || vd < size || up != vu || down != vd {
 		t.Fatalf("incorrect verifier traffic: %d %d %d %d", up, down, vu, vd)
 	}
@@ -524,5 +531,52 @@ func TestOutboundProtectionFailureClosesDial(t *testing.T) {
 		if !errors.Is(err, rejected) {
 			t.Fatalf("%v did not propagate socket protection failure: %v", network, err)
 		}
+	}
+}
+
+// Exercise a sustained full-duplex transfer on a single authenticated session,
+// then reuse it for short interactive round trips. Verify every byte.
+func TestOpenVPNBulkRoundTrip(t *testing.T) {
+	for _, proto := range []string{"tcp", "udp"} {
+		t.Run(proto, func(t *testing.T) {
+			server := serveVPN(t, proto)
+			client, err := openvpn.New(server.cfg, func(fd int) bool { return fd >= 0 }, func(string) {})
+			check(t, err)
+			defer client.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+			defer cancel()
+			conn, err := client.DialContext(ctx, "tcp", "echo.test:7341")
+			check(t, err)
+			defer conn.Close()
+			check(t, conn.SetDeadline(time.Now().Add(25*time.Second)))
+			data := make([]byte, 4<<20)
+			reply := make([]byte, len(data))
+			_, err = rand.Read(data)
+			check(t, err)
+			for r := 0; r < 3; r++ {
+				start := time.Now()
+				done := make(chan error, 1)
+				go func() { _, err := io.Copy(conn, bytes.NewReader(data)); done <- err }()
+				_, err = io.ReadFull(conn, reply)
+				check(t, err)
+				check(t, <-done)
+				elapsed := time.Since(start)
+				if !bytes.Equal(data, reply) {
+					t.Fatal("bulk echo content changed")
+				}
+				t.Logf("bulk %s %d %.2f MiB/s", proto, r, 4/elapsed.Seconds())
+			}
+			start := time.Now()
+			for i := 0; i < 100; i++ {
+				_, err = conn.Write(data[i : i+103])
+				check(t, err)
+				_, err = io.ReadFull(conn, reply[:103])
+				check(t, err)
+				if !bytes.Equal(data[i:i+103], reply[:103]) {
+					t.Fatal("short echo content changed")
+				}
+			}
+			t.Logf("short %s %d us", proto, time.Since(start).Microseconds()/100)
+		})
 	}
 }

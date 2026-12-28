@@ -10,6 +10,8 @@ import com.github.vortexvpn.tunnel.VortexLogManager;
 import com.github.vortexvpn.tunnel.VortexLogManager.ErrorCode;
 import com.github.vortexvpn.tunnel.VortexTunnelSettings;
 import com.github.vortexvpn.xrayconfig.SshSettings;
+import com.github.vortexvpn.xrayconfig.Socks5Settings;
+import com.github.vortexvpn.tunnel.HevSocks5Pipeline;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
@@ -39,7 +41,15 @@ public class SshPayloadIntegrationTest {
     @Test public void actualAuthenticationRejection() throws Exception { exercise("reject"); }
     @Test public void missingServerBannerIsATransportError() throws Exception { exercise("closed"); }
 
+    @Test public void authenticatedRelayPreservesHalfCloseAndDns() throws Exception {
+        exercise("direct", true);
+    }
+
     private static void exercise(String mode) throws Exception {
+        exercise(mode, false);
+    }
+
+    private static void exercise(String mode, boolean authenticated) throws Exception {
         VortexLogManager.clear();
         ProcessBuilder builder = new ProcessBuilder(System.getenv("VORTEX_INTEROP_PEER"));
         builder.environment().clear();
@@ -72,7 +82,8 @@ public class SshPayloadIntegrationTest {
                 port = relay.start();
             }
             ssh = new SshTunnelEngine(null, config, vt, "127.0.0.1", port);
-            int socksPort = ssh.start();
+            Socks5Settings local = new Socks5Settings();
+            int socksPort = authenticated ? ssh.start(local) : ssh.start();
             if ("reject".equals(mode) || "closed".equals(mode)) {
                 assertFalse(ssh.waitForInitialHandshake(10000));
                 assertEquals("reject".equals(mode) ? ErrorCode.SSH_AUTH_REJECTED
@@ -84,6 +95,15 @@ public class SshPayloadIntegrationTest {
             assertNull(ssh.failure());
             assertEquals("Welcome\nمرحباً", ssh.getServerNotice());
             if (relay != null) assertEquals("", relay.getVerifiedProxyNotice());
+            if (authenticated) {
+                exerciseProtectedRelay(socksPort, local);
+                long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+                while (!reader.ready() && System.nanoTime() < until) Thread.sleep(10);
+                assertTrue("DNS channel was not reused", reader.ready());
+                assertEquals("SSH_DNS_REUSED", reader.readLine());
+                assertFalse(String.join("\n", VortexLogManager.getLogs()).contains(local.pass));
+                return;
+            }
             Proxy proxy = new Proxy(Proxy.Type.SOCKS, new InetSocketAddress("127.0.0.1", socksPort));
             try (Socket conn = new Socket(proxy)) {
                 conn.connect(InetSocketAddress.createUnresolved("echo.test", 7341), 5000);
@@ -96,7 +116,8 @@ public class SshPayloadIntegrationTest {
                 assertArrayEquals(mode, message, reply);
                 assertTrue(ssh.isAnySessionConnected());
                 // A live SOCKS listener alone says nothing about the remote SSH session.
-                int ticks = longIdle ? 33 : 1;
+                int ticks = longIdle ? 66 : 1;
+                if (longIdle) assertTrue(ticks * VortexVpnService.ANTI_IDLE_PULSE_INTERVAL_SECONDS >= 330);
                 for (int tick = 0; tick < ticks; tick++) {
                     if (longIdle) TimeUnit.SECONDS.sleep(VortexVpnService.ANTI_IDLE_PULSE_INTERVAL_SECONDS);
                     ssh.requestMaintenance(false);
@@ -126,6 +147,69 @@ public class SshPayloadIntegrationTest {
             if (relay != null) assertEquals("", relay.getVerifiedProxyNotice());
             String logs = String.join("\n", VortexLogManager.getLogs());
             assertFalse(logs.contains("Welcome") || logs.contains("مرحباً") || logs.contains("<b>Payload"));
+        }
+    }
+
+    private static void authenticate(Socket socket, Socks5Settings settings) throws Exception {
+        socket.setSoTimeout(8000);
+        var out = new java.io.DataOutputStream(socket.getOutputStream());
+        var in = new DataInputStream(socket.getInputStream());
+        out.write(new byte[]{5, 1, 2});
+        assertArrayEquals(new byte[]{5, 2}, in.readNBytes(2));
+        out.writeByte(1);
+        for (String part : new String[]{settings.user, settings.pass}) {
+            out.writeByte(part.length());
+            out.write(part.getBytes(StandardCharsets.US_ASCII));
+        }
+        assertArrayEquals(new byte[]{1, 0}, in.readNBytes(2));
+    }
+
+    private static void exerciseProtectedRelay(int port, Socks5Settings local) throws Exception {
+        try (var socket = new Socket("127.0.0.1", port)) {
+            socket.setSoTimeout(2000);
+            socket.getOutputStream().write(new byte[]{5, 1, 0});
+            assertArrayEquals(new byte[]{5, -1}, socket.getInputStream().readNBytes(2));
+        }
+        try (var socket = new Socket("127.0.0.1", port)) {
+            authenticate(socket, local);
+            var out = new java.io.DataOutputStream(socket.getOutputStream());
+            var in = new DataInputStream(socket.getInputStream());
+            out.write(new byte[]{5, 1, 0, 3, 11});
+            out.writeBytes("finish.test");
+            out.writeShort(7341);
+            assertArrayEquals(new byte[]{5, 0, 0, 1, 0, 0, 0, 0, 0, 0}, in.readNBytes(10));
+            byte[] bulk = new byte[1_048_589];
+            new SecureRandom().nextBytes(bulk);
+            out.write(bulk);
+            socket.shutdownOutput();
+            assertArrayEquals(bulk, in.readNBytes(bulk.length));
+            assertEquals(-1, in.read());
+        }
+        try (var ctrl = new Socket("127.0.0.1", port);
+             var udp = new java.net.DatagramSocket(new InetSocketAddress("127.0.0.1", 0));
+             var guard = new java.net.DatagramSocket(new InetSocketAddress("127.0.0.1", 0))) {
+            authenticate(ctrl, local);
+            ctrl.getOutputStream().write(new byte[]{5, 3, 0, 1, 0, 0, 0, 0, 0, 0});
+            var response = new DataInputStream(ctrl.getInputStream());
+            assertArrayEquals(new byte[]{5, 0, 0, 1, 127, 0, 0, 1}, response.readNBytes(8));
+            udp.connect(new InetSocketAddress("127.0.0.1", response.readUnsignedShort()));
+            udp.setSoTimeout(5000);
+            byte[] request = new byte[]{11, 12, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1};
+            byte[] blocked = HevSocks5Pipeline.buildSocks5UdpPacket("127.0.0.1", guard.getLocalPort(), request, 0, request.length);
+            udp.send(new java.net.DatagramPacket(blocked, blocked.length));
+            var answer = new java.net.DatagramPacket(new byte[512], 512);
+            for (int i = 0; i < 3; i++) {
+                request[1] = (byte) i;
+                request[2] = 1;
+                byte[] query = HevSocks5Pipeline.buildSocks5UdpPacket("dns.test", 53, request, 0, request.length);
+                udp.send(new java.net.DatagramPacket(query, query.length));
+                answer.setLength(512);
+                udp.receive(answer);
+                request[2] |= (byte) 128;
+                assertArrayEquals(request, HevSocks5Pipeline.parseSocks5UdpPacket(answer.getData(), 0, answer.getLength()).data);
+            }
+            guard.setSoTimeout(250);
+            assertThrows(java.net.SocketTimeoutException.class, () -> guard.receive(answer));
         }
     }
 
