@@ -29,7 +29,7 @@ jobs:
       github.ref == 'refs/heads/dev/from-1083' &&
       github.event_name == 'push' &&
       !github.event.deleted && !github.event.created && !github.event.forced &&
-      github.event.before == '96e6953613ee37d500a2d151d27fcc1bdedb63d2' &&
+      github.event.before == 'e77ac7a68532e8a24e59698e98117979ed6d5235' &&
       github.event.after == github.sha &&
       github.event.head_commit.id == github.sha &&
       startsWith(github.event.head_commit.message, 'artifact-only:')
@@ -44,28 +44,27 @@ jobs:
           fetch-depth: 0
 
       - &source-check
-        name: Verify reviewed application tree, its 1093 parent and pinned KSP metadata
+        name: Verify reviewed application tree, its previous candidate and pinned KSP metadata
         shell: bash
         env:
-          SOURCE: 39b7adcaa3a13bdd353ca35e63d8278a6384ba6f
-          PREVIOUS: 96e6953613ee37d500a2d151d27fcc1bdedb63d2
+          SOURCE: b04c72e753258cd296c5f8172015461e53375138
+          PREVIOUS: e77ac7a68532e8a24e59698e98117979ed6d5235
           CATALOG_BASE: 1f0990da08d2f63b6ddad64fbe8561334fdfec4f
-          EXPECTED_PARENT: 39b7adcaa3a13bdd353ca35e63d8278a6384ba6f
+          EXPECTED_PARENT: b04c72e753258cd296c5f8172015461e53375138
         run: |
           set -euo pipefail
           [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" && "$(git log -1 --format=%P)" == "$EXPECTED_PARENT" ]]
           [[ "$(git diff --name-only --no-renames "$EXPECTED_PARENT" HEAD)" == ".github/workflows/verify-from-1083.yml" ]]
           [[ "$(git log -1 --format=%P "$SOURCE")" == "$PREVIOUS" ]]
-          [[ "$(git rev-parse "$SOURCE^{tree}")" == "f19af8f068a47436791e2511723f111a7cd65b8a" ]]
+          [[ "$(git rev-parse "$SOURCE^{tree}")" == "46418acfc4cd3a41a69a979ce0bde1013775e395" ]]
           git diff --quiet "$SOURCE" HEAD -- . ':!.github/workflows/verify-from-1083.yml'
           # Pin the reviewed heartbeat, transport editor and regression test changes.
           git diff --name-only --no-renames "$PREVIOUS" "$SOURCE" | LC_ALL=C sort > "$RUNNER_TEMP/reviewed.paths"
-          [[ "$(wc -l < "$RUNNER_TEMP/reviewed.paths")" == 23 ]]
-          printf '%s  %s\n' 'bfa2dec3dea0286e53fcfd0bf2afccb6edc6cc91280fa43ada43d41d1dc01b29' "$RUNNER_TEMP/reviewed.paths" | sha256sum --check
+          [[ "$(wc -l < "$RUNNER_TEMP/reviewed.paths")" == 20 ]]
+          printf '%s  %s\n' 'e5564a5cad0ab7d64c67d7c4b2ef41ea5777798c64ba068a12e0504f4fd65b3d' "$RUNNER_TEMP/reviewed.paths" | sha256sum --check
           git diff --quiet "$PREVIOUS" "$SOURCE" -- . \
             ':!app/src/androidTest/java/com/github/vortexvpn/tunnel/PayloadListenerTest.java' \
             ':!app/src/androidTest/java/com/github/vortexvpn/ui/proxy/TransportFieldsTest.java' \
-            ':!app/src/interop/java/com/github/vortexvpn/SshPayloadIntegrationTest.java' \
             ':!app/src/interop/java/com/github/vortexvpn/V2RayServicePayloadTest.java' \
             ':!app/src/main/java/com/github/vortexvpn/service/VortexVpnService.java' \
             ':!app/src/main/java/com/github/vortexvpn/service/sharelink/WireguardShareLinkParser.java' \
@@ -83,9 +82,7 @@ jobs:
             ':!app/src/main/res/values/strings.xml' \
             ':!app/src/test/java/com/github/vortexvpn/TunnelEngineOverhaulTest.java' \
             ':!app/src/test/java/com/github/vortexvpn/service/TunnelVerificationTest.java' \
-            ':!app/src/test/java/com/github/vortexvpn/ui/proxy/PayloadModeControlTest.java' \
-            ':!native/core/cmd/xray-peer/idle_test.go' \
-            ':!native/core/ssh_interop_test.go'
+            ':!app/src/test/java/com/github/vortexvpn/ui/proxy/PayloadModeControlTest.java'
           echo '01603ff4950fe3355ddbdf7e98414bb3e025842c3d25c93485e69fbac293532a  gradle/libs.versions.toml' | sha256sum --check
           git show "$CATALOG_BASE:gradle/libs.versions.toml" | sed 's/^googleDevtoolsKsp = "2.3.5"$/googleDevtoolsKsp = "2.3.6"/' | cmp - gradle/libs.versions.toml
           [[ "$(git rev-parse "$CATALOG_BASE^{tree}")" == "f8db9139f12db34c4a5f0487054a98a4c68eae3c" ]]
@@ -716,7 +713,7 @@ jobs:
           fi
 
       - &results
-        name: Require all 186 JVM tests and all 15 suites, including interoperability
+        name: Require all 193 JVM tests and all 15 suites, including interoperability
         if: ${{ !cancelled() && (steps.build.outcome == 'success' || hashFiles('app/build/test-results/testDebugUnitTest/TEST-*.xml') != '') }}
         shell: python
         run: |
@@ -748,14 +745,33 @@ jobs:
               "com.github.vortexvpn.V2RayServicePayloadTest": 8,
               "com.github.vortexvpn.VpnCoreIntegrationTest": 7,
               "com.github.vortexvpn.XrayAcceptPayloadsIntegrationTest": 13,
-              "com.github.vortexvpn.service.TunnelVerificationTest": 20,
+              "com.github.vortexvpn.service.TunnelVerificationTest": 21,
               "com.github.vortexvpn.tunnel.TunnelNoticeTest": 3,
               "com.github.vortexvpn.tunnel.V2RayPayloadTest": 27,
-              "com.github.vortexvpn.ui.proxy.PayloadModeControlTest": 15,
+              "com.github.vortexvpn.ui.proxy.PayloadModeControlTest": 21,
           }
           actual = {ET.parse(p).getroot().get("name"):len(ET.parse(p).getroot().findall("testcase")) for p in results}
-          if totals != [186,0,0,0] or len(results) != 15 or actual != expected:
+          if totals != [193,0,0,0] or len(results) != 15 or actual != expected:
               sys.exit("JVM suite incomplete or unsuccessful")
+          editor_results = [ET.parse(p).getroot() for p in results
+                            if ET.parse(p).getroot().get("name") == "com.github.vortexvpn.ui.proxy.PayloadModeControlTest"]
+          previous_failures = {
+              "alpnPresetsAndCustomTextRoundTripInUserOrder",
+              "clearingANativeNameAndAlpnSurvivesReopening",
+              "editingANewTcpTemplateKeepsExistingTcpProfilesCompatible",
+              "explicitGrpcKeepaliveAndAuthoritySurviveChangingTransportAndReturning",
+              "listenerAndNativeTlsStayIndependentThroughEditsAndReloads",
+              "matchingValuesNeverLinkTheThreeHostFields",
+              "tlsDraftRetainsFingerprintValidationAndExplicitEmptyName",
+              "v2rayEditor",
+              "validatesTemplateAndProxyWithoutRewritingTheDraft",
+          }
+          if len(editor_results) != 1:
+              sys.exit("Missing editor test report")
+          editor_names = [case.get("name") for case in editor_results[0].findall("testcase")]
+          if any(editor_names.count(name) != 1 for name in previous_failures):
+              sys.exit("A previously failing editor test did not run exactly once")
+          print("Confirmed all nine previous editor failures now pass")
 
       - name: Confirm the SSH payload connection stayed open across 33 scheduled requests
         shell: python
@@ -779,7 +795,7 @@ jobs:
       github.ref == 'refs/heads/dev/from-1083' && github.event_name == 'push' &&
       !github.event.deleted && !github.event.created && !github.event.forced &&
       startsWith(github.event.head_commit.message, 'artifact-only:') &&
-      github.event.before == '96e6953613ee37d500a2d151d27fcc1bdedb63d2' && github.event.after == github.sha &&
+      github.event.before == 'e77ac7a68532e8a24e59698e98117979ed6d5235' && github.event.after == github.sha &&
       github.event.head_commit.id == github.sha
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -794,7 +810,7 @@ jobs:
       - name: Verify owner push and unchanged project from the pinned source commit
         shell: bash
         env:
-          EXPECTED_PARENT: 39b7adcaa3a13bdd353ca35e63d8278a6384ba6f
+          EXPECTED_PARENT: b04c72e753258cd296c5f8172015461e53375138
         run: |
           set -euo pipefail
           [[ "$GITHUB_REPOSITORY" == "Aymen-7a/Vortex-vpn" && "$GITHUB_REPOSITORY_ID" == 1439484310 ]]
@@ -947,14 +963,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        baseline: ['1083', '1088', '1089', '1090', '1091', '1092', '1093']
+        # The 1088 artifact expired. Its direct Android 35 upgrade is checked separately against the original APK.
+        baseline: ['1083', '1089', '1090', '1091', '1092', '1093']
     needs: [signed]
     if: >-
       success() && needs.signed.result == 'success' &&
       github.repository == 'Aymen-7a/Vortex-vpn' &&
       github.ref == 'refs/heads/dev/from-1083' && github.event_name == 'push' &&
       startsWith(github.event.head_commit.message, 'artifact-only:') &&
-      github.event.before == '96e6953613ee37d500a2d151d27fcc1bdedb63d2' && github.event.after == github.sha &&
+      github.event.before == 'e77ac7a68532e8a24e59698e98117979ed6d5235' && github.event.after == github.sha &&
       needs.signed.outputs.artifact_id != ''
     permissions:
       actions: read
@@ -973,17 +990,6 @@ jobs:
           curl -fsSL --retry 3 --proto '=https' \
             'https://github.com/Aymen-7a/Vortex-vpn/releases/download/build-1083/Vortex-VPN.apk' \
             -o "$RUNNER_TEMP/vortex-baseline/Vortex-VPN.apk"
-
-      - name: Fetch the exact existing owner-signed 1088 Actions artifact
-        if: matrix.baseline == '1088'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          github-token: ${{ github.token }}
-          repository: Aymen-7a/Vortex-vpn
-          run-id: '50682347021'
-          artifact-ids: '17390026695'
-          path: ${{ runner.temp }}/vortex-baseline
-          digest-mismatch: error
 
       - name: Fetch the exact existing owner-signed 1089 Actions artifact
         if: matrix.baseline == '1089'
@@ -1067,7 +1073,6 @@ jobs:
           list="$RUNNER_TEMP/vortex-candidate-1094/SHA256SUMS.txt"
           case "$BASELINE" in
             1083) expected=9a2af5bfdc43a5663fe5ab12c222e8ae9af873222a4a49cd5d5c9359588a6f56 ;;
-            1088) expected=fd0bdf2bafcaca093e7ec77362f6ca2dce8b3223b263240cfa917c31d2d3216a ;;
             1089) expected=afbf86042d037b8e99616d1be541c5d894f48522a5367487b2773ef8918705bc ;;
             1090) expected=1f168d6c08e011c9fcdca8d96a751b1309fcda4747f5a5273218cff686493331 ;;
             1091) expected=220a6e9e8b4b65e0947cbac98401b9fcf245fda35d92eadf16d8df2d65928481 ;;
