@@ -35,10 +35,12 @@ public class VortexTunnelSettings {
 
     @Expose
     public String sni = "";
-    public transient String[] streamAlpn;
 
     @Expose
     public String tlsVersion = "Default";
+    // Runtime only, for a native TLS layer delegated to the Java TCP relay.
+    // The listener's HTTP preface always negotiates its own ALPN separately.
+    public transient String[] streamAlpn;
 
     @Expose
     public boolean allowInsecure = true;

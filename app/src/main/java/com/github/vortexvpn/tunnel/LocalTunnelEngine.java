@@ -916,7 +916,7 @@ public class LocalTunnelEngine {
     /**
      * Proactively prevents upstream carrier proxies and CGNAT tables from entering an idle state:
      * 1. Evicts any warm standby connections older than MAX_WARM_CONNECTION_AGE_MS.
-     * 2. Prunes closed sockets. Each connection is configured only once at creation.
+     * 2. Re-applies kernel TCP keep-alive options on all currently active sockets.
      * 3. Avoids background pre-warm connection churn on HTTP Payload / 101 tunnels where origin
      *    servers enforce a strict post-upgrade authentication timer.
      */
@@ -2443,21 +2443,27 @@ public class LocalTunnelEngine {
             socket.setKeepAlive(true);
         } catch (Exception ignored) {
         }
-        // Before API 29 fromSocket could return the socket's own descriptor.
-        // On Q+ Android gives us a duplicate which we must close after tuning.
+        // Since Q fromSocket owns a duplicate. Closing the wrapper on older
+        // Android would close the live connection, so keep SO_KEEPALIVE there.
         if (android.os.Build.VERSION.SDK_INT < 29 || !socket.isConnected() || socket.isClosed()) return;
-        try (android.os.ParcelFileDescriptor copy = android.os.ParcelFileDescriptor.fromSocket(socket)) {
-            if (copy == null) return;
-            java.io.FileDescriptor fd = copy.getFileDescriptor();
-            if (fd == null || !fd.valid()) return;
-            int tcp = android.system.OsConstants.IPPROTO_TCP;
-            // Linux TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_KEEPCNT and TCP_USER_TIMEOUT.
-            android.system.Os.setsockoptInt(fd, tcp, 4, KERNEL_TCP_KEEPIDLE_SECONDS);
-            android.system.Os.setsockoptInt(fd, tcp, 5, KERNEL_TCP_KEEPINTVL_SECONDS);
-            android.system.Os.setsockoptInt(fd, tcp, 6, KERNEL_TCP_KEEPCNT);
-            android.system.Os.setsockoptInt(fd, tcp, 18, KERNEL_TCP_USER_TIMEOUT_MS);
-        } catch (Exception | LinkageError ignored) {
-            // SO_KEEPALIVE remains enabled on kernels without these options.
+        try (android.os.ParcelFileDescriptor handle = android.os.ParcelFileDescriptor.fromSocket(socket)) {
+            if (handle == null) return;
+            java.io.FileDescriptor fd = handle.getFileDescriptor();
+            // Linux <netinet/tcp.h>. Apply independently on kernels without TCP_USER_TIMEOUT.
+            setTcpOption(fd, 4, KERNEL_TCP_KEEPIDLE_SECONDS);
+            setTcpOption(fd, 5, KERNEL_TCP_KEEPINTVL_SECONDS);
+            setTcpOption(fd, 6, KERNEL_TCP_KEEPCNT);
+            setTcpOption(fd, 18, KERNEL_TCP_USER_TIMEOUT_MS);
+        } catch (IOException | RuntimeException | LinkageError ignored) {
+            // The portable socket options above remain in effect on unsupported runtimes.
+        }
+    }
+
+    private static void setTcpOption(java.io.FileDescriptor fd, int option, int value) {
+        try {
+            android.system.Os.setsockoptInt(fd, android.system.OsConstants.IPPROTO_TCP, option, value);
+        } catch (android.system.ErrnoException ignored) {
+            // Unsupported option on this device.
         }
     }
 
@@ -2919,10 +2925,11 @@ public class LocalTunnelEngine {
                         sslParams.setApplicationProtocols(new String[]{"http/1.1"});
                     } else if ("grpc".equalsIgnoreCase(transportNetwork)) {
                         sslParams.setApplicationProtocols(new String[]{"h2"});
-                    } else if (settings.streamAlpn != null && settings.streamAlpn.length != 0) {
+                    } else if (!settings.usePayload && settings.streamAlpn != null) {
                         sslParams.setApplicationProtocols(settings.streamAlpn);
                     }
-                } catch (Exception ignored) {
+                } catch (UnsupportedOperationException ignored) {
+                    // Some platform TLS providers lack ALPN.
                 }
             }
             sslSocket.setSSLParameters(sslParams);

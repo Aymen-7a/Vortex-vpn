@@ -3,6 +3,7 @@ package com.github.vortexvpn;
 import static org.junit.Assert.*;
 
 import com.github.vortexvpn.service.VortexVpnService;
+import com.github.vortexvpn.tunnel.HeartbeatChecks;
 import com.github.vortexvpn.tunnel.LocalTunnelEngine;
 import com.github.vortexvpn.tunnel.V2RayPayload;
 import com.github.vortexvpn.tunnel.VortexTunnelSettings;
@@ -377,18 +378,26 @@ public class V2RayServicePayloadTest {
             for (Object relay : relays) assertFalse(((LocalTunnelEngine) relay).isTunnelVerified());
             if (ok) {
                 assertTrue(up.getLong(service) > 0 && down.getLong(service) > 0);
-                long sent = up.getLong(service), received = down.getLong(service);
-                var pulse = VortexVpnService.class.getDeclaredMethod("heartbeatProbe",
-                        int.class, long.class, String[].class);
-                pulse.setAccessible(true);
-                assertFalse((boolean) pulse.invoke(service, port, -1L, targets));
-                assertEquals(sent, up.getLong(service));
-                assertEquals(received, down.getLong(service));
-                assertTrue((boolean) pulse.invoke(service, port, 0L, targets));
-                assertTrue(up.getLong(service) > sent && down.getLong(service) > received);
                 var mark = VortexVpnService.class.getDeclaredMethod("markSelectedRelaysVerified");
                 mark.setAccessible(true);
                 mark.invoke(service);
+
+                // Run the live heartbeat after startup. Reusing the startup
+                // counters, a stale generation or a closed check must fail.
+                long beforeUp = up.getLong(service), beforeDown = down.getLong(service);
+                var active = new HeartbeatChecks(Runnable::run, ignored -> fail("unexpected queued check"));
+                field("heartbeatChecks").set(service, active);
+                field("vpnState").set(service, VortexVpnService.VPNState.CONNECTED);
+                var pulse = VortexVpnService.class.getDeclaredMethod("heartbeatProbe",
+                        int.class, long.class, String[].class);
+                pulse.setAccessible(true);
+                assertFalse((boolean) pulse.invoke(service, port, 1L, targets));
+                assertEquals(beforeUp, up.getLong(service));
+                assertEquals(beforeDown, down.getLong(service));
+                assertTrue((boolean) pulse.invoke(service, port, 0L, targets));
+                assertTrue(up.getLong(service) > beforeUp && down.getLong(service) > beforeDown);
+                active.close();
+                assertFalse((boolean) pulse.invoke(service, port, 0L, targets));
             }
             writer.write("stop\n".getBytes(StandardCharsets.US_ASCII));
             writer.flush();

@@ -33,19 +33,20 @@ import javax.security.auth.x500.X500Principal;
 @RunWith(AndroidJUnit4.class)
 public class PayloadListenerTest {
     @Test public void keepaliveLeavesConnectedSocketUsableWithoutInjectingBytes() throws Exception {
-        InetAddress loopback = InetAddress.getByName("127.0.0.1");
-        try (ServerSocket server = new ServerSocket(0, 1, loopback);
-             Socket client = new Socket(loopback, server.getLocalPort());
-             Socket peer = server.accept()) {
-            client.setSoTimeout(2500);
-            peer.setSoTimeout(2500);
-            for (int i = 0; i < 10; i++) LocalTunnelEngine.configureTcpKeepAlive(client);
-            assertTrue(client.getKeepAlive());
-            assertTrue(client.getTcpNoDelay());
-            client.getOutputStream().write(123);
-            assertEquals(123, peer.getInputStream().read());
-            peer.getOutputStream().write(234);
-            assertEquals(234, client.getInputStream().read());
+        try (ServerSocket listener = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+             Socket client = new Socket(listener.getInetAddress(), listener.getLocalPort());
+             Socket peer = listener.accept()) {
+            client.setSoTimeout(3000);
+            peer.setSoTimeout(3000);
+            for (int i = 0; i < 10; i++) {
+                LocalTunnelEngine.configureTcpKeepAlive(client);
+                assertTrue(client.getKeepAlive());
+                assertTrue(client.getTcpNoDelay());
+                client.getOutputStream().write(171 + i);
+                assertEquals(171 + i, peer.getInputStream().read());
+                peer.getOutputStream().write(42 + i);
+                assertEquals(42 + i, client.getInputStream().read());
+            }
             client.shutdownOutput();
             assertEquals(-1, peer.getInputStream().read());
         }

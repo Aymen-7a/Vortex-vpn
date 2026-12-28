@@ -2,64 +2,60 @@ package com.github.vortexvpn.tunnel;
 
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.function.Consumer;
 
-/** Bounded work for a heartbeat source. A network change supersedes the
- * running result and replaces any previous pending refresh. */
+/**
+ * Coalesce periodic work for one VPN verifier or one SSH session pool. Never block the pulse or reconnect timer on
+ * DNS, TLS, the SSH session lock or an IPC reply. A network change supersedes
+ * an in-flight result and is checked once on the new route.
+ */
 public final class HeartbeatChecks {
-    public interface Work { void run(long ticket); }
     private final Executor worker;
-    private long epoch;
+    private final Consumer<Boolean> verify;
     private boolean running;
-    private Work pending;
+    private boolean changed;
+    private boolean closed;
 
-    public HeartbeatChecks(Executor worker) {
+    public HeartbeatChecks(Executor worker, Consumer<Boolean> verify) {
         this.worker = worker;
+        this.verify = verify;
     }
 
-    public synchronized boolean current(long ticket) { return epoch == ticket; }
-
-    public synchronized void invalidate() {
-        ++epoch;
-        pending = null;
+    public synchronized void request(boolean networkChanged) {
+        if (closed) return;
+        changed |= networkChanged;
+        if (running) return;
+        running = true;
+        try {
+            worker.execute(this::run);
+        } catch (RejectedExecutionException stopped) {
+            running = false;
+        }
     }
 
-    public void request(boolean refresh, Work work) {
-        long ticket;
+    private void run() {
+        boolean refresh;
         synchronized (this) {
-            if (refresh) ++epoch;
-            if (running) {
-                if (refresh) pending = work;
-                return;
-            }
-            running = true;
-            ticket = epoch;
+            if (closed) return;
+            refresh = changed;
+            changed = false;
         }
         try {
-            worker.execute(() -> drain(ticket, work));
-        } catch (RejectedExecutionException stopped) {
+            verify.accept(refresh);
+        } finally {
             synchronized (this) {
-                pending = null;
                 running = false;
+                if (changed) request(true);
             }
         }
     }
 
-    private void drain(long ticket, Work work) {
-        for (;;) {
-            try {
-                if (current(ticket)) work.run(ticket);
-            } catch (RuntimeException ignored) {
-                // Unexpected failures cannot prevent following pulses.
-            }
-            synchronized (this) {
-                if (pending == null) {
-                    running = false;
-                    return;
-                }
-                work = pending;
-                pending = null;
-                ticket = epoch;
-            }
-        }
+    public synchronized boolean current() {
+        return !closed && !changed;
+    }
+
+    public synchronized void close() {
+        closed = true;
+        changed = false;
     }
 }

@@ -7,6 +7,7 @@ import android.content.Intent;
 import android.view.View;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import java.util.List;
 import com.google.android.material.chip.Chip;
 
 import com.github.vortexvpn.R;
@@ -292,6 +293,201 @@ public class PayloadModeControlTest {
         }
     }
 
+    private static final String TLS_PROFILE = """
+            {"protocol":"vless","settings":{"vnext":[{"address":"same.test","port":443,
+             "users":[{"id":"test","encryption":"none"}]}]},
+             "streamSettings":{"network":"ws","security":"tls",
+              "wsSettings":{"host":"same.test","path":"/stream"},
+              "tlsSettings":{"serverName":"same.test","allowInsecure":false,"alpn":["h2","http/1.1"]}},
+             "vortexTunnel":{"useTls":true,"sni":"same.test","allowInsecure":false}}
+            """;
+
+    @Test public void equalNamesRemainIndependentAfterTypingClearingSavingAndReloading() {
+        String config = TLS_PROFILE;
+        for (int pass = 0; pass < 4; pass++) {
+            Intent open = new Intent().putExtra("LABEL", "lab").putExtra("CONFIG", config);
+            try (var controller = Robolectric.buildActivity(VlessActivity.class, open)) {
+                var editor = controller.get();
+                editor.setTheme(R.style.Theme_VortexVPN);
+                controller.create();
+                EditText card = editor.findViewById(R.id.edit_sni);
+                var inputs = editor.adapter;
+                if (pass == 0) {
+                    inputs.setValue("ADDRESS", "192.0.2.10");
+                    assertEquals("same.test", inputs.getValue("NETWORK_WS_HOST"));
+                    assertEquals("same.test", inputs.getValue("SECURITY_TLS_SNI"));
+                    assertEquals("same.test", card.getText().toString());
+                    card.setText("outer.test");
+                    assertEquals("same.test", inputs.getValue("NETWORK_WS_HOST"));
+                    assertEquals("same.test", inputs.getValue("SECURITY_TLS_SNI"));
+                    inputs.setValue("SECURITY_TLS_SNI", "inner.test");
+                    assertEquals("outer.test", card.getText().toString());
+                    inputs.setValue("NETWORK_WS_HOST", "web.test");
+                } else {
+                    assertEquals(pass == 2 ? "" : "outer.test", card.getText().toString());
+                    assertEquals(pass == 3 ? "" : "inner.test", inputs.getValue("SECURITY_TLS_SNI"));
+                    assertEquals(pass == 3 ? "" : "web.test", inputs.getValue("NETWORK_WS_HOST"));
+                    if (pass == 1) card.setText("");
+                    if (pass == 2) {
+                        card.setText("outer.test");
+                        inputs.setValue("SECURITY_TLS_SNI", "");
+                        inputs.setValue("NETWORK_WS_HOST", "");
+                    }
+                }
+                var saved = editor.buildOutboundConfig(inputs);
+                assertEquals("192.0.2.10", saved.settings.vnext.get(0).address);
+                assertEquals(pass == 1 ? "" : "outer.test", saved.vortexTunnel.sni);
+                assertEquals(pass < 2 ? "inner.test" : "", saved.streamSettings.tlsSettings.serverName);
+                assertEquals(pass < 2 ? "web.test" : "", saved.streamSettings.wsSettings.host);
+                assertFalse(saved.streamSettings.tlsSettings.allowInsecure);
+                config = new Gson().toJson(saved);
+            }
+        }
+    }
+
+    @Test public void switchingTransportsDoesNotShareAuthoritiesOrLoseTlsDrafts() {
+        try (var controller = Robolectric.buildActivity(VlessActivity.class,
+                new Intent().putExtra("LABEL", "lab").putExtra("CONFIG", TLS_PROFILE))) {
+            var editor = controller.get();
+            editor.setTheme(R.style.Theme_VortexVPN);
+            controller.create();
+            var inputs = editor.adapter;
+            inputs.setValue("SECURITY_TLS_SNI", "native.test");
+            inputs.setValue("SECURITY_TLS_ALPN", "h3,h2");
+            inputs.setValue("SECURITY_TLS_PINNED_PEER_CERT_SHA256", "test-pin");
+            inputs.setValue("SECURITY", "none");
+            String[] networks = {"httpupgrade", "xhttp", "grpc", "ws"};
+            String[] keys = {"NETWORK_HTTPUPGRADE_HOST", "NETWORK_XHTTP_HOST", "NETWORK_GRPC_AUTHORITY", "NETWORK_WS_HOST"};
+            for (int i = 0; i < networks.length; i++) {
+                inputs.setValue("NETWORK", networks[i]);
+                assertEquals(i == 3 ? "same.test" : "", inputs.getValue(keys[i]));
+                inputs.setValue(keys[i], networks[i] + ".test");
+            }
+            inputs.setValue("SECURITY", "tls");
+            for (int i = 0; i < networks.length; i++) {
+                inputs.setValue("NETWORK", networks[i]);
+                assertEquals(networks[i] + ".test", inputs.getValue(keys[i]));
+                assertEquals("native.test", inputs.getValue("SECURITY_TLS_SNI"));
+                assertEquals("h3,h2", inputs.getValue("SECURITY_TLS_ALPN"));
+                assertEquals("test-pin", inputs.getValue("SECURITY_TLS_PINNED_PEER_CERT_SHA256"));
+                assertEquals("same.test", editor.<EditText>findViewById(R.id.edit_sni).getText().toString());
+            }
+            assertEquals("/stream", inputs.getValue("NETWORK_WS_PATH"));
+        }
+    }
+
+    @Test public void alpnPickerKeepsManualEntryAndNeverAppearsOnRecycledRows() {
+        try (var controller = Robolectric.buildActivity(VlessActivity.class,
+                new Intent().putExtra("LABEL", "lab").putExtra("CONFIG", TLS_PROFILE))) {
+            var editor = controller.get();
+            editor.setTheme(R.style.Theme_VortexVPN);
+            controller.create();
+            var inputs = editor.adapter;
+            var rows = inputs.getInputs();
+            int alpn = -1, host = -1;
+            for (int i = 0; i < rows.size(); i++) {
+                if (rows.get(i).key.equals("SECURITY_TLS_ALPN")) alpn = i;
+                if (rows.get(i).key.equals("NETWORK_WS_HOST")) host = i;
+            }
+            assertTrue(alpn >= 0 && host >= 0);
+            var holder = inputs.onCreateViewHolder(new android.widget.FrameLayout(editor), inputs.getItemViewType(alpn));
+            var layout = holder.itemView.<com.google.android.material.textfield.TextInputLayout>findViewById(R.id.layout);
+            var presets = List.of("h3", "h2", "http/1.1", "h3,h2,http/1.1", "h3,h2", "h2,http/1.1");
+            for (int i = 0; i < presets.size(); i++) {
+                inputs.onBindViewHolder(holder, alpn);
+                assertEquals(editor.getString(R.string.choose_tls_alpn), layout.getEndIconContentDescription());
+                assertTrue(layout.findViewById(com.google.android.material.R.id.text_input_end_icon).performClick());
+                var dialog = (androidx.appcompat.app.AlertDialog) org.robolectric.shadows.ShadowDialog.getLatestDialog();
+                var list = dialog.getListView();
+                assertEquals(6, list.getCount());
+                assertEquals(presets.get(i), list.getItemAtPosition(i));
+                assertTrue(list.performItemClick(null, i, i));
+                assertFalse(dialog.isShowing());
+                assertEquals(presets.get(i), inputs.getValue("SECURITY_TLS_ALPN"));
+                var saved = editor.buildOutboundConfig(inputs);
+                assertArrayEquals(presets.get(i).split(","), saved.streamSettings.tlsSettings.alpn);
+                assertEquals(presets.get(i), editor.decodeOutboundConfig(saved).get("SECURITY_TLS_ALPN"));
+            }
+            inputs.onBindViewHolder(holder, alpn);
+            var manual = holder.itemView.<EditText>findViewById(R.id.edittext);
+            manual.setInputType(android.text.InputType.TYPE_NULL);
+            manual.setFocusable(false);
+            inputs.onBindViewHolder(holder, alpn);
+            assertTrue(manual.isFocusableInTouchMode());
+            assertNotEquals(android.text.InputType.TYPE_NULL, manual.getInputType());
+            manual.setText("custom, h2");
+            assertArrayEquals(new String[]{"custom", "h2"}, editor.buildOutboundConfig(inputs).streamSettings.tlsSettings.alpn);
+            manual.setText("");
+            assertEquals("", editor.decodeOutboundConfig(editor.buildOutboundConfig(inputs)).get("SECURITY_TLS_ALPN"));
+            inputs.onBindViewHolder(holder, host);
+            assertEquals(com.google.android.material.textfield.TextInputLayout.END_ICON_NONE, layout.getEndIconMode());
+        }
+    }
+
+    @Test public void grpcTimingAndMultiModeSurviveHttpUpgradeDraft() {
+        String config = """
+                {"protocol":"vless","settings":{"vnext":[{"address":"server.test","port":443,
+                 "users":[{"id":"test","encryption":"none"}]}]},
+                 "streamSettings":{"network":"grpc","security":"tls","grpcSettings":{
+                    "authority":"authority.test","serviceName":"Test","multiMode":true,
+                    "idle_timeout":600,"health_check_timeout":24,"permit_without_stream":false}}}
+                """;
+        try (var controller = Robolectric.buildActivity(VlessActivity.class,
+                new Intent().putExtra("LABEL", "lab").putExtra("CONFIG", config))) {
+            var editor = controller.get();
+            editor.setTheme(R.style.Theme_VortexVPN);
+            controller.create();
+            var inputs = editor.adapter;
+            inputs.setValue("NETWORK", "httpupgrade");
+            inputs.setValue("NETWORK_HTTPUPGRADE_HOST", "unrelated.test");
+            inputs.setValue("NETWORK", "grpc");
+            var saved = editor.buildOutboundConfig(inputs);
+            assertEquals("tls", saved.streamSettings.security);
+            assertNotNull(saved.streamSettings.tlsSettings);
+            assertFalse(saved.streamSettings.tlsSettings.allowInsecure);
+            var grpc = saved.streamSettings.grpcSettings;
+            assertEquals("authority.test", grpc.authority);
+            assertEquals("Test", grpc.serviceName);
+            assertTrue(grpc.multiMode);
+            assertEquals(Integer.valueOf(600), grpc.idleTimeout);
+            assertEquals(Integer.valueOf(24), grpc.healthCheckTimeout);
+            assertEquals(Boolean.FALSE, grpc.permitWithoutStream);
+        }
+    }
+
+    @Test public void omittedNetworkDoesNotDropTlsOrFillAnEmptyCard() {
+        String config = """
+                {"protocol":"vless","settings":{"vnext":[{"address":"server.test","port":443,
+                 "users":[{"id":"test","encryption":"none"}]}]},
+                 "streamSettings":{"security":"tls","tlsSettings":{"serverName":"inner.test",
+                  "alpn":["h3","h2"],"allowInsecure":false}}}
+                """;
+        try (var controller = Robolectric.buildActivity(VlessActivity.class,
+                new Intent().putExtra("LABEL", "lab").putExtra("CONFIG", config))) {
+            var editor = controller.get();
+            editor.setTheme(R.style.Theme_VortexVPN);
+            controller.create();
+            assertEquals("tcp", editor.adapter.getValue("NETWORK"));
+            assertEquals("", editor.<EditText>findViewById(R.id.edit_sni).getText().toString());
+            var saved = editor.buildOutboundConfig(editor.adapter);
+            assertEquals("tls", saved.streamSettings.security);
+            assertEquals("inner.test", saved.streamSettings.tlsSettings.serverName);
+            assertArrayEquals(new String[]{"h3", "h2"}, saved.streamSettings.tlsSettings.alpn);
+            assertFalse(saved.streamSettings.tlsSettings.allowInsecure);
+        }
+    }
+
+    @Test public void newTrojanProfileShowsNativeTlsFieldsImmediately() {
+        try (var controller = Robolectric.buildActivity(TrojanActivity.class)) {
+            var editor = controller.get();
+            editor.setTheme(R.style.Theme_VortexVPN);
+            controller.create();
+            assertEquals("tls", editor.adapter.getValue("SECURITY"));
+            assertTrue(editor.adapter.exists("SECURITY_TLS_ALPN"));
+            assertEquals("", editor.adapter.getValue("SECURITY_TLS_SNI"));
+        }
+    }
+
     @Test public void listenerAndNativeTlsStayIndependentThroughEditsAndReloads() {
         String config = """
                 {"protocol":"vless","settings":{"vnext":[{"address":"server.test","port":443,
@@ -319,6 +515,9 @@ public class PayloadModeControlTest {
                 unsafe.setChecked(false);
                 inputs.setValue("SECURITY_TLS_SNI", "native.test");
                 inputs.setValue("SECURITY_TLS_ALLOW_INSECURE", "True");
+                inputs.setValue("SECURITY", "none");
+                inputs.setValue("SECURITY", "tls");
+                assertEquals("True", inputs.getValue("SECURITY_TLS_ALLOW_INSECURE"));
                 assertEquals("changed.test", card.getText().toString());
                 assertFalse(unsafe.isChecked());
                 inputs.setValue("SECURITY_TLS_ALLOW_INSECURE", "False");
@@ -369,8 +568,8 @@ public class PayloadModeControlTest {
                 inputs.setValue("NETWORK", "ws");
                 inputs.setValue("NETWORK", "xhttp");
                 assertEquals(mode, inputs.getValue("NETWORK_XHTTP_EXTRA"));
+                assertEquals("packet-up", inputs.getValue("NETWORK_XHTTP_MODE"));
                 XHttpSettings up = activity.buildOutboundConfig(inputs).streamSettings.xHttpSettings;
-                assertEquals("packet-up", up.mode);
                 assertEquals("/send", up.path);
                 XHttpExtraSettings extra = new Gson().fromJson(up.extra, XHttpExtraSettings.class);
                 assertEquals("30-40", extra.xPaddingBytes);

@@ -26,6 +26,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -59,9 +60,22 @@ public class SshTunnelEngine {
     private ServerSocket socksServerSocket;
     private Thread acceptThread;
     private ExecutorService threadPool;
-    private volatile ExecutorService maintenanceWorker;
-    private volatile HeartbeatChecks maintenance;
+    // A blocked channel write or a new SSH handshake must not delay the
+    // service timer or depend on free slots in the relay executor.
+    private final ExecutorService maintenanceWorker = Executors.newSingleThreadExecutor(r -> {
+        Thread thread = new Thread(r, "SSH-Keepalive");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private final HeartbeatChecks maintenance = new HeartbeatChecks(maintenanceWorker, refresh -> {
+        if (refresh) softHealSessionPool();
+        else sendAntiIdlePulse();
+    });
     private volatile boolean isRunning = false;
+
+    public void requestMaintenance(boolean refresh) {
+        if (isRunning) maintenance.request(refresh);
+    }
 
     private final Session[] sessionCylinders = new Session[MAX_SSH_CYLINDERS];
     private final AtomicInteger[] cylinderActiveChannels = new AtomicInteger[MAX_SSH_CYLINDERS];
@@ -234,6 +248,8 @@ public class SshTunnelEngine {
     }
 
     public boolean isAnySessionConnected() {
+        Session primary = sshSession;
+        if (isRunning && primary != null && primary.isConnected()) return true;
         synchronized (sessionLock) {
             for (int i = 0; i < MAX_SSH_CYLINDERS; i++) {
                 Session s = sessionCylinders[i];
@@ -294,12 +310,6 @@ public class SshTunnelEngine {
                 256,
                 null
         );
-        maintenanceWorker = java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
-            Thread thread = new Thread(r, "SSH-Heartbeat");
-            thread.setDaemon(true);
-            return thread;
-        });
-        maintenance = new HeartbeatChecks(maintenanceWorker);
         isRunning = true;
 
         VortexLogManager.log("SSH", "Starting V8 SSH SOCKS5 bridge on 127.0.0.1:" + localPort);
@@ -327,12 +337,8 @@ public class SshTunnelEngine {
      */
     public void abortInFlightHandshake() {
         isRunning = false;
-        HeartbeatChecks checks = maintenance;
-        maintenance = null;
-        if (checks != null) checks.invalidate();
-        ExecutorService worker = maintenanceWorker;
-        maintenanceWorker = null;
-        if (worker != null) worker.shutdownNow();
+        maintenance.close();
+        maintenanceWorker.shutdownNow();
         initialHandshakeLatch.countDown();
         synchronized (activeSockets) {
             for (Socket s : activeSockets) {
@@ -477,9 +483,9 @@ public class SshTunnelEngine {
             }
         });
 
-        // The service sends an SSH global request every 10 seconds. Use
-        // JSch's read timeout as a fallback only if those replies stop.
-        session.setServerAliveInterval(20000);
+        // The service sends an SSH global request every 10 seconds. Reserve
+        // JSch's read-timeout probe for a lost reply or a delayed timer tick.
+        session.setServerAliveInterval(20_000);
         session.setServerAliveCountMax(3);
         connectingSession = session;
         try {
@@ -636,17 +642,6 @@ public class SshTunnelEngine {
         } catch (Exception e) {
             standbyScaleInFlight.set(false);
         }
-    }
-
-    // Never block the VPN scheduler behind a slow SSH handshake or socket write.
-    public void requestMaintenance(boolean heal) {
-        HeartbeatChecks checks = maintenance;
-        if (!isRunning || checks == null) return;
-        checks.request(heal, ticket -> {
-            if (!isRunning || maintenance != checks || !checks.current(ticket)) return;
-            if (heal) softHealSessionPool();
-            else sendAntiIdlePulse();
-        });
     }
 
     /**

@@ -373,5 +373,5 @@
     <string name="no_action">لا</string>
     <string name="wireguard_interface_import_notice">يستخدم WireGuard إعدادات DNS الخاصة بالتطبيق، ويُعيّن منفذ الاستماع المحلي تلقائيًا.</string>
     <string name="download_profile_from_host">هل تريد تنزيل ملف الإعدادات من %1$s؟</string>
-    <string name="tls_alpn_presets">اختيار بروتوكولات TLS ALPN</string>
+    <string name="choose_tls_alpn">اختيار بروتوكولات TLS ALPN</string>
 </resources>

@@ -2423,7 +2423,7 @@ public class TunnelEngineOverhaulTest {
         com.google.gson.JsonObject sanitizedGrpc = grpcOb.getAsJsonObject("streamSettings").getAsJsonObject("grpcSettings");
         assertEquals(310, sanitizedGrpc.get("idle_timeout").getAsInt());
         assertEquals(10, sanitizedGrpc.get("health_check_timeout").getAsInt());
-        assertFalse("Do not send unsolicited HTTP/2 pings without streams",
+        assertFalse("Idle gRPC channels must not exceed the peer's PING budget",
                 sanitizedGrpc.get("permit_without_stream").getAsBoolean());
 
         com.google.gson.JsonObject sanitizedWs = wsOb.getAsJsonObject("streamSettings").getAsJsonObject("wsSettings");

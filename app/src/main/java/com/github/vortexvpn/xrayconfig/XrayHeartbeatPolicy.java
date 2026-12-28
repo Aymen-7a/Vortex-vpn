@@ -3,83 +3,108 @@ package com.github.vortexvpn.xrayconfig;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 
-/** Apply defaults only to the generated runtime configuration. */
+import java.util.Locale;
+
+/** Complete only missing runtime values. Never edit the stored outbound. */
 public final class XrayHeartbeatPolicy {
     private XrayHeartbeatPolicy() {}
 
     public static void apply(JsonObject config) {
-        if (!config.has("outbounds") || !config.get("outbounds").isJsonArray()) return;
         JsonObject levels = object(object(config, "policy"), "levels");
+        if (levels == null || object(levels, "0") == null || !config.has("outbounds")
+                || !config.get("outbounds").isJsonArray()) return;
         for (JsonElement element : config.getAsJsonArray("outbounds")) {
             if (!element.isJsonObject()) continue;
             JsonObject outbound = element.getAsJsonObject();
-            if (levels != null && object(levels, "0") != null) {
-                inheritLevels(levels, object(outbound, "settings"));
-            }
+            includeUsers(levels, object(outbound, "settings"));
             JsonObject stream = object(outbound, "streamSettings");
             if (stream == null) continue;
-            if (stream.has("network") && stream.get("network").isJsonPrimitive()
-                    && "hysteria".equalsIgnoreCase(stream.get("network").getAsString())) {
-                JsonObject quic = ensure(ensure(stream, "finalmask"), "quicParams");
-                setDefault(quic, "keepAlivePeriod", 10);
-            }
-            configureSocket(stream);
-            for (String key : new String[] {"xHttpSettings", "xhttpSettings", "splithttpSettings"}) {
+            completeSocketOptions(stream);
+            for (String key : new String[]{"xHttpSettings", "xhttpSettings", "splithttpSettings"}) {
                 JsonObject xhttp = object(stream, key);
                 if (xhttp == null) continue;
-                configureSocket(object(xhttp, "downloadSettings"));
-                configureSocket(object(object(xhttp, "extra"), "downloadSettings"));
+                completeSocketOptions(object(xhttp, "downloadSettings"));
+                completeSocketOptions(object(object(xhttp, "extra"), "downloadSettings"));
             }
         }
     }
 
-    private static void inheritLevels(JsonObject levels, JsonObject settings) {
+    // ForLevel(n) falls back to Xray's 300s default, not to levels["0"].
+    // Xray accepts both flattened and nested outbound settings.
+    private static void includeUsers(JsonObject levels, JsonObject settings) {
         if (settings == null) return;
-        // The default 300s core policy still applies to every unconfigured nonzero level.
-        for (String field : new String[] {"level", "userLevel"}) {
-            JsonElement value = settings.get(field);
-            if (value == null || !value.isJsonPrimitive()) continue;
-            String level = value.getAsString();
-            if (!level.matches("0|[1-9][0-9]{0,9}") || levels.has(level)) continue;
-            if (Long.parseLong(level) <= 0xffffffffL) levels.add(level, levels.get("0").deepCopy());
-        }
-        for (String field : new String[] {"vnext", "servers", "users"}) {
-            JsonElement nested = settings.get(field);
-            if (nested == null || !nested.isJsonArray()) continue;
-            for (JsonElement child : nested.getAsJsonArray()) {
-                if (child.isJsonObject()) inheritLevels(levels, child.getAsJsonObject());
+        includeLevel(levels, settings);
+        for (String key : new String[]{"vnext", "servers"}) {
+            if (!settings.has(key) || !settings.get(key).isJsonArray()) continue;
+            for (JsonElement item : settings.getAsJsonArray(key)) {
+                if (!item.isJsonObject()) continue;
+                JsonObject server = item.getAsJsonObject();
+                includeLevel(levels, server);
+                if (!server.has("users") || !server.get("users").isJsonArray()) continue;
+                for (JsonElement user : server.getAsJsonArray("users")) {
+                    if (user.isJsonObject()) includeLevel(levels, user.getAsJsonObject());
+                }
             }
         }
     }
 
-    private static void configureSocket(JsonObject stream) {
-        if (stream == null) return;
-        JsonObject sock = ensure(stream, "sockopt");
-        if (sock == null) return;
-        Sockopt defaults = Sockopt.createV8Default();
-        if (!disabled(sock.get("tcpKeepAliveIdle")) && !disabled(sock.get("tcpKeepAliveInterval"))) {
-            setDefault(sock, "tcpKeepAliveIdle", defaults.tcpKeepAliveIdle);
-            setDefault(sock, "tcpKeepAliveInterval", defaults.tcpKeepAliveInterval);
+    private static void includeLevel(JsonObject levels, JsonObject user) {
+        JsonElement id = user.get("level");
+        if (id == null || !id.isJsonPrimitive() || !id.getAsJsonPrimitive().isNumber()) return;
+        String level = id.getAsString();
+        if (level.matches("[1-9][0-9]{0,9}") && Long.parseLong(level) <= 0xffffffffL && !levels.has(level)) {
+            levels.add(level, levels.get("0").deepCopy());
         }
-        setDefault(sock, "tcpUserTimeout", defaults.tcpUserTimeout);
-    }
-
-    private static boolean disabled(JsonElement value) {
-        return value != null && value.isJsonPrimitive() && "-1".equals(value.getAsString());
     }
 
     private static JsonObject object(JsonObject parent, String key) {
-        JsonElement element = parent == null ? null : parent.get(key);
-        return element != null && element.isJsonObject() ? element.getAsJsonObject() : null;
+        return parent != null && parent.has(key) && parent.get(key).isJsonObject()
+                ? parent.getAsJsonObject(key) : null;
     }
 
-    private static JsonObject ensure(JsonObject parent, String key) {
+    private static void completeSocketOptions(JsonObject stream) {
+        if (stream == null) return;
+        JsonElement network = stream.get("network");
+        String net = network != null && network.isJsonPrimitive()
+                ? network.getAsString().toLowerCase(Locale.ROOT) : "tcp";
+        if ("hysteria".equals(net)) {
+            // The pinned QUIC transport defaults to a 30s idle timeout and
+            // no automatic PING. Keep existing congestion and hopping options.
+            JsonObject mask = ensureObject(stream, "finalmask");
+            JsonObject quic = ensureObject(mask, "quicParams");
+            if (quic != null) putMissing(quic, "keepAlivePeriod", 10);
+            return;
+        }
+        switch (net) {
+            case "tcp": case "raw": case "ws": case "httpupgrade": case "grpc":
+            case "xhttp": case "splithttp": break;
+            default: return;
+        }
+        JsonObject options = object(stream, "sockopt");
+        if (options == null) {
+            if (stream.has("sockopt") && !stream.get("sockopt").isJsonNull()) return;
+            options = new JsonObject();
+            stream.add("sockopt", options);
+        }
+        // A negative keepalive setting explicitly opts out in Xray. Mixing
+        // it with a positive default would make the dialer reject the socket.
+        for (String key : new String[]{"tcpKeepAliveIdle", "tcpKeepAliveInterval"}) {
+            JsonElement value = options.get(key);
+            if (value != null && value.isJsonPrimitive() && value.getAsString().startsWith("-")) return;
+        }
+        Sockopt defaults = Sockopt.createV8Default();
+        putMissing(options, "tcpKeepAliveIdle", defaults.tcpKeepAliveIdle);
+        putMissing(options, "tcpKeepAliveInterval", defaults.tcpKeepAliveInterval);
+        putMissing(options, "tcpUserTimeout", defaults.tcpUserTimeout);
+    }
+
+    private static JsonObject ensureObject(JsonObject parent, String key) {
         if (parent == null) return null;
         if (!parent.has(key) || parent.get(key).isJsonNull()) parent.add(key, new JsonObject());
         return object(parent, key);
     }
 
-    private static void setDefault(JsonObject obj, String key, int value) {
-        if (obj != null && (!obj.has(key) || obj.get(key).isJsonNull())) obj.addProperty(key, value);
+    private static void putMissing(JsonObject object, String key, int value) {
+        if (!object.has(key) || object.get(key).isJsonNull()) object.addProperty(key, value);
     }
 }

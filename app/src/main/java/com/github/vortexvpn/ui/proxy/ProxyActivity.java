@@ -112,8 +112,9 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
     private String originalTcpPayload;
     private String listenerPin = "";
     private String listenerVerifyName = "";
+    // The security switch may temporarily hide a native TLS draft.
+    private final LinkedHashMap<String, String> tlsDrafts = new LinkedHashMap<>();
     private GRPCSettings originalGrpcSettings;
-    private final HashMap<String, String> tlsDraft = new HashMap<>();
     private String initialLoadedConfig = null;
     private Proxy pendingShareProxy = null;
     private boolean pendingShareIncludeCreds = true;
@@ -186,10 +187,7 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
         adapter.addGroupTitle("GROUP_FINALMASK", "Finalmask");
         adapter.addTextAreaInput("FINALMASK", "Finalmask JSON", "");
 
-        adapter.setOnInputChangedListener((k, v) -> {
-            onInputChanged(adapter, k, v);
-        });
-
+        adapter.setOnInputChangedListener((k, v) -> onInputChanged(adapter, k, v));
         afterInitializeInputs(adapter);
 
         // set existing values
@@ -239,6 +237,7 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
             });
         }
 
+        switchMux = findViewById(R.id.switch_mux);
 
         switchFragment = findViewById(R.id.switch_fragment);
         layoutFragmentFields = findViewById(R.id.layout_fragment_fields);
@@ -671,6 +670,7 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
             String customPayload = editPayload.getText() != null ? editPayload.getText().toString() : "";
             String remoteProxy = editRemoteProxy.getText() != null ? editRemoteProxy.getText().toString().trim() : "";
             String sniFromCard = editSni.getText() != null ? editSni.getText().toString().trim() : "";
+
             boolean allowInsecure = switchAllowInsecure == null || switchAllowInsecure.isChecked();
             if (!useTls && adapter.exists("SECURITY_TLS_ALLOW_INSECURE")) {
                 allowInsecure = !"False".equalsIgnoreCase(adapter.getValue("SECURITY_TLS_ALLOW_INSECURE"));
@@ -869,8 +869,7 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
             } else {
                 outbound.streamSettings.tlsSettings.fingerprint = adapter.getValue("SECURITY_TLS_FINGERPRINT");
             }
-            String tlsSni = adapter.getValue("SECURITY_TLS_SNI").trim();
-            outbound.streamSettings.tlsSettings.serverName = tlsSni;
+            outbound.streamSettings.tlsSettings.serverName = adapter.getValue("SECURITY_TLS_SNI").trim();
             outbound.streamSettings.tlsSettings.alpn = TLSSettings.parseAlpnCsv(adapter.getValue("SECURITY_TLS_ALPN"));
             boolean allowInsecure = true;
             if (adapter.exists("SECURITY_TLS_ALLOW_INSECURE")) {
@@ -954,10 +953,8 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
             resolvedAllowInsecure = outbound.streamSettings.tlsSettings.allowInsecure;
         }
 
-        String resolvedSni = "";
-        if (outbound.vortexTunnel != null && outbound.vortexTunnel.sni != null && !outbound.vortexTunnel.sni.trim().isEmpty()) {
-            resolvedSni = outbound.vortexTunnel.sni.trim();
-        }
+        String resolvedSni = outbound.vortexTunnel == null ? ""
+                : Objects.requireNonNullElse(outbound.vortexTunnel.sni, "").trim();
 
         if (outbound.vortexTunnel != null) {
             savedPayloadMode = outbound.vortexTunnel.payloadMode;
@@ -1019,10 +1016,11 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
         if (!hasStreamSettings()) return initials;
 
         if (outbound.streamSettings == null) return initials;
-        originalGrpcSettings = outbound.streamSettings.grpcSettings;
-        String network = switch (Objects.requireNonNullElse(outbound.streamSettings.network, "")) {
+
+        // Omitting the optional network means TCP. It must not discard TLS.
+        String network = switch (Objects.requireNonNullElse(outbound.streamSettings.network, "tcp")) {
             case "splithttp" -> "xhttp";
-            case "raw", "" -> "tcp";
+            case "", "raw", "tcp" -> "tcp";
             default -> outbound.streamSettings.network;
         };
         initials.put("NETWORK", network);
@@ -1058,6 +1056,7 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                 }
                 break;
             case "xhttp":
+                // Only the security-only download editor removes the network controls.
                 if (!adapter.exists("NETWORK") || outbound.streamSettings.xHttpSettings == null) break;
                 initials.put("NETWORK_XHTTP_MODE", Objects.requireNonNullElse(outbound.streamSettings.xHttpSettings.mode, "auto"));
                 initials.put("NETWORK_XHTTP_PATH", Objects.requireNonNullElse(outbound.streamSettings.xHttpSettings.path, "/"));
@@ -1081,6 +1080,7 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                 break;
             case "grpc":
                 if (outbound.streamSettings.grpcSettings == null) break;
+                originalGrpcSettings = outbound.streamSettings.grpcSettings;
                 initials.put("NETWORK_GRPC_AUTHORITY", Objects.requireNonNullElse(outbound.streamSettings.grpcSettings.authority, ""));
                 initials.put("NETWORK_GRPC_SERVICE_NAME", Objects.requireNonNullElse(outbound.streamSettings.grpcSettings.serviceName, ""));
                 initials.put("NETWORK_GRPC_MODE", outbound.streamSettings.grpcSettings.multiMode ? "multi" : "gun");
@@ -1096,14 +1096,13 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
         }
 
         if (outbound.streamSettings.security != null && !outbound.streamSettings.security.isEmpty()) {
-            if ("tls".equals(outbound.streamSettings.security) && outbound.streamSettings.tlsSettings == null) {
+            if (outbound.streamSettings.security.equals("tls") && outbound.streamSettings.tlsSettings == null) {
                 initials.put("SECURITY", "tls");
                 initials.put("SECURITY_TLS_ALLOW_INSECURE", "False");
                 initials.put("SECURITY_TLS_ALPN", "");
             } else if (outbound.streamSettings.security.equals("tls")) {
                 initials.put("SECURITY", "tls");
-                String tlsSni = Objects.requireNonNullElse(outbound.streamSettings.tlsSettings.serverName, "");
-                initials.put("SECURITY_TLS_SNI", tlsSni);
+                initials.put("SECURITY_TLS_SNI", Objects.requireNonNullElse(outbound.streamSettings.tlsSettings.serverName, ""));
                 boolean serverInsecure = separateTls
                         ? Boolean.TRUE.equals(outbound.streamSettings.tlsSettings.allowInsecure) : resolvedAllowInsecure;
                 initials.put("SECURITY_TLS_ALLOW_INSECURE", serverInsecure ? "True" : "False");
@@ -1151,13 +1150,18 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
 
     }
 
+    private void rememberTlsDrafts(IProxyEditor inputs, String... keys) {
+        for (String key : keys) {
+            if (inputs.exists(key)) tlsDrafts.put(key, inputs.getValue(key));
+        }
+    }
+
     protected void onInputChanged(IProxyEditor adapter, String key, String value) {
         if (!hasStreamSettings()) return;
 
         switch (key) {
             case "NETWORK":
-                if (adapter instanceof ProxyEditTextAdapter fields && fields.switchNetworkFields(value)) break;
-                if (!(adapter instanceof ProxyEditTextAdapter)) adapter.removeInputByPrefix("NETWORK_");
+                if (this.adapter.switchNetworkFields(value)) break;
                 switch (value) {
                     case "tcp":
                         adapter.addInputAfter("NETWORK", "NETWORK_TCP_HEADER", "TCP Header", Arrays.asList("none", "http"));
@@ -1210,27 +1214,30 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                 break;
 
             case "SECURITY":
-                for (String part : List.of("SNI", "ALLOW_INSECURE", "ALPN", "FINGERPRINT",
-                        "VERIFY_PEER_CERT_BY_NAME", "PINNED_PEER_CERT_SHA256")) {
-                    String name = "SECURITY_TLS_" + part;
-                    if (adapter.exists(name)) tlsDraft.put(part, adapter.getValue(name));
+                rememberTlsDrafts(adapter, "SECURITY_TLS_SNI", "SECURITY_TLS_ALPN", "SECURITY_TLS_FINGERPRINT",
+                        "SECURITY_TLS_VERIFY_PEER_CERT_BY_NAME", "SECURITY_TLS_PINNED_PEER_CERT_SHA256");
+                // Keep the native opt-in with its own layer. A shared card may
+                // have changed while the security controls were hidden.
+                boolean separate = separateProxyTls();
+                String validationKey = separate ? "nativeValidation" : "sharedValidation";
+                if (adapter.exists("SECURITY_TLS_ALLOW_INSECURE")) {
+                    tlsDrafts.put(validationKey, adapter.getValue("SECURITY_TLS_ALLOW_INSECURE"));
                 }
-                String prevTlsSni = tlsDraft.getOrDefault("SNI", "");
-                String prevTlsAllowInsecure = tlsDraft.getOrDefault("ALLOW_INSECURE",
-                        !separateProxyTls() && (switchAllowInsecure == null || switchAllowInsecure.isChecked()) ? "True" : "False");
-                String prevTlsAlpn = tlsDraft.getOrDefault("ALPN", "h2,http/1.1");
-                String prevTlsVerify = tlsDraft.getOrDefault("VERIFY_PEER_CERT_BY_NAME", "");
-                String prevTlsPin = tlsDraft.getOrDefault("PINNED_PEER_CERT_SHA256", "");
+                String prevTlsAllowInsecure = !separate && switchAllowInsecure != null
+                        ? (switchAllowInsecure.isChecked() ? "True" : "False")
+                        : tlsDrafts.getOrDefault(validationKey, "False");
                 adapter.removeInputByPrefix("SECURITY_");
                 if (value.equals("tls")) {
-                    adapter.addInputAfter("SECURITY", "SECURITY_TLS_SNI", "TLS Server Name", prevTlsSni);
+                    adapter.addInputAfter("SECURITY", "SECURITY_TLS_SNI", "TLS Server Name", tlsDrafts.getOrDefault("SECURITY_TLS_SNI", ""));
                     adapter.addInputAfter("SECURITY", "SECURITY_TLS_ALLOW_INSECURE", "Allow Insecure", List.of("True", "False"));
                     adapter.setValue("SECURITY_TLS_ALLOW_INSECURE", prevTlsAllowInsecure);
-                    adapter.addInputAfter("SECURITY", "SECURITY_TLS_ALPN", "TLS ALPN", prevTlsAlpn);
+                    adapter.addInputAfter("SECURITY", "SECURITY_TLS_ALPN", "TLS ALPN", tlsDrafts.getOrDefault("SECURITY_TLS_ALPN", "h2,http/1.1"));
                     adapter.addInputAfter("SECURITY", "SECURITY_TLS_FINGERPRINT", "TLS Fingerprint", List.of("None", "chrome", "firefox", "random", "randomized"));
-                    adapter.setValue("SECURITY_TLS_FINGERPRINT", tlsDraft.getOrDefault("FINGERPRINT", "None"));
-                    adapter.addInputAfter("SECURITY", "SECURITY_TLS_VERIFY_PEER_CERT_BY_NAME", "TLS Verify Peer Cert By Name", prevTlsVerify);
-                    adapter.addInputAfter("SECURITY", "SECURITY_TLS_PINNED_PEER_CERT_SHA256", "TLS Pinned Peer Cert SHA256", prevTlsPin);
+                    if (tlsDrafts.containsKey("SECURITY_TLS_FINGERPRINT")) {
+                        adapter.setValue("SECURITY_TLS_FINGERPRINT", tlsDrafts.get("SECURITY_TLS_FINGERPRINT"));
+                    }
+                    adapter.addInputAfter("SECURITY", "SECURITY_TLS_VERIFY_PEER_CERT_BY_NAME", "TLS Verify Peer Cert By Name", tlsDrafts.getOrDefault("SECURITY_TLS_VERIFY_PEER_CERT_BY_NAME", ""));
+                    adapter.addInputAfter("SECURITY", "SECURITY_TLS_PINNED_PEER_CERT_SHA256", "TLS Pinned Peer Cert SHA256", tlsDrafts.getOrDefault("SECURITY_TLS_PINNED_PEER_CERT_SHA256", ""));
                 } else if (value.equals("reality")) {
                     adapter.addInputAfter("SECURITY", "SECURITY_REALITY_MLDSA65VERIFY", "REALITY MLDSA65 Public Key");
                     adapter.addInputAfter("SECURITY", "SECURITY_REALITY_SNI", "REALITY Server Name");

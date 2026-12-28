@@ -17,10 +17,12 @@ import androidx.appcompat.widget.AppCompatTextView;
 import androidx.recyclerview.widget.RecyclerView;
 
 import com.google.android.material.button.MaterialButton;
+import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.android.material.textfield.TextInputEditText;
 import com.google.android.material.textfield.TextInputLayout;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Objects;
@@ -33,37 +35,12 @@ public class ProxyEditTextAdapter extends RecyclerView.Adapter<RecyclerView.View
 
     private final static String TAG = "ProxyEditTextAdapter";
 
-    private final ArrayList<Input> inputs;
     static final List<String> TLS_ALPN_PRESETS = List.of(
             "h3", "h2", "http/1.1", "h3,h2,http/1.1", "h3,h2", "h2,http/1.1");
 
-    private final java.util.Map<String, List<Input>> networkDrafts = new java.util.HashMap<>();
-    private String currentNetwork = "tcp";
-
-    /** Keep one independent draft per transport. Replaying the select
-     * callbacks would rebuild nested XHTTP inputs and erase their values. */
-    boolean switchNetworkFields(String network) {
-        if (currentNetwork.equals(network)) return true;
-        List<Input> draft = new ArrayList<>();
-        int position = -1;
-        for (int i = 0; i < inputs.size(); ++i) {
-            Input input = inputs.get(i);
-            if ("NETWORK".equals(input.key)) position = i;
-            if (input.key.startsWith("NETWORK_")) draft.add(input);
-        }
-        if (position < 0) return true;
-        networkDrafts.put(currentNetwork, draft);
-        currentNetwork = network;
-        removeInputByPrefix("NETWORK_");
-        List<Input> saved = networkDrafts.remove(network);
-        if (saved == null) return false;
-        if (!saved.isEmpty()) {
-            inputs.addAll(position + 1, saved);
-            notifyItemRangeInserted(position + 1, saved.size());
-        }
-        return true;
-    }
-
+    private final ArrayList<Input> inputs;
+    private final HashMap<String, List<Input>> networkDrafts = new HashMap<>();
+    private String visibleNetwork = "tcp";
     private BiConsumer<String, String> onInputChanged;
 
     public ProxyEditTextAdapter() {
@@ -202,6 +179,30 @@ public class ProxyEditTextAdapter extends RecyclerView.Adapter<RecyclerView.View
         }
     }
 
+    // Keep an editor-local copy of the complete row group, including nested
+    // XHTTP download fields. Restoring it without firing selection callbacks
+    // avoids rebuilding children with default values over the user's draft.
+    boolean switchNetworkFields(String network) {
+        if (network.equals(visibleNetwork)) return true;
+        List<Input> rows = new ArrayList<>();
+        for (Input item : inputs) {
+            if (item.key.startsWith("NETWORK_")) rows.add(item);
+        }
+        networkDrafts.put(visibleNetwork, rows);
+        removeInputByPrefix("NETWORK_");
+        visibleNetwork = network;
+        List<Input> stored = networkDrafts.remove(network);
+        if (stored == null || stored.isEmpty()) return false;
+        for (int i = 0; i < inputs.size(); i++) {
+            if (inputs.get(i).key.equals("NETWORK")) {
+                inputs.addAll(i + 1, stored);
+                notifyItemRangeInserted(i + 1, stored.size());
+                return true;
+            }
+        }
+        return false;
+    }
+
     @Override
     public void removeInputByPrefix(String prefix) {
         Iterator<Input> iterator = inputs.iterator();
@@ -294,18 +295,15 @@ public class ProxyEditTextAdapter extends RecyclerView.Adapter<RecyclerView.View
                 holder.layout.setEndIconOnClickListener(((TextInputGen) input).onClickListener);
             } else if ("SECURITY_TLS_ALPN".equals(input.key)) {
                 holder.layout.setEndIconMode(TextInputLayout.END_ICON_CUSTOM);
-                holder.layout.setEndIconDrawable(android.R.drawable.arrow_down_float);
-                holder.layout.setEndIconContentDescription(R.string.tls_alpn_presets);
-                holder.layout.setEndIconOnClickListener(v ->
-                        new com.google.android.material.dialog.MaterialAlertDialogBuilder(v.getContext())
-                                .setTitle(R.string.tls_alpn_presets)
-                                .setItems(TLS_ALPN_PRESETS.toArray(new String[0]), (dialog, which) -> {
-                                    if (inputs.contains(input)) setValue(input.key, TLS_ALPN_PRESETS.get(which));
-                                }).show());
-            } else {
+                holder.layout.setEndIconDrawable(R.drawable.baseline_keyboard_arrow_down_24);
+                holder.layout.setEndIconCheckable(false);
+                holder.layout.setEndIconContentDescription(R.string.choose_tls_alpn);
+                holder.layout.setEndIconOnClickListener(v -> showAlpnPresets(v.getContext(), input));
+            } else if (holder.layout.getEndIconMode() == TextInputLayout.END_ICON_CUSTOM) {
+                // A regular text field can reuse the former ALPN row.
                 holder.layout.setEndIconOnClickListener(null);
+                holder.layout.setEndIconContentDescription(null);
                 holder.layout.setEndIconMode(TextInputLayout.END_ICON_NONE);
-                holder.layout.setEndIconContentDescription((CharSequence) null);
             }
         }
 
@@ -372,6 +370,18 @@ public class ProxyEditTextAdapter extends RecyclerView.Adapter<RecyclerView.View
         if (h instanceof TitleViewHolder) {
             ((TitleViewHolder) h).textView.setText(inputs.get(position).title);
         }
+    }
+
+    private void showAlpnPresets(Context context, TextInput input) {
+        int selected = TLS_ALPN_PRESETS.indexOf(input.value);
+        new MaterialAlertDialogBuilder(context)
+                .setTitle(R.string.choose_tls_alpn)
+                .setSingleChoiceItems(TLS_ALPN_PRESETS.toArray(new String[0]), selected, (dialog, position) -> {
+                    if (inputs.contains(input)) setValue(input.key, TLS_ALPN_PRESETS.get(position));
+                    dialog.dismiss();
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
     }
 
     @Override
