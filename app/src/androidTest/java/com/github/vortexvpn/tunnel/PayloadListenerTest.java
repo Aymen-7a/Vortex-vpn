@@ -76,11 +76,29 @@ public class PayloadListenerTest {
         exercise(true, "403 Forbidden", true);
     }
 
+    @Test public void distinctAuthorityOverPlainTcp() throws Exception {
+        distinctAuthority(false);
+    }
+
+    @Test public void distinctAuthorityInsideVerifiedListenerTls() throws Exception {
+        distinctAuthority(true);
+    }
+
+    private static void distinctAuthority(boolean tls) throws Exception {
+        exercise(tls, "403 Forbidden", true, true);
+        exercise(tls, "301 Moved Permanently\r\nLocation: /unused", false, true);
+        exercise(tls, "400 Bad Request", false, true);
+    }
+
     private static void exercise(boolean tls, String status) throws Exception {
         exercise(tls, status, false);
     }
 
     private static void exercise(boolean tls, String status, boolean page) throws Exception {
+        exercise(tls, status, page, false);
+    }
+
+    private static void exercise(boolean tls, String status, boolean page, boolean distinct) throws Exception {
         assertEquals(35, Build.VERSION.SDK_INT);
         InetAddress local = InetAddress.getByName("127.0.0.1");
         SSLContext context = tls ? loopbackContext() : null;
@@ -94,7 +112,7 @@ public class PayloadListenerTest {
             vt.sni = "outer.test";
             vt.useTls = tls;
             vt.allowInsecure = false;
-            vt.customPayload = "GET /first HTTP/1.1[crlf]Host: [sni][crlf*2]"
+            vt.customPayload = "GET /first HTTP/1.1[crlf]Host: " + (distinct ? "info.test" : "[sni]") + "[crlf*2]"
                     + "GET /second HTTP/1.1[crlf]Host: [host][crlf*2]";
             var path = V2RayPayload.create("inner.test", 8443, vt, vt.sni, false, 0, null);
             var engine = new LocalTunnelEngine(null, vt, path.host, path.port, "grpc", "inner.test", "/", path);
@@ -111,7 +129,7 @@ public class PayloadListenerTest {
                     assertEquals("http/1.1", wrapped.getApplicationProtocol());
                 }
                 client.getOutputStream().write(0x16);
-                assertEquals("GET /first HTTP/1.1\r\nHost: outer.test\r\n\r\n",
+                assertEquals("GET /first HTTP/1.1\r\nHost: " + (distinct ? "info.test" : "outer.test") + "\r\n\r\n",
                         LocalTunnelEngine.readSingleHttpHeader(peer.getInputStream()));
                 String body = page ? "<html><body>403 Forbidden</body></html>" : "one";
                 String type = page ? "Content-Type: text/html; charset=UTF-8\r\n" : "";
@@ -120,8 +138,9 @@ public class PayloadListenerTest {
                 peer.getOutputStream().write(body.getBytes(StandardCharsets.US_ASCII));
                 assertEquals("GET /second HTTP/1.1\r\nHost: inner.test\r\n\r\n",
                         LocalTunnelEngine.readSingleHttpHeader(peer.getInputStream()));
-                peer.getOutputStream().write(("HTTP/1.1 101 Switching Protocols\r\n"
-                        + "Upgrade: websocket\r\nConnection: Upgrade\r\n\r\nN").getBytes(StandardCharsets.US_ASCII));
+                String handoff = status.startsWith("301 ") ? "HTTP/1.1 200 Connection established\r\n\r\n"
+                        : "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+                peer.getOutputStream().write((handoff + "N").getBytes(StandardCharsets.US_ASCII));
                 assertEquals(0x16, peer.getInputStream().read());
                 assertEquals('N', client.getInputStream().read());
                 assertTrue(engine.hasPayloadHandoff());

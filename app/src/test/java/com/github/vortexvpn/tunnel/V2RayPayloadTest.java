@@ -318,6 +318,139 @@ public class V2RayPayloadTest {
     private static final String FORBIDDEN = "HTTP/1.1 403 Forbidden\r\n";
     private static final String EMPTY = "Content-Length: 0\r\n\r\n";
 
+    private static final String DIRECTORY = "GET /status HTTP/1.1[crlf]Host: info.test[crlf*2]";
+
+    @Test public void independentResourceUsesItsOwnAuthorityAndReply() throws Exception {
+        String page = "<html><body>Unavailable</body></html>";
+        for (String reply : List.of(FORBIDDEN + EMPTY, FORBIDDEN + htmlReply(page),
+                "HTTP/1.1 400 Bad Request\r\n" + EMPTY, "HTTP/1.1 404 Not Found\r\n" + htmlReply(page),
+                "HTTP/1.1 409 Conflict\r\n" + htmlReply(page), "HTTP/1.1 200 OK\r\n" + htmlReply(page))) {
+            var pair = requests(route("proxy.test:443", DIRECTORY + SERVICE));
+            var in = input(reply);
+            var events = new ArrayList<String>();
+            var result = V2RayHandshake.exchange(pair, in, part -> {
+                if (events.isEmpty()) assertEquals("GET /status HTTP/1.1\r\nHost: info.test\r\n\r\n", part);
+                else {
+                    assertEquals(0, in.available());
+                    assertEquals(List.of("write", "done 1"), events);
+                    assertTrue(part.startsWith("GET /stream HTTP/1.1\r\nHost: server.test\r\n"));
+                    in.unread((SWITCH + "N").getBytes(StandardCharsets.US_ASCII));
+                }
+                events.add("write");
+            }, () -> fail("No delay requested"), false, true, n -> events.add("done " + n));
+            assertEquals(List.of("write", "done 1", "write"), events);
+            assertEquals(2, result.requestNumber);
+            assertEquals("PENDING_CORE_AUTH", result.wsVerificationResult);
+            assertEquals('N', in.read());
+        }
+    }
+
+    @Test public void redirectsAreConsumedWithoutFollowingOrRewritingTheNextRequest() throws Exception {
+        for (int code : new int[]{301, 302, 303, 307, 308}) {
+            var pair = requests(route("proxy.test:80", DIRECTORY + "[delay]" + SERVICE));
+            var in = input("HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 " + code + " Moved\r\n"
+                    + "Location: https://unrelated.test/never\r\nTransfer-Encoding: chunked\r\n\r\n"
+                    + "4\r\ngone\r\n0\r\n\r\n");
+            var sent = new ArrayList<String>();
+            var result = V2RayHandshake.exchange(pair, in, part -> {
+                sent.add(part);
+                if (sent.size() == 3) {
+                    assertEquals(0, in.available());
+                    in.unread((CONNECTED + "N").getBytes(StandardCharsets.US_ASCII));
+                }
+            }, () -> sent.add("pause"), false);
+            assertEquals(List.of("GET /status HTTP/1.1\r\nHost: info.test\r\n\r\n", "pause",
+                    "GET /stream HTTP/1.1\r\nHost: server.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"), sent);
+            assertEquals(200, result.finalStatusCode);
+            assertEquals(2, result.requestNumber);
+            assertEquals('N', in.read());
+        }
+    }
+
+    @Test public void threeRequestsRequireThreeSeparateFinalResponses() throws Exception {
+        var q = requests(route("proxy.test:443", INFO + DIRECTORY.replace("/status", "/index") + SERVICE));
+        for (String last : List.of(SWITCH, CONNECTED)) {
+            var in = input("");
+            var writes = new AtomicInteger();
+            var stages = new ArrayList<Integer>();
+            var result = V2RayHandshake.exchange(q, in, part -> {
+                assertEquals(0, in.available());
+                String reply = switch (writes.incrementAndGet()) {
+                    case 1 -> "HTTP/1.1 200 OK\r\n" + EMPTY;
+                    case 2 -> "HTTP/1.1 400 Bad Request\r\n" + EMPTY;
+                    case 3 -> "HTTP/1.1 100 Continue\r\n\r\n" + last + "N";
+                    default -> throw new AssertionError("Extra request");
+                };
+                in.unread(reply.getBytes(StandardCharsets.US_ASCII));
+            }, () -> fail("Unexpected delay"), false, true, stages::add);
+            assertEquals(List.of(1, 2), stages);
+            assertEquals(3, result.requestNumber);
+            assertEquals(3, writes.get());
+            assertEquals('N', in.read());
+        }
+    }
+
+    @Test public void aFinalErrorCannotBeReplacedByALaterUnsolicitedStatus() throws Exception {
+        var pair = requests(route("proxy.test:443", DIRECTORY + SERVICE));
+        for (String suffix : List.of(SWITCH, CONNECTED)) {
+            var in = input("HTTP/1.1 200 OK\r\n" + EMPTY);
+            var sent = new ArrayList<String>();
+            var failure = assertThrows(TunnelException.class, () -> V2RayHandshake.exchange(pair, in, part -> {
+                sent.add(part);
+                if (sent.size() == 2) in.unread(("HTTP/1.1 400 Invalid\r\n" + EMPTY + suffix)
+                        .getBytes(StandardCharsets.US_ASCII));
+            }, () -> fail(), false));
+            assertEquals(400, failure.httpStatusCode);
+            assertEquals(2, sent.size());
+            assertEquals(suffix.length(), in.available());
+        }
+    }
+
+    @Test public void serviceNeedsAnExplicitHandoffAndLogsOnlyItsStage() throws Exception {
+        var q = requests(route("proxy.test:443", DIRECTORY + SERVICE));
+        for (int status : new int[]{200, 209, 301, 400, 401, 403, 404, 407, 409, 429, 503}) {
+            var in = input("HTTP/1.1 200 OK\r\n" + EMPTY);
+            var sent = new ArrayList<String>();
+            var failure = assertThrows(V2RayHandshake.StageFailure.class, () -> V2RayHandshake.exchange(
+                    q, in, part -> {
+                        sent.add(part);
+                        if (sent.size() == 2) in.unread(("HTTP/1.1 " + status + " private.test\r\n"
+                                + "Retry-After: 6\r\n" + EMPTY).getBytes(StandardCharsets.US_ASCII));
+                    }, () -> fail(), false));
+            assertEquals(2, sent.size());
+            assertEquals(6000L, failure.retryAfterMs);
+            assertTrue(failure.getMessage().contains("Stage 2/2 HTTP " + status));
+            assertFalse(failure.getMessage().contains("private.test"));
+            if (status == 401 || status == 407) assertEquals(ErrorCode.PROXY_AUTH_REQUIRED, failure.errorCode);
+            if (status == 403) assertEquals(ErrorCode.PAYLOAD_HTTP_FORBIDDEN, failure.errorCode);
+            if (status == 429) assertEquals(ErrorCode.RATE_LIMITED, failure.errorCode);
+            if (status == 503) assertEquals(ErrorCode.SERVER_ERROR, failure.errorCode);
+        }
+    }
+
+    @Test public void invalidAuthoritiesAndPolicyRepliesRemainTerminal() throws Exception {
+        for (String authority : List.of("", "info.test:", "info.test:65536", "user@info.test",
+                "info.test/page", "a,b", "info.test[crlf]Host: other.test", "info.test#part")) {
+            assertTerminal403(requests(route("proxy.test:443",
+                    DIRECTORY.replace("info.test", authority) + SERVICE)), FORBIDDEN + EMPTY);
+        }
+        assertTerminal403(requests(route("proxy.test:443", DIRECTORY + SERVICE.replace("[host]", "other.test"))),
+                FORBIDDEN + EMPTY);
+        for (String status : List.of("301 Moved\r\nLocation: /elsewhere", "400 Invalid", "403 Forbidden")) {
+            for (String framing : List.of(EMPTY + SWITCH, "\r\n", "Connection: close\r\n" + EMPTY,
+                    "WWW-Authenticate: Basic\r\n" + EMPTY, "Retry-After: 6\r\n" + EMPTY,
+                    "Proxy-Authenticate: Basic\r\n" + EMPTY, "Set-Cookie: x=1\r\n" + EMPTY,
+                    "Location: /duplicate\r\n" + EMPTY, "Content-Length: 3\r\n\r\nhi",
+                    "Transfer-Encoding: chunked\r\n" + EMPTY, htmlReply("<html>Access denied</html>"))) {
+                var pair = requests(route("proxy.test:443", DIRECTORY + SERVICE));
+                var sent = new ArrayList<String>();
+                assertThrows(TunnelException.class, () -> V2RayHandshake.exchange(pair,
+                        input("HTTP/1.1 " + status + "\r\n" + framing), sent::add, () -> fail(), false));
+                assertEquals(1, sent.size());
+            }
+        }
+    }
+
     @Test public void independentResourcesGetTheirOwnResponsesOnOneListener() throws Exception {
         for (String body : new String[]{EMPTY, "Content-Type: text/plain\r\nContent-Length: 4\r\n\r\nnone",
                 "Transfer-Encoding: chunked\r\n\r\n4\r\nnone\r\n0\r\n\r\n"}) {
@@ -488,6 +621,10 @@ public class V2RayPayloadTest {
                     assertTrue(LocalTunnelEngine.readSingleHttpHeader(peer.getInputStream()).startsWith("GET /stream "));
                     peer.getOutputStream().write((FORBIDDEN + EMPTY).getBytes(StandardCharsets.US_ASCII));
                     assertEquals(ErrorCode.PAYLOAD_HTTP_FORBIDDEN, errors.poll(2, TimeUnit.SECONDS));
+                    String detail = VortexLogManager.getLastErrorMessage();
+                    assertTrue(detail.contains("Stage 1/1 HTTP 403"));
+                    assertFalse(detail.contains("server.test"));
+                    assertFalse(detail.contains("127.0.0.1"));
                     assertEquals(-1, client.getInputStream().read());
                 }
                 try (var repeated = new Socket(local, port)) {

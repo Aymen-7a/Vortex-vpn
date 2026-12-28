@@ -10,6 +10,8 @@ import com.github.vortexvpn.tunnel.LocalTunnelEngine.TunnelException;
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.function.IntConsumer;
@@ -44,18 +46,21 @@ final class V2RayHandshake {
                 header = LocalTunnelEngine.readSingleHttpHeader(in);
                 code = LocalTunnelEngine.responseStatus(header);
                 if (++information > 9 || LocalTunnelEngine.closesConnection(header)) {
-                    if (code == 403 && nativeHttp) throw forbidden(i, requests.stages.size(), verbose, "connection not reusable");
+                    if (nativeHttp) throw new StageFailure(i, requests.stages.size(), code, header,
+                            information > 9 ? "too many informational replies" : "connection not reusable");
                     if (verbose) VortexLogManager.log("Payload", "Stage " + (i + 1)
                             + " response " + code + " cannot continue on this socket");
                     throw rejectedStage(code, header);
                 }
             } while (code < 200 && code != 101);
             if (verbose) VortexLogManager.log("Payload", "Stage " + (i + 1) + " response " + code);
-            if (nativeHttp && code == 403) {
-                String stop = resourceDenial(requests, i, request, header, in);
-                if (stop != null) throw forbidden(i, requests.stages.size(), verbose, stop);
+            // Each final response consumes exactly the request already written.
+            // Never scan an error body (or later unsolicited bytes) for an upgrade.
+            if (nativeHttp && needsResourceCheck(code, header)) {
+                String stop = resourceFailure(requests, i, request, header, code, in);
+                if (stop != null) throw new StageFailure(i, requests.stages.size(), code, header, stop);
                 if (verbose) VortexLogManager.log("Payload",
-                        "HTTP 403 on first resource only. Service request still pending");
+                        "Resource response complete. Sending the next configured request");
                 stageCompleted.accept(i + 1);
                 continue;
             }
@@ -90,14 +95,19 @@ final class V2RayHandshake {
                     || unique(header, "Proxy-Authenticate") != null
                     || unique(header, "WWW-Authenticate") != null
                     || unique(header, "Location") != null) {
+                if (nativeHttp) throw new StageFailure(i, requests.stages.size(), code, header,
+                        last ? "no tunnel handoff" : "request rejected");
                 throw rejectedStage(code, header);
+            }
+            if (nativeHttp && hasAny(header, "Retry-After", "Proxy-Status", "CF-Mitigated", "Refresh")) {
+                throw new StageFailure(i, requests.stages.size(), code, header, "policy or cooldown");
             }
             if (code == 409 && unique(header, "Retry-After") != null) {
                 throw new TunnelException(PROXY_CONNECT_REJECTED, "Conflict with cooldown",
                         code, LocalTunnelEngine.parseRetryAfterMs(header));
             }
             try {
-                drainIntermediate(in, header, code, request.trim().regionMatches(true, 0, "HEAD ", 0, 5));
+                drainIntermediate(in, header, code, request.trim().regionMatches(true, 0, "HEAD ", 0, 5), false);
             } catch (IOException incomplete) {
                 if (verbose) VortexLogManager.log("Payload", "Stage " + (i + 1)
                         + " stopped on an unsafe or incomplete HTTP body");
@@ -112,29 +122,45 @@ final class V2RayHandshake {
         return code / 100 == 2 && code != 204 && code != 205 && code != 206;
     }
 
-    private static TunnelException forbidden(int index, int total, boolean verbose, String reason) {
-        String message = "Stage " + (index + 1) + "/" + total + " HTTP 403 (" + reason + ")";
-        if (verbose) VortexLogManager.log("Payload", message);
-        return new TunnelException(PAYLOAD_HTTP_FORBIDDEN, message, 403, 0);
+    // Only fixed local reasons and numbers can reach the connection log.
+    static final class StageFailure extends TunnelException {
+        private StageFailure(int index, int total, int status, String header, String reason) {
+            super(status == 403 ? PAYLOAD_HTTP_FORBIDDEN : LocalTunnelEngine.rejectedStageCode(status),
+                    "Stage " + (index + 1) + "/" + total + " HTTP " + status + " (" + reason + ")",
+                    status, LocalTunnelEngine.parseRetryAfterMs(header));
+        }
     }
 
-    // A GET for a separate resource is not a request to open the tunnel. Keep
-    // its refusal scoped to that resource. Never repeat it, invent a fallback,
-    // follow a redirect, or search for a successful status inside its body.
-    private static String resourceDenial(V2RayPayload.Requests requests, int index, String request,
-                                         String header, InputStream in) {
-        if (index != 0 || requests.stages.size() < 2 || !requests.anonymousListener()) {
-            return "service or proxy refused";
+    private static boolean redirect(int status) {
+        return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
+    }
+
+    private static boolean needsResourceCheck(int code, String header) throws TunnelException {
+        if (code == 400 || code == 403 || redirect(code)) return true;
+        if (code != 200 && code != 404 && code != 409) return false;
+        String type = unique(header, "Content-Type");
+        return type != null && type.toLowerCase(Locale.ROOT).contains("html");
+    }
+
+    // A separate, anonymous GET or HEAD can finish with its own status.
+    // Never follow Location, retry the resource or change the socket target.
+    private static String resourceFailure(V2RayPayload.Requests requests, int index, String request,
+                                          String header, int status, InputStream in) {
+        if (index + 1 >= requests.stages.size() || !requests.anonymousListener()
+                || (status == 403 && index != 0)) {
+            return "no independent request pending";
         }
         try {
-            String next = V2RayTemplate.unmarked(requests.stages.get(1));
+            String next = V2RayTemplate.unmarked(requests.stages.get(index + 1));
             String path = resourcePath(requests, request, true);
             String service = resourcePath(requests, next, false);
             if (path == null || service == null || path.equalsIgnoreCase(service)) {
                 return "no independent request";
             }
-            if (hasAny(header, "Proxy-Authenticate", "WWW-Authenticate", "Proxy-Status", "Retry-After",
-                    "Location", "Refresh", "Set-Cookie", "CF-Mitigated")) {
+            String location = unique(header, "Location");
+            if ((location != null && !redirect(status))
+                    || hasAny(header, "Proxy-Authenticate", "WWW-Authenticate", "Proxy-Status", "Retry-After",
+                    "Refresh", "Set-Cookie", "CF-Mitigated")) {
                 return "access policy or challenge";
             }
             if (!header.startsWith("HTTP/1.1 ") || hasAny(header, "Upgrade", "Content-Encoding", "Trailer")) {
@@ -144,20 +170,33 @@ final class V2RayHandshake {
             if (!persistent(header)) return "connection not reusable";
             boolean head = request.startsWith("HEAD ");
             if (!head && !hasAny(header, "Content-Length", "Transfer-Encoding")) return "unknown body length";
-            drainIntermediate(in, header, 403, head);
-            // Nothing has been sent for the second request yet. Buffered data
-            // cannot be the reply to it, even if it looks like a valid 101.
+            drainIntermediate(in, header, status, head, true);
+            // No subsequent request has been sent yet.
             if (in.available() != 0) return "unexpected data after response";
             return null;
         } catch (java.io.EOFException truncated) {
             return "truncated response body";
         } catch (java.net.SocketTimeoutException timeout) {
             return "response body timed out";
+        } catch (UnsafeResource unsafePage) {
+            return "policy or unrecognized resource page";
         } catch (IOException unsafe) {
-            if (unsafe instanceof TunnelException failure && failure.errorCode == PAYLOAD_HTTP_FORBIDDEN) {
-                return "policy or unrecognized resource page";
-            }
             return "invalid response framing or content";
+        }
+    }
+
+    // A resource can have its own HTTP authority. This only checks syntax and
+    // does no DNS lookup. The next request must still address this profile.
+    private static boolean validAuthority(String authority) {
+        if (authority == null || authority.isEmpty() || authority.length() > 261 || authority.endsWith(":")
+                || authority.indexOf('%') >= 0) return false;
+        try {
+            URI uri = new URI("http://" + authority).parseServerAuthority();
+            return uri.getHost() != null && uri.getRawUserInfo() == null && "".equals(uri.getRawPath())
+                    && uri.getRawQuery() == null && uri.getRawFragment() == null
+                    && uri.getPort() != 0 && uri.getPort() <= 65535;
+        } catch (URISyntaxException invalid) {
+            return false;
         }
     }
 
@@ -166,8 +205,10 @@ final class V2RayHandshake {
         int end = request.indexOf("\r\n");
         if (end < 0) return null;
         String[] parts = request.substring(0, end).split(" ", -1);
+        String authority = unique(request, "Host");
         if (parts.length != 3 || !parts[2].equals("HTTP/1.1") || !parts[0].matches("[A-Za-z][A-Za-z0-9_-]*")
-                || parts[0].equalsIgnoreCase("CONNECT") || !requests.configuredHost(unique(request, "Host"))
+                || parts[0].equalsIgnoreCase("CONNECT")
+                || !(preliminary ? validAuthority(authority) : requests.configuredHost(authority))
                 || hasAny(request, "Authorization", "Proxy-Authorization", "Cookie", "Content-Length",
                           "Transfer-Encoding", "Expect", "Proxy-Connection")) return null;
         if (preliminary && (!(parts[0].equals("GET") || parts[0].equals("HEAD")) || !persistent(request)
@@ -225,15 +266,16 @@ final class V2RayHandshake {
         }
     }
 
-    private static void drainIntermediate(InputStream in, String headers, int status, boolean head) throws IOException {
+    private static final class UnsafeResource extends IOException {}
+
+    private static void drainIntermediate(InputStream in, String headers, int status, boolean head,
+                                          boolean resource) throws IOException {
         String encoding = unique(headers, "Transfer-Encoding");
         String size = unique(headers, "Content-Length");
         String type = unique(headers, "Content-Type");
-        // Only resourceDenial can pass 403 here, after checking the listener,
-        // request pair, access controls and persistence. A page is never a
-        // tunnel response, nor evidence of a native handshake.
+        // A page is never a tunnel response or evidence of a native handshake.
         boolean page = type != null && type.toLowerCase(Locale.ROOT).contains("html");
-        if (page && (status != 403 || !type.split(";", 2)[0].trim().equalsIgnoreCase("text/html"))) {
+        if (page && (!resource || !type.split(";", 2)[0].trim().equalsIgnoreCase("text/html"))) {
             throw invalid();
         }
         if (encoding != null && (size != null || !encoding.equalsIgnoreCase("chunked"))) throw invalid();
@@ -250,12 +292,12 @@ final class V2RayHandshake {
             for (int chunks = 0; ; chunks++) {
                 if (chunks > 256) throw invalid();
                 String chunk = line(data);
-                String hex = status == 403 ? chunk : chunk.split(";", 2)[0].trim();
+                String hex = resource ? chunk : chunk.split(";", 2)[0].trim();
                 if (!hex.matches("[0-9a-fA-F]{1,6}")) throw invalid();
                 int n = Integer.parseInt(hex, 16);
                 if (n == 0) {
                     int trailers = 0;
-                    while (!line(data).isEmpty()) if (status == 403 || ++trailers > 32) throw invalid();
+                    while (!line(data).isEmpty()) if (resource || ++trailers > 32) throw invalid();
                     break;
                 }
                 if (n > buffer.length - used) throw invalid();
@@ -270,13 +312,13 @@ final class V2RayHandshake {
             buffer = new byte[used];
             data.readFully(buffer, 0, used);
         }
-        if (status == 403) {
+        if (resource) {
             String text = new String(buffer, 0, used, StandardCharsets.ISO_8859_1).toLowerCase(Locale.ROOT);
             if (text.indexOf('\0') >= 0 || text.contains("http/") || text.contains("challenge")
                     || text.contains("captcha") || text.contains("cf-chl-") || text.contains("access denied")
                     || text.contains("blocked") || text.contains("authentication required")
-                    || (page && !staticResourcePage(text.trim()))) {
-                throw new TunnelException(PAYLOAD_HTTP_FORBIDDEN, "Unrecognized resource page", 403, 0);
+                    || (page && !(used == 0 && redirect(status)) && !staticResourcePage(text.trim()))) {
+                throw new UnsafeResource();
             }
         }
         if (!page && used > 0 && LocalTunnelEngine.isContaminatedChallengeOrHtmlPayload(buffer, 0, used)) {

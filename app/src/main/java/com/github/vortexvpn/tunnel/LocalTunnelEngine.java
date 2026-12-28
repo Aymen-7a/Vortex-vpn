@@ -2025,7 +2025,9 @@ public class LocalTunnelEngine {
 
         } catch (TunnelException te) {
             invalidateHostCache(connectHost);
-            handleTunnelFailure(te.errorCode);
+            // Only the staged parser emits a closed set of reasons. Other
+            // exception messages can contain endpoint or profile details.
+            handleTunnelFailure(te.errorCode, te instanceof V2RayHandshake.StageFailure ? te.getMessage() : "");
         } catch (SocketTimeoutException ste) {
             invalidateHostCache(connectHost);
             handleTunnelFailure(ErrorCode.REMOTE_TIMEOUT);
@@ -2111,6 +2113,10 @@ public class LocalTunnelEngine {
     }
 
     private void handleTunnelFailure(ErrorCode code) {
+        handleTunnelFailure(code, "");
+    }
+
+    private void handleTunnelFailure(ErrorCode code, String safeStage) {
         if (!isRunning || reconnectingPaused.get()) {
             return;
         }
@@ -2154,8 +2160,9 @@ public class LocalTunnelEngine {
 
         Log.e(TAG, "Tunnel session failed [" + code + "]");
         long prevLog = lastErrorLogTime.get();
-        if (now - prevLog > ERROR_LOG_COOLDOWN_MS && lastErrorLogTime.compareAndSet(prevLog, now)) {
-            VortexLogManager.logError("Tunnel", code, "");
+        if ((code == ErrorCode.PAYLOAD_HTTP_FORBIDDEN || now - prevLog > ERROR_LOG_COOLDOWN_MS)
+                && lastErrorLogTime.compareAndSet(prevLog, now)) {
+            VortexLogManager.logError("Tunnel", code, safeStage);
         }
 
         TunnelEventListener listener = this.eventListener;
@@ -3758,14 +3765,18 @@ public class LocalTunnelEngine {
                 || containsHeaderToken(extractHeaderValue(headers, "Proxy-Connection"), "close");
     }
 
-    static TunnelException rejectedStage(int status, String headers) {
+    static ErrorCode rejectedStageCode(int status) {
         ErrorCode error = ErrorCode.PROXY_CONNECT_REJECTED;
         if (status == 401 || status == 407) error = ErrorCode.PROXY_AUTH_REQUIRED;
         else if (status / 100 == 3) error = ErrorCode.HTTP_REDIRECT_UNSUPPORTED;
         else if (status == 429) error = ErrorCode.RATE_LIMITED;
         else if (status / 100 == 5) error = ErrorCode.SERVER_ERROR;
+        return error;
+    }
+
+    static TunnelException rejectedStage(int status, String headers) {
         long retry = (status == 429 || status == 503) ? parseRetryAfterMs(headers) : 0L;
-        return new TunnelException(error, "HTTP negotiation rejected (" + status + ")", status, retry);
+        return new TunnelException(rejectedStageCode(status), "HTTP negotiation rejected (" + status + ")", status, retry);
     }
 
     private HandshakeResult readPrefaceResponse(InputStream in, boolean verbose) throws IOException {
