@@ -45,6 +45,10 @@ public class SshPayloadIntegrationTest {
         exercise("direct", true);
     }
 
+    @Test public void authenticatedPayloadCarriesMultiplexedUdpThroughSsh() throws Exception {
+        exercise("legacy", true);
+    }
+
     private static void exercise(String mode) throws Exception {
         exercise(mode, false);
     }
@@ -96,11 +100,12 @@ public class SshPayloadIntegrationTest {
             assertEquals("Welcome\nمرحباً", ssh.getServerNotice());
             if (relay != null) assertEquals("", relay.getVerifiedProxyNotice());
             if (authenticated) {
-                exerciseProtectedRelay(socksPort, local);
+                exerciseProtectedRelay(socksPort, local, "direct".equals(mode));
                 long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
                 while (!reader.ready() && System.nanoTime() < until) Thread.sleep(10);
                 assertTrue("DNS channel was not reused", reader.ready());
                 assertEquals("SSH_DNS_REUSED", reader.readLine());
+                if ("legacy".equals(mode)) exerciseUdpGateway(socksPort, local);
                 assertFalse(String.join("\n", VortexLogManager.getLogs()).contains(local.pass));
                 return;
             }
@@ -115,6 +120,7 @@ public class SshPayloadIntegrationTest {
                 new DataInputStream(conn.getInputStream()).readFully(reply);
                 assertArrayEquals(mode, message, reply);
                 assertTrue(ssh.isAnySessionConnected());
+                exerciseFullDuplex(conn);
                 // A live SOCKS listener alone says nothing about the remote SSH session.
                 int ticks = longIdle ? 66 : 1;
                 if (longIdle) assertTrue(ticks * VortexVpnService.ANTI_IDLE_PULSE_INTERVAL_SECONDS >= 330);
@@ -150,6 +156,53 @@ public class SshPayloadIntegrationTest {
         }
     }
 
+    private static void exerciseFullDuplex(Socket socket) throws Exception {
+        byte[] chunk = new byte[8 * 1024 * 1024 + 17];
+        new SecureRandom().nextBytes(chunk);
+        var response = new byte[chunk.length];
+        var input = new DataInputStream(socket.getInputStream());
+        var output = socket.getOutputStream();
+        for (int round = 0; round < 3; round++) {
+            chunk[0] = (byte) round;
+            var upload = new java.util.concurrent.FutureTask<Void>(() -> {
+                output.write(chunk);
+                output.flush();
+                return null;
+            });
+            Thread writer = new Thread(upload, "SSH-TestUpload");
+            writer.setDaemon(true);
+            writer.start();
+            input.readFully(response);
+            upload.get(5, TimeUnit.SECONDS);
+            assertTrue("SSH changed data on round " + round, java.util.Arrays.equals(chunk, response));
+        }
+    }
+
+    private static void exerciseUdpGateway(int port, Socks5Settings local) throws Exception {
+        try (var ctrl = new Socket("127.0.0.1", port);
+             var udp = new java.net.DatagramSocket(new InetSocketAddress("127.0.0.1", 0))) {
+            authenticate(ctrl, local);
+            ctrl.getOutputStream().write(new byte[]{5, 3, 0, 1, 0, 0, 0, 0, 0, 0});
+            var response = new DataInputStream(ctrl.getInputStream());
+            assertArrayEquals(new byte[]{5, 0, 0, 1, 127, 0, 0, 1}, response.readNBytes(8));
+            udp.connect(new InetSocketAddress("127.0.0.1", response.readUnsignedShort()));
+            udp.setSoTimeout(5_000);
+            byte[][] frames = new byte[2][];
+            for (int i = 0; i < frames.length; ++i) {
+                byte[] payload = new byte[1200 + i];
+                new SecureRandom().nextBytes(payload);
+                frames[i] = HevSocks5Pipeline.buildSocks5UdpPacket(i == 0 ? "192.0.2.25" : "2001:db8::23",
+                        443, payload, 0, payload.length);
+                udp.send(new java.net.DatagramPacket(frames[i], frames[i].length));
+            }
+            for (int i : new int[]{1, 1, 0}) {
+                var answer = new java.net.DatagramPacket(new byte[1500], 1500);
+                udp.receive(answer);
+                assertArrayEquals(frames[i], java.util.Arrays.copyOf(answer.getData(), answer.getLength()));
+            }
+        }
+    }
+
     private static void authenticate(Socket socket, Socks5Settings settings) throws Exception {
         socket.setSoTimeout(8000);
         var out = new java.io.DataOutputStream(socket.getOutputStream());
@@ -164,7 +217,7 @@ public class SshPayloadIntegrationTest {
         assertArrayEquals(new byte[]{1, 0}, in.readNBytes(2));
     }
 
-    private static void exerciseProtectedRelay(int port, Socks5Settings local) throws Exception {
+    private static void exerciseProtectedRelay(int port, Socks5Settings local, boolean gatewayUnavailable) throws Exception {
         try (var socket = new Socket("127.0.0.1", port)) {
             socket.setSoTimeout(2000);
             socket.getOutputStream().write(new byte[]{5, 1, 0});
@@ -197,6 +250,13 @@ public class SshPayloadIntegrationTest {
             byte[] request = new byte[]{11, 12, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1};
             byte[] blocked = HevSocks5Pipeline.buildSocks5UdpPacket("127.0.0.1", guard.getLocalPort(), request, 0, request.length);
             udp.send(new java.net.DatagramPacket(blocked, blocked.length));
+            // This loopback-only peer has no reachable destination sockets.
+            // DNS still works when direct mode declines the UDPGW channel.
+            if (gatewayUnavailable) {
+                byte[] unavailable = HevSocks5Pipeline.buildSocks5UdpPacket(
+                        "192.0.2.25", 443, request, 0, request.length);
+                udp.send(new java.net.DatagramPacket(unavailable, unavailable.length));
+            }
             var answer = new java.net.DatagramPacket(new byte[512], 512);
             for (int i = 0; i < 3; i++) {
                 request[1] = (byte) i;

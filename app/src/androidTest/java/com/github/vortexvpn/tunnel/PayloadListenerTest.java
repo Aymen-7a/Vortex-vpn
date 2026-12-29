@@ -154,7 +154,7 @@ public class PayloadListenerTest {
 
     // Test identity exists only in memory. The relay checks the DNS name
     // against this test root. No app trust settings or device stores change.
-    private static SSLContext loopbackContext() throws Exception {
+    public static SSLContext loopbackContext() throws Exception {
         var generator = KeyPairGenerator.getInstance("RSA");
         generator.initialize(2048);
         var pair = generator.generateKeyPair();

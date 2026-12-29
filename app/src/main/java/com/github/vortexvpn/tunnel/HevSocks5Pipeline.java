@@ -72,6 +72,17 @@ public final class HevSocks5Pipeline {
     public interface UdpDatagramForwarder {
         @Nullable
         byte[] forwardDatagram(@NonNull String destHost, int destPort, @NonNull byte[] payload, int timeoutMs) throws Exception;
+
+        // A UDP transfer can have zero, one or several replies, in any order.
+        // Synchronous DNS adapters keep the original request/reply contract.
+        default void accept(Socks5UdpPacket packet, UdpReply reply) throws Exception {
+            byte[] answer = forwardDatagram(packet.host, packet.port, packet.data, 5_000);
+            if (answer != null && answer.length > 0) reply.send(answer);
+        }
+    }
+
+    public interface UdpReply {
+        void send(byte[] payload) throws IOException;
     }
 
     public interface SocketOrChannel extends AutoCloseable {
@@ -109,8 +120,15 @@ public final class HevSocks5Pipeline {
     }
 
     public static final class Socks5UdpPacket extends Socks5UdpFrame {
+        final byte[] address;
+
         public Socks5UdpPacket(int frag, int atyp, @NonNull String host, int port, @NonNull byte[] data) {
+            this(frag, atyp, host, port, data, null);
+        }
+
+        private Socks5UdpPacket(int frag, int atyp, String host, int port, byte[] data, byte[] address) {
             super(frag, atyp, host, port, data);
+            this.address = address;
         }
     }
 
@@ -137,11 +155,12 @@ public final class HevSocks5Pipeline {
         pos += 4;
 
         String host;
+        byte[] address = null;
         try {
             if (atyp == 0x01) { // IPv4
                 if (pos + 4 + 2 > end) return null;
-                byte[] ip4 = Arrays.copyOfRange(packet, pos, pos + 4);
-                host = InetAddress.getByAddress(ip4).getHostAddress();
+                address = Arrays.copyOfRange(packet, pos, pos + 4);
+                host = InetAddress.getByAddress(address).getHostAddress();
                 pos += 4;
             } else if (atyp == 0x03) { // Domain
                 if (pos + 1 > end) return null;
@@ -151,8 +170,8 @@ public final class HevSocks5Pipeline {
                 pos += dlen;
             } else if (atyp == 0x04) { // IPv6
                 if (pos + 16 + 2 > end) return null;
-                byte[] ip6 = Arrays.copyOfRange(packet, pos, pos + 16);
-                host = InetAddress.getByAddress(ip6).getHostAddress();
+                address = Arrays.copyOfRange(packet, pos, pos + 16);
+                host = InetAddress.getByAddress(address).getHostAddress();
                 pos += 16;
             } else {
                 return null;
@@ -164,7 +183,7 @@ public final class HevSocks5Pipeline {
         int port = ((packet[pos] & 0xFF) << 8) | (packet[pos + 1] & 0xFF);
         pos += 2;
         byte[] payload = Arrays.copyOfRange(packet, pos, end);
-        return new Socks5UdpPacket(frag, atyp, host, port, payload);
+        return new Socks5UdpPacket(frag, atyp, host, port, payload, address);
     }
 
     /**
@@ -297,7 +316,7 @@ public final class HevSocks5Pipeline {
             AtomicLong lastPacket = new AtomicLong(System.nanoTime());
             controlSocket.setSoTimeout(UDP_ASSOCIATE_IDLE_TIMEOUT_MS);
             final Thread udpWorker = new Thread(() -> {
-                byte[] recvBuf = new byte[8192 + 262];
+                byte[] recvBuf = new byte[MAX_UDP_PAYLOAD_BYTES];
                 java.net.SocketAddress sender = null;
                 while (!controlSocket.isClosed() && !udpRelay.isClosed()) {
                     try {
@@ -313,13 +332,20 @@ public final class HevSocks5Pipeline {
                         if (sender == null) sender = dp.getSocketAddress();
                         if (!sender.equals(dp.getSocketAddress())) continue;
                         lastPacket.set(System.nanoTime());
-                        byte[] respPayload = forwarder.forwardDatagram(frame.host, frame.port, frame.data, 5_000);
-                        if (respPayload != null && respPayload.length > 0) {
-                            byte[] wrapped = buildSocks5UdpPacket(frame.host, frame.port, respPayload, 0, respPayload.length);
-                            DatagramPacket outDp = new DatagramPacket(wrapped, wrapped.length, dp.getAddress(), dp.getPort());
-                            udpRelay.send(outDp);
+                        // Retain only the pinned local endpoint and the original
+                        // address bytes. Do not retain the reused packet buffer
+                        // or resolve an ATYP=DOMAIN through the device resolver.
+                        java.net.SocketAddress endpoint = sender;
+                        byte[] header = Arrays.copyOf(recvBuf, dp.getLength() - frame.data.length);
+                        forwarder.accept(frame, payload -> {
+                            if (udpRelay.isClosed() || controlSocket.isClosed()
+                                    || payload.length > MAX_UDP_PAYLOAD_BYTES - header.length) return;
+                            byte[] wrapped = Arrays.copyOf(header, header.length + payload.length);
+                            System.arraycopy(payload, 0, wrapped, header.length, payload.length);
+                            udpRelay.send(new DatagramPacket(wrapped, wrapped.length, endpoint));
+                            lastPacket.set(System.nanoTime());
                             totalUdpRelayedPackets.incrementAndGet();
-                        }
+                        });
                     } catch (SocketTimeoutException ignored) {
                     } catch (Exception e) {
                         break;

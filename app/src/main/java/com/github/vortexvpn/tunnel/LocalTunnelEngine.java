@@ -967,10 +967,9 @@ public class LocalTunnelEngine {
 
     private void closeWarmConnection(WarmUpstreamConnection conn) {
         if (conn == null) return;
-        closeQuietly(conn.tlsOrPlainSocket);
-        closeQuietly(conn.remoteSocket);
         if (conn.tlsOrPlainSocket != null) activeSockets.remove(conn.tlsOrPlainSocket);
         if (conn.remoteSocket != null) activeSockets.remove(conn.remoteSocket);
+        SocketCleanup.retire(conn.remoteSocket, conn.tlsOrPlainSocket);
     }
 
     private void drainWarmPool() {
@@ -1467,9 +1466,18 @@ public class LocalTunnelEngine {
         reconnectingPaused.set(true);
         transitionState(TunnelState.RECONNECTING);
         drainWarmPool();
+        retireActiveSockets();
+    }
+
+    private void retireActiveSockets() {
         synchronized (activeSockets) {
+            // Both the raw socket and its TLS wrapper can be registered.
+            // Wake relay reads first and never run TLS shutdown on a receiver.
             for (Socket s : activeSockets) {
-                closeQuietly(s);
+                if (!(s instanceof javax.net.ssl.SSLSocket)) SocketCleanup.retire(s, null);
+            }
+            for (Socket s : activeSockets) {
+                if (s instanceof javax.net.ssl.SSLSocket) SocketCleanup.retire(null, s);
             }
             activeSockets.clear();
         }
@@ -1496,12 +1504,7 @@ public class LocalTunnelEngine {
             accept.interrupt();
         }
 
-        synchronized (activeSockets) {
-            for (Socket s : activeSockets) {
-                closeQuietly(s);
-            }
-            activeSockets.clear();
-        }
+        retireActiveSockets();
 
         ThreadPoolExecutor pool = threadPool;
         threadPool = null;

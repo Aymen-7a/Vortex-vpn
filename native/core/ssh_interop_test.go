@@ -123,7 +123,9 @@ func sshEcho(c net.Conn, mode string, config *ssh.ServerConfig) {
 			OriginPort uint32
 		}
 		if ch.ChannelType() != "direct-tcpip" || ssh.Unmarshal(ch.ExtraData(), &request) != nil ||
-			!(((request.Host == "echo.test" || request.Host == "finish.test") && request.Port == 7341) || (request.Host == "dns.test" && request.Port == 53)) {
+			!(((request.Host == "echo.test" || request.Host == "finish.test") && request.Port == 7341) ||
+				(request.Host == "dns.test" && request.Port == 53) ||
+				(mode == "legacy" && request.Host == "127.0.0.1" && request.Port == 7300)) {
 			ch.Reject(ssh.Prohibited, "only the virtual echo service is available")
 			continue
 		}
@@ -135,6 +137,8 @@ func sshEcho(c net.Conn, mode string, config *ssh.ServerConfig) {
 		go func() {
 			defer stream.Close()
 			switch request.Host {
+			case "127.0.0.1":
+				virtualGateway(stream)
 			case "finish.test":
 				data, err := io.ReadAll(io.LimitReader(stream, 2<<20))
 				if err == nil {
@@ -167,4 +171,46 @@ func sshEcho(c net.Conn, mode string, config *ssh.ServerConfig) {
 			}
 		}()
 	}
+}
+
+// Model two application endpoints on one SSH channel, without opening any
+// UDP socket. Delay the first reply until the second request has arrived.
+func virtualGateway(stream io.ReadWriter) {
+	var frames [2][]byte
+	for i := range frames {
+		var length uint16
+		if binary.Read(stream, binary.LittleEndian, &length) != nil || length < 10 || length > 4096 {
+			return
+		}
+		body := make([]byte, length)
+		if _, err := io.ReadFull(stream, body); err != nil {
+			return
+		}
+		addr := net.ParseIP("192.0.2.25").To4()
+		flags := byte(2)
+		if i == 1 {
+			addr = net.ParseIP("2001:db8::23").To16()
+			flags |= 8
+		}
+		pos := 3 + len(addr)
+		if body[0] != flags || len(body) <= pos+2 || !bytes.Equal(body[3:pos], addr) ||
+			binary.BigEndian.Uint16(body[pos:]) != 443 {
+			return
+		}
+		body[0] &^= 2
+		frames[i] = body
+	}
+	if bytes.Equal(frames[0][1:3], frames[1][1:3]) {
+		return
+	}
+	// A mismatched source port, followed by two replies for IPv6 and
+	// one for IPv4. A single write can contain several framed replies.
+	wrong := bytes.Clone(frames[0])
+	wrong[8] ^= 1
+	var buffer bytes.Buffer
+	for _, response := range [][]byte{wrong, frames[1], frames[1], frames[0]} {
+		binary.Write(&buffer, binary.LittleEndian, uint16(len(response)))
+		buffer.Write(response)
+	}
+	_, _ = io.Copy(stream, &buffer)
 }

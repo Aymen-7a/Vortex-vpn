@@ -54,7 +54,7 @@ public final class OpenVpnProfile {
         }
         StringBuilder body = new StringBuilder("client\ndev tun\n");
         Set<String> inline = new HashSet<>();
-        boolean checkPurpose = false, fingerprint = false;
+        boolean checkPurpose = false, fingerprint = false, explicitPing = false;
         for (OvpnParser.Directive opt : directives) {
             String name = opt.name;
             if (name.equals("auth-user-pass")) continue;
@@ -66,6 +66,9 @@ public final class OpenVpnProfile {
                 continue;
             }
             switch (name) {
+                case "keepalive": case "ping":
+                    explicitPing = true;
+                    break;
                 case "dev":
                     if (!opt.words()[0].matches("tun[0-9]*")) throw invalid();
                     continue;
@@ -99,6 +102,9 @@ public final class OpenVpnProfile {
         p.clientCert = parsed.hasInlineCertAndKey;
         if (!p.clientCert && p.username.isEmpty()) throw new CredentialsRequired();
         if (inline.contains("ca") && !checkPurpose) body.append("remote-cert-tls server\n");
+        // Native control traffic also covers a quiet data channel. Preserve
+        // local intervals and let OpenVPN process server-pushed timers.
+        if (!explicitPing) body.append("ping 5\n");
         if (!p.username.isEmpty()) body.append("auth-user-pass\n");
         body.append("proto ").append("tcp".equals(p.proto) ? "tcp-client" : "udp").append('\n');
         body.append("remote ").append(p.host).append(' ').append(p.port).append('\n');

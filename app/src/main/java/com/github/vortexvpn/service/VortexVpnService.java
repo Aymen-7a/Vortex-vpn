@@ -88,6 +88,7 @@ import com.github.vortexvpn.database.Proxy;
 import com.github.vortexvpn.database.Rules;
 import com.github.vortexvpn.database.Subscription;
 import com.github.vortexvpn.tunnel.HeartbeatChecks;
+import com.github.vortexvpn.tunnel.SocketCleanup;
 import com.github.vortexvpn.xrayconfig.XrayHeartbeatPolicy;
 import com.github.vortexvpn.tunnel.LocalTunnelEngine;
 import com.github.vortexvpn.tunnel.V2RayPayload;
@@ -242,6 +243,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     // instead of building a trust manager and full TLS handshake on every tick.
     private volatile javax.net.ssl.SSLSocketFactory verifierTls;
     private HeartbeatChannel heartbeatRoute; // guarded by verifierLock
+    private HeartbeatChecks activeHeartbeat; // owner of activeVerifierSocket, null for startup
     private final ScheduledExecutorService probeTimeouts = Executors.newSingleThreadScheduledExecutor();
     private final ScheduledExecutorService pulseTimer = Executors.newSingleThreadScheduledExecutor();
     private final java.util.concurrent.ExecutorService heartbeatWorker = Executors.newSingleThreadExecutor();
@@ -948,8 +950,17 @@ public class VortexVpnService extends VpnService implements SocketProtect {
 
     private void requestHeartbeatCheck(boolean changed) {
         HeartbeatChecks checks = heartbeatChecks;
-        if (checks != null && (changed || (currentVerifierPort > 0 && requiresTunnelVerification(currentCatchAllProtocol)))) {
-            checks.request(changed);
+        if (checks == null) return;
+        if (changed) {
+            synchronized (verifierLock) {
+                if (checks != heartbeatChecks) return;
+                // Invalidate the result before interrupting the old network's
+                // read. A new probe cannot acquire a socket until we detach it.
+                checks.request(true);
+                discardHeartbeatRoute(checks);
+            }
+        } else if (currentVerifierPort > 0 && requiresTunnelVerification(currentCatchAllProtocol)) {
+            checks.request(false);
         }
     }
 
@@ -1019,7 +1030,6 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             return;
         }
         if (networkChanged) {
-            discardHeartbeatRoute(heartbeatChecks);
             verifierTls = null;
             softHealAllActiveTunnelEnginesQuietly();
             if (!heartbeatStillCurrent(generation, verifierPort)) return;
@@ -1218,19 +1228,31 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     }
 
     private void discardHeartbeatRoute(HeartbeatChecks owner) {
-        HeartbeatChannel old;
+        if (owner == null) return;
         synchronized (verifierLock) {
-            old = heartbeatRoute;
-            if (old == null || (owner != null && old.owner != owner)) return;
-            heartbeatRoute = null;
+            // Detach under the lock, close only the captured sockets off the
+            // caller thread. STOP, screen and network callbacks can run on main.
+            if (heartbeatRoute != null && heartbeatRoute.owner == owner) {
+                HeartbeatChannel old = heartbeatRoute;
+                heartbeatRoute = null;
+                SocketCleanup.retire(old.wire, old.tls);
+            }
+            if (activeHeartbeat == owner) {
+                Socket interrupted = activeVerifierSocket;
+                activeHeartbeat = null;
+                activeVerifierSocket = null;
+                SocketCleanup.retire(interrupted, null);
+            }
+            verifierLock.notifyAll();
         }
-        old.close();
     }
 
     private void stopKeepAliveHeartbeat() {
+        HeartbeatChecks old;
         synchronized (taskLock) {
-            if (heartbeatChecks != null) {
-                heartbeatChecks.close();
+            old = heartbeatChecks;
+            if (old != null) {
+                old.close();
                 heartbeatChecks = null;
             }
             if (keepAliveTask != null) {
@@ -1238,7 +1260,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 keepAliveTask = null;
             }
         }
-        discardHeartbeatRoute(null);
+        discardHeartbeatRoute(old);
     }
 
     private void cancelAutoReconnect() {
@@ -1394,7 +1416,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         resetWatchdogDynamicBackoff();
         stopKeepAliveHeartbeat();
         cancelAutoReconnect();
-        closeSocketQuietly(activeVerifierSocket);
+        SocketCleanup.retire(activeVerifierSocket, null);
         pauseAllTunnelEnginesForReconnect();
         LocalTunnelEngine.clearDnsCache();
 
@@ -1805,9 +1827,12 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             cancelAutoReconnect();
             final Socket verifierSock = activeVerifierSocket;
             final Process proc = vortexCoreProcess;
+            final long stoppingGeneration = sessionGeneration;
             AppDatabase.getIoExecutor().execute(() -> {
                 closeSocketQuietly(verifierSock);
-                abortAllEnginesForDisconnect();
+                if (stoppingGeneration == sessionGeneration && userRequestedDisconnect) {
+                    abortAllEnginesForDisconnect();
+                }
                 if (proc != null) {
                     try {
                         proc.destroyForcibly();
@@ -2873,25 +2898,9 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             }
 
             currentCatchAllProtocol = (catchAll != null && catchAll.protocol != null) ? catchAll.protocol : "";
-            currentVerifierPort = requiresTunnelVerification(currentCatchAllProtocol) ? allocateFreeLocalPort() : 0;
-            if (currentVerifierPort > 0) {
-                Inbound verifierInbound = new Inbound();
-                verifierInbound.tag = "verifier-in";
-                verifierInbound.listen = "127.0.0.1";
-                verifierInbound.port = currentVerifierPort;
-                verifierInbound.protocol = "socks";
-                verifierInbound.settings = new HashMap<>();
-                byte[] nonce = new byte[24];
-                new SecureRandom().nextBytes(nonce);
-                verifierToken = android.util.Base64.encodeToString(nonce,
-                        android.util.Base64.NO_WRAP | android.util.Base64.URL_SAFE);
-                verifierInbound.settings.put("auth", "password");
-                verifierInbound.settings.put("accounts", List.of(Map.of("user", "verify", "pass", verifierToken)));
-                verifierInbound.settings.put("udp", false);
-                config.inbounds.add(verifierInbound);
-            }
-
+            currentVerifierPort = 0;
             boolean useTunnelDns = requiresTunnelVerification(currentCatchAllProtocol);
+            if (useTunnelDns) config.inbounds.add(createVerifierInbound());
 
             config.dns = DNS.readDNSSettings(getFilesDir());
             config.dns.queryStrategy = preferences.getBoolean("ipv6", false) ? "UseIP" : "UseIPv4";
@@ -3230,6 +3239,15 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 if (xrayJsonObject.has("dns") && xrayJsonObject.get("dns").isJsonObject() && catchAllSubscription != null && catchAllSubscription.ignoreRoutingDns) {
                     configJsonObject.remove("dns");
                     configJsonObject.add("dns", xrayJsonObject.getAsJsonObject("dns"));
+                }
+                // Only after merging the imported rules can we guarantee that
+                // verifier-in goes to the imported default, not a bypass rule.
+                if (xrayJsonObject.getAsJsonArray("outbounds").size() > 0) {
+                    String verifiedProtocol = pinImportedVerifier(configJsonObject);
+                    if (verifiedProtocol != null) {
+                        currentCatchAllProtocol = verifiedProtocol;
+                        configJsonObject.getAsJsonArray("inbounds").add(gson.toJsonTree(createVerifierInbound()));
+                    }
                 }
             }
 
@@ -4332,6 +4350,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         userRequestedDisconnect = true;
         cancelAutoReconnect();
         stopKeepAliveHeartbeat();
+        SocketCleanup.retire(activeVerifierSocket, null);
         releaseHandshakeWakeLock();
         releaseSessionLocks();
         reconnectScheduler.shutdownNow();
@@ -4357,6 +4376,62 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             unregisterReceiver(screenReceiver);
         } catch (Exception ignored) {
         }
+    }
+
+    private Inbound createVerifierInbound() throws IOException {
+        int port = allocateFreeLocalPort();
+        if (port == 0) throw new IOException("Unable to allocate the local VPN verifier");
+        Inbound inbound = new Inbound();
+        inbound.tag = "verifier-in";
+        inbound.listen = "127.0.0.1";
+        inbound.port = port;
+        inbound.protocol = "socks";
+        inbound.settings = new HashMap<>();
+        byte[] nonce = new byte[24];
+        new SecureRandom().nextBytes(nonce);
+        verifierToken = android.util.Base64.encodeToString(nonce,
+                android.util.Base64.NO_WRAP | android.util.Base64.URL_SAFE);
+        inbound.settings.put("auth", "password");
+        inbound.settings.put("accounts", List.of(Map.of("user", "verify", "pass", verifierToken)));
+        inbound.settings.put("udp", false);
+        currentVerifierPort = port;
+        return inbound;
+    }
+
+    // Xray's implicit default is the first outbound. Never pick an unrelated
+    // later proxy or credit a direct/blocked route as proof of the VPN.
+    static String pinImportedVerifier(JsonObject runtime) {
+        JsonArray outbounds = runtime.getAsJsonArray("outbounds");
+        if (outbounds == null || outbounds.size() == 0 || !outbounds.get(0).isJsonObject()) return null;
+        JsonObject first = outbounds.get(0).getAsJsonObject();
+        if (!first.has("protocol") || !first.get("protocol").isJsonPrimitive()) return null;
+        String protocol = first.get("protocol").getAsString().toLowerCase(Locale.ROOT);
+        if (!V2RayPayload.supports(protocol) && !protocol.equals("hysteria")
+                && !protocol.equals("wireguard")) return null;
+        String tag = first.has("tag") && first.get("tag").isJsonPrimitive()
+                ? first.get("tag").getAsString() : "";
+        if (tag.isEmpty()) tag = "vortex-default-" + java.util.UUID.randomUUID();
+        for (int i = 1; i < outbounds.size(); i++) {
+            if (!outbounds.get(i).isJsonObject()) continue;
+            JsonObject other = outbounds.get(i).getAsJsonObject();
+            if (other.has("tag") && other.get("tag").isJsonPrimitive()
+                    && tag.equals(other.get("tag").getAsString())) return null;
+        }
+        JsonObject routing = runtime.getAsJsonObject("routing");
+        if (routing == null) return null;
+        JsonArray existing = routing.getAsJsonArray("rules");
+        first.addProperty("tag", tag);
+        JsonObject rule = new JsonObject();
+        rule.addProperty("type", "field");
+        JsonArray inbound = new JsonArray();
+        inbound.add("verifier-in");
+        rule.add("inboundTag", inbound);
+        rule.addProperty("outboundTag", tag);
+        JsonArray rules = new JsonArray();
+        rules.add(rule);
+        if (existing != null) rules.addAll(existing);
+        routing.add("rules", rules);
+        return protocol;
     }
 
     public static boolean requiresTunnelVerification(String protocol) {
@@ -4539,9 +4614,11 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         HeartbeatChannel channel;
         synchronized (verifierLock) {
             channel = heartbeatRoute;
-            if (channel == null || activeVerifierSocket != null || channel.owner != owner) return false;
+            if (channel == null || activeVerifierSocket != null || channel.owner != owner
+                    || owner != heartbeatChecks || !owner.current()) return false;
             heartbeatRoute = null;
             activeVerifierSocket = channel.wire;
+            activeHeartbeat = owner;
         }
         ScheduledFuture<?> timer = null;
         var armed = new java.util.concurrent.atomic.AtomicBoolean(true);
@@ -4562,7 +4639,10 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             armed.set(false);
             if (timer != null) timer.cancel(false);
             synchronized (verifierLock) {
-                if (activeVerifierSocket == channel.wire) activeVerifierSocket = null;
+                if (activeVerifierSocket == channel.wire) {
+                    activeVerifierSocket = null;
+                    activeHeartbeat = null;
+                }
             }
             if (!saved) channel.close();
         }
@@ -4571,7 +4651,10 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     private boolean saveHeartbeat(HeartbeatChannel channel) {
         synchronized (verifierLock) {
             if (channel.owner == null || channel.owner != heartbeatChecks || !channel.owner.current()
-                    || activeVerifierSocket != channel.wire || heartbeatRoute != null) return false;
+                    || activeHeartbeat != channel.owner || activeVerifierSocket != channel.wire
+                    || heartbeatRoute != null) return false;
+            activeHeartbeat = null;
+            activeVerifierSocket = null;
             heartbeatRoute = channel;
             return true;
         }
@@ -4599,8 +4682,10 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         if (token != null && (socksPort != currentVerifierPort || !useTls)) return false;
         Socket sock = new Socket();
         synchronized (verifierLock) {
-            if (activeVerifierSocket != null) return false;
+            if (activeVerifierSocket != null || (heartbeat != null
+                    && (heartbeat != heartbeatChecks || !heartbeat.current()))) return false;
             activeVerifierSocket = sock;
+            activeHeartbeat = heartbeat;
         }
         ScheduledFuture<?> cancel = null;
         var armed = new java.util.concurrent.atomic.AtomicBoolean(true);
@@ -4709,7 +4794,10 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 else closeSocketQuietly(sock);
             }
             synchronized (verifierLock) {
-                if (activeVerifierSocket == sock) activeVerifierSocket = null;
+                if (activeVerifierSocket == sock) {
+                    activeVerifierSocket = null;
+                    activeHeartbeat = null;
+                }
             }
         }
     }

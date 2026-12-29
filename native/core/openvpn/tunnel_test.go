@@ -16,6 +16,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 )
 
 func pairedTunnels(t *testing.T) (*tunnel, *tunnel) {
@@ -259,6 +260,30 @@ func TestOpenVPNConcurrentTunnelDNSAndTTL(t *testing.T) {
 
 func TestVirtualTunnelAddressFamiliesAndCancellation(t *testing.T) {
 	client, server := pairedTunnels(t)
+	t.Run("slow IPv4 stays inside VPN and does not starve IPv6", func(t *testing.T) {
+		v6 := netip.MustParseAddr("fd22::1")
+		endpoint := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFromSlice(v6.AsSlice()), Port: 7341}
+		listener, err := gonet.ListenTCP(server.stack, endpoint, ipv6.ProtocolNumber)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer listener.Close()
+		expiry := time.Now().Add(time.Minute)
+		client.dns.records = map[dnsKey]*dnsEntry{
+			{"dual.test.", dns.TypeA}:    {ips: []netip.Addr{netip.MustParseAddr("10.77.0.77")}, expiry: expiry},
+			{"dual.test.", dns.TypeAAAA}: {ips: []netip.Addr{v6}, expiry: expiry},
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		conn, err := client.dial(ctx, "tcp", "dual.test:7341")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if got := conn.RemoteAddr().String(); got != "[fd22::1]:7341" {
+			t.Fatalf("unexpected route %s", got)
+		}
+	})
 	for _, tc := range []struct {
 		network, host string
 		ok            bool

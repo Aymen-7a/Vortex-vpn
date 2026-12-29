@@ -217,12 +217,16 @@ public class AcceptPayloadsTest {
         assertFalse(profile.profile.contains("; test"));
         assertFalse(profile.profile.contains("other.test"));
         assertTrue(profile.profile.contains("remote-cert-tls server"));
+        assertTrue(profile.profile.contains("\nping 5\n"));
         s.username = "manual";
         assertThrows(OpenVpnProfile.CredentialsRequired.class, () -> OpenVpnProfile.prepare(s));
         s.password = java.util.UUID.randomUUID().toString();
         s.customOptionsEnabled = true;
         s.customOptions = "ping 10\nping-restart 60";
         assertTrue(OpenVpnProfile.prepare(s).profile.contains("ping-restart 60"));
+        assertFalse(OpenVpnProfile.prepare(s).profile.contains("\nping 5\n"));
+        s.customOptions = "keepalive 15 90";
+        assertFalse(OpenVpnProfile.prepare(s).profile.contains("\nping 5\n"));
         s.customOptions = "remote unwanted.test 443";
         assertThrows(IOException.class, () -> OpenVpnProfile.prepare(s));
     }

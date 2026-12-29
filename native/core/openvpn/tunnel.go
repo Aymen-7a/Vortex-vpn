@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -50,8 +51,11 @@ func newTunnel(fd int, addresses, resolvers string, mtu int) (*tunnel, error) {
 	t := &tunnel{
 		ctx: ctx, cancel: cancel, conn: conn,
 		stack: stack.New(stack.Options{
-			NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
-			TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol},
+			NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+			// A mobile path can have a large bandwidth-delay product. Let
+			// CUBIC grow the inner TCP window after loss without fixing
+			// buffer sizes or replacing OpenVPN's outer transport policy.
+			TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocolCUBIC, udp.NewProtocol},
 		}),
 		ep: channel.New(512, uint32(mtu), ""),
 	}
@@ -114,30 +118,23 @@ func (t *tunnel) close() {
 	t.stack.Destroy()
 }
 
-func (t *tunnel) receive() {
-	defer t.cancel()
-	buf := make([]byte, 65536)
-	for {
-		n, err := t.conn.Read(buf)
-		if err != nil {
-			return
-		}
-		if n == 0 {
-			continue
-		}
-		var proto tcpip.NetworkProtocolNumber
-		switch buf[0] >> 4 {
-		case 4:
-			proto = ipv4.ProtocolNumber
-		case 6:
-			proto = ipv6.ProtocolNumber
-		default:
-			continue
-		}
-		p := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(buf[:n])})
-		t.ep.InjectInbound(proto, p)
-		p.DecRef()
+func (t *tunnel) deliver(data []byte) {
+	if len(data) == 0 {
+		return
 	}
+	var proto tcpip.NetworkProtocolNumber
+	switch data[0] >> 4 {
+	case 4:
+		proto = ipv4.ProtocolNumber
+	case 6:
+		proto = ipv6.ProtocolNumber
+	default:
+		return
+	}
+	// MakeWithData copies the packet before the receive slot is reused.
+	p := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(data)})
+	t.ep.InjectInbound(proto, p)
+	p.DecRef()
 }
 
 func protocol(addr netip.Addr) tcpip.NetworkProtocolNumber {
@@ -156,6 +153,68 @@ func (t *tunnel) dial(ctx context.Context, network, address string) (net.Conn, e
 	if err != nil || port == 0 {
 		return nil, errors.New("invalid OpenVPN port")
 	}
+	if network == "tcp" && t.v4 && t.v6 {
+		if _, parseErr := netip.ParseAddr(host); parseErr != nil {
+			return t.dialDualStack(ctx, host, uint16(port))
+		}
+	}
+	return t.dialFamily(ctx, network, host, uint16(port))
+}
+
+// Keep the normal IPv4 preference. If its DNS lookup or TCP handshake
+// stalls, try IPv6 on this same authenticated interface after 250 ms.
+// No application bytes are sent until the caller owns the winning socket.
+func (t *tunnel) dialDualStack(parent context.Context, host string, port uint16) (net.Conn, error) {
+	ctx, cancel := context.WithCancel(parent)
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	defer cancel()
+	type result struct {
+		conn net.Conn
+		err  error
+	}
+	ready := make(chan result)
+	start := func(network string) {
+		workers.Go(func() {
+			conn, err := t.dialFamily(ctx, network, host, port)
+			select {
+			case ready <- result{conn, err}:
+			case <-ctx.Done():
+				if err == nil {
+					conn.Close()
+				}
+			}
+		})
+	}
+	start("tcp4")
+	timer := time.NewTimer(250 * time.Millisecond)
+	defer timer.Stop()
+	fallback := timer.C
+	failed := 0
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-fallback:
+			fallback = nil
+			start("tcp6")
+		case r := <-ready:
+			if r.err == nil {
+				return r.conn, nil
+			}
+			failed++
+			if failed == 2 {
+				return nil, r.err
+			}
+			if fallback != nil {
+				fallback = nil
+				start("tcp6")
+			}
+		}
+	}
+}
+
+func (t *tunnel) dialFamily(ctx context.Context, network, host string, port uint16) (net.Conn, error) {
 	addresses, err := t.resolve(ctx, network, host)
 	if err != nil {
 		return nil, err
@@ -164,7 +223,7 @@ func (t *tunnel) dial(ctx context.Context, network, address string) (net.Conn, e
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		conn, err := t.connect(ctx, strings.HasPrefix(network, "tcp"), addr, uint16(port))
+		conn, err := t.connect(ctx, strings.HasPrefix(network, "tcp"), addr, port)
 		if err == nil {
 			return conn, nil
 		}

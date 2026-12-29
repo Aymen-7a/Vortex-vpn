@@ -5,12 +5,77 @@ package openvpn
 import (
 	"bytes"
 	"errors"
+	"net"
+	"os"
+	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
+
+func TestOpenVPNReceiveBurstAndClose(t *testing.T) {
+	for _, single := range []bool{false, true} {
+		fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unix.Close(fds[1])
+		file := os.NewFile(uintptr(fds[0]), "ovpn-receive")
+		conn, err := net.FileConn(file)
+		file.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		raw, err := conn.(syscall.Conn).SyscallConn()
+		if err != nil {
+			t.Fatal(err)
+		}
+		batch := newReceiveBatch(single)
+		if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		for _, size := range []int{1, receiveSlots, 3, 1} {
+			var want [][]byte
+			for i := 0; i < size; i++ {
+				packet := bytes.Repeat([]byte{byte(i), byte(size)}, 200+i*97)
+				if err := unix.Send(fds[1], packet, 0); err != nil {
+					t.Fatal(err)
+				}
+				want = append(want, packet)
+			}
+			for len(want) > 0 {
+				n, err := batch.read(raw)
+				if err != nil || n < 1 || n > len(want) || (single && n != 1) {
+					t.Fatalf("single=%t receive %d of %d: %v", single, n, len(want), err)
+				}
+				for i := range n {
+					if !bytes.Equal(want[i], batch.data[i][:batch.headers[i].Len]) {
+						t.Fatalf("datagram %d reordered, truncated or merged", i)
+					}
+				}
+				want = want[n:]
+			}
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := batch.read(raw)
+			done <- err
+		}()
+		conn.Close()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("closed virtual interface returned a packet")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("closing the VPN left its receiver blocked")
+		}
+	}
+}
 
 // Model poller wakeups with a real, small nonblocking datagram socket. A
 // partial send must release neither the remaining vectors nor earlier data.

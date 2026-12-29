@@ -243,6 +243,102 @@ public class TunnelVerificationTest {
         }
     }
 
+    private static Field serviceField(String name) throws Exception {
+        Field field = VortexVpnService.class.getDeclaredField(name);
+        field.setAccessible(true);
+        return field;
+    }
+
+    @Test public void stopDetachesTlsBeforeCloseAndCannotRetireAnotherSession() throws Exception {
+        var stop = VortexVpnService.class.getDeclaredMethod("stopKeepAliveHeartbeat");
+        stop.setAccessible(true);
+        var service = new VortexVpnService();
+        var prior = new HeartbeatChecks(Runnable::run, ignored -> fail());
+        var wire = new java.net.Socket();
+        var caller = Thread.currentThread();
+        var closingThread = new java.util.concurrent.atomic.AtomicReference<Thread>();
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var done = new java.util.concurrent.CountDownLatch(1);
+        var tls = new java.net.Socket() {
+            @Override public java.io.InputStream getInputStream() { return new ByteArrayInputStream(new byte[0]); }
+            @Override public java.io.OutputStream getOutputStream() { return new java.io.ByteArrayOutputStream(); }
+            @Override public void close() throws java.io.IOException {
+                if (Thread.currentThread() == caller) throw new android.os.NetworkOnMainThreadException();
+                closingThread.set(Thread.currentThread());
+                entered.countDown();
+                try {
+                    if (!release.await(5, TimeUnit.SECONDS)) throw new AssertionError("STOP blocked on TLS close");
+                    super.close();
+                } catch (InterruptedException stopped) {
+                    Thread.currentThread().interrupt();
+                } finally {
+                    done.countDown();
+                }
+            }
+        };
+        serviceField("heartbeatChecks").set(service, prior);
+        serviceField("heartbeatRoute").set(service, new HeartbeatChannel(wire, tls, "proof.test", prior, 1));
+        var next = new HeartbeatChecks(Runnable::run, ignored -> fail());
+        try (var nextWire = new java.net.Socket()) {
+            try {
+                stop.invoke(service);
+                stop.invoke(service);
+                assertNull(serviceField("heartbeatRoute").get(service));
+                assertNull(serviceField("heartbeatChecks").get(service));
+                assertFalse(prior.current());
+                assertTrue(entered.await(3, TimeUnit.SECONDS));
+                assertTrue(wire.isClosed());
+                assertNotSame(caller, closingThread.get());
+                serviceField("heartbeatChecks").set(service, next);
+                serviceField("activeHeartbeat").set(service, next);
+                serviceField("activeVerifierSocket").set(service, nextWire);
+            } finally {
+                release.countDown();
+            }
+            assertTrue(done.await(3, TimeUnit.SECONDS));
+            assertTrue(tls.isClosed());
+            assertFalse(nextWire.isClosed());
+            assertSame(nextWire, serviceField("activeVerifierSocket").get(service));
+            stop.invoke(service);
+            assertNull(serviceField("activeVerifierSocket").get(service));
+            assertNull(serviceField("activeHeartbeat").get(service));
+        }
+    }
+
+    @Test public void routeChangeCancelsOldPulseButLeavesStartupVerificationAlone() throws Exception {
+        var changed = VortexVpnService.class.getDeclaredMethod("requestHeartbeatCheck", boolean.class);
+        changed.setAccessible(true);
+        var service = new VortexVpnService();
+        var queue = new ArrayDeque<Runnable>();
+        var seen = new ArrayList<Boolean>();
+        var checks = new HeartbeatChecks(queue::add, seen::add);
+        serviceField("heartbeatChecks").set(service, checks);
+        var closed = new java.util.concurrent.CountDownLatch(1);
+        var pending = new java.net.Socket() {
+            @Override public void close() throws java.io.IOException {
+                super.close();
+                closed.countDown();
+            }
+        };
+        serviceField("activeHeartbeat").set(service, checks);
+        serviceField("activeVerifierSocket").set(service, pending);
+        changed.invoke(service, true);
+        assertTrue(closed.await(3, TimeUnit.SECONDS));
+        assertNull(serviceField("activeVerifierSocket").get(service));
+        assertFalse(checks.current());
+        try (var startup = new java.net.Socket()) {
+            serviceField("activeVerifierSocket").set(service, startup);
+            changed.invoke(service, true);
+            assertSame(startup, serviceField("activeVerifierSocket").get(service));
+            assertEquals(1, queue.size());
+            queue.remove().run();
+            assertEquals(List.of(true), seen);
+            assertTrue(checks.current());
+            assertFalse(startup.isClosed());
+        }
+    }
+
     @Test public void heartbeatCoalescesTicksAndSupersedesOldRouteWithoutBlocking() {
         var queue = new ArrayDeque<Runnable>();
         var seen = new ArrayList<Boolean>();
@@ -296,6 +392,36 @@ public class TunnelVerificationTest {
         checks.close();
     }
 
+    @Test public void importedHeartbeatUsesOnlyTheDefaultTunnelAndKeepsUserRules() {
+        for (String protocol : List.of("vless", "vmess", "trojan", "shadowsocks", "socks", "http",
+                "wireguard", "hysteria", "freedom", "blackhole", "dns")) {
+            JsonObject config = JsonParser.parseString("""
+                {"outbounds":[{"protocol":"%s"},{"protocol":"vless","tag":"other"}],
+                 "routing":{"rules":[{"network":"tcp","outboundTag":"other"}]}}
+                """.formatted(protocol)).getAsJsonObject();
+            var before = config.deepCopy();
+            String selected = VortexVpnService.pinImportedVerifier(config);
+            if (!VortexVpnService.requiresTunnelVerification(protocol)) {
+                assertNull(selected);
+                assertEquals(before, config);
+                continue;
+            }
+            assertEquals(protocol, selected);
+            String tag = config.getAsJsonArray("outbounds").get(0).getAsJsonObject().get("tag").getAsString();
+            var routes = config.getAsJsonObject("routing").getAsJsonArray("rules");
+            assertEquals(2, routes.size());
+            assertEquals(tag, routes.get(0).getAsJsonObject().get("outboundTag").getAsString());
+            assertEquals("verifier-in", routes.get(0).getAsJsonObject().getAsJsonArray("inboundTag").get(0).getAsString());
+            assertEquals(before.getAsJsonObject("routing").getAsJsonArray("rules").get(0), routes.get(1));
+        }
+        var ambiguous = JsonParser.parseString("""
+                {"outbounds":[{"protocol":"vless","tag":"one"},{"protocol":"freedom","tag":"one"}],
+                 "routing":{"rules":[]}}
+                """).getAsJsonObject();
+        assertNull(VortexVpnService.pinImportedVerifier(ambiguous));
+        assertEquals(0, ambiguous.getAsJsonObject("routing").getAsJsonArray("rules").size());
+    }
+
     @Test public void userLevelsKeepFullIdleAndHalfCloseGraceWithoutReplacingExistingPolicy() {
         var config = JsonParser.parseString("""
             {"policy":{"levels":{"0":{"connIdle":86400,"uplinkOnly":120,"downlinkOnly":120},"7":{"connIdle":900}}},
@@ -320,6 +446,21 @@ public class TunnelVerificationTest {
     }
 
     @Test public void partialSocketSettingsKeepDialerAndExplicitValuesOnBothXhttpLegs() {
+        for (String protocol : List.of("vless", "vmess", "trojan", "shadowsocks", "socks", "http",
+                "wireguard", "freedom", "blackhole", "dns", "openvpn")) {
+            var implicit = JsonParser.parseString("""
+                    {"policy":{"levels":{"0":{}}},"outbounds":[{"protocol":"%s"}]}
+                    """.formatted(protocol)).getAsJsonObject();
+            XrayHeartbeatPolicy.apply(implicit);
+            var outbound = implicit.getAsJsonArray("outbounds").get(0).getAsJsonObject();
+            if (V2RayPayload.supports(protocol)) {
+                var options = outbound.getAsJsonObject("streamSettings").getAsJsonObject("sockopt");
+                assertEquals(8, options.get("tcpKeepAliveIdle").getAsInt());
+                assertEquals(4, options.get("tcpKeepAliveInterval").getAsInt());
+            } else {
+                assertFalse(outbound.has("streamSettings"));
+            }
+        }
         JsonObject config = JsonParser.parseString("""
             {"policy":{"levels":{"0":{}}},"outbounds":[
               {"streamSettings":{"network":"xhttp","sockopt":{"dialerProxy":"chain","tcpKeepAliveIdle":12},

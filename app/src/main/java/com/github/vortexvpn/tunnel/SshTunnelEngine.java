@@ -3,6 +3,7 @@ package com.github.vortexvpn.tunnel;
 import android.util.Log;
 
 import com.jcraft.jsch.ChannelDirectTCPIP;
+import com.jcraft.jsch.VortexForwarding;
 import com.github.vortexvpn.tunnel.VortexLogManager.ErrorCode;
 import com.jcraft.jsch.JSch;
 import com.jcraft.jsch.JSchException;
@@ -75,7 +76,10 @@ public class SshTunnelEngine {
     private volatile boolean isRunning = false;
 
     public void requestMaintenance(boolean refresh) {
-        if (isRunning) maintenance.request(refresh);
+        if (isRunning) {
+            maintenance.request(refresh);
+            udpGateway.pulse();
+        }
     }
 
     private final Session[] sessionCylinders = new Session[MAX_SSH_CYLINDERS];
@@ -87,6 +91,7 @@ public class SshTunnelEngine {
     private final AtomicLong lastDownlinkActivityTimeMs = new AtomicLong(0L);
     private final AtomicInteger activeRelayStreams = new AtomicInteger(0);
     private volatile Session sshSession;
+    private final SshUdpGateway udpGateway = new SshUdpGateway(() -> isRunning ? sshSession : null);
     private volatile Session connectingSession;
     private long lastFailureTimeMs = 0L;
     private volatile ErrorCode failure;
@@ -358,6 +363,7 @@ public class SshTunnelEngine {
      */
     public void abortInFlightHandshake() {
         isRunning = false;
+        udpGateway.close();
         maintenance.close();
         maintenanceWorker.shutdownNow();
         deadlines.shutdownNow();
@@ -847,10 +853,10 @@ public class SshTunnelEngine {
             int destPort = ((portBytes[0] & 0xFF) << 8) | (portBytes[1] & 0xFF);
 
             client.setSoTimeout(0);
-            // Support tunneled DNS via RFC 1928 UDP ASSOCIATE.
+            // Both UDPGW and DNS stay inside the authenticated SSH session.
             if (cmd == HevSocks5Pipeline.SOCKS5_CMD_UDP_ASSOCIATE) {
-                try (DnsRelay dns = new DnsRelay()) {
-                    HevSocks5Pipeline.handleSocks5UdpAssociate(client, out, in, dns);
+                try (UdpRelay relay = new UdpRelay()) {
+                    HevSocks5Pipeline.handleSocks5UdpAssociate(client, out, in, relay);
                 }
                 return;
             }
@@ -868,13 +874,15 @@ public class SshTunnelEngine {
             for (int attempt = 0; attempt < 2; attempt++) {
                 try {
                     Session session = acquireLeastLoadedCylinder(lease);
-                    channel = (ChannelDirectTCPIP) session.openChannel("direct-tcpip");
+                    channel = VortexForwarding.open(session);
                     channel.setHost(destHost);
                     channel.setPort(destPort);
                     channel.setOrgIPAddress("127.0.0.1");
                     channel.setOrgPort(client.getPort());
 
-                    chanIn = channel.getInputStream();
+                    SshChannelInput incoming = new SshChannelInput(MAX_CHANNEL_INPUT_BYTES);
+                    channel.setOutputStream(incoming.receiver);
+                    chanIn = incoming;
                     chanOut = channel.getOutputStream();
                     channel.connect(15000);
                     lastOpenEx = null;
@@ -993,18 +1001,27 @@ public class SshTunnelEngine {
         return valid;
     }
 
-    // SSH direct-tcpip is a byte stream, not a general UDP gateway. Only
-    // DNS has a defined TCP mapping here. Never retry a failed request on
-    // a protected direct socket outside the configured SSH route.
+    // UDPGW is optional on the SSH server. Do not mix its packet framing
+    // with DNS or retry a failed request outside the configured SSH route.
     // Reuse a DNS-over-TCP channel only within one authenticated association
     // and only for the same resolver. Never mix replies from unrelated apps.
-    private final class DnsRelay implements HevSocks5Pipeline.UdpDatagramForwarder, AutoCloseable {
+    private final class UdpRelay implements HevSocks5Pipeline.UdpDatagramForwarder, AutoCloseable {
+        private final SshUdpGateway.Association association = udpGateway.new Association();
         private final Reservation lease = new Reservation();
         private ChannelDirectTCPIP channel;
         private InputStream input;
         private OutputStream output;
         private String resolver;
         private boolean closed;
+
+        @Override public void accept(HevSocks5Pipeline.Socks5UdpPacket packet,
+                                     HevSocks5Pipeline.UdpReply reply) throws Exception {
+            if (packet.port == 53) {
+                HevSocks5Pipeline.UdpDatagramForwarder.super.accept(packet, reply);
+            } else if (localToken != null && isRunning) {
+                association.send(packet, reply);
+            }
+        }
 
         @Override public synchronized byte[] forwardDatagram(String host, int port, byte[] payload, int timeoutMs) {
             if (closed || port != 53 || payload.length < 12 || !isRunning || (payload[2] & 0x80) != 0) return null;
@@ -1063,6 +1080,7 @@ public class SshTunnelEngine {
 
         @Override public synchronized void close() {
             closed = true;
+            association.close();
             reset();
         }
     }

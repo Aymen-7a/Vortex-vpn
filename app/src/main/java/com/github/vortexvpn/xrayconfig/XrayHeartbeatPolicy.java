@@ -18,6 +18,9 @@ public final class XrayHeartbeatPolicy {
             JsonObject outbound = element.getAsJsonObject();
             includeUsers(levels, object(outbound, "settings"));
             JsonObject stream = object(outbound, "streamSettings");
+            if (stream == null && implicitTcp(outbound)) {
+                stream = ensureObject(outbound, "streamSettings");
+            }
             if (stream == null) continue;
             completeSocketOptions(stream);
             for (String key : new String[]{"xHttpSettings", "xhttpSettings", "splithttpSettings"}) {
@@ -27,6 +30,17 @@ public final class XrayHeartbeatPolicy {
                 completeSocketOptions(object(object(xhttp, "extra"), "downloadSettings"));
             }
         }
+    }
+
+    // Omitted streamSettings is a valid Standard TCP profile. Don't assign
+    // TCP options to native datagram protocols, DNS or direct routing rules.
+    private static boolean implicitTcp(JsonObject outbound) {
+        JsonElement value = outbound.get("protocol");
+        if (value == null || !value.isJsonPrimitive()) return false;
+        return switch (value.getAsString().toLowerCase(Locale.ROOT)) {
+            case "vless", "vmess", "trojan", "shadowsocks", "socks", "http" -> true;
+            default -> false;
+        };
     }
 
     // ForLevel(n) falls back to Xray's 300s default, not to levels["0"].
