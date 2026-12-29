@@ -60,8 +60,7 @@ class ConnectionUi(private val activity: MainActivity) : DefaultLifecycleObserve
 
     override fun onStateChanged(status: VPNState) {
         // SSH messages are rendered exactly once, in the connection log.
-        val notices = service?.connectionNotices
-        val proxy = if (notices?.ssh.isNullOrEmpty()) notices?.proxy.orEmpty() else ""
+        val proxy = service?.connectionNotices?.takeUnless { it.fromSshSession }?.proxy.orEmpty()
         model.updateVpnState(status, proxy)
         if (status == VPNState.STOPPING_VPN) popup?.dismiss()
     }

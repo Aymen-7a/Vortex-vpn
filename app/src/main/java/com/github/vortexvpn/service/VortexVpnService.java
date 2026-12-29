@@ -1684,14 +1684,16 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         }
     }
 
-    /** A local binder snapshot, never a log entry, notification or saved profile field. */
+    /** Plain binder snapshot for this connection only. Rendering uses the formatted message separately. */
     public static final class ConnectionNotices {
         public final String ssh;
         public final String proxy;
+        public final boolean fromSshSession;
 
-        private ConnectionNotices(String ssh, String proxy) {
+        private ConnectionNotices(String ssh, String proxy, boolean fromSshSession) {
             this.ssh = ssh;
             this.proxy = proxy;
+            this.fromSshSession = fromSshSession;
         }
     }
 
@@ -1704,12 +1706,12 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             proxy = relay.getVerifiedProxyDisplayNotice();
             if (proxy.length() != 0) break;
         }
+        if (banner.length() == 0 && proxy.length() == 0) return null;
         if (ssh != null) {
             // A verified relay can supply the message if SSH did not send one.
             VortexLogManager.showVerifiedServerMessage(banner.length() > 0 ? banner : proxy);
-            return null; // Log only, including the proxy fallback.
         }
-        return proxy.length() == 0 ? null : new ConnectionNotices("", proxy.toString());
+        return new ConnectionNotices(banner.toString(), proxy.toString(), ssh != null);
     }
 
     private void setStateRaw(VPNState newState) {
