@@ -1,4 +1,4 @@
-name: Vortex 1097 owner-signed APK and Android upgrade
+name: Vortex 1098 owner-signed APK and Android upgrade
 
 on:
   push:
@@ -29,7 +29,7 @@ jobs:
       github.ref == 'refs/heads/dev/from-1083' &&
       github.event_name == 'push' &&
       !github.event.deleted && !github.event.created && !github.event.forced &&
-      github.event.before == '114c19a0bda4806de1f678d2a818867689e27c33' &&
+      github.event.before == 'dd2f3e2f8ae0820bf113b6f783b150d1b88081af' &&
       github.event.after == github.sha &&
       github.event.head_commit.id == github.sha &&
       startsWith(github.event.head_commit.message, 'artifact-only:')
@@ -47,44 +47,131 @@ jobs:
         name: Verify reviewed application tree, its previous candidate and pinned KSP metadata
         shell: bash
         env:
-          SOURCE: d797eec0093144106ee57f0873abe9d635cd3b8a
-          PREVIOUS: 114c19a0bda4806de1f678d2a818867689e27c33
+          SOURCE: 8cfe521e83e27a62b261dd9c299cf9ddeba533cc
+          PREVIOUS: dd2f3e2f8ae0820bf113b6f783b150d1b88081af
           CATALOG_BASE: 1f0990da08d2f63b6ddad64fbe8561334fdfec4f
-          EXPECTED_PARENT: d797eec0093144106ee57f0873abe9d635cd3b8a
+          EXPECTED_PARENT: 8cfe521e83e27a62b261dd9c299cf9ddeba533cc
         run: |
           set -euo pipefail
           [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" && "$(git log -1 --format=%P)" == "$EXPECTED_PARENT" ]]
           [[ "$(git diff --name-only --no-renames "$EXPECTED_PARENT" HEAD)" == ".github/workflows/verify-from-1083.yml" ]]
           [[ "$(git log -1 --format=%P "$SOURCE")" == "$PREVIOUS" ]]
-          [[ "$(git rev-parse "$SOURCE^{tree}")" == "91a2a71b83e6d04b732cb17d573b85b0b717898b" ]]
+          [[ "$(git rev-parse "$SOURCE^{tree}")" == "ac31d6f562813dc13f3136f89775ab23abd267ce" ]]
           git diff --quiet "$SOURCE" HEAD -- . ':!.github/workflows/verify-from-1083.yml'
-          # Pin the HEV source, transport changes and regression tests.
+          # Pin the unchanged HEV source and the reviewed UI and test files.
           [[ "$(git rev-parse "$SOURCE:native/hev-socks5-tunnel")" == "b6a06542a08ab274074513228b8cb59bb03411eb" ]]
           [[ "$(awk '$1 == "." { print $3 }' native/core/hev/sources.lock)" == "$(git rev-parse "$SOURCE:native/hev-socks5-tunnel")" ]]
           git diff --name-only --no-renames "$PREVIOUS" "$SOURCE" | LC_ALL=C sort > "$RUNNER_TEMP/reviewed.paths"
-          [[ "$(wc -l < "$RUNNER_TEMP/reviewed.paths")" == 20 ]]
-          printf '%s  %s\n' 'bfb85f3396a895a22d7444655f6c9beb19e3321c1d2c9f41e64546a461a2042b' "$RUNNER_TEMP/reviewed.paths" | sha256sum --check
+          [[ "$(wc -l < "$RUNNER_TEMP/reviewed.paths")" == 107 ]]
+          printf '%s  %s\n' 'bf10113c6b528c4e9a483e0e8dfbdd12ef4ad79c85a21e45bd35ad829b99fa68' "$RUNNER_TEMP/reviewed.paths" | sha256sum --check
           git diff --quiet "$PREVIOUS" "$SOURCE" -- . \
-            ':!app/src/androidTest/java/com/github/vortexvpn/service/HeartbeatStopTest.java' \
-            ':!app/src/androidTest/java/com/github/vortexvpn/tunnel/PayloadListenerTest.java' \
-            ':!app/src/interop/java/com/github/vortexvpn/SshPayloadIntegrationTest.java' \
+            ':!app/src/androidTest/java/com/github/vortexvpn/ui/home/ConnectionControlTest.kt' \
+            ':!app/src/androidTest/java/com/github/vortexvpn/ui/proxy/EditorUiTest.java' \
+            ':!app/src/main/AndroidManifest.xml' \
+            ':!app/src/main/java/com/github/vortexvpn/MyApplication.java' \
+            ':!app/src/main/java/com/github/vortexvpn/database/AppDatabase.java' \
+            ':!app/src/main/java/com/github/vortexvpn/database/ProfileReferenceRewrite.java' \
+            ':!app/src/main/java/com/github/vortexvpn/database/ProfileRenameHelper.java' \
+            ':!app/src/main/java/com/github/vortexvpn/database/ProfileSelection.java' \
+            ':!app/src/main/java/com/github/vortexvpn/database/Proxy.java' \
+            ':!app/src/main/java/com/github/vortexvpn/database/ProxyDao.java' \
+            ':!app/src/main/java/com/github/vortexvpn/database/Rules.java' \
+            ':!app/src/main/java/com/github/vortexvpn/service/SubscriptionWork.java' \
+            ':!app/src/main/java/com/github/vortexvpn/service/VortexTransitionNotificationService.java' \
             ':!app/src/main/java/com/github/vortexvpn/service/VortexVpnService.java' \
-            ':!app/src/main/java/com/github/vortexvpn/tunnel/HevSocks5Pipeline.java' \
+            ':!app/src/main/java/com/github/vortexvpn/service/sharing/BackupManager.java' \
+            ':!app/src/main/java/com/github/vortexvpn/service/sharing/ImportManager.java' \
+            ':!app/src/main/java/com/github/vortexvpn/service/sharing/ShareFormatDetector.java' \
+            ':!app/src/main/java/com/github/vortexvpn/service/sharing/SharePayload.java' \
+            ':!app/src/main/java/com/github/vortexvpn/service/sharing/ShareValidator.java' \
+            ':!app/src/main/java/com/github/vortexvpn/service/sharing/VortexFileCodec.java' \
+            ':!app/src/main/java/com/github/vortexvpn/tunnel/JschConfigHelper.java' \
             ':!app/src/main/java/com/github/vortexvpn/tunnel/LocalTunnelEngine.java' \
-            ':!app/src/main/java/com/github/vortexvpn/tunnel/OpenVpnProfile.java' \
-            ':!app/src/main/java/com/github/vortexvpn/tunnel/SocketCleanup.java' \
-            ':!app/src/main/java/com/github/vortexvpn/tunnel/SshChannelInput.java' \
             ':!app/src/main/java/com/github/vortexvpn/tunnel/SshTunnelEngine.java' \
-            ':!app/src/main/java/com/github/vortexvpn/tunnel/SshUdpGateway.java' \
-            ':!app/src/main/java/com/github/vortexvpn/xrayconfig/XrayHeartbeatPolicy.java' \
-            ':!app/src/main/java/com/jcraft/jsch/VortexForwarding.java' \
-            ':!app/src/test/java/com/github/vortexvpn/AcceptPayloadsTest.java' \
-            ':!app/src/test/java/com/github/vortexvpn/service/TunnelVerificationTest.java' \
-            ':!native/core/openvpn/packets.go' \
-            ':!native/core/openvpn/packets_test.go' \
-            ':!native/core/openvpn/tunnel.go' \
-            ':!native/core/openvpn/tunnel_test.go' \
-            ':!native/core/ssh_interop_test.go'
+            ':!app/src/main/java/com/github/vortexvpn/tunnel/TunnelNotice.java' \
+            ':!app/src/main/java/com/github/vortexvpn/tunnel/VortexLogManager.java' \
+            ':!app/src/main/java/com/github/vortexvpn/ui/BackupActivity.java' \
+            ':!app/src/main/java/com/github/vortexvpn/ui/ConnectionLog.java' \
+            ':!app/src/main/java/com/github/vortexvpn/ui/LogActivity.java' \
+            ':!app/src/main/java/com/github/vortexvpn/ui/ProxySelectActivity.java' \
+            ':!app/src/main/java/com/github/vortexvpn/ui/SafeRichText.java' \
+            ':!app/src/main/java/com/github/vortexvpn/ui/ShareUiHelper.java' \
+            ':!app/src/main/java/com/github/vortexvpn/ui/home/AllSettingsFragment.kt' \
+            ':!app/src/main/java/com/github/vortexvpn/ui/home/ConnectionUi.kt' \
+            ':!app/src/main/java/com/github/vortexvpn/ui/home/HomeFragment.kt' \
+            ':!app/src/main/java/com/github/vortexvpn/ui/home/HomeViewModel.kt' \
+            ':!app/src/main/java/com/github/vortexvpn/ui/home/LogsFragment.kt' \
+            ':!app/src/main/java/com/github/vortexvpn/ui/home/MainActivity.java' \
+            ':!app/src/main/java/com/github/vortexvpn/ui/home/ProfileBrowser.kt' \
+            ':!app/src/main/java/com/github/vortexvpn/ui/home/ProfileDialogs.kt' \
+            ':!app/src/main/java/com/github/vortexvpn/ui/home/ProxiesFragment2.kt' \
+            ':!app/src/main/java/com/github/vortexvpn/ui/home/ProxiesViewModel.kt' \
+            ':!app/src/main/java/com/github/vortexvpn/ui/proxy/NoteEditor.java' \
+            ':!app/src/main/java/com/github/vortexvpn/ui/proxy/OpenVpnActivity.java' \
+            ':!app/src/main/java/com/github/vortexvpn/ui/proxy/ProfileFields.java' \
+            ':!app/src/main/java/com/github/vortexvpn/ui/proxy/ProxyActivity.java' \
+            ':!app/src/main/java/com/github/vortexvpn/ui/proxy/ProxyChainActivity.java' \
+            ':!app/src/main/java/com/github/vortexvpn/ui/proxy/ProxyEditTextAdapter.java' \
+            ':!app/src/main/java/com/github/vortexvpn/ui/proxy/ProxyGroupActivity.java' \
+            ':!app/src/main/java/com/github/vortexvpn/ui/proxy/SshActivity.java' \
+            ':!app/src/main/java/com/github/vortexvpn/ui/proxy/TransportOptions.java' \
+            ':!app/src/main/java/com/github/vortexvpn/ui/ui/theme/Color.kt' \
+            ':!app/src/main/java/com/github/vortexvpn/ui/ui/theme/Theme.kt' \
+            ':!app/src/main/java/com/github/vortexvpn/ui/ui/theme/Type.kt' \
+            ':!app/src/main/res/anim/vortex_page_enter.xml' \
+            ':!app/src/main/res/anim/vortex_page_exit.xml' \
+            ':!app/src/main/res/drawable/ic_profile_note.xml' \
+            ':!app/src/main/res/drawable/ic_ui_alert.xml' \
+            ':!app/src/main/res/drawable/ic_ui_cert.xml' \
+            ':!app/src/main/res/drawable/ic_ui_copy.xml' \
+            ':!app/src/main/res/drawable/ic_ui_fragment.xml' \
+            ':!app/src/main/res/drawable/ic_ui_home.xml' \
+            ':!app/src/main/res/drawable/ic_ui_language.xml' \
+            ':!app/src/main/res/drawable/ic_ui_log.xml' \
+            ':!app/src/main/res/drawable/ic_ui_mux.xml' \
+            ':!app/src/main/res/drawable/ic_ui_power.xml' \
+            ':!app/src/main/res/drawable/ic_ui_profiles.xml' \
+            ':!app/src/main/res/drawable/ic_ui_settings.xml' \
+            ':!app/src/main/res/drawable/ic_ui_split.xml' \
+            ':!app/src/main/res/layout/activity_backup.xml' \
+            ':!app/src/main/res/layout/activity_log.xml' \
+            ':!app/src/main/res/layout/activity_main.xml' \
+            ':!app/src/main/res/layout/activity_openvpn.xml' \
+            ':!app/src/main/res/layout/activity_proxy.xml' \
+            ':!app/src/main/res/layout/activity_proxy_chain.xml' \
+            ':!app/src/main/res/layout/activity_ssh.xml' \
+            ':!app/src/main/res/layout/dialog_profile_note.xml' \
+            ':!app/src/main/res/layout/item_dropdown.xml' \
+            ':!app/src/main/res/layout/item_edittext.xml' \
+            ':!app/src/main/res/layout/item_edittext_gen.xml' \
+            ':!app/src/main/res/layout/item_edittext_multiline.xml' \
+            ':!app/src/main/res/layout/item_proxy_select.xml' \
+            ':!app/src/main/res/layout/item_title.xml' \
+            ':!app/src/main/res/layout/profile_backup_options.xml' \
+            ':!app/src/main/res/layout/view_profile_details.xml' \
+            ':!app/src/main/res/layout/view_transport_options.xml' \
+            ':!app/src/main/res/menu/log_activity.xml' \
+            ':!app/src/main/res/menu/main_activity.xml' \
+            ':!app/src/main/res/menu/openvpn_activity.xml' \
+            ':!app/src/main/res/menu/proxy_activity.xml' \
+            ':!app/src/main/res/menu/proxychain_activity.xml' \
+            ':!app/src/main/res/values-ar/strings.xml' \
+            ':!app/src/main/res/values-ar/ui_profiles.xml' \
+            ':!app/src/main/res/values-ar/ui_refresh.xml' \
+            ':!app/src/main/res/values-night/themes.xml' \
+            ':!app/src/main/res/values/colors.xml' \
+            ':!app/src/main/res/values/strings.xml' \
+            ':!app/src/main/res/values/themes.xml' \
+            ':!app/src/main/res/values/ui_profiles.xml' \
+            ':!app/src/main/res/values/ui_refresh.xml' \
+            ':!app/src/main/res/values/ui_widgets.xml' \
+            ':!app/src/main/res/xml/locales_config.xml' \
+            ':!app/src/test/java/com/github/vortexvpn/database/ProfileStorageTest.java' \
+            ':!app/src/test/java/com/github/vortexvpn/service/ProfileNotesTest.java' \
+            ':!app/src/test/java/com/github/vortexvpn/tunnel/SessionMessageTest.java' \
+            ':!app/src/test/java/com/github/vortexvpn/ui/AppLanguageTest.java' \
+            ':!app/src/test/java/com/github/vortexvpn/ui/home/ProfileBrowserTest.kt' \
+            ':!app/src/test/java/com/github/vortexvpn/ui/proxy/ProfilePresentationTest.java'
           echo '01603ff4950fe3355ddbdf7e98414bb3e025842c3d25c93485e69fbac293532a  gradle/libs.versions.toml' | sha256sum --check
           git show "$CATALOG_BASE:gradle/libs.versions.toml" | sed 's/^googleDevtoolsKsp = "2.3.5"$/googleDevtoolsKsp = "2.3.6"/' | cmp - gradle/libs.versions.toml
           [[ "$(git rev-parse "$CATALOG_BASE^{tree}")" == "f8db9139f12db34c4a5f0487054a98a4c68eae3c" ]]
@@ -612,10 +699,13 @@ jobs:
               "separateNamesAndAlpnSurviveEditorRoundTrip",
               "installedHevRoutesLocalDnsAndCountsBothDirections",
               "stopOnMainRetiresReusableTlsHeartbeat",
+              "payloadSplitAndMuxNeverEnableCertificateBypass",
+              "noteAndSingleNameSurviveEditorRecreation",
+              "connectionControlFollowsVerifiedStatusAndDisablesWhileStopping",
           }
           observed = set(re.findall(r"^INSTRUMENTATION_STATUS: test=(\w+)\s*$", data, re.M))
-          if (observed != expected or codes.count("0") != 17 or any(s.startswith("-") for s in codes)
-              or "OK (17 tests)" not in data or "INSTRUMENTATION_CODE: -1" not in data):
+          if (observed != expected or codes.count("0") != 20 or any(s.startswith("-") for s in codes)
+              or "OK (20 tests)" not in data or "INSTRUMENTATION_CODE: -1" not in data):
               sys.exit("Android tests failed, skipped or incomplete")
           PY
 
@@ -721,7 +811,7 @@ jobs:
           fi
 
       - &results
-        name: Require all 210 JVM tests and all 15 suites, including interoperability
+        name: Require all 246 JVM tests and all 21 suites, including interoperability
         if: ${{ !cancelled() && (steps.build.outcome == 'success' || hashFiles('app/build/test-results/testDebugUnitTest/TEST-*.xml') != '') }}
         shell: python
         run: |
@@ -757,9 +847,15 @@ jobs:
               "com.github.vortexvpn.tunnel.TunnelNoticeTest": 3,
               "com.github.vortexvpn.tunnel.V2RayPayloadTest": 37,
               "com.github.vortexvpn.ui.proxy.PayloadModeControlTest": 21,
+              "com.github.vortexvpn.database.ProfileStorageTest": 7,
+              "com.github.vortexvpn.service.ProfileNotesTest": 5,
+              "com.github.vortexvpn.tunnel.SessionMessageTest": 6,
+              "com.github.vortexvpn.ui.AppLanguageTest": 2,
+              "com.github.vortexvpn.ui.home.ProfileBrowserTest": 8,
+              "com.github.vortexvpn.ui.proxy.ProfilePresentationTest": 8,
           }
           actual = {ET.parse(p).getroot().get("name"):len(ET.parse(p).getroot().findall("testcase")) for p in results}
-          if totals != [210,0,0,0] or len(results) != 15 or actual != expected:
+          if totals != [246,0,0,0] or len(results) != 21 or actual != expected:
               sys.exit("JVM suite incomplete or unsuccessful")
           editor_results = [ET.parse(p).getroot() for p in results
                             if ET.parse(p).getroot().get("name") == "com.github.vortexvpn.ui.proxy.PayloadModeControlTest"]
@@ -791,7 +887,7 @@ jobs:
           print("SSH legacy payload kept a single channel usable for", cases[0].get("time"), "seconds")
 
   signed:
-    name: Owner-signed 1097 APK retained only in Actions
+    name: Owner-signed 1098 APK retained only in Actions
     needs: [engine, jvm, instrumentation]
     if: >-
       success() &&
@@ -803,12 +899,12 @@ jobs:
       github.ref == 'refs/heads/dev/from-1083' && github.event_name == 'push' &&
       !github.event.deleted && !github.event.created && !github.event.forced &&
       startsWith(github.event.head_commit.message, 'artifact-only:') &&
-      github.event.before == '114c19a0bda4806de1f678d2a818867689e27c33' && github.event.after == github.sha &&
+      github.event.before == 'dd2f3e2f8ae0820bf113b6f783b150d1b88081af' && github.event.after == github.sha &&
       github.event.head_commit.id == github.sha
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
-      VORTEX_VERSION_CODE: '1097'
+      VORTEX_VERSION_CODE: '1098'
       SIGNER_SHA256: '9b875f193f521cc06cb0fa72d74c853f11086a911dfcb5150de03c19a6f20778'
     outputs:
       artifact_id: ${{ steps.official_artifact.outputs.artifact-id }}
@@ -818,7 +914,7 @@ jobs:
       - name: Verify owner push and unchanged project from the pinned source commit
         shell: bash
         env:
-          EXPECTED_PARENT: d797eec0093144106ee57f0873abe9d635cd3b8a
+          EXPECTED_PARENT: 8cfe521e83e27a62b261dd9c299cf9ddeba533cc
         run: |
           set -euo pipefail
           [[ "$GITHUB_REPOSITORY" == "Aymen-7a/Vortex-vpn" && "$GITHUB_REPOSITORY_ID" == 1439484310 ]]
@@ -828,7 +924,7 @@ jobs:
           [[ "$(git log -1 --format=%P HEAD)" == "$EXPECTED_PARENT" ]]
           [[ "$(git diff --name-only --no-renames "$EXPECTED_PARENT" HEAD)" == '.github/workflows/verify-from-1083.yml' ]]
           git diff --exit-code --quiet HEAD --
-          [[ "$VORTEX_VERSION_CODE" == 1097 ]]
+          [[ "$VORTEX_VERSION_CODE" == 1098 ]]
           printf 'Verified reviewed parent %s and exact signing candidate %s\n' "$EXPECTED_PARENT" "$GITHUB_SHA"
 
       - *java
@@ -967,19 +1063,19 @@ jobs:
           retention-days: 7
 
   upgrade:
-    name: Android 35 in-place upgrade from ${{ matrix.baseline }} to 1097
+    name: Android 35 in-place upgrade from ${{ matrix.baseline }} to 1098
     strategy:
       fail-fast: false
       matrix:
         # The 1088 and 1089 artifacts expired. Only 1088 is still available for separate local verification.
-        baseline: ['1083', '1090', '1091', '1092', '1093', '1094', '1095', '1096']
+        baseline: ['1083', '1090', '1091', '1092', '1093', '1094', '1095', '1096', '1097']
     needs: [signed]
     if: >-
       success() && needs.signed.result == 'success' &&
       github.repository == 'Aymen-7a/Vortex-vpn' &&
       github.ref == 'refs/heads/dev/from-1083' && github.event_name == 'push' &&
       startsWith(github.event.head_commit.message, 'artifact-only:') &&
-      github.event.before == '114c19a0bda4806de1f678d2a818867689e27c33' && github.event.after == github.sha &&
+      github.event.before == 'dd2f3e2f8ae0820bf113b6f783b150d1b88081af' && github.event.after == github.sha &&
       needs.signed.outputs.artifact_id != ''
     permissions:
       actions: read
@@ -1076,6 +1172,17 @@ jobs:
           path: ${{ runner.temp }}/vortex-baseline
           digest-mismatch: error
 
+      - name: Fetch the exact existing owner-signed 1097 Actions artifact
+        if: matrix.baseline == '1097'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          repository: Aymen-7a/Vortex-vpn
+          run-id: '52452469502'
+          artifact-ids: '18118908840'
+          path: ${{ runner.temp }}/vortex-baseline
+          digest-mismatch: error
+
       - name: Fetch the exact newly signed artifact from this run only
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -1083,7 +1190,7 @@ jobs:
           repository: Aymen-7a/Vortex-vpn
           run-id: ${{ github.run_id }}
           artifact-ids: ${{ needs.signed.outputs.artifact_id }}
-          path: ${{ runner.temp }}/vortex-candidate-1097
+          path: ${{ runner.temp }}/vortex-candidate-1098
           digest-mismatch: error
 
       - *java
@@ -1099,8 +1206,8 @@ jobs:
           set -euo pipefail
           # Never needs a checkout or any signing/encryption secret.
           old="$RUNNER_TEMP/vortex-baseline/Vortex-VPN.apk"
-          new="$RUNNER_TEMP/vortex-candidate-1097/Vortex-VPN.apk"
-          list="$RUNNER_TEMP/vortex-candidate-1097/SHA256SUMS.txt"
+          new="$RUNNER_TEMP/vortex-candidate-1098/Vortex-VPN.apk"
+          list="$RUNNER_TEMP/vortex-candidate-1098/SHA256SUMS.txt"
           case "$BASELINE" in
             1083) expected=9a2af5bfdc43a5663fe5ab12c222e8ae9af873222a4a49cd5d5c9359588a6f56 ;;
             1090) expected=1f168d6c08e011c9fcdca8d96a751b1309fcda4747f5a5273218cff686493331 ;;
@@ -1109,6 +1216,7 @@ jobs:
             1093) expected=041aaeb23bcb77b50cc8fff9749f7cd56ca589855f88be517532586057d085db ;;
             1094) expected=66f1ee15dc5bc854be895574262d85264892699f83b367eecee42ed13202122c ;;
             1095) expected=b226cf9ec5f4a1cc3f85429c750a3a90ea37aa35b6dfc76fec14cd1c92c11a79 ;;
+            1097) expected=5b4f40444d05ff31460adc88efe3459cc582790eb0bcb6000b5a2fd682b021bf ;;
             1096) expected=4f592cb5797b035ce3d30b3a9c34d3d09ef10790bb5c23151af0c4839968c7e0 ;;
             *) exit 1 ;;
           esac
@@ -1134,17 +1242,17 @@ jobs:
             if grep -Fq 'application-debuggable' "$RUNNER_TEMP/apk-badging-$code"; then exit 1; fi
           }
           checks "$old" "$BASELINE"
-          checks "$new" 1097
+          checks "$new" 1098
 
       - *emulator
-      - name: Install the baseline and replace it in place with 1097
+      - name: Install the baseline and replace it in place with 1098
         shell: bash
         run: |
           set -euo pipefail
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
           pkg=com.github.vortexvpn
           old="$RUNNER_TEMP/vortex-baseline/Vortex-VPN.apk"
-          new="$RUNNER_TEMP/vortex-candidate-1097/Vortex-VPN.apk"
+          new="$RUNNER_TEMP/vortex-candidate-1098/Vortex-VPN.apk"
           test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = 35
           if adb shell pm path "$pkg" | grep -q '^package:'; then
             echo "::error::Baseline app is already installed on this device"; exit 1
@@ -1160,7 +1268,7 @@ jobs:
           timeout 240 adb install "$old"
           before="$(get_identity "$BASELINE")"
           timeout 240 adb install -r "$new"
-          after="$(get_identity 1097)"
+          after="$(get_identity 1098)"
           [[ "$before" =~ ^[0-9]+$ && "$after" == "$before" ]]
-          printf 'Update accepted in place on Android 35: %s -> 1097, same UID %s\n' "$BASELINE" "$after"
-          printf 'Android API 35 accepted %s → 1097 via adb install -r with unchanged package UID.\n' "$BASELINE" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Update accepted in place on Android 35: %s -> 1098, same UID %s\n' "$BASELINE" "$after"
+          printf 'Android API 35 accepted %s → 1098 via adb install -r with unchanged package UID.\n' "$BASELINE" >> "$GITHUB_STEP_SUMMARY"
