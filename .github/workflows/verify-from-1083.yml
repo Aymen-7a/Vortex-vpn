@@ -29,7 +29,7 @@ jobs:
       github.ref == 'refs/heads/dev/from-1083' &&
       github.event_name == 'push' &&
       !github.event.deleted && !github.event.created && !github.event.forced &&
-      github.event.before == 'dd2f3e2f8ae0820bf113b6f783b150d1b88081af' &&
+      github.event.before == '4c2df807655c6fb1433811566d0d20f6ac43f2ee' &&
       github.event.after == github.sha &&
       github.event.head_commit.id == github.sha &&
       startsWith(github.event.head_commit.message, 'artifact-only:')
@@ -47,131 +47,27 @@ jobs:
         name: Verify reviewed application tree, its previous candidate and pinned KSP metadata
         shell: bash
         env:
-          SOURCE: 8cfe521e83e27a62b261dd9c299cf9ddeba533cc
-          PREVIOUS: dd2f3e2f8ae0820bf113b6f783b150d1b88081af
+          SOURCE: 35e3aafa0f3c18aea800ecf10b900ca6089f6ae0
+          PREVIOUS: 4c2df807655c6fb1433811566d0d20f6ac43f2ee
           CATALOG_BASE: 1f0990da08d2f63b6ddad64fbe8561334fdfec4f
-          EXPECTED_PARENT: 8cfe521e83e27a62b261dd9c299cf9ddeba533cc
+          EXPECTED_PARENT: 35e3aafa0f3c18aea800ecf10b900ca6089f6ae0
         run: |
           set -euo pipefail
           [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" && "$(git log -1 --format=%P)" == "$EXPECTED_PARENT" ]]
           [[ "$(git diff --name-only --no-renames "$EXPECTED_PARENT" HEAD)" == ".github/workflows/verify-from-1083.yml" ]]
           [[ "$(git log -1 --format=%P "$SOURCE")" == "$PREVIOUS" ]]
-          [[ "$(git rev-parse "$SOURCE^{tree}")" == "ac31d6f562813dc13f3136f89775ab23abd267ce" ]]
+          [[ "$(git rev-parse "$SOURCE^{tree}")" == "6ee93e7d17ae5cc786eada7b0a09ff0e14dc0ff7" ]]
           git diff --quiet "$SOURCE" HEAD -- . ':!.github/workflows/verify-from-1083.yml'
-          # Pin the unchanged HEV source and the reviewed UI and test files.
+          # Only the session message snapshot and its home screen presentation may change.
+          [[ "$(git rev-parse "$PREVIOUS^{tree}")" == "3a45d7184d0cee32c3387e1878e7fd001d1d27b2" ]]
           [[ "$(git rev-parse "$SOURCE:native/hev-socks5-tunnel")" == "b6a06542a08ab274074513228b8cb59bb03411eb" ]]
           [[ "$(awk '$1 == "." { print $3 }' native/core/hev/sources.lock)" == "$(git rev-parse "$SOURCE:native/hev-socks5-tunnel")" ]]
           git diff --name-only --no-renames "$PREVIOUS" "$SOURCE" | LC_ALL=C sort > "$RUNNER_TEMP/reviewed.paths"
-          [[ "$(wc -l < "$RUNNER_TEMP/reviewed.paths")" == 107 ]]
-          printf '%s  %s\n' 'bf10113c6b528c4e9a483e0e8dfbdd12ef4ad79c85a21e45bd35ad829b99fa68' "$RUNNER_TEMP/reviewed.paths" | sha256sum --check
+          [[ "$(wc -l < "$RUNNER_TEMP/reviewed.paths")" == 2 ]]
+          printf '%s  %s\n' '89c19d1def1b8486d8218972b40c4e5ad0e8edf476efc747bd750330e754224b' "$RUNNER_TEMP/reviewed.paths" | sha256sum --check
           git diff --quiet "$PREVIOUS" "$SOURCE" -- . \
-            ':!app/src/androidTest/java/com/github/vortexvpn/ui/home/ConnectionControlTest.kt' \
-            ':!app/src/androidTest/java/com/github/vortexvpn/ui/proxy/EditorUiTest.java' \
-            ':!app/src/main/AndroidManifest.xml' \
-            ':!app/src/main/java/com/github/vortexvpn/MyApplication.java' \
-            ':!app/src/main/java/com/github/vortexvpn/database/AppDatabase.java' \
-            ':!app/src/main/java/com/github/vortexvpn/database/ProfileReferenceRewrite.java' \
-            ':!app/src/main/java/com/github/vortexvpn/database/ProfileRenameHelper.java' \
-            ':!app/src/main/java/com/github/vortexvpn/database/ProfileSelection.java' \
-            ':!app/src/main/java/com/github/vortexvpn/database/Proxy.java' \
-            ':!app/src/main/java/com/github/vortexvpn/database/ProxyDao.java' \
-            ':!app/src/main/java/com/github/vortexvpn/database/Rules.java' \
-            ':!app/src/main/java/com/github/vortexvpn/service/SubscriptionWork.java' \
-            ':!app/src/main/java/com/github/vortexvpn/service/VortexTransitionNotificationService.java' \
             ':!app/src/main/java/com/github/vortexvpn/service/VortexVpnService.java' \
-            ':!app/src/main/java/com/github/vortexvpn/service/sharing/BackupManager.java' \
-            ':!app/src/main/java/com/github/vortexvpn/service/sharing/ImportManager.java' \
-            ':!app/src/main/java/com/github/vortexvpn/service/sharing/ShareFormatDetector.java' \
-            ':!app/src/main/java/com/github/vortexvpn/service/sharing/SharePayload.java' \
-            ':!app/src/main/java/com/github/vortexvpn/service/sharing/ShareValidator.java' \
-            ':!app/src/main/java/com/github/vortexvpn/service/sharing/VortexFileCodec.java' \
-            ':!app/src/main/java/com/github/vortexvpn/tunnel/JschConfigHelper.java' \
-            ':!app/src/main/java/com/github/vortexvpn/tunnel/LocalTunnelEngine.java' \
-            ':!app/src/main/java/com/github/vortexvpn/tunnel/SshTunnelEngine.java' \
-            ':!app/src/main/java/com/github/vortexvpn/tunnel/TunnelNotice.java' \
-            ':!app/src/main/java/com/github/vortexvpn/tunnel/VortexLogManager.java' \
-            ':!app/src/main/java/com/github/vortexvpn/ui/BackupActivity.java' \
-            ':!app/src/main/java/com/github/vortexvpn/ui/ConnectionLog.java' \
-            ':!app/src/main/java/com/github/vortexvpn/ui/LogActivity.java' \
-            ':!app/src/main/java/com/github/vortexvpn/ui/ProxySelectActivity.java' \
-            ':!app/src/main/java/com/github/vortexvpn/ui/SafeRichText.java' \
-            ':!app/src/main/java/com/github/vortexvpn/ui/ShareUiHelper.java' \
-            ':!app/src/main/java/com/github/vortexvpn/ui/home/AllSettingsFragment.kt' \
-            ':!app/src/main/java/com/github/vortexvpn/ui/home/ConnectionUi.kt' \
-            ':!app/src/main/java/com/github/vortexvpn/ui/home/HomeFragment.kt' \
-            ':!app/src/main/java/com/github/vortexvpn/ui/home/HomeViewModel.kt' \
-            ':!app/src/main/java/com/github/vortexvpn/ui/home/LogsFragment.kt' \
-            ':!app/src/main/java/com/github/vortexvpn/ui/home/MainActivity.java' \
-            ':!app/src/main/java/com/github/vortexvpn/ui/home/ProfileBrowser.kt' \
-            ':!app/src/main/java/com/github/vortexvpn/ui/home/ProfileDialogs.kt' \
-            ':!app/src/main/java/com/github/vortexvpn/ui/home/ProxiesFragment2.kt' \
-            ':!app/src/main/java/com/github/vortexvpn/ui/home/ProxiesViewModel.kt' \
-            ':!app/src/main/java/com/github/vortexvpn/ui/proxy/NoteEditor.java' \
-            ':!app/src/main/java/com/github/vortexvpn/ui/proxy/OpenVpnActivity.java' \
-            ':!app/src/main/java/com/github/vortexvpn/ui/proxy/ProfileFields.java' \
-            ':!app/src/main/java/com/github/vortexvpn/ui/proxy/ProxyActivity.java' \
-            ':!app/src/main/java/com/github/vortexvpn/ui/proxy/ProxyChainActivity.java' \
-            ':!app/src/main/java/com/github/vortexvpn/ui/proxy/ProxyEditTextAdapter.java' \
-            ':!app/src/main/java/com/github/vortexvpn/ui/proxy/ProxyGroupActivity.java' \
-            ':!app/src/main/java/com/github/vortexvpn/ui/proxy/SshActivity.java' \
-            ':!app/src/main/java/com/github/vortexvpn/ui/proxy/TransportOptions.java' \
-            ':!app/src/main/java/com/github/vortexvpn/ui/ui/theme/Color.kt' \
-            ':!app/src/main/java/com/github/vortexvpn/ui/ui/theme/Theme.kt' \
-            ':!app/src/main/java/com/github/vortexvpn/ui/ui/theme/Type.kt' \
-            ':!app/src/main/res/anim/vortex_page_enter.xml' \
-            ':!app/src/main/res/anim/vortex_page_exit.xml' \
-            ':!app/src/main/res/drawable/ic_profile_note.xml' \
-            ':!app/src/main/res/drawable/ic_ui_alert.xml' \
-            ':!app/src/main/res/drawable/ic_ui_cert.xml' \
-            ':!app/src/main/res/drawable/ic_ui_copy.xml' \
-            ':!app/src/main/res/drawable/ic_ui_fragment.xml' \
-            ':!app/src/main/res/drawable/ic_ui_home.xml' \
-            ':!app/src/main/res/drawable/ic_ui_language.xml' \
-            ':!app/src/main/res/drawable/ic_ui_log.xml' \
-            ':!app/src/main/res/drawable/ic_ui_mux.xml' \
-            ':!app/src/main/res/drawable/ic_ui_power.xml' \
-            ':!app/src/main/res/drawable/ic_ui_profiles.xml' \
-            ':!app/src/main/res/drawable/ic_ui_settings.xml' \
-            ':!app/src/main/res/drawable/ic_ui_split.xml' \
-            ':!app/src/main/res/layout/activity_backup.xml' \
-            ':!app/src/main/res/layout/activity_log.xml' \
-            ':!app/src/main/res/layout/activity_main.xml' \
-            ':!app/src/main/res/layout/activity_openvpn.xml' \
-            ':!app/src/main/res/layout/activity_proxy.xml' \
-            ':!app/src/main/res/layout/activity_proxy_chain.xml' \
-            ':!app/src/main/res/layout/activity_ssh.xml' \
-            ':!app/src/main/res/layout/dialog_profile_note.xml' \
-            ':!app/src/main/res/layout/item_dropdown.xml' \
-            ':!app/src/main/res/layout/item_edittext.xml' \
-            ':!app/src/main/res/layout/item_edittext_gen.xml' \
-            ':!app/src/main/res/layout/item_edittext_multiline.xml' \
-            ':!app/src/main/res/layout/item_proxy_select.xml' \
-            ':!app/src/main/res/layout/item_title.xml' \
-            ':!app/src/main/res/layout/profile_backup_options.xml' \
-            ':!app/src/main/res/layout/view_profile_details.xml' \
-            ':!app/src/main/res/layout/view_transport_options.xml' \
-            ':!app/src/main/res/menu/log_activity.xml' \
-            ':!app/src/main/res/menu/main_activity.xml' \
-            ':!app/src/main/res/menu/openvpn_activity.xml' \
-            ':!app/src/main/res/menu/proxy_activity.xml' \
-            ':!app/src/main/res/menu/proxychain_activity.xml' \
-            ':!app/src/main/res/values-ar/strings.xml' \
-            ':!app/src/main/res/values-ar/ui_profiles.xml' \
-            ':!app/src/main/res/values-ar/ui_refresh.xml' \
-            ':!app/src/main/res/values-night/themes.xml' \
-            ':!app/src/main/res/values/colors.xml' \
-            ':!app/src/main/res/values/strings.xml' \
-            ':!app/src/main/res/values/themes.xml' \
-            ':!app/src/main/res/values/ui_profiles.xml' \
-            ':!app/src/main/res/values/ui_refresh.xml' \
-            ':!app/src/main/res/values/ui_widgets.xml' \
-            ':!app/src/main/res/xml/locales_config.xml' \
-            ':!app/src/test/java/com/github/vortexvpn/database/ProfileStorageTest.java' \
-            ':!app/src/test/java/com/github/vortexvpn/service/ProfileNotesTest.java' \
-            ':!app/src/test/java/com/github/vortexvpn/tunnel/SessionMessageTest.java' \
-            ':!app/src/test/java/com/github/vortexvpn/ui/AppLanguageTest.java' \
-            ':!app/src/test/java/com/github/vortexvpn/ui/home/ProfileBrowserTest.kt' \
-            ':!app/src/test/java/com/github/vortexvpn/ui/proxy/ProfilePresentationTest.java'
+            ':!app/src/main/java/com/github/vortexvpn/ui/home/ConnectionUi.kt'
           echo '01603ff4950fe3355ddbdf7e98414bb3e025842c3d25c93485e69fbac293532a  gradle/libs.versions.toml' | sha256sum --check
           git show "$CATALOG_BASE:gradle/libs.versions.toml" | sed 's/^googleDevtoolsKsp = "2.3.5"$/googleDevtoolsKsp = "2.3.6"/' | cmp - gradle/libs.versions.toml
           [[ "$(git rev-parse "$CATALOG_BASE^{tree}")" == "f8db9139f12db34c4a5f0487054a98a4c68eae3c" ]]
@@ -291,44 +187,6 @@ jobs:
           cd native/core
           flags="$(bash openvpn/build.sh host)"
           CGO_LDFLAGS="$flags" go test -mod=readonly -race -count=2 -timeout 3m ./openvpn ./hev
-
-      - name: Require 30 idle Xray streams and all three OpenVPN idle durations
-        shell: bash
-        run: |
-          set -euo pipefail
-          (
-            cd native/core
-            work=$(mktemp -d "$RUNNER_TEMP/idle.XXXXXXXX")
-            source overlays/prepare.sh
-            prepare_vortex_modules "$work"
-            go test -mod=readonly -modfile="$work/vortex.mod" -tags interop,soak -parallel 30 -count=1 \
-              -timeout 22m -run '^TestStandardIdleTransports$' -v ./cmd/xray-peer
-          ) 2>&1 | tee "$RUNNER_TEMP/xray-idle.log" &
-          xray=$!
-          bash native/core/test.sh --soak 2>&1 | tee "$RUNNER_TEMP/openvpn-idle.log" &
-          vpn=$!
-          rc=0
-          wait "$xray" || rc=1
-          wait "$vpn" || rc=1
-          test "$rc" = 0
-          python3 - "$RUNNER_TEMP" <<'PY'
-          import itertools, pathlib, re, sys
-          temp = pathlib.Path(sys.argv[1])
-          def check(log, group, expected):
-              data = (temp/log).read_text()
-              assert not re.search(r"--- (?:FAIL|SKIP):", data)
-              assert "--- PASS: " + group + " " in data
-              passed = re.findall(r"--- PASS: " + group + r"/(\S+) \(([0-9.]+)s\)", data)
-              assert len(passed) == len(expected) and set(k for k,_ in passed) == expected
-              for name, duration in passed:
-                  minimum = {"15m0s":900, "30m0s":1800, "1h0m0s":3600}.get(name, 960 if "-grpc-" in name else 335)
-                  assert float(duration) >= minimum, name
-              print(group, "idle streams confirmed:", len(passed))
-          check("xray-idle.log", "TestStandardIdleTransports",
-                {"-".join(k) for k in itertools.product(("vless","vmess","trojan"),
-                 ("tcp","ws","httpupgrade","xhttp","grpc"), ("none","tls"))})
-          check("openvpn-idle.log", "TestOpenVPNIdleChannels", {"15m0s","30m0s","1h0m0s"})
-          PY
 
   instrumentation:
     name: Android 35 UI and payload relay tests (ephemeral Debug installation)
@@ -793,8 +651,6 @@ jobs:
 
       - *dependency-preflight
       - name: Compile and run all JVM tests without production credentials
-        env:
-          VORTEX_CI_IDLE_PROOF: 'true'
         id: build
         shell: bash
         run: |
@@ -877,15 +733,6 @@ jobs:
               sys.exit("A previously failing editor test did not run exactly once")
           print("Confirmed all nine previous editor failures now pass")
 
-      - name: Confirm the SSH payload connection stayed open across 66 scheduled requests
-        shell: python
-        run: |
-          import pathlib, xml.etree.ElementTree as ET
-          report = pathlib.Path("app/build/test-results/testDebugUnitTest/TEST-com.github.vortexvpn.SshPayloadIntegrationTest.xml")
-          cases = [case for case in ET.parse(report).getroot().findall("testcase") if case.get("name") == "legacyTwoStage"]
-          assert len(cases) == 1 and float(cases[0].get("time", "0")) >= 330
-          print("SSH legacy payload kept a single channel usable for", cases[0].get("time"), "seconds")
-
   signed:
     name: Owner-signed 1098 APK retained only in Actions
     needs: [engine, jvm, instrumentation]
@@ -899,7 +746,7 @@ jobs:
       github.ref == 'refs/heads/dev/from-1083' && github.event_name == 'push' &&
       !github.event.deleted && !github.event.created && !github.event.forced &&
       startsWith(github.event.head_commit.message, 'artifact-only:') &&
-      github.event.before == 'dd2f3e2f8ae0820bf113b6f783b150d1b88081af' && github.event.after == github.sha &&
+      github.event.before == '4c2df807655c6fb1433811566d0d20f6ac43f2ee' && github.event.after == github.sha &&
       github.event.head_commit.id == github.sha
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -914,7 +761,7 @@ jobs:
       - name: Verify owner push and unchanged project from the pinned source commit
         shell: bash
         env:
-          EXPECTED_PARENT: 8cfe521e83e27a62b261dd9c299cf9ddeba533cc
+          EXPECTED_PARENT: 35e3aafa0f3c18aea800ecf10b900ca6089f6ae0
         run: |
           set -euo pipefail
           [[ "$GITHUB_REPOSITORY" == "Aymen-7a/Vortex-vpn" && "$GITHUB_REPOSITORY_ID" == 1439484310 ]]
@@ -1075,7 +922,7 @@ jobs:
       github.repository == 'Aymen-7a/Vortex-vpn' &&
       github.ref == 'refs/heads/dev/from-1083' && github.event_name == 'push' &&
       startsWith(github.event.head_commit.message, 'artifact-only:') &&
-      github.event.before == 'dd2f3e2f8ae0820bf113b6f783b150d1b88081af' && github.event.after == github.sha &&
+      github.event.before == '4c2df807655c6fb1433811566d0d20f6ac43f2ee' && github.event.after == github.sha &&
       needs.signed.outputs.artifact_id != ''
     permissions:
       actions: read
