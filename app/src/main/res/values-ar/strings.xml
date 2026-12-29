@@ -3,12 +3,12 @@
     <string name="home">الرئيسية</string>
     <string name="subscriptions">الاشتراكات</string>
     <string name="subscription">الاشتراك</string>
-    <string name="proxies">الإعدادات</string>
+    <string name="proxies">الملفات</string>
     <string name="logs_tab">السجلات</string>
     <string name="timeout">المهلة الزمنية</string>
     <string name="add">إضافة</string>
     <string name="save">حفظ</string>
-    <string name="label">اسم الإعداد</string>
+    <string name="label">اسم الملف</string>
     <string name="rename">إعادة التسمية</string>
     <string name="rename_profile">تعديل اسم الإعداد</string>
     <string name="profile_renamed">تم تعديل اسم الإعداد بنجاح</string>
@@ -16,7 +16,7 @@
     <string name="edit">تعديل</string>
     <string name="delete">حذف</string>
     <string name="conflict_label">يوجد إعداد آخر بنفس الاسم مسبقاً.</string>
-    <string name="label_help_text">أدخل اسماً مميزاً للإعداد</string>
+    <string name="label_help_text">أدخل اسمًا مميزًا للملف</string>
     <string name="url">الرابط (URL)</string>
     <string name="empty_label_or_url">لا يمكن ترك الاسم أو الرابط فارغاً.</string>
     <string name="update">تحديث</string>
@@ -146,7 +146,7 @@
     <string name="backup_error">"خطأ أثناء النسخ الاحتياطي: "</string>
     <string name="restore_error">"خطأ أثناء الاستعادة: "</string>
     <string name="restore_finished">تمت الاستعادة بنجاح</string>
-    <string name="proxies_help">اضغط على أي بطاقة لاختيارها للاتصال، أو اضغط مطولاً لتعديل الإعداد أو إعادة تسميته أو مشاركته أو حذفه.</string>
+    <string name="proxies_help">اضغط على الملف لاختياره. عدّل الاسم من داخل الملف. الضغط المطوّل على ملف مقفل يتيح الحذف فقط.</string>
     <string name="unsaved_changes">لديك تعديلات غير محفوظة</string>
     <string name="cancel">إلغاء</string>
     <string name="discard_changes">تجاهل التعديلات</string>
@@ -323,21 +323,21 @@
     <string name="dns_saved_success">تم حفظ إعدادات DNS</string>
 
     <!-- App Language Switcher -->
-    <string name="app_language">لغة التطبيق (Language)</string>
+    <string name="app_language">لغة التطبيق</string>
     <string name="language_system_default">تلقائي (حسب لغة الجهاز)</string>
 
     <!-- Default None Profile & Proxies Search/Categories -->
     <string name="no_proxy_selected">لا يوجد</string>
     <string name="no_proxy_selected_subtitle">اضغط لاختيار أو إضافة إعداد اتصال</string>
     <string name="select_profile_first_toast">يرجى اختيار إعداد اتصال أولاً</string>
-    <string name="search_proxies_hint">ابحث في الإعدادات (الاسم أو البروتوكول)…</string>
+    <string name="search_proxies_hint">ابحث بالاسم أو البروتوكول…</string>
     <string name="clear_search">مسح البحث</string>
     <string name="category_all">الكل</string>
     <string name="category_expired">منتهي</string>
     <string name="category_locked">مقفل</string>
     <string name="category_groups">مجموعات وسلاسل</string>
-    <string name="no_proxies_empty_title">لا توجد إعدادات مضافة</string>
-    <string name="no_proxies_empty_subtitle">اضغط على زر (+) في الأعلى لإضافة إعداد جديد أو استيراده من الحافظة أو ملف</string>
+    <string name="no_proxies_empty_title">لا توجد ملفات بعد</string>
+    <string name="no_proxies_empty_subtitle">اضغط على زر (+) في الأعلى لإضافة ملف أو استيراده من الحافظة أو ملف</string>
     <string name="no_matching_proxies_title">لا توجد نتائج مطابقة</string>
     <string name="no_matching_proxies_subtitle">جرّب البحث بكلمة أخرى أو تغيير التصنيف المحدد</string>
 
@@ -347,10 +347,10 @@
     <string name="quick_popup_connected_title">تم الاتصال بنجاح</string>
     <string name="quick_popup_connected_subtitle">النفق نشط وجاهز لتمرير البيانات</string>
     <string name="quick_popup_failed_retrying_title">فشل الاتصال — جارٍ إعادة المحاولة…</string>
-    <string name="quick_popup_failed_retrying_subtitle">لم تتم المصادقة، تتم إعادة المحاولة تلقائياً</string>
+    <string name="quick_popup_failed_retrying_subtitle">تجري إعادة المحاولة تلقائيًا</string>
     <string name="quick_popup_airplane_paused_title">تم انقطاع الشبكة — في انتظار الاتصال</string>
     <string name="quick_popup_airplane_paused_subtitle">سيعاود الاتصال تلقائياً فور عودة الشبكة</string>
-    <string name="quick_popup_network_restored_title">تم إعادة الاتصال</string>
+    <string name="quick_popup_network_restored_title">جارٍ إعادة الاتصال…</string>
     <string name="quick_popup_network_restored_subtitle">جارٍ الاتصال التلقائي بعنوان IP الجديد</string>
 
     <string name="status_airplane_mode_paused">وضع الطيران مفعّل — متوقف مؤقتاً بانتظار عودة الشبكة</string>

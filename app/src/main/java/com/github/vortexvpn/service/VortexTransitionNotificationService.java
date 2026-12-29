@@ -155,6 +155,8 @@ public final class VortexTransitionNotificationService {
         switch (event) {
             case CONNECTED_SUCCESS:
                 return isArabic ? "تم الاتصال بنجاح" : "Connected Successfully";
+            case CONNECTION_FAILED:
+                return isArabic ? "فشل الاتصال" : "Connection failed";
             case CONNECTION_FAILED_RETRYING:
                 return isArabic ? "فشل الاتصال — جارٍ إعادة المحاولة…" : "Connection Failed — Retrying…";
             case PAUSED_AIRPLANE_MODE:
@@ -172,6 +174,8 @@ public final class VortexTransitionNotificationService {
         switch (event) {
             case CONNECTED_SUCCESS:
                 return isArabic ? "النفق نشط وجاهز لتمرير البيانات" : "VPN tunnel is active and ready";
+            case CONNECTION_FAILED:
+                return isArabic ? "راجع السجل لمعرفة السبب" : "See the log for details";
             case CONNECTION_FAILED_RETRYING:
                 return isArabic ? "لم تتم المصادقة، تتم إعادة المحاولة تلقائياً" : "Authentication not completed, retrying automatically";
             case PAUSED_AIRPLANE_MODE:
@@ -187,6 +191,8 @@ public final class VortexTransitionNotificationService {
         switch (event) {
             case CONNECTED_SUCCESS:
                 return R.string.quick_popup_connected_title;
+            case CONNECTION_FAILED:
+                return R.string.ui_status_failed;
             case CONNECTION_FAILED_RETRYING:
                 return R.string.quick_popup_failed_retrying_title;
             case PAUSED_AIRPLANE_MODE:
@@ -202,6 +208,8 @@ public final class VortexTransitionNotificationService {
         switch (event) {
             case CONNECTED_SUCCESS:
                 return R.string.quick_popup_connected_subtitle;
+            case CONNECTION_FAILED:
+                return R.string.ui_status_details;
             case CONNECTION_FAILED_RETRYING:
                 return R.string.quick_popup_failed_retrying_subtitle;
             case PAUSED_AIRPLANE_MODE:

@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="profile_search_hint">ابحث في الإعدادات</string>
+    <string name="profile_view_note">عرض ملاحظة الإعداد</string>
+    <string name="profile_empty_note">لم تُضف تعليمات لهذا الإعداد بعد.</string>
+    <string name="profile_note_for">ملاحظة %1$s</string>
+    <string name="profile_options_for">خيارات %1$s</string>
+    <string name="profile_selected">محدّد</string>
+    <string name="profile_show_selected">الانتقال إلى الإعداد المحدّد</string>
+    <string name="profile_select_mode">تحديد الإعدادات</string>
+    <string name="profile_select">تحديد</string>
+    <string name="profile_select_visible">تحديد كل النتائج</string>
+    <string name="profile_deselect_visible">إلغاء تحديد النتائج</string>
+    <string name="profile_selected_count">المحدّد (%1$d)</string>
+    <string name="profile_end_selection">إنهاء التحديد</string>
+    <string name="profile_exclude_locked">استبعاد المقفلة</string>
+    <string name="profile_locked_selection">النسخ لا يشمل المقفلة.</string>
+    <string name="profile_backup_selected">نسخ المحدّد احتياطيًا</string>
+    <string name="profile_backup_summary">سيُحفظ ما حدّدته (%1$d) في ملف ‎.vtx دون روابط الاشتراكات أو قواعد التوجيه أو إعدادات DNS.</string>
+    <string name="profile_backup_credentials">تضمين بيانات الدخول والملاحظات</string>
+    <string name="profile_note_export">تنتقل الملاحظة مع روابط وملفات Vortex الكاملة. عند استبعاد بيانات الدخول تُستبعد الملاحظة أيضًا.</string>
+    <string name="profile_backup_help">تُستبعد الإعدادات المقفلة. تُحفظ الملاحظات عند تضمين بيانات الدخول. النسخ المحدّد يحفظ الإعدادات التي تختارها فقط.</string>
+    <string name="profile_no_backup">لا توجد إعدادات غير مقفلة لنسخها احتياطيًا.</string>
+    <string name="profile_backup_limit">الحد الأقصى للنسخة الواحدة %1$d إعداد.</string>
+    <string name="profile_backup_failed">تعذّر حفظ النسخة. تحقّق من التحديد ومكان الحفظ.</string>
+    <string name="profile_delete_one">هل تريد حذف «%1$s»؟ لا يمكن التراجع عن الحذف.</string>
+    <string name="profile_delete_many">هل تريد حذف الإعدادات المحدّدة (%1$d)؟ لا يمكن التراجع عن الحذف.</string>
+    <string name="profile_deleted">تم حذف الإعدادات (%1$d)</string>
+    <string name="profile_action_failed">تعذّر إكمال العملية. حدّث القائمة وحاول مجددًا.</string>
+    <string name="profile_selection_changed">تغيّرت قائمة الإعدادات. راجع التحديد وحاول مجددًا.</string>
+    <string name="profile_clear_filters">مسح عوامل التصفية</string>
+    <string name="profile_list_help">اضغط على الإعداد لاختياره، وعلى علامة التعجب داخل الدائرة لقراءة تعليماته.\n\nاضغط مطولًا لإظهار الخيارات. يمكنك تغيير الاسم داخل المحرّر. يتاح الحذف فقط للإعداد المقفل.\n\nاستخدم زر التحديد بجانب البحث لنسخ عدة إعدادات احتياطيًا أو حذفها معًا.</string>
+    <string name="profile_add">إضافة إعداد</string>
+    <string name="profile_paste">الحافظة</string>
+    <string name="profile_file">ملف</string>
+    <string name="profile_html_note">الملاحظة (HTML)</string>
+    <string name="profile_note_preview">معاينة الملاحظة</string>
+    <string name="profile_restore_failed">تعذّر فتح الملف. تحقّق من صيغته وحاول مجددًا.</string>
+    <string name="profile_deleted_check_rules">حُذفت الإعدادات. راجع قواعد التوجيه قبل إعادة الاتصال.</string>
+    <string name="profile_backup_split">حجم هذه النسخة يتجاوز حد الاستعادة. قسّم الإعدادات إلى مجموعات أصغر.</string>
+</resources>

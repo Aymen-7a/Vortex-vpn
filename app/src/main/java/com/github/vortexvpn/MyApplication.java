@@ -52,28 +52,61 @@ public class MyApplication extends Application {
         return com.github.vortexvpn.database.VortexSecurityStorage.getSecureSharedPreferences(context);
     }
 
-    public static String getAppLanguage(Context context) {
-        if (context == null) return "";
+    private static String savedLanguage(Context context) {
         try {
             SharedPreferences sp = getSecureSharedPreferences(context);
-            return sp != null ? sp.getString(PREF_APP_LANGUAGE, "") : "";
-        } catch (Throwable ignored) {
+            return sp == null ? "" : sp.getString(PREF_APP_LANGUAGE, "");
+        } catch (RuntimeException unavailable) {
             return "";
         }
     }
 
-    public static void setAppLanguage(Context context, String langTag) {
-        String normalized = langTag != null ? langTag.trim() : "";
-        if (context != null) {
-            SharedPreferences sp = getSecureSharedPreferences(context);
-            if (sp != null) {
-                sp.edit().putString(PREF_APP_LANGUAGE, normalized).apply();
+    public static String getAppLanguage(Context context) {
+        if (context == null) return "";
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            android.app.LocaleManager manager = context.getSystemService(android.app.LocaleManager.class);
+            if (manager != null) {
+                android.os.LocaleList locales = manager.getApplicationLocales();
+                return locales.isEmpty() ? "" : locales.get(0).getLanguage();
             }
         }
-        androidx.core.os.LocaleListCompat locales = normalized.isEmpty()
-                ? androidx.core.os.LocaleListCompat.getEmptyLocaleList()
-                : androidx.core.os.LocaleListCompat.forLanguageTags(normalized);
-        androidx.appcompat.app.AppCompatDelegate.setApplicationLocales(locales);
+        return savedLanguage(context);
+    }
+
+    public static void setAppLanguage(Context context, String langTag) {
+        if (context == null) return;
+        String tag = langTag == null ? "" : java.util.Locale.forLanguageTag(langTag.trim()).getLanguage();
+        if (!tag.isEmpty() && !tag.equals("ar") && !tag.equals("en")) return;
+        if (tag.equals(getAppLanguage(context))) return;
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            android.app.LocaleManager manager = context.getSystemService(android.app.LocaleManager.class);
+            if (manager != null) {
+                manager.setApplicationLocales(android.os.LocaleList.forLanguageTags(tag));
+                return;
+            }
+        }
+        SharedPreferences sp = getSecureSharedPreferences(context);
+        if (sp != null) sp.edit().putString(PREF_APP_LANGUAGE, tag).apply();
+        androidx.appcompat.app.AppCompatDelegate.setApplicationLocales(
+                androidx.core.os.LocaleListCompat.forLanguageTags(tag));
+    }
+
+    private void restoreLanguage() {
+        String saved = savedLanguage(this);
+        if (saved == null || saved.isEmpty()) return;
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            // Migrate once. After that Android owns the preference, including
+            // an explicit return to the device language in system settings.
+            android.app.LocaleManager manager = getSystemService(android.app.LocaleManager.class);
+            if (manager != null) {
+                if (manager.getApplicationLocales().isEmpty()) setAppLanguage(this, saved);
+                SharedPreferences sp = getSecureSharedPreferences(this);
+                if (sp != null) sp.edit().remove(PREF_APP_LANGUAGE).apply();
+                return;
+            }
+        }
+        androidx.appcompat.app.AppCompatDelegate.setApplicationLocales(
+                androidx.core.os.LocaleListCompat.forLanguageTags(saved));
     }
 
     public static Context getLocalizedContext(Context context) {
@@ -145,13 +178,7 @@ public class MyApplication extends Application {
         super.onCreate();
         final Context appContext = getApplicationContext();
 
-        // Apply saved in-app language override (if chosen by the user)
-        String savedLang = getAppLanguage(this);
-        if (!savedLang.isEmpty()) {
-            androidx.appcompat.app.AppCompatDelegate.setApplicationLocales(
-                    androidx.core.os.LocaleListCompat.forLanguageTags(savedLang)
-            );
-        }
+        restoreLanguage();
 
         // crash
         Thread.setDefaultUncaughtExceptionHandler((thread, throwable) -> {

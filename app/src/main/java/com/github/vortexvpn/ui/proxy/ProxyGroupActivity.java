@@ -20,30 +20,20 @@ import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
 import com.google.android.material.floatingactionbutton.FloatingActionButton;
-import com.google.common.reflect.TypeToken;
-import com.google.gson.Gson;
-import com.google.gson.GsonBuilder;
 
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 
 import com.github.vortexvpn.R;
-import com.github.vortexvpn.database.AppDatabase;
-import com.github.vortexvpn.database.Proxy;
-import com.github.vortexvpn.database.ProxyDao;
 import com.github.vortexvpn.ui.BlackBackground;
 import com.github.vortexvpn.ui.ProxySelectActivity;
-import com.github.vortexvpn.xrayconfig.Outbound;
 import com.github.vortexvpn.xrayconfig.LabelSubscription;
-import com.github.vortexvpn.xrayconfig.ProxyGroupSettings;
 
 public class ProxyGroupActivity extends AppCompatActivity {
 
-
     private final ArrayList<LabelSubscription> proxies = new ArrayList<>();
-    private String label = "";
-    private String subscription = "";
+    private ProfileFields profileFields;
 
     private ProxyChainAdapter adapter;
     private ActivityResultLauncher<Intent> proxySelectLauncher;
@@ -60,24 +50,16 @@ public class ProxyGroupActivity extends AppCompatActivity {
             return insets;
         });
 
-        label = getIntent().getStringExtra("LABEL");
-        subscription = getIntent().getStringExtra("SUBSCRIPTION");
+        profileFields = new ProfileFields(this, getString(R.string.proxy_group));
+        if (isFinishing()) return;
 
         ActionBar actionBar = getSupportActionBar();
         if (actionBar != null) {
             actionBar.setDisplayHomeAsUpEnabled(true);
-            actionBar.setTitle(label != null && !label.isEmpty() ? label : getString(R.string.proxy_group));
+            actionBar.setTitle(getString(R.string.proxy_group));
         }
 
-        // load config
-        String config = getIntent().getStringExtra("CONFIG");
-        if (config != null) {
-            Gson gson = new Gson();
-            Outbound<ProxyGroupSettings> outbound = gson.fromJson(config, new TypeToken<Outbound<ProxyGroupSettings>>() {
-
-            }.getType());
-            proxies.addAll(outbound.settings.proxies);
-        }
+        if (!profileFields.loadMembers(proxies)) return;
 
         // recycler view
         RecyclerView recyclerView = findViewById(R.id.recycler_view);
@@ -125,7 +107,7 @@ public class ProxyGroupActivity extends AppCompatActivity {
                     if (result.getResultCode() == RESULT_OK && result.getData() != null) {
                         ArrayList<String> labels = result.getData().getStringArrayListExtra(ProxySelectActivity.RESULT_LABELS);
                         ArrayList<String> subscriptions = result.getData().getStringArrayListExtra(ProxySelectActivity.RESULT_SUBSCRIPTIONS);
-                        if (labels == null || subscriptions == null) return;
+                        if (labels == null || subscriptions == null || labels.size() != subscriptions.size()) return;
                         int insertStart = proxies.size();
                         for (int i = 0; i < labels.size(); i++) {
                             proxies.add(new LabelSubscription(labels.get(i), subscriptions.get(i)));
@@ -151,19 +133,6 @@ public class ProxyGroupActivity extends AppCompatActivity {
         if (item.getItemId() == android.R.id.home) {
             finish();
             return true;
-        } else if (item.getItemId() == R.id.rename_profile) {
-            com.github.vortexvpn.database.ProfileRenameHelper.showRenameDialog(
-                    this,
-                    label,
-                    subscription,
-                    newName -> {
-                        label = newName;
-                        if (getSupportActionBar() != null) {
-                            getSupportActionBar().setTitle(label);
-                        }
-                    }
-            );
-            return true;
         } else if (item.getItemId() == R.id.save) {
 
             if (proxies.isEmpty()) {
@@ -171,32 +140,9 @@ public class ProxyGroupActivity extends AppCompatActivity {
                 return true;
             }
 
-            List<LabelSubscription> proxiesDeduplicated = List.copyOf(new LinkedHashSet<>(this.proxies));
+            List<LabelSubscription> proxiesDeduplicated = new ArrayList<>(new LinkedHashSet<>(this.proxies));
 
-            Outbound<ProxyGroupSettings> outbound = new Outbound<>();
-            outbound.protocol = "proxy-group";
-            outbound.settings = new ProxyGroupSettings();
-            outbound.settings.proxies = proxiesDeduplicated;
-
-            Gson gson = new GsonBuilder().setPrettyPrinting().create();
-            String json = gson.toJson(outbound);
-
-            // save
-            ProxyDao proxyDao = AppDatabase.getInstance().proxyDao();
-            if (proxyDao.exists(label, subscription) > 0) {
-                // update
-                proxyDao.updateConfig(label, subscription, json);
-            } else {
-                // insert
-                Proxy proxy = new Proxy();
-                proxy.subscription = subscription;
-                proxy.label = label;
-                proxy.config = json;
-                proxy.protocol = "proxy-group";
-                proxyDao.add(proxy);
-            }
-
-            com.github.vortexvpn.service.VortexVpnService.markConfigStaleIfProfileActive(this, label, subscription);
+            if (!profileFields.saveMembers("proxy-group", proxiesDeduplicated)) return true;
             finish();
             return true;
 

@@ -486,7 +486,7 @@ public class LocalTunnelEngine {
     private final AtomicLong payloadRetryAfterMs = new AtomicLong();
     private final AtomicBoolean payloadForbidden = new AtomicBoolean();
     private final AtomicBoolean tunnelVerified = new AtomicBoolean(false);
-    private volatile String proxyNotice = "";
+    private volatile CharSequence proxyNotice = "";
     private final AtomicBoolean firstConnectLogged = new AtomicBoolean(false);
     private final AtomicBoolean reconnectingPaused = new AtomicBoolean(false);
     private final AtomicBoolean reconnectNotified = new AtomicBoolean(false);
@@ -545,7 +545,7 @@ public class LocalTunnelEngine {
         public final String responseLayer;
         public final String wsVerificationResult;
         public final int requestNumber;
-        private final String notice;
+        private final CharSequence notice;
 
         public HandshakeResult(boolean isWebSocketFramed, int finalStatusCode) {
             this(isWebSocketFramed, finalStatusCode, "HTTP/1.1", "ORIGIN", isWebSocketFramed ? "RFC6455_VERIFIED" : "RAW_STREAM");
@@ -563,7 +563,7 @@ public class LocalTunnelEngine {
 
         HandshakeResult(boolean isWebSocketFramed, int finalStatusCode, String httpVersion,
                         String responseLayer, String wsVerificationResult, int requestNumber, String validatedHeader) {
-            this.notice = isWebSocketFramed ? "" : TunnelNotice.proxy(validatedHeader);
+            this.notice = isWebSocketFramed ? "" : TunnelNotice.proxyDisplay(validatedHeader);
             this.requestNumber = requestNumber;
             this.isWebSocketFramed = isWebSocketFramed;
             this.finalStatusCode = finalStatusCode;
@@ -831,6 +831,10 @@ public class LocalTunnelEngine {
     }
 
     public String getVerifiedProxyNotice() {
+        return getVerifiedProxyDisplayNotice().toString();
+    }
+
+    public CharSequence getVerifiedProxyDisplayNotice() {
         return isRunning && tunnelVerified.get() ? proxyNotice : "";
     }
 

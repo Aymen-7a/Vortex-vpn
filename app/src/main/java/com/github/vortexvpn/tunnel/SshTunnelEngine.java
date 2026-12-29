@@ -278,6 +278,10 @@ public class SshTunnelEngine {
 
     // sshSession is assigned only after JSch has completed authentication.
     public String getServerNotice() {
+        return getDisplayNotice().toString();
+    }
+
+    public CharSequence getDisplayNotice() {
         return isRunning ? JschConfigHelper.authenticatedNotice(sshSession) : "";
     }
 

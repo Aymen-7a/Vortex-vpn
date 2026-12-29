@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="profile_search_hint">Search profiles</string>
+    <string name="profile_view_note">View profile note</string>
+    <string name="profile_empty_note">No instructions have been added to this profile.</string>
+    <string name="profile_note_for">Note for %1$s</string>
+    <string name="profile_options_for">Actions for %1$s</string>
+    <string name="profile_selected">Selected</string>
+    <string name="profile_show_selected">Jump to selected profile</string>
+    <string name="profile_select_mode">Select profiles</string>
+    <string name="profile_select">Select</string>
+    <string name="profile_select_visible">Select all results</string>
+    <string name="profile_deselect_visible">Deselect all results</string>
+    <string name="profile_selected_count">%1$d selected</string>
+    <string name="profile_end_selection">Exit selection</string>
+    <string name="profile_exclude_locked">Deselect locked</string>
+    <string name="profile_locked_selection">Backups exclude locked profiles.</string>
+    <string name="profile_backup_selected">Back up selection</string>
+    <string name="profile_backup_summary">Save the selected profiles (%1$d) to a .vtx file. This excludes subscriptions, routing rules and DNS settings.</string>
+    <string name="profile_backup_credentials">Include sign-in details and notes</string>
+    <string name="profile_note_export">Full Vortex links and files include the note. Sharing without sign-in details also removes the note.</string>
+    <string name="profile_backup_help">Locked profiles are excluded. Notes are included only with sign-in details. A selected backup includes just the profiles you choose.</string>
+    <string name="profile_no_backup">No unlocked profiles to back up.</string>
+    <string name="profile_backup_limit">Select at most %1$d profiles per backup.</string>
+    <string name="profile_backup_failed">Could not save this backup. Check your selection and the save location.</string>
+    <string name="profile_delete_one">Delete “%1$s”? This cannot be undone.</string>
+    <string name="profile_delete_many">Delete the selected profiles (%1$d)? This cannot be undone.</string>
+    <string name="profile_deleted">Deleted profiles (%1$d)</string>
+    <string name="profile_action_failed">Could not complete the action. Refresh and try again.</string>
+    <string name="profile_selection_changed">The profile list changed. Check your selection and try again.</string>
+    <string name="profile_clear_filters">Clear filters</string>
+    <string name="profile_list_help">Tap a profile to select it. Tap the circled exclamation mark to read its instructions.\n\nLong press a profile for actions. You can rename it inside the editor. Locked profiles allow deletion only.\n\nUse the selection button beside search to back up or delete multiple profiles.</string>
+    <string name="profile_add">Add profile</string>
+    <string name="profile_paste">Clipboard</string>
+    <string name="profile_file">File</string>
+    <string name="profile_html_note">Note (HTML)</string>
+    <string name="profile_note_preview">Preview note</string>
+    <string name="profile_restore_failed">Could not open this file. Check its format and try again.</string>
+    <string name="profile_deleted_check_rules">The profiles were removed. Check your routing rules before reconnecting.</string>
+    <string name="profile_backup_split">This backup is too large to restore. Split it into smaller selections.</string>
+</resources>

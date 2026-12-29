@@ -2,41 +2,38 @@ package com.github.vortexvpn.ui.home
 
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Toast
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -47,6 +44,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -68,23 +66,20 @@ import com.github.vortexvpn.ui.ui.theme.VortexVpnTheme
 
 @Composable
 fun MyListItem(icon: Int, text: String, supportingText: String? = null, onClick: (() -> Unit)? = null) {
-    var m = Modifier.fillMaxWidth()
-    if (onClick != null) m = m.clickable(onClick = onClick)
+    val modifier = if (onClick == null) Modifier else Modifier.clickable(onClick = onClick)
     ListItem(
         leadingContent = {
-            Icon(
-                painter = painterResource(icon),
-                tint = MaterialTheme.colorScheme.primary,
-                contentDescription = text,
-                modifier = Modifier.size(24.dp)
-            )
+            Icon(painterResource(icon), contentDescription = null, modifier = Modifier.size(24.dp),
+                tint = MaterialTheme.colorScheme.primary)
         },
-        headlineContent = { Text(text) },
-        colors = ListItemDefaults.colors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
-        ),
-        supportingContent = { if (supportingText != null) Text(supportingText) },
-        modifier = m
+        headlineContent = { Text(text, style = MaterialTheme.typography.titleSmall) },
+        colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        supportingContent = supportingText?.let { { Text(it, style = MaterialTheme.typography.bodyMedium) } },
+        trailingContent = if (onClick == null) null else {{
+            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        }},
+        modifier = modifier.fillMaxWidth()
     )
 }
 
@@ -96,97 +91,34 @@ fun DnsSettingsSectionCard(
     onCheckedChange: (Boolean) -> Unit,
     onOpenDnsSettings: () -> Unit
 ) {
-    val toggleContainerColor by animateColorAsState(
-        targetValue = if (checked) {
-            MaterialTheme.colorScheme.secondaryContainer
-        } else {
-            MaterialTheme.colorScheme.surfaceContainerHigh
-        },
-        animationSpec = tween(durationMillis = 250),
-        label = "dns_toggle_bg"
+    val colors = MaterialTheme.colorScheme
+    val background by animateColorAsState(
+        targetValue = if (checked) colors.primaryContainer else colors.surfaceContainerLow,
+        animationSpec = tween(160), label = "DNS state"
     )
-
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(bottom = 14.dp)
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.large,
+        border = BorderStroke(1.dp, colors.outlineVariant),
+        colors = CardDefaults.cardColors(containerColor = background)
     ) {
-        Card(
-            shape = RoundedCornerShape(14.dp),
-            colors = CardDefaults.cardColors(
-                containerColor = toggleContainerColor
-            ),
-            modifier = Modifier
-                .weight(1.35f)
-                .height(52.dp),
-            onClick = { onCheckedChange(!checked) }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp)
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 8.dp)
+                modifier = Modifier.weight(1f)
+                    .toggleable(value = checked, role = Role.Switch, onValueChange = onCheckedChange)
+                    .padding(vertical = 10.dp)
             ) {
-                Checkbox(
-                    checked = checked,
-                    onCheckedChange = onCheckedChange
-                )
-                AnimatedContent(
-                    targetState = checkboxLabel,
-                    transitionSpec = {
-                        fadeIn(animationSpec = tween(200)) togetherWith fadeOut(animationSpec = tween(150))
-                    },
-                    label = "dns_mode_label"
-                ) { targetLabel ->
-                    Text(
-                        text = targetLabel,
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        color = if (checked) {
-                            MaterialTheme.colorScheme.onSecondaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.onSurface
-                        }
-                    )
-                }
+                Switch(checked = checked, onCheckedChange = null)
+                Spacer(Modifier.width(12.dp))
+                Text(checkboxLabel, style = MaterialTheme.typography.titleSmall,
+                    color = if (checked) colors.onPrimaryContainer else colors.onSurface)
             }
-        }
-
-        Card(
-            shape = RoundedCornerShape(14.dp),
-            colors = CardDefaults.cardColors(
-                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
-            ),
-            modifier = Modifier
-                .weight(1f)
-                .height(52.dp),
-            onClick = onOpenDnsSettings
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.Center,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 10.dp)
-            ) {
-                Icon(
-                    painter = painterResource(R.drawable.baseline_settings_24),
-                    tint = MaterialTheme.colorScheme.primary,
-                    contentDescription = setDnsLabel,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = setDnsLabel,
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+            IconButton(onClick = onOpenDnsSettings) {
+                Icon(painterResource(R.drawable.ic_ui_settings), setDnsLabel, tint = colors.primary)
             }
         }
     }
@@ -242,14 +174,15 @@ class AllSettingsFragment : Fragment() {
             else -> 0
         }
 
-        androidx.appcompat.app.AlertDialog.Builder(ctx)
+        com.google.android.material.dialog.MaterialAlertDialogBuilder(ctx)
             .setTitle(R.string.app_language)
             .setSingleChoiceItems(options, checkedItem) { dialog, which ->
                 dialog.dismiss()
                 val chosenTag = tags.getOrElse(which) { "" }
-                com.github.vortexvpn.MyApplication.setAppLanguage(ctx, chosenTag)
-                refreshLanguageSummary()
-                activity?.recreate()
+                if (which != checkedItem) {
+                    // Android / AppCompat dispatches exactly one configuration change.
+                    com.github.vortexvpn.MyApplication.setAppLanguage(ctx, chosenTag)
+                }
             }
             .setNegativeButton(R.string.cancel, null)
             .show()
@@ -257,7 +190,7 @@ class AllSettingsFragment : Fragment() {
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         val composeView = view.findViewById<ComposeView>(R.id.compose_view)
-        composeView.setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnLifecycleDestroyed(this))
+        composeView.setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
 
         val deviceHwid = VortexCryptoEngine.getDeviceHwid(requireContext())
         refreshDnsState()
@@ -270,50 +203,35 @@ class AllSettingsFragment : Fragment() {
                         .fillMaxSize()
                         .verticalScroll(rememberScrollState())
                         .background(MaterialTheme.colorScheme.background)
-                        .padding(14.dp),
+                        .padding(16.dp),
                 ) {
-                    // 1. Top Device ID Card (Tap to copy)
                     Card(
-                        shape = RoundedCornerShape(16.dp),
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.primaryContainer
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(bottom = 12.dp),
+                        shape = MaterialTheme.shapes.large,
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
                         onClick = {
-                            val cm = requireContext().getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            val cm = requireContext().getSystemService(ClipboardManager::class.java)
                             cm?.setPrimaryClip(ClipData.newPlainText("Vortex Device ID", deviceHwid))
-                            Toast.makeText(
-                                requireContext(),
-                                getString(R.string.device_id_copied, deviceHwid),
-                                Toast.LENGTH_SHORT
-                            ).show()
+                            if (android.os.Build.VERSION.SDK_INT < 33) {
+                                Toast.makeText(requireContext(), R.string.ui_device_copied, Toast.LENGTH_SHORT).show()
+                            }
                         }
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 14.dp)
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 16.dp)
                         ) {
-                            Icon(
-                                painter = painterResource(R.drawable.baseline_vpn_key_24),
-                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                contentDescription = null,
-                                modifier = Modifier.size(22.dp)
-                            )
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Text(
-                                text = getString(R.string.current_device_id_tap_to_copy, deviceHwid),
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer
-                            )
+                            Column(Modifier.weight(1f)) {
+                                Text(getString(R.string.ui_device_id), style = MaterialTheme.typography.titleSmall)
+                                Text(deviceHwid, style = MaterialTheme.typography.bodyMedium.copy(
+                                    textDirection = androidx.compose.ui.text.style.TextDirection.Ltr
+                                ), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Icon(painterResource(R.drawable.ic_ui_copy), getString(R.string.ui_device_copy))
                         }
                     }
 
-                    // 2. DNS Control Section (Moved from Home Screen directly below Device ID)
                     DnsSettingsSectionCard(
                         checked = dnsChecked,
                         checkboxLabel = dnsCheckboxLabel,
@@ -329,12 +247,21 @@ class AllSettingsFragment : Fragment() {
                         }
                     )
 
+                    Text(
+                        text = getString(R.string.ui_network_tools),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(top = 16.dp, start = 4.dp, end = 4.dp)
+                    )
+
                     Card(
-                        shape = RoundedCornerShape(16.dp),
+                        shape = MaterialTheme.shapes.large,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                         colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
                         ),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp)
                     ) {
                         Column {
                             MyListItem(R.drawable.baseline_cloud_24, getString(R.string.subscriptions)) {
@@ -364,9 +291,10 @@ class AllSettingsFragment : Fragment() {
                     )
 
                     Card(
-                        shape = RoundedCornerShape(16.dp),
+                        shape = MaterialTheme.shapes.large,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                         colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
                         ),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -374,14 +302,14 @@ class AllSettingsFragment : Fragment() {
                     ) {
                         Column {
                             MyListItem(
-                                R.drawable.baseline_settings_24,
+                                R.drawable.ic_ui_language,
                                 getString(R.string.app_language),
                                 supportingText = currentLangSummary
                             ) {
                                 showLanguageSelectionDialog()
                             }
 
-                            MyListItem(R.drawable.baseline_settings_24, getString(R.string.preferences)) {
+                            MyListItem(R.drawable.ic_ui_settings, getString(R.string.preferences)) {
                                 startActivity(Intent(requireContext(), PreferenceActivity::class.java))
                             }
                         }
@@ -396,9 +324,10 @@ class AllSettingsFragment : Fragment() {
                     )
 
                     Card(
-                        shape = RoundedCornerShape(16.dp),
+                        shape = MaterialTheme.shapes.large,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                         colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
                         ),
                         modifier = Modifier
                             .fillMaxWidth()

@@ -4,7 +4,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.regex.Pattern;
 
-/** Untrusted, session-only plain text. Notices have no role in authentication or routing. */
+/** Untrusted, session-only display text. Notices have no role in authentication or routing. */
 final class TunnelNotice {
     private TunnelNotice() {}
 
@@ -22,6 +22,10 @@ final class TunnelNotice {
     // Called only for a validated HTTP tunnel opening. Read the status line
     // and explicit message fields, never cookies, arbitrary headers or a body.
     static String proxy(String header) {
+        return proxyDisplay(header).toString();
+    }
+
+    static CharSequence proxyDisplay(String header) {
         if (header == null) return "";
         int end = header.indexOf("\r\n");
         if (end < 12 || !(header.startsWith(" 101", 8) || header.startsWith(" 200", 8))) return "";
@@ -47,12 +51,39 @@ final class TunnelNotice {
         // HTTP is read as octets mapped one-to-one to Latin-1. Recover UTF-8
         // notices (including Arabic) without changing the relay's byte stream.
         String utf8 = new String(raw.getBytes(StandardCharsets.ISO_8859_1), StandardCharsets.UTF_8);
-        String text = plain(utf8.indexOf('\uFFFD') < 0 ? utf8 : raw);
+        String source = utf8.indexOf('\uFFFD') < 0 ? utf8 : raw;
+        String text = plain(source);
+        if (text.isEmpty()) return "";
         return switch (text.toLowerCase(Locale.ROOT)) {
             case "ok", "connection established", "connection successful", "switching protocols",
                     "websocket protocol handshake", "web socket protocol handshake", "upgrade" -> "";
-            default -> text;
+            default -> source.indexOf('<') >= 0 || source.indexOf('&') >= 0
+                    ? serverMessage(source, null) : text;
         };
+    }
+
+    /** Only trusted formatting spans can cross into the display-only log. */
+    static CharSequence serverMessage(String raw, String password) {
+        if (raw == null || raw.isEmpty() || raw.length() > MAX_INPUT) return "";
+        // A body wrapped in an HTML document is common. Keep the existing stricter
+        // plain() checks for HTTP/proxy notices and recheck decoded entities here.
+        String body = raw.replaceAll("(?i)</?(?:html|body|a)\\b[^<>]*>|<!doctype\\s+html\\s*>", "");
+        String checked = plain(body);
+        if (checked.isEmpty()) return "";
+        try {
+            CharSequence rendered = com.github.vortexvpn.ui.SafeRichText.render(body);
+            String visible = rendered.toString();
+            if (plain(visible).isEmpty() || UNSAFE.matcher(visible).find()
+                    || !visible.equals(VortexLogManager.redactSensitive(visible))) return "";
+            if (password != null && !password.isEmpty() && (raw.contains(password)
+                    || checked.contains(password) || visible.contains(password))) return "";
+            if (visible.codePointCount(0, visible.length()) <= MAX_TEXT) return rendered;
+            int end = visible.offsetByCodePoints(0, MAX_TEXT - 1);
+            return new android.text.SpannedString(new android.text.SpannableStringBuilder(rendered, 0, end).append("…"));
+        } catch (RuntimeException malformed) {
+            // A malformed notice must never fail an otherwise valid login.
+            return "";
+        }
     }
 
     static String plain(String raw) {

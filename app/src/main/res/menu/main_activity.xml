@@ -4,22 +4,22 @@
 
     <item
         android:id="@+id/home"
-        android:icon="@drawable/baseline_home_24"
+        android:icon="@drawable/ic_ui_home"
         android:title="@string/home" />
 
     <item
         android:id="@+id/proxies"
-        android:icon="@drawable/baseline_dns_24"
+        android:icon="@drawable/ic_ui_profiles"
         android:title="@string/proxies" />
 
     <item
         android:id="@+id/logs"
-        android:icon="@drawable/article"
+        android:icon="@drawable/ic_ui_log"
         android:title="@string/logs_tab" />
 
     <item
         android:id="@+id/settings"
-        android:icon="@drawable/baseline_settings_24"
+        android:icon="@drawable/ic_ui_settings"
         android:title="@string/settings" />
 
 </menu>

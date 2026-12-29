@@ -2,7 +2,7 @@
     <!-- Unified Material 3 Light Theme for Vortex VPN -->
     <style name="Theme.VortexVPN" parent="Theme.Material3.Light">
         <item name="colorPrimary">@color/vortex_primary_light</item>
-        <item name="colorPrimaryVariant">@color/purple_700</item>
+        <item name="colorPrimaryVariant">@color/vortex_primary_light</item>
         <item name="colorOnPrimary">@color/vortex_on_primary_light</item>
         <item name="colorPrimaryContainer">@color/vortex_primary_container_light</item>
         <item name="colorOnPrimaryContainer">@color/vortex_on_primary_container_light</item>
@@ -36,22 +36,15 @@
 
         <item name="android:statusBarColor">@color/vortex_surface_light</item>
         <item name="android:navigationBarColor">@color/vortex_surface_light</item>
+        <item name="colorError">@color/vortex_error_light</item>
+        <item name="colorOnError">@color/vortex_on_error_light</item>
+        <item name="colorErrorContainer">@color/vortex_error_container_light</item>
+        <item name="colorOnErrorContainer">@color/vortex_on_error_container_light</item>
+        <item name="textInputOutlinedStyle">@style/Widget.VortexVPN.TextField</item>
+        <item name="materialCardViewStyle">@style/Widget.VortexVPN.CardView.Filled</item>
         <item name="actionBarStyle">@style/Widget.VortexVPN.ActionBar</item>
         <item name="materialCardViewFilledStyle">@style/Widget.VortexVPN.CardView.Filled</item>
         <item name="materialCardViewElevatedStyle">@style/Widget.VortexVPN.CardView.Filled</item>
-    </style>
-
-    <style name="Widget.VortexVPN.ActionBar" parent="Widget.Material3.ActionBar.Solid">
-        <item name="background">?attr/colorSurface</item>
-        <item name="backgroundStacked">?attr/colorSurface</item>
-        <item name="elevation">0dp</item>
-    </style>
-
-    <style name="Widget.VortexVPN.CardView.Filled" parent="Widget.Material3.CardView.Filled">
-        <item name="cardBackgroundColor">?attr/colorSurfaceContainerHigh</item>
-        <item name="cardCornerRadius">16dp</item>
-        <item name="cardElevation">0dp</item>
-        <item name="strokeWidth">0dp</item>
     </style>
 
     <style name="Theme.VortexVPN.Black" parent="Theme.VortexVPN">

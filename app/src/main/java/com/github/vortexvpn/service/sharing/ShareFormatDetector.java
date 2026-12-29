@@ -101,6 +101,8 @@ public class ShareFormatDetector {
         if (proxy == null || proxy.protocol == null || proxy.config == null) {
             return false;
         }
+        // Standard protocol links have no lossless field for creator instructions.
+        if (proxy.note != null && !proxy.note.trim().isEmpty()) return false;
         String proto = proxy.protocol.trim().toLowerCase(Locale.ROOT);
         if (!"vless".equals(proto)
                 && !"vmess".equals(proto)

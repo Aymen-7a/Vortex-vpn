@@ -1,7 +1,7 @@
 package com.github.vortexvpn.database;
 
 import android.content.SharedPreferences;
-import android.util.Log;
+import android.util.AtomicFile;
 
 import com.google.common.reflect.TypeToken;
 import com.google.gson.Gson;
@@ -10,6 +10,7 @@ import com.google.gson.GsonBuilder;
 import org.apache.commons.io.FileUtils;
 
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.lang.reflect.Type;
 import java.nio.charset.StandardCharsets;
@@ -34,7 +35,15 @@ public class Rules {
         File file = new File(filesDir, "rules.json");
         Gson gson = new GsonBuilder().setPrettyPrinting().create();
         String json = gson.toJson(rules);
-        FileUtils.writeStringToFile(file, json, StandardCharsets.UTF_8);
+        AtomicFile replacement = new AtomicFile(file);
+        FileOutputStream out = replacement.startWrite();
+        try {
+            out.write(json.getBytes(StandardCharsets.UTF_8));
+            replacement.finishWrite(out);
+        } catch (IOException | RuntimeException e) {
+            replacement.failWrite(out);
+            throw e;
+        }
         com.github.vortexvpn.MyApplication.enforceOwnerOnlyPermissions(file);
     }
 
@@ -43,16 +52,23 @@ public class Rules {
      * currently selected catch all does not exist.
      */
     public static void resetDeletedProxies(SharedPreferences sp, File filesDir) throws IOException {
-        List<RoutingRule> rules = readRules(filesDir);
-        for (RoutingRule rule : rules) {
-            Proxy proxy = AppDatabase.getInstance().proxyDao().find(rule.outboundLabel, rule.outboundSubscription);
-            if (proxy == null) {
-                Log.d("Rules", "deleted outbound: " + rule.outboundLabel + " " + rule.outboundSubscription);
-                rule.outboundLabel = "No Proxy (Bypass Mode)";
-                rule.outboundSubscription = "none";
+        if (new File(filesDir, "rules.json").exists()) {
+            List<RoutingRule> rules = readRules(filesDir);
+            boolean changed = false;
+            if (rules != null) {
+                for (RoutingRule rule : rules) {
+                    if (rule == null || rule.outboundLabel == null) continue;
+                    Proxy proxy = AppDatabase.getInstance().proxyDao().find(
+                            rule.outboundLabel, rule.outboundSubscription == null ? "none" : rule.outboundSubscription);
+                    if (proxy == null) {
+                        rule.outboundLabel = "No Proxy (Bypass Mode)";
+                        rule.outboundSubscription = "none";
+                        changed = true;
+                    }
+                }
             }
+            if (changed) writeRules(filesDir, rules);
         }
-        writeRules(filesDir, rules);
 
         String selectedLabel = sp.getString("SELECTED_LABEL", "");
         String selectedSubscription = sp.getString("SELECTED_SUBSCRIPTION", "none");

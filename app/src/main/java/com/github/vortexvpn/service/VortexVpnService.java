@@ -171,6 +171,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
 
     public enum QuickPopupEvent {
         CONNECTED_SUCCESS,
+        CONNECTION_FAILED,
         CONNECTION_FAILED_RETRYING,
         PAUSED_AIRPLANE_MODE,
         NETWORK_RESTORED_RESUMING
@@ -529,7 +530,8 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         if (phase == ConnectionPhase.CONNECTED && prev != ConnectionPhase.CONNECTED && prev != ConnectionPhase.DEGRADED) {
             dispatchQuickPopupEvent(QuickPopupEvent.CONNECTED_SUCCESS, 0);
         } else if (phase == ConnectionPhase.FAILED && prev != ConnectionPhase.FAILED && !userRequestedDisconnect) {
-            dispatchQuickPopupEvent(QuickPopupEvent.CONNECTION_FAILED_RETRYING, reconnectAttempts.get() + 1);
+            // Terminal failures stop here. Retrying has its own event when a retry is scheduled.
+            dispatchQuickPopupEvent(QuickPopupEvent.CONNECTION_FAILED, 0);
         }
     }
 
@@ -1696,16 +1698,22 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     private ConnectionNotices selectedNotices() {
         if (!allowSelectedNotices) return null;
         SshTunnelEngine ssh = selectedSsh;
-        String banner = ssh == null ? "" : ssh.getServerNotice();
-        String proxy = "";
+        CharSequence banner = ssh == null ? "" : ssh.getDisplayNotice();
+        CharSequence proxy = "";
         for (LocalTunnelEngine relay : selectedRelays) {
-            proxy = relay.getVerifiedProxyNotice();
-            if (!proxy.isEmpty()) break;
+            proxy = relay.getVerifiedProxyDisplayNotice();
+            if (proxy.length() != 0) break;
         }
-        return banner.isEmpty() && proxy.isEmpty() ? null : new ConnectionNotices(banner, proxy);
+        if (ssh != null) {
+            // A verified relay can supply the message if SSH did not send one.
+            VortexLogManager.showVerifiedServerMessage(banner.length() > 0 ? banner : proxy);
+            return null; // Log only, including the proxy fallback.
+        }
+        return proxy.length() == 0 ? null : new ConnectionNotices("", proxy.toString());
     }
 
     private void setStateRaw(VPNState newState) {
+        if (newState != VPNState.CONNECTED) VortexLogManager.endServerMessage();
         connectionNotices = newState == VPNState.CONNECTED ? selectedNotices() : null;
         Log.w(TAG, "state: " + newState.name());
         if (newState == VPNState.ESTABLISHING_VPN) {
@@ -1937,6 +1945,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         if (ovpn != null) ovpn.stop();
         allowSelectedNotices = false;
         connectionNotices = null;
+        VortexLogManager.endServerMessage();
         selectedRelays = Collections.emptyList();
         selectedOpenVpn = null;
         selectedOpenVpnSlot = -1;

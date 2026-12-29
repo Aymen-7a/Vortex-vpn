@@ -149,7 +149,7 @@
     <string name="backup_error">"Backup error: "</string>
     <string name="restore_error">"Restore error: "</string>
     <string name="restore_finished">Restore completed successfully</string>
-    <string name="proxies_help">Tap a profile card to select it for connection. Long-press a card to edit, rename, share, or delete it.</string>
+    <string name="proxies_help">Tap a profile to select it. Rename it in the editor. Long-pressing a locked profile only offers deletion.</string>
     <string name="unsaved_changes">You have unsaved changes</string>
     <string name="cancel">Cancel</string>
     <string name="discard_changes">Discard changes</string>
@@ -329,8 +329,8 @@
     <!-- App Language Switcher -->
     <string name="app_language">App Language</string>
     <string name="language_system_default">System Default</string>
-    <string name="language_arabic" translatable="false">العربية (Arabic)</string>
-    <string name="language_english" translatable="false">English (الإنجليزية)</string>
+    <string name="language_arabic" translatable="false">العربية</string>
+    <string name="language_english" translatable="false">English</string>
 
     <!-- Default None Profile & Proxies Search/Categories -->
     <string name="no_proxy_selected">None</string>
@@ -353,7 +353,7 @@
     <string name="quick_popup_connected_title">Connected Successfully</string>
     <string name="quick_popup_connected_subtitle">VPN tunnel is active and ready</string>
     <string name="quick_popup_failed_retrying_title">Connection Failed — Retrying…</string>
-    <string name="quick_popup_failed_retrying_subtitle">Authentication not completed, retrying automatically</string>
+    <string name="quick_popup_failed_retrying_subtitle">Retrying the connection automatically</string>
     <string name="quick_popup_airplane_paused_title">Network Disconnected — Waiting to Connect</string>
     <string name="quick_popup_airplane_paused_subtitle">Will resume automatically when network returns</string>
     <string name="quick_popup_network_restored_title">Reconnecting…</string>

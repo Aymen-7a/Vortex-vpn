@@ -82,6 +82,9 @@ public class ShareValidator {
         if (entry == null) {
             throw new ShareException(ShareException.Code.SCHEMA_VALIDATION_FAILED, "Profile entry #" + index + " is null");
         }
+        if (entry.note != null && entry.note.length() > Proxy.MAX_NOTE_LENGTH) {
+            throw new ShareException(ShareException.Code.SIZE_LIMIT_EXCEEDED, "Profile note exceeds the size limit");
+        }
         if (entry.protocol == null || entry.protocol.trim().isEmpty()) {
             throw new ShareException(ShareException.Code.SCHEMA_VALIDATION_FAILED, "Profile #" + index + " is missing protocol");
         }
@@ -152,6 +155,8 @@ public class ShareValidator {
                 JsonObject item = new JsonObject();
                 item.addProperty("label", entry.label != null ? entry.label : "");
                 item.addProperty("protocol", entry.protocol != null ? entry.protocol.toLowerCase(Locale.ROOT) : "");
+                // Preserve the digest of all existing note-free V1 links and archives.
+                if (entry.note != null) item.addProperty("note", entry.note);
                 item.add("outboundConfig", canonicalizeJson(entry.outboundConfig));
                 arr.add(item);
             }
@@ -171,6 +176,7 @@ public class ShareValidator {
         String labelA = a.label != null ? a.label.trim() : "";
         String labelB = b.label != null ? b.label.trim() : "";
         if (!labelA.equals(labelB)) return false;
+        if (!java.util.Objects.equals(a.note, b.note)) return false;
 
         String protoA = a.protocol != null ? a.protocol.trim().toLowerCase(Locale.ROOT) : "";
         String protoB = b.protocol != null ? b.protocol.trim().toLowerCase(Locale.ROOT) : "";

@@ -123,6 +123,11 @@ public class VortexLogManager {
     private static final SimpleDateFormat sdf = new SimpleDateFormat("HH:mm:ss", Locale.US);
     private static final AtomicBoolean uiNotifyScheduled = new AtomicBoolean(false);
 
+    // Never pass a server message to logcat, diagnostic listeners or copied logs.
+    // These display fields are guarded by logs, and live only for this connection.
+    private static CharSequence serverMessage;
+    private static int messageIndex;
+    private static boolean messageShown;
     private static String lastRawKey = "";
     private static long lastLogTimeMs = 0L;
     private static String latestLine = "";
@@ -222,6 +227,8 @@ public class VortexLogManager {
             logs.add(line);
             while (logs.size() > MAX_LINES) {
                 logs.remove(0);
+                if (messageIndex > 0) messageIndex--;
+                else serverMessage = null;
             }
         }
 
@@ -230,6 +237,53 @@ public class VortexLogManager {
         } catch (Throwable ignored) {
         }
 
+        notifyDisplay();
+    }
+
+    public static void showVerifiedServerMessage(CharSequence message) {
+        if (message == null || message.length() == 0) return;
+        synchronized (logs) {
+            if (messageShown) return;
+            messageShown = true;
+            messageIndex = logs.size();
+            String timestamp;
+            synchronized (sdf) {
+                timestamp = sdf.format(new Date());
+            }
+            serverMessage = new android.text.SpannedString(new android.text.SpannableStringBuilder()
+                    .append("[").append(timestamp).append("] [SSH]\n").append(message));
+        }
+        notifyDisplay();
+    }
+
+    public static void endServerMessage() {
+        synchronized (logs) {
+            messageShown = false;
+            if (serverMessage == null) return;
+            serverMessage = null;
+        }
+        notifyDisplay();
+    }
+
+    public static CharSequence getDisplayLogs() {
+        synchronized (logs) {
+            if (serverMessage == null) return getAllLogsAsText();
+            android.text.SpannableStringBuilder out = new android.text.SpannableStringBuilder();
+            for (int i = 0; i <= logs.size(); i++) {
+                if (i == messageIndex) {
+                    if (out.length() != 0) out.append('\n');
+                    out.append(serverMessage);
+                }
+                if (i < logs.size()) {
+                    if (out.length() != 0) out.append('\n');
+                    out.append(logs.get(i));
+                }
+            }
+            return new android.text.SpannedString(out);
+        }
+    }
+
+    private static void notifyDisplay() {
         if (!listeners.isEmpty() && mainHandler != null && uiNotifyScheduled.compareAndSet(false, true)) {
             mainHandler.postDelayed(() -> {
                 uiNotifyScheduled.set(false);
@@ -249,6 +303,7 @@ public class VortexLogManager {
     public static void clear() {
         synchronized (logs) {
             logs.clear();
+            serverMessage = null; // No replay of a cleared message on a repeated CONNECTED event.
             lastRawKey = "";
             lastLogTimeMs = 0L;
             latestLine = "";

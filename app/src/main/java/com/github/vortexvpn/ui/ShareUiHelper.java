@@ -128,11 +128,18 @@ public class ShareUiHelper {
         subtitle.setTypeface(subtitle.getTypeface(), Typeface.BOLD);
         container.addView(subtitle);
 
+        boolean hasNote = proxy.note != null && !proxy.note.trim().isEmpty();
+        if (hasNote) {
+            TextView guidance = new TextView(context);
+            guidance.setText(R.string.profile_note_export);
+            guidance.setPadding(0, spacing, 0, 0);
+            container.addView(guidance);
+        }
         final CheckBox includeCredentialsCheck = new CheckBox(context);
-        includeCredentialsCheck.setText(R.string.share_include_credentials);
+        includeCredentialsCheck.setText(hasNote ? R.string.profile_backup_credentials : R.string.share_include_credentials);
         includeCredentialsCheck.setChecked(true);
 
-        boolean hasSecrets = SharePayload.hasSensitiveCredentials(proxy);
+        boolean hasSecrets = hasNote || SharePayload.hasSensitiveCredentials(proxy);
         if (hasSecrets) {
             LinearLayout.LayoutParams checkLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);

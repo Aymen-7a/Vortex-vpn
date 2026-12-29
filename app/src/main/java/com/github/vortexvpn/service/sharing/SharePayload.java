@@ -84,6 +84,10 @@ public class SharePayload {
         @Expose
         public String subscription = "none";
 
+        /** Optional UI metadata for Vortex shares, kept outside the engine config. */
+        @Expose
+        public String note;
+
         @Expose
         public JsonObject outboundConfig = new JsonObject();
 
@@ -168,6 +172,8 @@ public class SharePayload {
         entry.label = proxy.label != null ? proxy.label : "";
         entry.protocol = proxy.protocol != null ? proxy.protocol.toLowerCase(Locale.ROOT) : "";
         entry.subscription = proxy.subscription != null && !proxy.subscription.isEmpty() ? proxy.subscription : "none";
+        // A free-form note may itself contain sensitive information. Omit it from redacted templates.
+        if (includeCredentials && proxy.note != null && !proxy.note.trim().isEmpty()) entry.note = proxy.note;
 
         JsonObject configObj = new JsonObject();
         if (proxy.config != null && !proxy.config.trim().isEmpty()) {
@@ -200,6 +206,7 @@ public class SharePayload {
     public static Proxy entryToProxy(ProfileEntry entry) {
         Proxy proxy = new Proxy();
         proxy.id = 0; // Never trust external Room IDs
+        proxy.note = entry.note == null || entry.note.trim().isEmpty() ? null : entry.note;
         proxy.label = entry.label != null && !entry.label.trim().isEmpty() ? entry.label.trim() : "Imported Profile";
         proxy.protocol = entry.protocol != null ? entry.protocol.toLowerCase(Locale.ROOT).trim() : "vless";
         proxy.subscription = (entry.subscription != null && !entry.subscription.trim().isEmpty())

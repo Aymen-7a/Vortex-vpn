@@ -9,12 +9,14 @@
         style="?attr/textInputOutlinedExposedDropdownMenuStyle"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_margin="12dp"
+        android:layout_marginHorizontal="16dp"
+        android:layout_marginVertical="7dp"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="parent">
 
         <AutoCompleteTextView
             android:id="@+id/edittext"
+            android:textDirection="ltr"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:inputType="none" />

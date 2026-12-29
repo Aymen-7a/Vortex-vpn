@@ -137,6 +137,9 @@ public class VortexFileCodec {
     ) throws ShareException {
         ByteArrayOutputStream baos = new ByteArrayOutputStream(4096);
         encodeToStream(context, payload, policy, baos);
+        if (baos.size() > MAX_ARCHIVE_FILE_SIZE_BYTES) {
+            throw new ShareException(ShareException.Code.SIZE_LIMIT_EXCEEDED, "Backup exceeds the file size limit");
+        }
         return baos.toByteArray();
     }
 
@@ -230,12 +233,25 @@ public class VortexFileCodec {
             manifest.encryption = VortexCryptoEngine.ENCRYPTION_NONE;
         }
 
+        // The manifest and per-profile OpenVPN attachments also count toward the reader's limits.
+        if (entriesToWrite.size() + 1 > MAX_ARCHIVE_ENTRIES) {
+            throw new ShareException(ShareException.Code.SIZE_LIMIT_EXCEEDED, "Too many backup attachments");
+        }
+        long totalBytes = 0;
         for (Map.Entry<String, byte[]> entry : entriesToWrite.entrySet()) {
             byte[] content = entry.getValue();
+            if (content.length > MAX_SINGLE_ENTRY_UNCOMPRESSED_BYTES) {
+                throw new ShareException(ShareException.Code.SIZE_LIMIT_EXCEEDED, "Backup entry exceeds the size limit");
+            }
+            totalBytes += content.length;
             manifest.files.put(entry.getKey(), new FileDigestEntry(content.length, ShareValidator.sha256Hex(content)));
         }
 
         byte[] manifestBytes = gson.toJson(manifest).getBytes(StandardCharsets.UTF_8);
+        if (manifestBytes.length > MAX_SINGLE_ENTRY_UNCOMPRESSED_BYTES
+                || totalBytes + manifestBytes.length > MAX_TOTAL_UNCOMPRESSED_BYTES) {
+            throw new ShareException(ShareException.Code.SIZE_LIMIT_EXCEEDED, "Backup exceeds the unpacked size limit");
+        }
 
         try (ZipOutputStream zos = new ZipOutputStream(out)) {
             zos.setMethod(ZipOutputStream.DEFLATED);

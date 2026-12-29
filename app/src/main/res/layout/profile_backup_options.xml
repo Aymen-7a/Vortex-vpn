@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<com.google.android.material.checkbox.MaterialCheckBox
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/profile_backup_credentials"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:paddingHorizontal="8dp"
+    android:layout_marginHorizontal="20dp"
+    android:minHeight="48dp"
+    android:checked="true"
+    android:text="@string/profile_backup_credentials" />

@@ -30,8 +30,6 @@ import java.util.List;
 import com.github.vortexvpn.R;
 import com.github.vortexvpn.database.AppDatabase;
 import com.github.vortexvpn.database.Proxy;
-import com.github.vortexvpn.database.ProxyDao;
-import com.github.vortexvpn.service.VortexVpnService;
 import com.github.vortexvpn.tunnel.VortexTunnelSettings;
 import com.github.vortexvpn.ui.BlackBackground;
 import com.github.vortexvpn.ui.NonFilterableArrayAdapter;
@@ -40,8 +38,7 @@ import com.github.vortexvpn.xrayconfig.SshSettings;
 
 public class SshActivity extends AppCompatActivity {
 
-    private String label;
-    private String subscription;
+    private ProfileFields profileFields;
     private boolean inline;
 
     private Chip chipPayload;
@@ -59,6 +56,7 @@ public class SshActivity extends AppCompatActivity {
     private AutoCompleteTextView spinnerTlsVersion;
     private MaterialSwitch switchAllowInsecure;
 
+    private MaterialSwitch switchMux;
     private MaterialSwitch switchFragment;
     private LinearLayout layoutFragmentFields;
     private TextInputEditText editFragPackets;
@@ -66,11 +64,9 @@ public class SshActivity extends AppCompatActivity {
     private TextInputEditText editFragInterval;
     private MaterialSwitch switchFragPayload;
 
-    private TextInputEditText editProfileLabel;
     private TextInputEditText editSshHostPort;
     private TextInputEditText editSshUsername;
     private TextInputEditText editSshPassword;
-    private String initialLoadedConfig = null;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -85,24 +81,13 @@ public class SshActivity extends AppCompatActivity {
             return insets;
         });
 
-        label = getIntent().getStringExtra("LABEL");
-        subscription = getIntent().getStringExtra("SUBSCRIPTION");
-        String config = getIntent().getStringExtra("CONFIG");
+        profileFields = new ProfileFields(this, "SSH");
+        if (isFinishing()) return;
+        String config = profileFields.config;
         inline = getIntent().getBooleanExtra("INLINE", false);
 
-        if (!inline && label != null && subscription != null) {
-            try {
-                Proxy fresh = AppDatabase.getInstance().proxyDao().find(label, subscription);
-                if (fresh != null && fresh.config != null && !fresh.config.isEmpty()) {
-                    config = fresh.config;
-                }
-            } catch (Exception ignored) {
-            }
-        }
-        initialLoadedConfig = config;
-
         if (getSupportActionBar() != null) {
-            getSupportActionBar().setTitle(label != null && !label.isEmpty() ? label : "SSH");
+            getSupportActionBar().setTitle("SSH");
             getSupportActionBar().setDisplayHomeAsUpEnabled(true);
         }
 
@@ -121,10 +106,11 @@ public class SshActivity extends AppCompatActivity {
         spinnerTlsVersion = findViewById(R.id.spinner_tls_version);
         switchAllowInsecure = findViewById(R.id.switch_allow_insecure);
         if (switchAllowInsecure != null) {
-            switchAllowInsecure.setChecked(true);
+            switchAllowInsecure.setChecked(false);
             switchAllowInsecure.setVisibility(View.VISIBLE);
         }
 
+        switchMux = TransportOptions.bindMux(this, true);
         switchFragment = findViewById(R.id.switch_fragment);
         layoutFragmentFields = findViewById(R.id.layout_fragment_fields);
         editFragPackets = findViewById(R.id.edit_frag_packets);
@@ -140,26 +126,6 @@ public class SshActivity extends AppCompatActivity {
         editFragInterval = findViewById(R.id.edit_frag_interval);
         switchFragPayload = findViewById(R.id.switch_frag_payload);
 
-        if (switchFragment != null) {
-            switchFragment.setOnCheckedChangeListener((btn, isChecked) -> {
-                if (editFragPackets != null && (editFragPackets.getText() == null || editFragPackets.getText().toString().trim().isEmpty())) {
-                    editFragPackets.setText("tlshello");
-                }
-                if (layoutFragmentFields != null) {
-                    layoutFragmentFields.setVisibility(isChecked ? View.VISIBLE : View.GONE);
-                }
-            });
-        }
-
-        editProfileLabel = findViewById(R.id.edit_profile_label);
-        if (editProfileLabel != null) {
-            if (inline) {
-                View layoutLabel = findViewById(R.id.layout_profile_label);
-                if (layoutLabel != null) layoutLabel.setVisibility(View.GONE);
-            } else {
-                editProfileLabel.setText(label != null ? label : "SSH");
-            }
-        }
         editSshHostPort = findViewById(R.id.edit_ssh_host_port);
         editSshUsername = findViewById(R.id.edit_ssh_username);
         editSshPassword = findViewById(R.id.edit_ssh_password);
@@ -186,6 +152,7 @@ public class SshActivity extends AppCompatActivity {
                 }
                 if (outbound.vortexTunnel != null) {
                     outbound.vortexTunnel.normalizeAndMigrate();
+                    switchMux.setChecked(outbound.vortexTunnel.mux);
                     chipPayload.setChecked(outbound.vortexTunnel.usePayload);
                     if (chipProxy != null) {
                         chipProxy.setChecked(outbound.vortexTunnel.useProxy);
@@ -222,6 +189,8 @@ public class SshActivity extends AppCompatActivity {
                 }
             }
         }
+        TransportOptions.bind(switchFragment, switchFragPayload, layoutFragmentFields, editFragPackets);
+        profileFields.rememberControls(null);
     }
 
     private void updateTunnelCardVisibility() {
@@ -229,16 +198,14 @@ public class SshActivity extends AppCompatActivity {
         boolean useProxy = chipProxy != null && chipProxy.isChecked();
         boolean useTls = chipTls != null && chipTls.isChecked();
         if (cardTunnel != null) {
-            cardTunnel.setVisibility(View.VISIBLE);
+            cardTunnel.setVisibility((usePayload || useProxy || useTls) ? View.VISIBLE : View.GONE);
         }
         layoutPayloadFields.setVisibility(usePayload ? View.VISIBLE : View.GONE);
         if (layoutProxyFields != null) {
             layoutProxyFields.setVisibility(useProxy ? View.VISIBLE : View.GONE);
         }
         layoutTlsFields.setVisibility(useTls ? View.VISIBLE : View.GONE);
-        if (switchFragPayload != null) {
-            switchFragPayload.setVisibility(usePayload ? View.VISIBLE : View.GONE);
-        }
+        TransportOptions.update(this, usePayload, switchFragment, switchFragPayload);
     }
 
     private Proxy pendingShareProxy = null;
@@ -255,24 +222,6 @@ public class SshActivity extends AppCompatActivity {
     public boolean onOptionsItemSelected(@NonNull MenuItem item) {
         if (item.getItemId() == android.R.id.home) {
             finish();
-            return true;
-        } else if (item.getItemId() == R.id.rename_profile) {
-            if (!inline) {
-                com.github.vortexvpn.database.ProfileRenameHelper.showRenameDialog(
-                        this,
-                        label,
-                        subscription,
-                        newName -> {
-                            label = newName;
-                            if (getSupportActionBar() != null) {
-                                getSupportActionBar().setTitle(label);
-                            }
-                            if (editProfileLabel != null) {
-                                editProfileLabel.setText(label);
-                            }
-                        }
-                );
-            }
             return true;
         } else if (item.getItemId() == R.id.save) {
             saveConfig();
@@ -360,7 +309,7 @@ public class SshActivity extends AppCompatActivity {
     private Proxy buildSshProxySnapshot() {
         String hostPort = editSshHostPort.getText() != null ? editSshHostPort.getText().toString().trim() : "";
         if (!ProxyActivity.isValidHostPortSpec(hostPort)) {
-            editSshHostPort.setError("Valid Host:Port is required");
+            editSshHostPort.setError(getString(R.string.editor_port_required));
             Toast.makeText(this, R.string.ssh_host_port, Toast.LENGTH_SHORT).show();
             return null;
         }
@@ -379,12 +328,12 @@ public class SshActivity extends AppCompatActivity {
             String fragInt = editFragInterval.getText() != null ? editFragInterval.getText().toString().trim() : "";
             if (!ProxyActivity.validateFragmentPackets(editFragPackets)) return null;
             if (!ProxyActivity.isValidNumericRange(fragLen, 1, 16384)) {
-                editFragLength.setError("Invalid range (e.g. 50-100)");
+                editFragLength.setError(getString(R.string.editor_length_invalid));
                 return null;
             }
             editFragLength.setError(null);
             if (!ProxyActivity.isValidNumericRange(fragInt, 0, 5000)) {
-                editFragInterval.setError("Invalid interval in ms (e.g. 10-20)");
+                editFragInterval.setError(getString(R.string.editor_interval_invalid));
                 return null;
             }
             editFragInterval.setError(null);
@@ -408,6 +357,7 @@ public class SshActivity extends AppCompatActivity {
         vt.sni = editSni.getText() != null ? editSni.getText().toString().trim() : "";
         vt.tlsVersion = spinnerTlsVersion.getText() != null ? spinnerTlsVersion.getText().toString() : "Default";
         vt.allowInsecure = switchAllowInsecure == null || switchAllowInsecure.isChecked();
+        vt.mux = switchMux.isChecked();
         vt.fragmentEnabled = fragmentEnabled;
         String fragPackets = (editFragPackets != null && editFragPackets.getText() != null)
                 ? editFragPackets.getText().toString().trim() : "";
@@ -418,60 +368,23 @@ public class SshActivity extends AppCompatActivity {
                 ? editFragInterval.getText().toString().trim() : "10-20";
         vt.payloadFragmentation = usePayload && switchFragPayload != null && switchFragPayload.isChecked();
 
-        if (vt.hasAnyConfiguredValues() || !vt.allowInsecure) {
+        if (vt.hasAnyConfiguredValues() || vt.mux || !vt.allowInsecure) {
             outbound.vortexTunnel = vt;
         } else {
             outbound.vortexTunnel = null;
         }
 
         Gson gson = new GsonBuilder().setPrettyPrinting().create();
-        Proxy proxy = new Proxy();
-        proxy.subscription = subscription != null ? subscription : "none";
-        proxy.label = label != null && !label.isEmpty() ? label : "SSH";
-        proxy.protocol = "ssh";
-        proxy.config = gson.toJson(outbound);
-        return proxy;
+        return profileFields.draft(outbound.protocol, gson.toJson(outbound));
     }
 
     private void saveConfig() {
-        if (!inline && editProfileLabel != null && editProfileLabel.getText() != null) {
-            String newLabel = editProfileLabel.getText().toString().trim();
-            if (newLabel.isEmpty()) {
-                editProfileLabel.setError(getString(R.string.conflict_label));
-                return;
-            }
-            if (!newLabel.equals(label)) {
-                boolean ok = com.github.vortexvpn.database.ProfileRenameHelper.renameProfile(
-                        this, label, newLabel, subscription
-                );
-                if (!ok) {
-                    editProfileLabel.setError(getString(R.string.conflict_label));
-                    Toast.makeText(this, R.string.conflict_label, Toast.LENGTH_SHORT).show();
-                    return;
-                }
-                label = newLabel;
-            }
-            editProfileLabel.setError(null);
-        }
-
         Proxy snapshot = buildSshProxySnapshot();
         if (snapshot == null) return;
         String json = snapshot.config;
 
         if (!inline) {
-            ProxyDao proxyDao = AppDatabase.getInstance().proxyDao();
-            boolean configChanged = initialLoadedConfig == null || !initialLoadedConfig.trim().equals(json.trim());
-            if (proxyDao.exists(label, subscription) > 0) {
-                if (configChanged) {
-                    proxyDao.updateConfig(label, subscription, json);
-                }
-            } else {
-                proxyDao.add(snapshot);
-                configChanged = true;
-            }
-            if (configChanged) {
-                VortexVpnService.markConfigStaleIfProfileActive(this, label, subscription);
-            }
+            if (!profileFields.save(snapshot)) return;
         } else {
             Intent intent = new Intent();
             intent.putExtra("CONFIG", json);

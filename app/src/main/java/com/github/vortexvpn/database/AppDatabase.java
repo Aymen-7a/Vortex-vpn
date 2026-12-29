@@ -19,7 +19,7 @@ import java.util.concurrent.Executors;
  * - Executes startup outbound seeding on a background IO pool ({@link #DB_IO_EXECUTOR}) while UI
  *   ViewModels/Fragments (`HomeViewModel`, `ProxiesFragment2`) query on {@code Dispatchers.IO}.
  */
-@Database(entities = {Proxy.class, Subscription.class}, version = 3, exportSchema = false)
+@Database(entities = {Proxy.class, Subscription.class}, version = 4, exportSchema = false)
 public abstract class AppDatabase extends RoomDatabase {
 
     private static volatile AppDatabase instance;
@@ -47,6 +47,13 @@ public abstract class AppDatabase extends RoomDatabase {
         }
     };
 
+    public static final Migration MIGRATION_3_4 = new Migration(3, 4) {
+        @Override
+        public void migrate(@NonNull SupportSQLiteDatabase db) {
+            db.execSQL("ALTER TABLE proxy ADD COLUMN note TEXT");
+        }
+    };
+
     public static AppDatabase getInstance() {
         return instance;
     }
@@ -70,7 +77,7 @@ public abstract class AppDatabase extends RoomDatabase {
                 .setQueryCallback((s, list) -> {
                 }, Executors.newSingleThreadExecutor())
                 .allowMainThreadQueries()
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                 .build();
 
         setInstance(db);

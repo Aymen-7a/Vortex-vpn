@@ -382,6 +382,7 @@ public class ImportManager {
         copy.protocol = p.protocol;
         copy.subscription = p.subscription;
         copy.config = p.config;
+        copy.note = p.note;
         return copy;
     }
 }

@@ -41,8 +41,6 @@ import com.github.vortexvpn.R;
 import com.github.vortexvpn.Utils;
 import com.github.vortexvpn.database.AppDatabase;
 import com.github.vortexvpn.database.Proxy;
-import com.github.vortexvpn.database.ProxyDao;
-import com.github.vortexvpn.service.VortexVpnService;
 import com.github.vortexvpn.tunnel.VortexTunnelSettings;
 import com.github.vortexvpn.tunnel.LocalTunnelEngine;
 import com.github.vortexvpn.tunnel.V2RayPayload;
@@ -74,8 +72,7 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
 
     protected ProxyEditTextAdapter adapter;
 
-    private String label;
-    private String subscription;
+    private ProfileFields profileFields;
     private boolean inline;
 
     private String xhttpDownload = "";
@@ -99,6 +96,7 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
     private MaterialSwitch switchAllowInsecure;
 
     private MaterialSwitch switchMux;
+    private MuxSettings importedMux;
 
     private MaterialSwitch switchFragment;
     private LinearLayout layoutFragmentFields;
@@ -115,7 +113,6 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
     // The security switch may temporarily hide a native TLS draft.
     private final LinkedHashMap<String, String> tlsDrafts = new LinkedHashMap<>();
     private GRPCSettings originalGrpcSettings;
-    private String initialLoadedConfig = null;
     private Proxy pendingShareProxy = null;
     private boolean pendingShareIncludeCreds = true;
     private com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy pendingSharePolicy = null;
@@ -134,25 +131,22 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
             return insets;
         });
 
-        label = getIntent().getStringExtra("LABEL");
-        subscription = getIntent().getStringExtra("SUBSCRIPTION");
-        String config = getIntent().getStringExtra("CONFIG");
+        profileFields = new ProfileFields(this, getProtocolName());
+        if (isFinishing()) return;
+        String config = profileFields.config;
         inline = getIntent().getBooleanExtra("INLINE", false);
 
-        // Always load the freshest persisted configuration from Room when not inline
-        if (!inline && label != null && subscription != null) {
-            try {
-                Proxy fresh = AppDatabase.getInstance().proxyDao().find(label, subscription);
-                if (fresh != null && fresh.config != null && !fresh.config.isEmpty()) {
-                    config = fresh.config;
-                }
-            } catch (Exception e) {
-                Log.w(TAG, "Could not query fresh config from DB, falling back to intent extra");
-            }
-        }
-
         if (getSupportActionBar() != null) {
-            getSupportActionBar().setTitle(label);
+            getSupportActionBar().setTitle(switch (getProtocolName()) {
+                case "vmess" -> "VMess";
+                case "trojan" -> "Trojan";
+                case "wireguard" -> "WireGuard";
+                case "shadowsocks" -> "Shadowsocks";
+                case "hysteria" -> "Hysteria";
+                case "socks" -> "SOCKS5";
+                case "xhttpstream" -> "XHTTP";
+                default -> getProtocolName().toUpperCase(java.util.Locale.ROOT);
+            });
             getSupportActionBar().setDisplayHomeAsUpEnabled(true);
         }
 
@@ -166,25 +160,19 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
         recyclerView.setItemAnimator(null);
 
         // initialize inputs
-        if (!inline) {
-            adapter.addInput("PROFILE_LABEL", getString(R.string.label), label != null ? label : "");
-        }
-        adapter.addGroupTitle("GROUP_PROXY", "Proxy settings");
+        adapter.addGroupTitle("GROUP_PROXY", getString(R.string.editor_proxy_title));
         initializeInputs(adapter);
         if (hasStreamSettings()) {
-            adapter.addGroupTitle("GROUP_NETWORK", "Transport");
+            adapter.addGroupTitle("GROUP_NETWORK", getString(R.string.editor_transport_title));
             adapter.addInput("NETWORK", "Network", Arrays.asList("tcp", "ws", "httpupgrade", "xhttp", "hysteria", "grpc", "kcp"));
             adapter.addInputAfter("NETWORK", "NETWORK_TCP_HEADER", "TCP Header", Arrays.asList("none", "http"));
-            adapter.addGroupTitle("GROUP_SECURITY", "Security");
+            adapter.addGroupTitle("GROUP_SECURITY", getString(R.string.editor_security_title));
             adapter.addInput("SECURITY", "Security", Arrays.asList("none", "tls", "reality"));
         } else {
             if (cardMethod != null) cardMethod.setVisibility(View.GONE);
             if (cardTunnel != null) cardTunnel.setVisibility(View.GONE);
         }
-        adapter.addGroupTitle("GROUP_MUX", "Multiplex");
-        adapter.addInput("MUX_ENABLED", "Multiplex", Arrays.asList("disabled", "enabled"));
-
-        adapter.addGroupTitle("GROUP_FINALMASK", "Finalmask");
+        adapter.addGroupTitle("GROUP_FINALMASK", getString(R.string.editor_advanced_title));
         adapter.addTextAreaInput("FINALMASK", "Finalmask JSON", "");
 
         adapter.setOnInputChangedListener((k, v) -> onInputChanged(adapter, k, v));
@@ -200,8 +188,9 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                     adapter.setValue(k, v);
                 });
             }
-            initialLoadedConfig = new GsonBuilder().setPrettyPrinting().create().toJson(buildOutboundConfig(this.adapter));
         }
+        TransportOptions.bind(switchFragment, switchFragPayload, layoutFragmentFields, editFragPackets);
+        profileFields.rememberControls(() -> xhttpDownload);
     }
 
     private void bindTunnelViews() {
@@ -222,7 +211,7 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
         spinnerTlsVersion = findViewById(R.id.spinner_tls_version);
         switchAllowInsecure = findViewById(R.id.switch_allow_insecure);
         if (switchAllowInsecure != null) {
-            switchAllowInsecure.setChecked(true);
+            switchAllowInsecure.setChecked(false);
             switchAllowInsecure.setVisibility(View.VISIBLE);
             switchAllowInsecure.setOnCheckedChangeListener((btn, isChecked) -> {
                 if (syncingTlsControls || adapter == null || separateProxyTls()) return;
@@ -237,8 +226,7 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
             });
         }
 
-        switchMux = findViewById(R.id.switch_mux);
-
+        switchMux = TransportOptions.bindMux(this, hasStreamSettings() && !(this instanceof XHttpStreamActivity));
         switchFragment = findViewById(R.id.switch_fragment);
         layoutFragmentFields = findViewById(R.id.layout_fragment_fields);
         editFragPackets = findViewById(R.id.edit_frag_packets);
@@ -263,12 +251,6 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
         }
         chipTls.setOnCheckedChangeListener((btn, isChecked) -> updateTunnelCardVisibility());
 
-        switchFragment.setOnCheckedChangeListener((btn, isChecked) -> {
-            if (editFragPackets != null && (editFragPackets.getText() == null || editFragPackets.getText().toString().trim().isEmpty())) {
-                editFragPackets.setText("tlshello");
-            }
-            layoutFragmentFields.setVisibility(isChecked ? View.VISIBLE : View.GONE);
-        });
         updateTunnelCardVisibility();
     }
 
@@ -278,16 +260,14 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
         boolean useTls = chipTls != null && chipTls.isChecked();
 
         if (cardTunnel != null) {
-            cardTunnel.setVisibility(hasStreamSettings() ? View.VISIBLE : View.GONE);
+            cardTunnel.setVisibility(hasStreamSettings() && (usePayload || useProxy || useTls) ? View.VISIBLE : View.GONE);
         }
         layoutPayloadFields.setVisibility(usePayload ? View.VISIBLE : View.GONE);
         if (layoutProxyFields != null) {
             layoutProxyFields.setVisibility(useProxy ? View.VISIBLE : View.GONE);
         }
         layoutTlsFields.setVisibility(useTls ? View.VISIBLE : View.GONE);
-        if (switchFragPayload != null) {
-            switchFragPayload.setVisibility(usePayload ? View.VISIBLE : View.GONE);
-        }
+        TransportOptions.update(this, usePayload, switchFragment, switchFragPayload);
     }
 
     /**
@@ -301,24 +281,6 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
     public boolean onOptionsItemSelected(@NonNull MenuItem item) {
         if (item.getItemId() == android.R.id.home) {
             finish();
-        } else if (item.getItemId() == R.id.rename_profile) {
-            if (!inline) {
-                com.github.vortexvpn.database.ProfileRenameHelper.showRenameDialog(
-                        this,
-                        label,
-                        subscription,
-                        newName -> {
-                            label = newName;
-                            if (getSupportActionBar() != null) {
-                                getSupportActionBar().setTitle(label);
-                            }
-                            if (adapter != null && adapter.exists("PROFILE_LABEL")) {
-                                adapter.setValue("PROFILE_LABEL", label);
-                            }
-                        }
-                );
-            }
-            return true;
         } else if (item.getItemId() == R.id.save) {
 
             // save
@@ -328,33 +290,8 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                 String json = gson.toJson(outbound);
 
                 if (!inline) {
-                    if (adapter.exists("PROFILE_LABEL")) {
-                        String editedLabel = adapter.getValue("PROFILE_LABEL").trim();
-                        if (!editedLabel.isEmpty() && !editedLabel.equals(label)) {
-                            com.github.vortexvpn.database.ProfileRenameHelper.renameProfile(
-                                    this, label, editedLabel, subscription
-                            );
-                            label = editedLabel;
-                        }
-                    }
-                    ProxyDao proxyDao = AppDatabase.getInstance().proxyDao();
-                    boolean configChanged = initialLoadedConfig == null || !initialLoadedConfig.trim().equals(json.trim());
-                    if (proxyDao.exists(label, subscription) > 0) {
-                        if (configChanged) {
-                            proxyDao.updateConfig(label, subscription, json);
-                        }
-                    } else {
-                        Proxy proxy = new Proxy();
-                        proxy.subscription = subscription;
-                        proxy.label = label;
-                        proxy.config = json;
-                        proxy.protocol = getProtocolName();
-                        proxyDao.add(proxy);
-                        configChanged = true;
-                    }
-
-                    if (configChanged) {
-                        VortexVpnService.markConfigStaleIfProfileActive(this, label, subscription);
+                    if (!profileFields.save(profileFields.draft(getProtocolName(), json))) {
+                        return true;
                     }
                 } else {
                     Intent intent = new Intent();
@@ -371,11 +308,7 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                 Gson gson = new GsonBuilder().setPrettyPrinting().create();
                 String json = gson.toJson(outbound);
 
-                Proxy snapshot = new Proxy();
-                snapshot.label = label != null && !label.isEmpty() ? label : getProtocolName();
-                snapshot.subscription = subscription != null && !subscription.isEmpty() ? subscription : "none";
-                snapshot.protocol = getProtocolName();
-                snapshot.config = json;
+                Proxy snapshot = profileFields.draft(getProtocolName(), json);
 
                 com.github.vortexvpn.ui.ShareUiHelper.showShareProfileDialog(
                         this,
@@ -451,13 +384,13 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                 String fragInt = editFragInterval.getText() != null ? editFragInterval.getText().toString().trim() : "";
                 if (!validateFragmentPackets(editFragPackets)) valid = false;
                 if (!isValidNumericRange(fragLen, 1, 16384)) {
-                    editFragLength.setError("Invalid range (e.g. 50-100)");
+                    editFragLength.setError(getString(R.string.editor_length_invalid));
                     valid = false;
                 } else {
                     editFragLength.setError(null);
                 }
                 if (!isValidNumericRange(fragInt, 0, 5000)) {
-                    editFragInterval.setError("Invalid interval in ms (e.g. 10-20)");
+                    editFragInterval.setError(getString(R.string.editor_interval_invalid));
                     valid = false;
                 } else {
                     editFragInterval.setError(null);
@@ -564,17 +497,6 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
     }
 
     protected boolean validateField(String key, String value) {
-        if ("PROFILE_LABEL".equals(key)) {
-            if (value == null || value.trim().isEmpty()) {
-                return false;
-            }
-            String trimmed = value.trim();
-            if (label != null && trimmed.equals(label)) {
-                return true;
-            }
-            String sub = subscription != null ? subscription : "none";
-            return AppDatabase.getInstance().proxyDao().exists(trimmed, sub) == 0;
-        }
         if (key.equals("NETWORK_XHTTP_EXTRA_DOWNLOAD_BTN") && adapter.getValue("NETWORK_XHTTP_EXTRA_SEPARATE_DOWNLOAD").equals("True")) {
             return !xhttpDownload.isEmpty();
         }
@@ -584,8 +506,6 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                 return !value.isEmpty();
             case "NETWORK_XHTTP_EXTRA_DOWNLOAD_PORT":
                 return Utils.isValidPort(value);
-            case "MUX_XUDP_CONCURRENCY":
-            case "MUX_CONCURRENCY":
             case "NETWORK_HYSTERIA_HOP_INTERVAL":
             case "NETWORK_KCP_UPLINK":
             case "NETWORK_KCP_DOWNLINK":
@@ -701,7 +621,7 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
             vt.fragmentInterval = editFragInterval.getText() != null ? editFragInterval.getText().toString().trim() : "10-20";
             vt.payloadFragmentation = usePayload && switchFragPayload != null && switchFragPayload.isChecked();
 
-            if (vt.hasAnyConfiguredValues() || !vt.allowInsecure) {
+            if (vt.hasAnyConfiguredValues() || vt.mux || !vt.allowInsecure) {
                 outbound.vortexTunnel = vt;
             } else {
                 outbound.vortexTunnel = null;
@@ -906,19 +826,16 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
             }
         }
 
-        if ("enabled".equals(this.adapter.getValue("MUX_ENABLED"))) {
-            outbound.mux = new MuxSettings();
-            outbound.mux.enabled = true;
-            outbound.mux.concurrency = Integer.parseInt(adapter.getValue("MUX_CONCURRENCY"));
-            outbound.mux.xudpConcurrency = Integer.parseInt(adapter.getValue("MUX_XUDP_CONCURRENCY"));
-            outbound.mux.xudpProxyUDP443 = adapter.getValue("MUX_XUDP_PROXY_UDP443");
-        }
+        // Preserve the imported legacy object for export. The live Mux control
+        // belongs only to vortexTunnel; the engine ignores legacy multiplexing.
+        outbound.mux = importedMux;
 
         return outbound;
     }
 
     protected LinkedHashMap<String, String> decodeOutboundConfig(Outbound<T> outbound) {
         LinkedHashMap<String, String> initials = new LinkedHashMap<>();
+        importedMux = outbound.mux;
 
         if (outbound.streamSettings != null && outbound.streamSettings.finalmask != null) {
             initials.put("FINALMASK", new GsonBuilder().setPrettyPrinting().create().toJson(outbound.streamSettings.finalmask));
@@ -1121,15 +1038,6 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
             }
         } else {
             initials.put("SECURITY", "none");
-        }
-
-        if (outbound.mux != null && outbound.mux.enabled) {
-            initials.put("MUX_ENABLED", "enabled");
-            initials.put("MUX_CONCURRENCY", String.valueOf(outbound.mux.concurrency));
-            initials.put("MUX_XUDP_CONCURRENCY", String.valueOf(outbound.mux.xudpConcurrency));
-            initials.put("MUX_XUDP_PROXY_UDP443", outbound.mux.xudpProxyUDP443);
-        } else {
-            initials.put("MUX_ENABLED", "disabled");
         }
 
         return initials;
@@ -1462,17 +1370,6 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                     adapter.addInputAfter("NETWORK_XHTTP_EXTRA_XMUX", "NETWORK_XHTTP_EXTRA_XMUX_C_MAX_REUSE_TIMES", "XMUX cMaxReuseTimes", "0");
                     adapter.addInputAfter("NETWORK_XHTTP_EXTRA_XMUX", "NETWORK_XHTTP_EXTRA_XMUX_MAX_CONNECTIONS", "XMUX maxConnections", "0");
                     adapter.addInputAfter("NETWORK_XHTTP_EXTRA_XMUX", "NETWORK_XHTTP_EXTRA_XMUX_MAX_CONCURRENCY", "XMUX maxConcurrency", "1-1");
-                }
-                break;
-
-            case "MUX_ENABLED":
-                adapter.removeInput("MUX_CONCURRENCY");
-                adapter.removeInput("MUX_XUDP_CONCURRENCY");
-                adapter.removeInput("MUX_XUDP_PROXY_UDP443");
-                if (value.equals("enabled")) {
-                    adapter.addInputAfter("MUX_ENABLED", "MUX_XUDP_PROXY_UDP443", "XUDP Proxy UDP 443", List.of("reject", "skip"));
-                    adapter.addInputAfter("MUX_ENABLED", "MUX_XUDP_CONCURRENCY", "XUDP Concurrency", "16");
-                    adapter.addInputAfter("MUX_ENABLED", "MUX_CONCURRENCY", "Mux Concurrency", "4");
                 }
                 break;
 

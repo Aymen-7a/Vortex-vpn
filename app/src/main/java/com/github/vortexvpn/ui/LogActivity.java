@@ -66,13 +66,7 @@ public class LogActivity extends AppCompatActivity implements VortexLogManager.L
     }
 
     private void renderAllLogs() {
-        String allText = VortexLogManager.getAllLogsAsText();
-        if (allText.isEmpty()) {
-            textLogs.setText(R.string.no_logs_yet);
-        } else {
-            textLogs.setText(allText);
-            scrollLogs.post(() -> scrollLogs.fullScroll(View.FOCUS_DOWN));
-        }
+        ConnectionLog.render(textLogs, scrollLogs);
     }
 
     @Override
@@ -82,7 +76,7 @@ public class LogActivity extends AppCompatActivity implements VortexLogManager.L
 
     @Override
     public void onLogsCleared() {
-        textLogs.setText(R.string.no_logs_yet);
+        renderAllLogs();
     }
 
     @Override

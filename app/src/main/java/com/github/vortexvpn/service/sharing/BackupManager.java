@@ -5,6 +5,7 @@ import android.content.Context;
 import org.apache.commons.io.FileUtils;
 
 import java.io.File;
+import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -99,11 +100,15 @@ public class BackupManager {
             OutputStream outputStream
     ) throws ShareException {
         SharePayload payload = buildBackupPayload(context, selectedProxies, options);
-        VortexFileCodec.encodeToStream(
-                context,
-                payload,
-                options != null ? options.securityPolicy : null,
-                outputStream
-        );
+        // Finish validating the archive before writing any bytes to the chosen document.
+        byte[] bytes = VortexFileCodec.encodeToBytes(context, payload,
+                options != null ? options.securityPolicy : null);
+        try {
+            outputStream.write(bytes);
+        } catch (IOException e) {
+            throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Could not write backup", e);
+        } finally {
+            VortexCryptoEngine.zeroize(bytes);
+        }
     }
 }

@@ -2,33 +2,26 @@ package com.github.vortexvpn.ui.ui.theme
 
 import androidx.compose.material3.Typography
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
-// Set of Material typography styles to start with
+// System glyphs preserve Arabic shaping. Keep tracking neutral in mixed-script labels.
+private fun type(size: Int, line: Int, weight: FontWeight = FontWeight.Normal) = TextStyle(
+    fontWeight = weight,
+    fontSize = size.sp,
+    lineHeight = line.sp,
+    letterSpacing = 0.sp
+)
+
 val Typography = Typography(
-    bodyLarge = TextStyle(
-        fontFamily = FontFamily.Default,
-        fontWeight = FontWeight.Normal,
-        fontSize = 16.sp,
-        lineHeight = 24.sp,
-        letterSpacing = 0.5.sp
-    )
-    /* Other default text styles to override
-    titleLarge = TextStyle(
-        fontFamily = FontFamily.Default,
-        fontWeight = FontWeight.Normal,
-        fontSize = 22.sp,
-        lineHeight = 28.sp,
-        letterSpacing = 0.sp
-    ),
-    labelSmall = TextStyle(
-        fontFamily = FontFamily.Default,
-        fontWeight = FontWeight.Medium,
-        fontSize = 11.sp,
-        lineHeight = 16.sp,
-        letterSpacing = 0.5.sp
-    )
-    */
+    headlineSmall = type(24, 34, FontWeight.SemiBold),
+    titleLarge = type(21, 30, FontWeight.SemiBold),
+    titleMedium = type(17, 26, FontWeight.SemiBold),
+    titleSmall = type(15, 23, FontWeight.Medium),
+    bodyLarge = type(16, 25),
+    bodyMedium = type(14, 22),
+    bodySmall = type(13, 20),
+    labelLarge = type(14, 22, FontWeight.SemiBold),
+    labelMedium = type(12, 19, FontWeight.Medium),
+    labelSmall = type(11, 17, FontWeight.Medium)
 )

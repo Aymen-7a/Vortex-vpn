@@ -31,11 +31,12 @@ public class MainActivity extends AppCompatActivity {
 
         EdgeToEdge.enable(this);
         setContentView(R.layout.activity_main);
+        getLifecycle().addObserver(new ConnectionUi(this));
 
         ActionBar actionBar = getSupportActionBar();
 
         // request notification permission
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+        if (savedInstanceState == null && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 ActivityCompat.requestPermissions(
                         this,
@@ -60,6 +61,14 @@ public class MainActivity extends AppCompatActivity {
         }
 
         BottomNavigationView navigationView = findViewById(R.id.navView);
+        if (savedInstanceState != null) {
+            MenuItem selected = navigationView.getMenu().findItem(currentNavId);
+            if (selected != null) {
+                selected.setChecked(true);
+                if (actionBar != null) actionBar.setTitle(currentNavId == R.id.home
+                        ? getString(R.string.app_name) : selected.getTitle());
+            }
+        }
         navigationView.setOnItemSelectedListener(item -> {
             int itemId = item.getItemId();
             if (itemId == currentNavId && getSupportFragmentManager().findFragmentById(R.id.nav_host_fragment) != null) {
@@ -86,7 +95,8 @@ public class MainActivity extends AppCompatActivity {
                 currentNavId = itemId;
                 getSupportFragmentManager()
                         .beginTransaction()
-                        .setCustomAnimations(R.anim.m3_fade_through_in, R.anim.m3_fade_through_out)
+                        .setReorderingAllowed(true)
+                        .setCustomAnimations(R.anim.vortex_page_enter, R.anim.vortex_page_exit)
                         .replace(R.id.nav_host_fragment, fragment)
                         .commit();
                 if (actionBar != null && titleRes != 0) {
