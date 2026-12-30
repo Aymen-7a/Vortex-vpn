@@ -231,6 +231,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     private volatile int selectedOpenVpnSlot = -1;
     private volatile SshTunnelEngine selectedSsh;
     private volatile boolean allowSelectedNotices;
+    private volatile long activeProtectedExpiryMillis;
     private volatile ConnectionNotices connectionNotices;
     private volatile ErrorCode setupFailure;
     private volatile long sessionGeneration;
@@ -821,6 +822,13 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             if (userRequestedDisconnect) {
                 return;
             }
+            if (vpnState != VPNState.DISCONNECTED && activeProtectedProfileExpired()) {
+                setupFailure = ErrorCode.PROTECTED_PROFILE_EXPIRED;
+                VortexLogManager.logError("VPN", setupFailure, "");
+                sendMessage(MyApplication.getLocalizedString(this, R.string.protected_profile_expired));
+                updateCommand(Command.DISCONNECT);
+                return;
+            }
 
             if (isAirplaneModePaused || isAirplaneModeActive(this)) {
                 if (vpnState != VPNState.DISCONNECTED && !isAirplaneModePaused) {
@@ -1081,7 +1089,8 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         }
 
         SshTunnelEngine ssh = selectedSsh;
-        if (ssh != null && ssh.failure() == ErrorCode.SSH_AUTH_REJECTED) {
+        if (ssh != null && (ssh.failure() == ErrorCode.SSH_AUTH_REJECTED
+                || ssh.failure() == ErrorCode.SSH_HOST_KEY_MISMATCH)) {
             handleAuthOrVerificationFailure("SSH session ended");
             return;
         }
@@ -1698,12 +1707,12 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     }
 
     private ConnectionNotices selectedNotices() {
-        if (!allowSelectedNotices) return null;
+        if (!allowSelectedNotices || VortexLogManager.isProtectedSession()) return null;
         SshTunnelEngine ssh = selectedSsh;
         CharSequence banner = ssh == null ? "" : ssh.getDisplayNotice();
         CharSequence proxy = "";
         for (LocalTunnelEngine relay : selectedRelays) {
-            proxy = relay.getVerifiedProxyDisplayNotice();
+            proxy = relay.getVerifiedProxyDisplayNotice(ssh);
             if (proxy.length() != 0) break;
         }
         if (banner.length() == 0 && proxy.length() == 0) return null;
@@ -1946,6 +1955,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         OpenVpnTunnelEngine ovpn = selectedOpenVpn;
         if (ovpn != null) ovpn.stop();
         allowSelectedNotices = false;
+        activeProtectedExpiryMillis = 0L;
         connectionNotices = null;
         VortexLogManager.endServerMessage();
         selectedRelays = Collections.emptyList();
@@ -2083,6 +2093,10 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                                 }
                                 isAirplaneModePaused = false;
                                 isWaitingForCellularNetwork = false;
+                                if (activeProtectedProfileExpired()) {
+                                    handleAuthOrVerificationFailure("Protected profile expired");
+                                    return;
+                                }
                                 markSelectedRelaysVerified();
                                 reconnectAttempts.set(0);
                                 cancelAutoReconnect();
@@ -2155,6 +2169,10 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                                 }
                                 isAirplaneModePaused = false;
                                 isWaitingForCellularNetwork = false;
+                                if (activeProtectedProfileExpired()) {
+                                    handleAuthOrVerificationFailure("Protected profile expired");
+                                    return;
+                                }
                                 markSelectedRelaysVerified();
                                 reconnectAttempts.set(0);
                                 cancelAutoReconnect();
@@ -2445,7 +2463,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     private void handleAuthOrVerificationFailure(String detail) {
         if (userRequestedDisconnect) return;
         OpenVpnTunnelEngine ovpn = selectedOpenVpn;
-        ErrorCode reason = setupFailure;
+        ErrorCode reason = activeProtectedProfileExpired() ? ErrorCode.PROTECTED_PROFILE_EXPIRED : setupFailure;
         SshTunnelEngine ssh = selectedSsh;
         ErrorCode protocolFailure = ovpn != null ? ovpn.failure() : (ssh != null ? ssh.failure() : null);
         if (protocolFailure != null && (reason == null
@@ -2466,7 +2484,8 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             setConnectionPhase(ConnectionPhase.FAILED);
             setState(VPNState.DISCONNECTED);
             VortexLogManager.logError("VPN", reason, "Connection stopped");
-            sendMessage(reason.name());
+            sendMessage(reason == ErrorCode.PROTECTED_PROFILE_EXPIRED
+                    ? MyApplication.getLocalizedString(this, R.string.protected_profile_expired) : reason.name());
             return;
         }
 
@@ -2498,7 +2517,9 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         try {
             config = buildXrayConfig();
         } catch (RuntimeException | IOException e) {
-            if (e instanceof LocalTunnelEngine.TunnelException) {
+            if (e instanceof com.github.vortexvpn.service.sharing.LockedProfileVault.ProtectedProfileUnavailable blocked) {
+                setupFailure = blocked.expired ? ErrorCode.PROTECTED_PROFILE_EXPIRED : ErrorCode.PROTECTED_PROFILE_UNAVAILABLE;
+            } else if (e instanceof LocalTunnelEngine.TunnelException) {
                 setupFailure = ((LocalTunnelEngine.TunnelException) e).errorCode;
             } else if (setupFailure == null) {
                 setupFailure = ErrorCode.CORE_EXITED;
@@ -2816,6 +2837,35 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         }
     }
 
+    private boolean activeProtectedProfileExpired() {
+        long expiresAt = activeProtectedExpiryMillis;
+        return expiresAt > 0L
+                && com.github.vortexvpn.service.sharing.SecureTimeKeeper.isExpiredReadOnly(this, expiresAt, 0L);
+    }
+
+    private void noteProtectedProfileUse(String configJson) {
+        if (!com.github.vortexvpn.service.sharing.LockedProfileVault.isLockedConfig(configJson)) return;
+        VortexLogManager.setProtectedSessionLogging(true);
+        long expiresAt = com.github.vortexvpn.service.sharing.LockedProfileVault.getExpirationTimestamp(configJson);
+        if (expiresAt > 0L && (activeProtectedExpiryMillis == 0L || expiresAt < activeProtectedExpiryMillis)) {
+            activeProtectedExpiryMillis = expiresAt;
+            if (activeProtectedProfileExpired()) {
+                setupFailure = ErrorCode.PROTECTED_PROFILE_EXPIRED;
+                throw new IllegalStateException("Protected profile expired");
+            }
+        }
+    }
+
+    private <T> T parseSessionProfile(Gson gson, String configJson, java.lang.reflect.Type type) {
+        noteProtectedProfileUse(configJson);
+        return com.github.vortexvpn.service.sharing.LockedProfileVault.unsealAndParseWithGson(this, gson, configJson, type);
+    }
+
+    private Outbound<?> parseSessionOutbound(Gson gson, Proxy proxy) {
+        noteProtectedProfileUse(proxy.config);
+        return parseTypedOutbound(this, gson, proxy.protocol, proxy.config);
+    }
+
     private Proxy resolveProxyGroup(String label, String subscription, List<Pair<String, String>> visited) {
         Log.d(TAG, "Resolving proxy group");
 
@@ -2836,12 +2886,13 @@ public class VortexVpnService extends VpnService implements SocketProtect {
             throw new IllegalArgumentException(String.format(Locale.ROOT, getString(R.string.proxy_group_not_found), visited.get(visited.size() - 1).first, label));
         }
 
+        activeSessionProfileKeys.add(toProfileKey(proxy.label, proxy.subscription));
         if (!proxy.protocol.equals("proxy-group")) {
             return proxy;
         }
 
         Gson gson = new Gson();
-        Outbound<ProxyGroupSettings> proxyGroupSettings = gson.fromJson(proxy.config, new TypeToken<Outbound<ProxyGroupSettings>>() {
+        Outbound<ProxyGroupSettings> proxyGroupSettings = parseSessionProfile(gson, proxy.config, new TypeToken<Outbound<ProxyGroupSettings>>() {
         }.getType());
 
         if (proxyGroupSettings.settings.proxies.isEmpty()) {
@@ -2867,6 +2918,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
 
     private JsonObject buildXrayConfig() throws IOException {
         stopAllTunnelEngines();
+        VortexLogManager.setProtectedSessionLogging(false);
 
         Gson gson = new GsonBuilder().setObjectToNumberStrategy(ToNumberPolicy.LONG_OR_DOUBLE).create();
 
@@ -2908,6 +2960,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 catchAll = AppDatabase.getInstance().proxyDao().find("No Proxy (Bypass Mode)", "none");
             }
 
+            if (catchAll != null) noteProtectedProfileUse(catchAll.config);
             currentCatchAllProtocol = (catchAll != null && catchAll.protocol != null) ? catchAll.protocol : "";
             currentVerifierPort = 0;
             boolean useTunnelDns = requiresTunnelVerification(currentCatchAllProtocol);
@@ -3099,7 +3152,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 }
 
                 if (proxy.protocol.equals("proxy-chain")) {
-                    Outbound<ProxyChainSettings> proxyChainOutbound = gson.fromJson(proxy.config, new TypeToken<Outbound<ProxyChainSettings>>() {
+                    Outbound<ProxyChainSettings> proxyChainOutbound = parseSessionProfile(gson, proxy.config, new TypeToken<Outbound<ProxyChainSettings>>() {
                     }.getType());
 
                     List<LabelSubscription> proxyChains = proxyChainOutbound.settings.proxies;
@@ -3128,7 +3181,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                             throw new LocalTunnelEngine.TunnelException(ErrorCode.UNSUPPORTED_COMBINATION,
                                     "OpenVPN requires a dedicated outbound");
                         }
-                        Outbound<?> outbound = parseTypedOutbound(gson, p.protocol, p.config);
+                        Outbound<?> outbound = parseSessionOutbound(gson, p);
                         if (i == proxyChains.size() - 1) {
                             outbound.tag = tag;
                         } else {
@@ -3155,7 +3208,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                     if (idx != 0) throw new IllegalStateException(getString(R.string.xray_json_must_catch_all));
 
                 } else {
-                    Outbound<?> outbound = parseTypedOutbound(gson, proxy.protocol, proxy.config);
+                    Outbound<?> outbound = parseSessionOutbound(gson, proxy);
                     outbound.tag = tag;
 
                     if ("ssh".equals(proxy.protocol)) {
@@ -3219,7 +3272,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
 
             if (catchAll.protocol.equals("xray-json")) {
                 Subscription catchAllSubscription = AppDatabase.getInstance().subscriptionDao().findByLabel(catchAll.subscription);
-                JsonObject xrayJsonObject = gson.fromJson(catchAll.config, JsonObject.class);
+                JsonObject xrayJsonObject = parseSessionProfile(gson, catchAll.config, JsonObject.class);
 
                 JsonArray newOutbounds = new JsonArray();
                 newOutbounds.addAll(xrayJsonObject.getAsJsonArray("outbounds"));
@@ -3396,6 +3449,10 @@ public class VortexVpnService extends VpnService implements SocketProtect {
     }
 
     public static Outbound<?> parseTypedOutbound(Gson gson, String protocol, String configJson) {
+        return parseTypedOutbound(null, gson, protocol, configJson);
+    }
+
+    private static Outbound<?> parseTypedOutbound(Context context, Gson gson, String protocol, String configJson) {
         Type type;
         switch (protocol != null ? protocol : "") {
             case "vmess":
@@ -3433,7 +3490,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 break;
         }
         Outbound<?> result = com.github.vortexvpn.service.sharing.LockedProfileVault.unsealAndParseWithGson(
-                null,
+                context,
                 gson,
                 configJson,
                 type

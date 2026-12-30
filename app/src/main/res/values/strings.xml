@@ -380,4 +380,6 @@
     <string name="wireguard_interface_import_notice">WireGuard uses the VPN app settings for DNS. The local listen port is assigned automatically.</string>
     <string name="download_profile_from_host">Download the profile from %1$s?</string>
     <string name="choose_tls_alpn">Choose TLS ALPN</string>
+    <string name="ssh_host_key">SSH host key SHA256 fingerprint (optional)</string>
+    <string name="protected_profile_expired">The protected profile has expired. Select an active profile.</string>
 </resources>

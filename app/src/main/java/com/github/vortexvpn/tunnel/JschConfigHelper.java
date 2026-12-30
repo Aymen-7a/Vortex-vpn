@@ -55,7 +55,7 @@ public final class JschConfigHelper {
         session.setPassword(safePass);
 
         Properties config = new Properties();
-        config.put("StrictHostKeyChecking", "no");
+        config.put("StrictHostKeyChecking", "yes");
         config.put("PreferredAuthentications", "password,publickey,keyboard-interactive");
         config.put("MaxAuthTries", "2");
         config.put("Compression", "none");
@@ -126,7 +126,7 @@ public final class JschConfigHelper {
 
         @Override
         public boolean promptYesNo(String message) {
-            return true;
+            return false;
         }
 
         @Override

@@ -374,4 +374,6 @@
     <string name="wireguard_interface_import_notice">يستخدم WireGuard إعدادات DNS الخاصة بالتطبيق، ويُعيّن منفذ الاستماع المحلي تلقائيًا.</string>
     <string name="download_profile_from_host">هل تريد تنزيل ملف الإعدادات من %1$s؟</string>
     <string name="choose_tls_alpn">اختيار بروتوكولات TLS ALPN</string>
+    <string name="ssh_host_key">بصمة مفتاح خادم SSH بصيغة SHA256 (اختيارية)</string>
+    <string name="protected_profile_expired">انتهت صلاحية الإعداد المحمي. اختر إعدادًا ساريًا.</string>
 </resources>

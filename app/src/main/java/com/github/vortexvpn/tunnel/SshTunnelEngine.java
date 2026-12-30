@@ -55,6 +55,7 @@ public class SshTunnelEngine {
 
     private final SocketProtect socketProtect;
     private final SshSettings sshSettings;
+    private final SshHostKeys hostKeys;
     private final VortexTunnelSettings tunnelSettings;
     private final String connectHost;
     private final int connectPort;
@@ -91,6 +92,8 @@ public class SshTunnelEngine {
     private final AtomicLong lastDownlinkActivityTimeMs = new AtomicLong(0L);
     private final AtomicInteger activeRelayStreams = new AtomicInteger(0);
     private volatile Session sshSession;
+    // Load balancing rotates sshSession. Retain the first authenticated greeting for this pool.
+    private volatile CharSequence primaryNotice = "";
     private final SshUdpGateway udpGateway = new SshUdpGateway(() -> isRunning ? sshSession : null);
     private volatile Session connectingSession;
     private long lastFailureTimeMs = 0L;
@@ -113,6 +116,7 @@ public class SshTunnelEngine {
     ) {
         this.socketProtect = socketProtect;
         this.sshSettings = sshSettings;
+        this.hostKeys = new SshHostKeys(sshSettings == null ? null : sshSettings.hostKeySha256);
         this.tunnelSettings = tunnelSettings;
         this.connectHost = connectHost;
         this.connectPort = connectPort;
@@ -282,7 +286,24 @@ public class SshTunnelEngine {
     }
 
     public CharSequence getDisplayNotice() {
-        return isRunning ? JschConfigHelper.authenticatedNotice(sshSession) : "";
+        Session current = sshSession;
+        if (!isRunning || current == null || !current.isConnected()) return "";
+        CharSequence primary = primaryNotice;
+        return filterNotice(primary.length() == 0 ? JschConfigHelper.authenticatedNotice(current) : primary);
+    }
+
+    /** Apply the selected profile's actual credentials to both SSH and relay messages. */
+    CharSequence filterNotice(CharSequence notice) {
+        Session current = sshSession;
+        if (!isRunning || current == null || !current.isConnected() || notice == null || notice.length() == 0) return "";
+        try {
+            LocalTunnelEngine.RemoteProxyInfo proxy = tunnelSettings == null || !tunnelSettings.useProxy
+                    ? null : LocalTunnelEngine.parseRemoteProxy(tunnelSettings.remoteProxy);
+            return TunnelNotice.bounded(TunnelNotice.safeLines(notice, current.getUserName(), sshSettings.password,
+                    proxy == null ? null : proxy.username, proxy == null ? null : proxy.password));
+        } catch (RuntimeException invalidNotice) {
+            return "";
+        }
     }
 
     public boolean waitForInitialHandshake(long maxWaitMs) {
@@ -420,6 +441,7 @@ public class SshTunnelEngine {
         }
         Session primary = sshSession;
         sshSession = null;
+        primaryNotice = "";
         if (primary != null && !sessionsToClose.contains(primary)) {
             sessionsToClose.add(primary);
         }
@@ -452,6 +474,7 @@ public class SshTunnelEngine {
         if (!isRunning) {
             throw new IOException("SSH engine stopped");
         }
+        if (hostKeys.mismatch()) throw new IOException("SSH server identity rejected");
         String user = (sshSettings.username != null && !sshSettings.username.trim().isEmpty())
                 ? sshSettings.username.trim() : "root";
         String pass = sshSettings.password != null ? sshSettings.password : "";
@@ -461,6 +484,7 @@ public class SshTunnelEngine {
         }
 
         JSch jsch = new JSch();
+        jsch.setHostKeyRepository(hostKeys);
         Session session = jsch.getSession(user, connectHost, connectPort);
         JschConfigHelper.configureSession(session, pass);
         // JSch starts at 32 KiB. Allow a busy channel to grow on demand so
@@ -601,8 +625,8 @@ public class SshTunnelEngine {
             }
 
             long now = System.currentTimeMillis();
-            if (failure == ErrorCode.SSH_AUTH_REJECTED) {
-                throw new IOException("SSH authentication rejected");
+            if (failure != null && !failure.isRetryable()) {
+                throw new IOException("SSH session rejected");
             }
             if (lastFailureTimeMs > 0 && (now - lastFailureTimeMs) < RECONNECT_COOLDOWN_MS) {
                 throw new IOException("SSH reconnect cooldown active");
@@ -614,6 +638,7 @@ public class SshTunnelEngine {
                     Session primary = createConnectedSshSession(attempt == 0);
                     sessionCylinders[0] = primary;
                     cylinderActiveChannels[0].set(0);
+                    primaryNotice = JschConfigHelper.authenticatedNotice(primary);
                     sshSession = primary;
                     lastFailureTimeMs = 0L;
                     failure = null;
@@ -621,6 +646,10 @@ public class SshTunnelEngine {
                     return primary;
                 } catch (Exception e) {
                     lastErr = e;
+                    if (hostKeys.mismatch()) {
+                        failure = ErrorCode.SSH_HOST_KEY_MISMATCH;
+                        break;
+                    }
                     // Only the local JSch authentication result is meaningful here.
                     // A proxy error, timeout or missing banner says nothing about credentials.
                     if (e instanceof JSchException && e.getMessage() != null

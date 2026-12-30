@@ -12,7 +12,7 @@
         android:layout_height="0dp"
         android:layout_weight="1"
         android:layout_marginHorizontal="14dp"
-        android:layout_marginTop="14dp">
+        android:layout_marginVertical="14dp">
 
         <ScrollView
             android:id="@+id/scroll_logs"
@@ -35,15 +35,5 @@
         </ScrollView>
 
     </com.google.android.material.card.MaterialCardView>
-
-    <TextView
-        android:id="@+id/log_privacy"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:textAppearance="?attr/textAppearanceBodySmall"
-        android:text="@string/ui_log_privacy"
-        android:textColor="?attr/colorOnSurfaceVariant"
-        android:paddingHorizontal="18dp"
-        android:paddingVertical="10dp" />
 
 </LinearLayout>

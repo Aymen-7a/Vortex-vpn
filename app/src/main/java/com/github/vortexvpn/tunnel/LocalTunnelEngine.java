@@ -835,7 +835,12 @@ public class LocalTunnelEngine {
     }
 
     public CharSequence getVerifiedProxyDisplayNotice() {
-        return isRunning && tunnelVerified.get() ? proxyNotice : "";
+        return getVerifiedProxyDisplayNotice(null);
+    }
+
+    public CharSequence getVerifiedProxyDisplayNotice(SshTunnelEngine selectedSsh) {
+        if (!isRunning || !tunnelVerified.get()) return "";
+        return selectedSsh == null ? TunnelNotice.bounded(proxyNotice) : selectedSsh.filterNotice(proxyNotice);
     }
 
     public TunnelState getTunnelState() {

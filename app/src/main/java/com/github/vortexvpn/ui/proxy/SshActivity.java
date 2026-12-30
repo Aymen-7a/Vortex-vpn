@@ -66,6 +66,7 @@ public class SshActivity extends AppCompatActivity {
 
     private TextInputEditText editSshHostPort;
     private TextInputEditText editSshUsername;
+    private TextInputEditText editSshHostKey;
     private TextInputEditText editSshPassword;
 
     @Override
@@ -128,6 +129,7 @@ public class SshActivity extends AppCompatActivity {
 
         editSshHostPort = findViewById(R.id.edit_ssh_host_port);
         editSshUsername = findViewById(R.id.edit_ssh_username);
+        editSshHostKey = findViewById(R.id.edit_ssh_host_key);
         editSshPassword = findViewById(R.id.edit_ssh_password);
 
         spinnerTlsVersion.setAdapter(new NonFilterableArrayAdapter(this, R.layout.list_item, List.of("Default", "TLSv1.2", "TLSv1.3")));
@@ -148,6 +150,7 @@ public class SshActivity extends AppCompatActivity {
                 if (outbound.settings != null) {
                     editSshHostPort.setText(outbound.settings.hostPort);
                     editSshUsername.setText(outbound.settings.username);
+                    editSshHostKey.setText(outbound.settings.hostKeySha256);
                     editSshPassword.setText(outbound.settings.password);
                 }
                 if (outbound.vortexTunnel != null) {
@@ -344,6 +347,12 @@ public class SshActivity extends AppCompatActivity {
         outbound.settings = new SshSettings();
         outbound.settings.hostPort = hostPort;
         outbound.settings.username = editSshUsername.getText() != null ? editSshUsername.getText().toString().trim() : "";
+        outbound.settings.hostKeySha256 = editSshHostKey.getText() == null ? "" : editSshHostKey.getText().toString().trim();
+        if (!SshSettings.validHostKey(outbound.settings.hostKeySha256)) {
+            editSshHostKey.setError(getString(R.string.ssh_host_key));
+            return null;
+        }
+        editSshHostKey.setError(null);
         outbound.settings.password = editSshPassword.getText() != null ? editSshPassword.getText().toString() : "";
 
         VortexTunnelSettings vt = new VortexTunnelSettings();

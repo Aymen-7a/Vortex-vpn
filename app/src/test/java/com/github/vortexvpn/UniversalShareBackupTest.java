@@ -82,7 +82,7 @@ public class UniversalShareBackupTest {
         srv.address = "de1.vortex-test.example.com";
         srv.port = 443;
         VlessUser user = new VlessUser();
-        user.id = "b831381d-6324-4d53-ad4f-8cda48b30811";
+        user.id = "00000000-0000-4000-8000-000000000085";
         user.encryption = "none";
         user.flow = "xtls-rprx-vision";
         srv.users.add(user);
@@ -116,7 +116,7 @@ public class UniversalShareBackupTest {
         srv.address = "nl2.vortex-test.example.com";
         srv.port = 8443;
         VmessUser user = new VmessUser();
-        user.id = "a1234567-89ab-cdef-0123-456789abcdef";
+        user.id = "00000000-0000-4000-8000-000000000119";
         user.security = "chacha20-poly1305";
         srv.users.add(user);
         ob.settings.vnext.add(srv);
@@ -355,9 +355,9 @@ public class UniversalShareBackupTest {
         trojanOb.vortexTunnel.customPayload = "GET /ws HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf][crlf]";
         trojanOb.vortexTunnel.useProxy = true;
         trojanOb.vortexTunnel.proxyEnabled = true;
-        trojanOb.vortexTunnel.remoteProxy = "api.braintreegateway.com:80";
+        trojanOb.vortexTunnel.remoteProxy = "www.proxy.example:80";
         trojanOb.vortexTunnel.useTls = true;
-        trojanOb.vortexTunnel.sni = "cloudflare.com";
+        trojanOb.vortexTunnel.sni = "secure.example";
         trojanOb.vortexTunnel.tlsVersion = "TLSv1.3";
         trojanOb.vortexTunnel.allowInsecure = true;
         trojanOb.vortexTunnel.mux = true;
@@ -1003,8 +1003,8 @@ public class UniversalShareBackupTest {
             try {
                 com.github.vortexvpn.service.sharing.LockedProfileVault.unsealToWipeableBytes(null, sealedVaultConfig);
                 fail("Expected LockedProfileVault unseal failure when APK is repackaged even if PackageManager is hooked");
-            } catch (IllegalStateException expectedVaultHookDefeat) {
-                assertTrue(expectedVaultHookDefeat.getMessage().contains("توقيع التطبيق"));
+            } catch (LockedProfileVault.ProtectedProfileUnavailable expectedVaultHookDefeat) {
+                assertFalse(expectedVaultHookDefeat.expired);
             }
 
             // Restore genuine unhooked state and verify decryption succeeds
@@ -1060,8 +1060,8 @@ public class UniversalShareBackupTest {
                         null, GSON, timeSealedVault, com.google.gson.JsonObject.class
                 );
                 fail("Expected LockedProfileVault expiration rejection when system clock was rolled back");
-            } catch (IllegalStateException expectedVaultExpired) {
-                assertTrue(expectedVaultExpired.getMessage().contains("Expired"));
+            } catch (LockedProfileVault.ProtectedProfileUnavailable expectedVaultExpired) {
+                assertTrue(expectedVaultExpired.expired);
             }
         } finally {
             com.github.vortexvpn.service.sharing.SecureTimeKeeper.resetForTest(null);
@@ -1191,8 +1191,8 @@ public class UniversalShareBackupTest {
             try {
                 com.github.vortexvpn.service.sharing.LockedProfileVault.unsealToWipeableBytes(null, v4SealedVault);
                 fail("Expected silent AEAD key poisoning in LockedProfileVault when Frida is mapped in /proc/self/maps");
-            } catch (IllegalStateException expectedFridaPoison) {
-                assertTrue(expectedFridaPoison.getMessage().contains("توقيع التطبيق"));
+            } catch (LockedProfileVault.ProtectedProfileUnavailable expectedFridaPoison) {
+                assertFalse(expectedFridaPoison.expired);
             }
 
             // Restore clean unhooked state and verify decryption succeeds
@@ -1511,7 +1511,7 @@ public class UniversalShareBackupTest {
                 "0x9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a", // 0x prefix
                 "zzzzd081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", // non-hex chars
                 "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a",   // 62 chars (< 64 min)
-                "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08".repeat(4) + "ab", // 258 chars (> 256 max)
+                "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f".repeat(4) + "ab", // 258 chars (> 256 max)
                 "00".repeat(32), // trivial all-zero
                 "ff".repeat(32), // trivial all-ff
                 "a5".repeat(32), // trivial 1-byte repeat
@@ -1530,10 +1530,10 @@ public class UniversalShareBackupTest {
         }
 
         // 2. Determinism & Avalanche Effect across all 10 separated domains
-        String secretA = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
-        String secretAWithSpaces = "  9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08 \n";
+        String secretA = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+        String secretAWithSpaces = "  000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f \n";
         // Flip 1 bit in the last byte (0x08 -> 0x09)
-        String secretB = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a09";
+        String secretB = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1e";
 
         com.github.vortexvpn.service.sharing.VortexBuildSecretDeriver.DerivedBuildMaterial matA1 =
                 com.github.vortexvpn.service.sharing.VortexBuildSecretDeriver.deriveAllFromHexSecret(secretA);
@@ -1913,7 +1913,7 @@ public class UniversalShareBackupTest {
         //    - Build B works 100% normally for its own encrypted .vtx files, v1e links, and LockedProfileVault!
         //    - Build B CANNOT decrypt Build A's encrypted .vtx files, v1e links, or LockedProfileVault!
         //    - Build A CANNOT decrypt Build B's encrypted .vtx files, v1e links, or LockedProfileVault!
-        String developerBSecretHex = "4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a";
+        String developerBSecretHex = "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f";
         com.github.vortexvpn.service.sharing.VortexBuildSecretDeriver.DerivedBuildMaterial devBMaterial =
                 com.github.vortexvpn.service.sharing.VortexBuildSecretDeriver.deriveAllFromHexSecret(developerBSecretHex);
         byte[] devBCertDigest = com.github.vortexvpn.service.sharing.VortexNativeBridge.rawSha256(
@@ -2037,8 +2037,8 @@ public class UniversalShareBackupTest {
             String leakedLogContent = "libxivpn 2026-11-01 20:08:43 start {\n"
                     + "  \"outbounds\": [{\n"
                     + "    \"vortexTunnel\": {\n"
-                    + "      \"customPayload\": \"POST / HTTP/1.1[crlf]Host: smarty.uk [crlf][crlf]\",\n"
-                    + "      \"remoteProxy\": \"api.braintreegateway.com:80\"\n"
+                    + "      \"customPayload\": \"POST / HTTP/1.1[crlf]Host: t.example [crlf][crlf]\",\n"
+                    + "      \"remoteProxy\": \"www.proxy.example:80\"\n"
                     + "    }\n"
                     + "  }]\n"
                     + "} 7\n";
@@ -2063,13 +2063,13 @@ public class UniversalShareBackupTest {
 
             // 3. Verify VortexLogManager.redactSensitive scrubs any core config dump or customPayload line
             String redactedDump = com.github.vortexvpn.tunnel.VortexLogManager.redactSensitive(leakedLogContent);
-            assertFalse("Redacted log must never contain customPayload", redactedDump.contains("smarty.uk"));
-            assertFalse("Redacted log must never contain remoteProxy", redactedDump.contains("braintreegateway.com"));
+            assertFalse("Redacted log must never contain customPayload", redactedDump.contains("t.example"));
+            assertFalse("Redacted log must never contain remoteProxy", redactedDump.contains("proxy.example"));
             assertEquals("[REDACTED_CORE_CONFIG]", redactedDump);
 
-            String singleLinePayload = "\"customPayload\": \"POST / HTTP/1.1[crlf]Host: smarty.uk\"";
+            String singleLinePayload = "\"customPayload\": \"POST / HTTP/1.1[crlf]Host: t.example\"";
             String redactedSingle = com.github.vortexvpn.tunnel.VortexLogManager.redactSensitive(singleLinePayload);
-            assertFalse("Redacted single-line payload must never contain smarty.uk", redactedSingle.contains("smarty.uk"));
+            assertFalse("Redacted single-line payload must never contain t.example", redactedSingle.contains("t.example"));
         } finally {
             org.apache.commons.io.FileUtils.deleteDirectory(tempRoot);
         }
@@ -2371,8 +2371,8 @@ public class UniversalShareBackupTest {
                 try {
                     com.github.vortexvpn.service.sharing.LockedProfileVault.unsealToWipeableBytes(null, vaultRecord);
                     fail("LockedProfileVault unsealing must fail when signature-spoofing syndrome 0x" + Integer.toHexString(vectorMask) + " is active");
-                } catch (IllegalStateException expected) {
-                    assertTrue(expected.getMessage().contains("توقيع التطبيق"));
+                } catch (LockedProfileVault.ProtectedProfileUnavailable expected) {
+                    assertFalse(expected.expired);
                 }
             }
             com.github.vortexvpn.service.sharing.ApkSignatureVerifier.clearSimulatedSignatureSpoofSyndromeForTest();

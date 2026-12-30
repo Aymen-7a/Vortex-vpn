@@ -1,6 +1,10 @@
 package com.github.vortexvpn.tunnel;
 
+import android.text.SpannableStringBuilder;
+import android.text.SpannedString;
+
 import java.nio.charset.StandardCharsets;
+import java.text.Normalizer;
 import java.util.Locale;
 import java.util.regex.Pattern;
 
@@ -9,11 +13,23 @@ final class TunnelNotice {
     private TunnelNotice() {}
 
     private static final int MAX_INPUT = 4096;
+    private static final int MAX_HTML = 8192;
     private static final int MAX_TEXT = 640;
     private static final Pattern UNSAFE = Pattern.compile(
             "(?i)<\\s*(?:script|style|iframe|form|input|img|object|html|!doctype)\\b"
                     + "|SSH-[12]\\.|HTTP/\\d|Authorization\\s*:|(?:password|passwd|token|secret|cookie|username)\\s*[:=]"
                     + "|-----BEGIN|://|\\b[^\\s:@]+:[^\\s@]+@");
+    // Match the visible label after HTML/entity decoding, including common Arabic account notices.
+    private static final Pattern ACCOUNT = Pattern.compile(
+            "(?i)^(?:login|user)\\b|\\b(?:login|user)\\s*[:=：]|\\b(?:user[ _-]?(?:name|id)|"
+                    + "pass(?:word|wd|code)?|pwd|token|secret|cookie|"
+                    + "authorization|bearer|otp|(?:api|private|access)[ _-]?key)\\b"
+                    + "|(?:اسم\\s*)?المستخدم|كلم[ةه]\\s*(?:ال)?(?:مرور|سر)|الرمز\\s*السري|اليوزر|الباسورد");
+    private static final Pattern KEY_BLOCK = Pattern.compile(
+            "(?i)-----\\s*(?:BEGIN|END)|</?(?:auth-user-pass|ca|cert|key|tls-auth|tls-crypt(?:-v2)?)>");
+    private static final Pattern OPAQUE = Pattern.compile(
+            "(?:[A-Za-z0-9_+/=-]{32,}|\\b[^\\s@]+@[^\\s@]+\\.[^\\s@]+)");
+    private static final Pattern LOG_PREFIX = Pattern.compile("^\\[\\d\\d:\\d\\d:\\d\\d]\\s*\\[");
     private static final Pattern BREAK = Pattern.compile("(?i)<(?:br\\s*/?|/p|/div|/center)\\s*>");
     private static final Pattern TAG = Pattern.compile("<[^<>]{1,256}>");
     private static final Pattern CONTROL = Pattern.compile(
@@ -50,40 +66,96 @@ final class TunnelNotice {
         if (raw.isEmpty() || raw.length() > MAX_INPUT) return "";
         // HTTP is read as octets mapped one-to-one to Latin-1. Recover UTF-8
         // notices (including Arabic) without changing the relay's byte stream.
-        String utf8 = new String(raw.getBytes(StandardCharsets.ISO_8859_1), StandardCharsets.UTF_8);
-        String source = utf8.indexOf('\uFFFD') < 0 ? utf8 : raw;
-        String text = plain(source);
-        if (text.isEmpty()) return "";
-        return switch (text.toLowerCase(Locale.ROOT)) {
+        String source = raw;
+        if (StandardCharsets.ISO_8859_1.newEncoder().canEncode(raw)) {
+            String utf8 = new String(raw.getBytes(StandardCharsets.ISO_8859_1), StandardCharsets.UTF_8);
+            if (utf8.indexOf('\uFFFD') < 0) source = utf8;
+        }
+        // Keep the strict status-line policy. Only explicit notice headers may wrap
+        // a greeting in a full HTML document, never an arbitrary HTTP body.
+        if (field == null && plain(source).isEmpty()) return "";
+        CharSequence message = serverMessage(source, null);
+        return switch (message.toString().toLowerCase(Locale.ROOT)) {
             case "ok", "connection established", "connection successful", "switching protocols",
                     "websocket protocol handshake", "web socket protocol handshake", "upgrade" -> "";
-            default -> source.indexOf('<') >= 0 || source.indexOf('&') >= 0
-                    ? serverMessage(source, null) : text;
+            default -> message;
         };
     }
 
-    /** Only trusted formatting spans can cross into the display-only log. */
+    /** Discard markup before checking visible text. CSS and link targets are never displayed. */
     static CharSequence serverMessage(String raw, String password) {
-        if (raw == null || raw.isEmpty() || raw.length() > MAX_INPUT) return "";
-        // A body wrapped in an HTML document is common. Keep the existing stricter
-        // plain() checks for HTTP/proxy notices and recheck decoded entities here.
-        String body = raw.replaceAll("(?i)</?(?:html|body|a)\\b[^<>]*>|<!doctype\\s+html\\s*>", "");
-        String checked = plain(body);
-        if (checked.isEmpty()) return "";
+        if (raw == null || raw.isEmpty() || raw.length() > MAX_HTML
+                || (raw.length() > MAX_INPUT && !TAG.matcher(raw).find()) || KEY_BLOCK.matcher(raw).find()) return "";
         try {
-            CharSequence rendered = com.github.vortexvpn.ui.SafeRichText.render(body);
-            String visible = rendered.toString();
-            if (plain(visible).isEmpty() || UNSAFE.matcher(visible).find()
-                    || !visible.equals(VortexLogManager.redactSensitive(visible))) return "";
-            if (password != null && !password.isEmpty() && (raw.contains(password)
-                    || checked.contains(password) || visible.contains(password))) return "";
-            if (visible.codePointCount(0, visible.length()) <= MAX_TEXT) return rendered;
-            int end = visible.offsetByCodePoints(0, MAX_TEXT - 1);
-            return new android.text.SpannedString(new android.text.SpannableStringBuilder(rendered, 0, end).append("…"));
+            String body = raw.replaceFirst("(?i)^\\s*<!doctype\\s+html[^>]*>", "");
+            return safeLines(com.github.vortexvpn.ui.SafeRichText.render(body), password);
         } catch (RuntimeException malformed) {
             // A malformed notice must never fail an otherwise valid login.
             return "";
         }
+    }
+
+    /** Only safe rows, preserving the formatting spans of the original greeting. */
+    static CharSequence safeLines(CharSequence rendered, String... credentials) {
+        if (rendered == null || rendered.length() == 0) return "";
+        String visible = rendered.toString();
+        if (visible.length() > MAX_HTML || KEY_BLOCK.matcher(visible).find()) return "";
+        // Check a credential split over a line break before removing rows or clipping the display.
+        String normalizedVisible = normalized(visible);
+        String joined = normalizedVisible.replace("\n", "").replace("\r", "");
+        for (String credential : credentials) {
+            if (credential == null || credential.isEmpty()) continue;
+            String value = normalized(credential);
+            if (value.length() > 1 && joined.contains(value) && !normalizedVisible.contains(value)) return "";
+        }
+        SpannableStringBuilder out = new SpannableStringBuilder();
+        boolean skipValue = false;
+        int start = 0;
+        while (start < visible.length()) {
+            int end = visible.indexOf('\n', start);
+            if (end < 0) end = visible.length();
+            String row = visible.substring(start, end);
+            String check = normalized(row);
+            if (!check.isEmpty()) {
+                var label = ACCOUNT.matcher(check);
+                boolean account = label.find();
+                // Drop the value on the next line too for e.g. "Password:<br>...".
+                boolean valueFollows = account && check.substring(label.end()).matches("[\\s:=：-]*");
+                if (!skipValue && !account && !LOG_PREFIX.matcher(check).find()
+                        && !OPAQUE.matcher(check).find() && !plain(check).isEmpty()
+                        && !containsCredential(check, credentials)) {
+                    if (out.length() != 0) out.append('\n');
+                    out.append(rendered, start, end);
+                }
+                skipValue = valueFollows;
+            }
+            start = end + 1;
+        }
+        if (out.length() == 0) return "";
+        return new SpannedString(out);
+    }
+
+    /** Apply only after removing actual account values, including those across the cut point. */
+    static CharSequence bounded(CharSequence safe) {
+        if (Character.codePointCount(safe, 0, safe.length()) <= MAX_TEXT) return safe;
+        SpannableStringBuilder out = new SpannableStringBuilder(safe);
+        int cut = Character.offsetByCodePoints(out, 0, MAX_TEXT - 1);
+        out.delete(cut, out.length()).append("…");
+        return new SpannedString(out);
+    }
+
+    private static String normalized(String text) {
+        return CONTROL.matcher(Normalizer.normalize(text, Normalizer.Form.NFKC)).replaceAll("")
+                .trim().toLowerCase(Locale.ROOT);
+    }
+
+    private static boolean containsCredential(String check, String[] credentials) {
+        for (String credential : credentials) {
+            if (credential == null || credential.isEmpty()) continue;
+            String value = normalized(credential);
+            if (!value.isEmpty() && check.contains(value)) return true;
+        }
+        return false;
     }
 
     static String plain(String raw) {

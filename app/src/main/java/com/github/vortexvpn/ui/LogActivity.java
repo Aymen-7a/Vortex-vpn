@@ -1,6 +1,5 @@
 package com.github.vortexvpn.ui;
 
-import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.os.Bundle;
@@ -92,10 +91,9 @@ public class LogActivity extends AppCompatActivity implements VortexLogManager.L
             finish();
             return true;
         } else if (id == R.id.copy_logs) {
-            String content = VortexLogManager.getAllLogsAsText();
             ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
             if (cm != null) {
-                cm.setPrimaryClip(ClipData.newPlainText("Vortex VPN Logs", content));
+                cm.setPrimaryClip(ConnectionLog.clipboard());
                 Toast.makeText(this, R.string.logs_copied, Toast.LENGTH_SHORT).show();
             }
             return true;

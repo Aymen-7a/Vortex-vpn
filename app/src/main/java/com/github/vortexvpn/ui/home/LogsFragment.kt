@@ -1,6 +1,5 @@
 package com.github.vortexvpn.ui.home
 
-import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.os.Bundle
@@ -75,10 +74,9 @@ class LogsFragment : Fragment(), VortexLogManager.LogListener, MenuProvider {
     override fun onMenuItemSelected(item: MenuItem): Boolean {
         return when (item.itemId) {
             R.id.copy_logs -> {
-                val content = VortexLogManager.getAllLogsAsText()
                 val cm = requireContext().getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                 if (cm != null) {
-                    cm.setPrimaryClip(ClipData.newPlainText("Vortex VPN Logs", content))
+                    cm.setPrimaryClip(ConnectionLog.clipboard())
                     Toast.makeText(requireContext(), R.string.logs_copied, Toast.LENGTH_SHORT).show()
                 }
                 true

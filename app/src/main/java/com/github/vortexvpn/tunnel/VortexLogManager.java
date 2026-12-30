@@ -35,6 +35,9 @@ public class VortexLogManager {
         TUNNEL_VERIFICATION_FAILED(true),
         SOCKET_PROTECTION_FAILED(false),
         SSH_AUTH_REJECTED(false),
+        SSH_HOST_KEY_MISMATCH(false),
+        PROTECTED_PROFILE_EXPIRED(false),
+        PROTECTED_PROFILE_UNAVAILABLE(false),
         SSH_TRANSPORT_FAILED(true),
         OPENVPN_CONFIG_INVALID(false),
         OPENVPN_CREDENTIALS_REQUIRED(false),
@@ -123,8 +126,9 @@ public class VortexLogManager {
     private static final SimpleDateFormat sdf = new SimpleDateFormat("HH:mm:ss", Locale.US);
     private static final AtomicBoolean uiNotifyScheduled = new AtomicBoolean(false);
 
-    // Never pass a server message to logcat, diagnostic listeners or copied logs.
+    // Keep server messages out of Logcat and diagnostics. Only the explicit copy action includes them.
     // These display fields are guarded by logs, and live only for this connection.
+    private static boolean protectedSessionLogging;
     private static CharSequence serverMessage;
     private static int messageIndex;
     private static boolean messageShown;
@@ -151,8 +155,33 @@ public class VortexLogManager {
         void onLogsCleared();
     }
 
+    /** Suppress unstructured diagnostics until teardown and selection of the next session. */
+    public static void setProtectedSessionLogging(boolean enabled) {
+        synchronized (logs) {
+            if (enabled && !protectedSessionLogging) {
+                lastDiagnosticRecord = null;
+                lastErrorMessage = "";
+                serverMessage = null;
+                messageShown = false;
+            }
+            protectedSessionLogging = enabled;
+        }
+    }
+
+    public static boolean isProtectedSession() {
+        synchronized (logs) {
+            return protectedSessionLogging;
+        }
+    }
+
     public static String redactSensitive(String input) {
         if (input == null || input.isEmpty()) return "";
+        if (input.contains("\"vortexSealed\"")
+                || input.contains("\"vortexSealIv\"")
+                || input.contains("\"ciphertextB64\"")
+                || input.contains("vortexvpn://import/v1e/")) {
+            return "[REDACTED_PROTECTED_PROFILE]";
+        }
         if (CORE_START_CONFIG_PATTERN.matcher(input).find()
                 || PRIVATE_CONFIG_PATTERN.matcher(input).find()
                 || input.contains("\"vortexTunnel\"")
@@ -176,7 +205,10 @@ public class VortexLogManager {
 
     public static void logDiagnostics(DiagnosticRecord record) {
         if (record == null) return;
-        lastDiagnosticRecord = record;
+        synchronized (logs) {
+            if (protectedSessionLogging) return;
+            lastDiagnosticRecord = record;
+        }
         log("Diag", record.formatCompact());
     }
 
@@ -185,10 +217,17 @@ public class VortexLogManager {
     }
 
     public static void logError(String stage, ErrorCode code, String detail) {
-        lastErrorCode = code;
-        String safeDetail = redactSensitive(detail);
-        lastErrorMessage = code.name() + (safeDetail.isEmpty() ? "" : ": " + safeDetail);
-        log(stage, "[" + code.name() + "] " + safeDetail);
+        synchronized (logs) {
+            lastErrorCode = code;
+            if (protectedSessionLogging) {
+                lastErrorMessage = code.name();
+                appendLog("VPN", "[" + code.name() + "]");
+                return;
+            }
+            String safeDetail = redactSensitive(detail);
+            lastErrorMessage = code.name() + (safeDetail.isEmpty() ? "" : ": " + safeDetail);
+            appendLog(stage, "[" + code.name() + "] " + safeDetail);
+        }
     }
 
     public static ErrorCode getLastErrorCode() {
@@ -206,7 +245,17 @@ public class VortexLogManager {
 
     public static void log(String category, String message) {
         if (message == null) return;
-        String safeMessage = redactSensitive(message);
+        synchronized (logs) {
+            if (protectedSessionLogging) {
+                // Transport and parser details can contain unstructured secret values.
+                appendLog("VPN", "Protected profile details hidden");
+            } else {
+                appendLog(category, redactSensitive(message));
+            }
+        }
+    }
+
+    private static void appendLog(String category, String safeMessage) {
         long now = System.currentTimeMillis();
         String rawKey = category + "|" + safeMessage;
         String line;
@@ -241,9 +290,10 @@ public class VortexLogManager {
     }
 
     public static void showVerifiedServerMessage(CharSequence message) {
-        if (message == null || message.length() == 0) return;
+        message = TunnelNotice.bounded(TunnelNotice.safeLines(message));
+        if (message.length() == 0) return;
         synchronized (logs) {
-            if (messageShown) return;
+            if (protectedSessionLogging || messageShown) return;
             messageShown = true;
             messageIndex = logs.size();
             String timestamp;
@@ -281,6 +331,11 @@ public class VortexLogManager {
             }
             return new android.text.SpannedString(out);
         }
+    }
+
+    /** Same chronological rows as the UI. Never put spans, HTML, or raw SSH input on the clipboard. */
+    public static String getClipboardLogs() {
+        return getDisplayLogs().toString();
     }
 
     private static void notifyDisplay() {

@@ -45,10 +45,19 @@ func serveSSH(mode string) error {
 		return nil, nil
 	}}
 	config.BannerCallback = func(ssh.ConnMetadata) string {
+		if mode == "legacy" {
+			return "<html><head><style>b{color:blue}</style></head><body>" +
+				"<b>Welcome</b><br>Username: loopback<br>loop<b>back</b><br><a href='https://example.test/'>مرحباً</a>" +
+				"<br>كلمة المرور: hidden</body></html>\r\n"
+		}
 		return "<b>Welcome</b><br>مرحباً\r\n"
 	}
 	config.AddHostKey(signer)
-	if err = json.NewEncoder(os.Stdout).Encode(map[string]any{"port": listener.Addr().(*net.TCPAddr).Port, "password": password}); err != nil {
+	if err = json.NewEncoder(os.Stdout).Encode(map[string]any{
+		"port":     listener.Addr().(*net.TCPAddr).Port,
+		"password": password,
+		"hostKey":  ssh.FingerprintSHA256(signer.PublicKey()),
+	}); err != nil {
 		return err
 	}
 	go func() {

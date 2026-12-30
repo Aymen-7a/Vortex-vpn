@@ -36,7 +36,6 @@
     <string name="ui_device_copy">Copy device ID</string>
     <string name="ui_device_copied">Device ID copied</string>
     <string name="ui_network_tools">Network tools</string>
-    <string name="ui_log_privacy">Copied logs exclude server messages.</string>
     <string name="editor_input_invalid">Check this value</string>
     <string name="editor_port_required">Enter a valid server and port</string>
     <string name="editor_length_invalid">Enter a range such as 50-100</string>

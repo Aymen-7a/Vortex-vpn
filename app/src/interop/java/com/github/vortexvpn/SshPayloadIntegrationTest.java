@@ -39,6 +39,10 @@ public class SshPayloadIntegrationTest {
     @Test public void legacyTwoStage() throws Exception { exercise("legacy"); }
 
     @Test public void actualAuthenticationRejection() throws Exception { exercise("reject"); }
+    @Test public void incorrectServerPinDoesNotPublishABanner() throws Exception {
+        exercise("pin-mismatch");
+        exercise("pin-malformed");
+    }
     @Test public void missingServerBannerIsATransportError() throws Exception { exercise("closed"); }
 
     @Test public void authenticatedRelayPreservesHalfCloseAndDns() throws Exception {
@@ -57,7 +61,8 @@ public class SshPayloadIntegrationTest {
         VortexLogManager.clear();
         ProcessBuilder builder = new ProcessBuilder(System.getenv("VORTEX_INTEROP_PEER"));
         builder.environment().clear();
-        builder.environment().put("VORTEX_TEST_SSH", mode);
+        boolean invalidPin = "pin-mismatch".equals(mode) || "pin-malformed".equals(mode);
+        builder.environment().put("VORTEX_TEST_SSH", invalidPin ? "direct" : mode);
         boolean longIdle = "legacy".equals(mode) && "true".equals(System.getenv("VORTEX_CI_IDLE_PROOF"));
         if (longIdle) builder.environment().put("VORTEX_CI_IDLE_PROOF", "true");
         Process peer = builder.start();
@@ -70,6 +75,9 @@ public class SshPayloadIntegrationTest {
             SshSettings config = new SshSettings();
             config.hostPort = "127.0.0.1:" + port;
             config.username = "loopback";
+            if ("pin-mismatch".equals(mode)) config.hostKeySha256 = "SHA256:" + "A".repeat(43);
+            if ("pin-malformed".equals(mode)) config.hostKeySha256 = "SHA256:";
+            if ("direct".equals(mode) && authenticated) config.hostKeySha256 = info.get("hostKey").getAsString();
             config.password = info.get("password").getAsString();
             VortexTunnelSettings vt = new VortexTunnelSettings();
             if ("accept".equals(mode) || "legacy".equals(mode)) {
@@ -88,6 +96,14 @@ public class SshPayloadIntegrationTest {
             ssh = new SshTunnelEngine(null, config, vt, "127.0.0.1", port);
             Socks5Settings local = new Socks5Settings();
             int socksPort = authenticated ? ssh.start(local) : ssh.start();
+            if (invalidPin) {
+                assertFalse(ssh.waitForInitialHandshake(10000));
+                assertEquals(ErrorCode.SSH_HOST_KEY_MISMATCH, ssh.failure());
+                assertFalse(ssh.failure().isRetryable());
+                assertEquals("", ssh.getServerNotice());
+                assertFalse(VortexLogManager.getClipboardLogs().contains("Welcome"));
+                return;
+            }
             if ("reject".equals(mode) || "closed".equals(mode)) {
                 assertFalse(ssh.waitForInitialHandshake(10000));
                 assertEquals("reject".equals(mode) ? ErrorCode.SSH_AUTH_REJECTED
@@ -289,6 +305,15 @@ public class SshPayloadIntegrationTest {
         state.invoke(service, VPNState.CONNECTED);
         assertNull(binder.getConnectionNotices());
         allowed.setBoolean(service, true);
+        try {
+            VortexLogManager.setProtectedSessionLogging(true);
+            state.invoke(service, VPNState.CONNECTED);
+            assertNull(binder.getConnectionNotices());
+            assertFalse(VortexLogManager.getClipboardLogs().contains("Welcome"));
+            state.invoke(service, VPNState.DISCONNECTED);
+        } finally {
+            VortexLogManager.setProtectedSessionLogging(false);
+        }
         state.invoke(service, VPNState.ESTABLISHING_VPN);
         assertNull(binder.getConnectionNotices());
         state.invoke(service, VPNState.CONNECTED);
@@ -296,7 +321,16 @@ public class SshPayloadIntegrationTest {
         assertNotNull(notices);
         assertEquals("Welcome\nمرحباً", notices.ssh);
         assertEquals(relay == null ? "" : "Payload", notices.proxy);
+        state.invoke(service, VPNState.CONNECTED);
+        String visible = VortexLogManager.getDisplayLogs().toString();
+        assertTrue(visible.contains("[SSH]\nWelcome\nمرحباً"));
+        assertEquals(visible.indexOf("Welcome"), visible.lastIndexOf("Welcome"));
+        assertEquals(visible, VortexLogManager.getClipboardLogs());
+        assertFalse(VortexLogManager.getAllLogsAsText().contains("Welcome"));
+        assertFalse(visible.contains("loopback"));
+        assertFalse(visible.contains("hidden"));
         state.invoke(service, VPNState.DISCONNECTED);
+        assertFalse(VortexLogManager.getClipboardLogs().contains("Welcome"));
         assertNull(binder.getConnectionNotices());
     }
 }

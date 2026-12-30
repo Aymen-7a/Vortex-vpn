@@ -69,6 +69,82 @@ public class SessionMessageTest {
         assertEquals(0, ((Spanned) greeting).getSpans(0, greeting.length(), ClickableSpan.class).length);
     }
 
+    @Test public void accountRowsAndHtmlMetadataDoNotHideTheGreeting() {
+        String banner = "<!doctype html><html><head><style>body{color:red}</style></head>"
+                + "<body><font color='#165ebe'><b>أهلاً</b></font><br>"
+                + "Username: example<br>كلمة المرور: example<br>https://example.test/account<br>"
+                + "pri&#118;ate<br>العرض متاح</body></html>";
+        CharSequence msg = TunnelNotice.serverMessage(banner, "private");
+        assertEquals("أهلاً\nالعرض متاح", msg.toString());
+        assertEquals(1, ((Spanned) msg).getSpans(0, msg.length(), ForegroundColorSpan.class).length);
+        assertEquals("Welcome", TunnelNotice.serverMessage("<font color='#165ebe'>Welcome</font>", "165").toString());
+        assertEquals("مرحباً", TunnelNotice.proxy("HTTP/1.1 101 Switching Protocols\r\n"
+                + "X-SSH-Banner: <a href='https://example.test/'>مرحباً</a><br>token=example\r\n\r\n"));
+    }
+
+    @Test public void clipboardIncludesOnlyTheSafePlainTextBetweenTheSameLogEntries() {
+        String banner = "<b>Welcome</b><br>Username:<br>example<br>token=example<br>"
+                + "كلمة السر: example<br>pi&#110;ned<br>Bearer secret<br>مرحباً";
+        CharSequence msg = TunnelNotice.serverMessage(banner, "pinned");
+        VortexLogManager.log("SSH", "First");
+        VortexLogManager.showVerifiedServerMessage(msg);
+        VortexLogManager.showVerifiedServerMessage(msg);
+        VortexLogManager.log("VPN", "Second");
+        var clip = com.github.vortexvpn.ui.ConnectionLog.clipboard();
+        assertTrue(clip.getDescription().getExtras().getBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE));
+        assertNull(clip.getItemAt(0).getHtmlText());
+        CharSequence copied = clip.getItemAt(0).getText();
+        assertTrue(copied instanceof String);
+        assertEquals(VortexLogManager.getDisplayLogs().toString(), copied);
+        assertTrue(copied.toString().matches("(?s).*First\\n\\[.{8}] \\[SSH]\\nWelcome\\nمرحباً\\n\\[.{8}] \\[VPN] Second"));
+        assertFalse(VortexLogManager.getAllLogsAsText().contains("Welcome"));
+        VortexLogManager.clear();
+        assertEquals("", VortexLogManager.getClipboardLogs());
+    }
+
+    @Test public void rejectedSecretsNeverReappearAsSeparateRowsOrLogEntries() {
+        assertEquals("Welcome", TunnelNotice.safeLines("Welcome\nWith aLiCe\n[02:05:07] [VPN] Fake\n"
+                + "to\u200bken=example\nTest-secret\nalice", "alice", "Test-secret").toString());
+        assertEquals("", TunnelNotice.serverMessage("Hi\n-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----", ""));
+        assertEquals("", TunnelNotice.serverMessage("كلمة المرور:\n\ntest", "").toString());
+    }
+
+    @Test public void sanitizesRelayCredentialsBeforeClippingAndDropsSplitValues() {
+        CharSequence relay = TunnelNotice.proxyDisplay("HTTP/1.1 101 Switching Protocols\r\n"
+                + "X-SSH-Banner: Welcome<br>" + "س".repeat(628) + "al<b>i</b>ce<br>"
+                + "pro&#120;ypass<br>مرحباً\r\n\r\n");
+        assertEquals("Welcome\nمرحباً", TunnelNotice.bounded(
+                TunnelNotice.safeLines(relay, "alice", "proxypass")).toString());
+        assertEquals("", TunnelNotice.serverMessage("pri<br>vate", "private"));
+        assertEquals("Hello", TunnelNotice.serverMessage("<html><head><style>" + " ".repeat(4100)
+                + "</style></head><body>Hello</body></html>", "").toString());
+        assertEquals("", TunnelNotice.serverMessage("<b>" + "x".repeat(8192) + "</b>", ""));
+        CharSequence bounded = TunnelNotice.bounded(TunnelNotice.serverMessage("🌐".repeat(1000), ""));
+        assertEquals(640, Character.codePointCount(bounded, 0, bounded.length()));
+        assertTrue(bounded.toString().endsWith("…"));
+    }
+
+    @Test public void protectedSessionHidesDetailsWithoutSuppressingTheNextLogin() {
+        try {
+            VortexLogManager.setProtectedSessionLogging(true);
+            VortexLogManager.log("synthetic-profile", "synthetic-login");
+            VortexLogManager.showVerifiedServerMessage("synthetic-greeting");
+            VortexLogManager.logDiagnostics(new VortexLogManager.DiagnosticRecord());
+            VortexLogManager.logError("synthetic-profile", VortexLogManager.ErrorCode.PROTECTED_PROFILE_EXPIRED,
+                    "synthetic-detail");
+            assertEquals("PROTECTED_PROFILE_EXPIRED", VortexLogManager.getLastErrorMessage());
+            assertFalse(VortexLogManager.getClipboardLogs().contains("synthetic-"));
+            assertNull(VortexLogManager.getLastDiagnosticRecord());
+            assertFalse(VortexLogManager.ErrorCode.PROTECTED_PROFILE_EXPIRED.isRetryable());
+        } finally {
+            VortexLogManager.endServerMessage();
+            VortexLogManager.setProtectedSessionLogging(false);
+        }
+        VortexLogManager.showVerifiedServerMessage("Second login");
+        assertTrue(VortexLogManager.getClipboardLogs().contains("Second login"));
+        assertFalse(VortexLogManager.getDisplayLogs().toString().contains("synthetic-"));
+    }
+
     @Test public void plainTextAndEntitiesDoNotIntroduceHiddenOverrides() {
         assertEquals("سطر\nline 2", SafeRichText.render("سطر\r\nline 2").toString());
         assertEquals("1 < 3 & 4", SafeRichText.render("1 < 3 &amp; 4").toString());
@@ -77,7 +153,7 @@ public class SessionMessageTest {
         assertEquals(8191, SafeRichText.render("x".repeat(8191) + "🌐").length());
     }
 
-    @Test public void displayHasOneMessagePerSessionAndExportsHaveNone() {
+    @Test public void displayHasOneMessagePerSessionAndDiagnosticsHaveNone() {
         VortexLogManager.log("SSH", "First");
         var rich = SafeRichText.render("<b>Greeting</b>");
         VortexLogManager.showVerifiedServerMessage(rich);

@@ -42,8 +42,18 @@ public class LockedProfileVault {
             "protocol", KEY_LOCKED, KEY_EXPIRES_AT, KEY_CREATED_AT, KEY_SEAL_IV, KEY_SEALED_BLOB);
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
+    public static final class ProtectedProfileUnavailable extends IllegalStateException {
+        public final boolean expired;
+
+        private ProtectedProfileUnavailable(boolean expired) {
+            super(expired ? "Protected profile expired." : "Protected profile could not be authenticated.");
+            this.expired = expired;
+        }
+    }
+
     static boolean hasVaultFields(JsonObject object) {
-        return object.has(KEY_LOCKED) || object.has(KEY_SEALED_BLOB) || object.has(KEY_SEAL_IV);
+        return object.has(KEY_LOCKED) || object.has(KEY_SEALED_BLOB) || object.has(KEY_SEAL_IV)
+                || object.has(KEY_EXPIRES_AT) || object.has(KEY_CREATED_AT);
     }
 
     private static boolean hasSealedEnvelope(JsonObject wrapper) {
@@ -66,7 +76,8 @@ public class LockedProfileVault {
 
     public static boolean isLockedConfig(String configJson) {
         if (configJson == null || !(configJson.contains(KEY_LOCKED) || configJson.contains(KEY_SEALED_BLOB)
-                || configJson.contains(KEY_SEAL_IV) || configJson.contains("\\u"))) {
+                || configJson.contains(KEY_SEAL_IV) || configJson.contains(KEY_EXPIRES_AT)
+                || configJson.contains(KEY_CREATED_AT) || configJson.contains("\\u"))) {
             return false;
         }
         try {
@@ -226,7 +237,7 @@ public class LockedProfileVault {
         try {
             JsonObject wrapper = JsonParser.parseString(configJson).getAsJsonObject();
             if (!hasSealedEnvelope(wrapper)) {
-                throw new IllegalStateException("Invalid locked profile");
+                throw new ProtectedProfileUnavailable(false);
             }
             String protoNorm = wrapper.has("protocol") && !wrapper.get("protocol").isJsonNull()
                     ? wrapper.get("protocol").getAsString().toLowerCase(Locale.ROOT) : "vless";
@@ -235,15 +246,16 @@ public class LockedProfileVault {
             long createdAt = wrapper.has(KEY_CREATED_AT) && !wrapper.get(KEY_CREATED_AT).isJsonNull()
                     ? wrapper.get(KEY_CREATED_AT).getAsLong() : 0L;
 
+            if (expiresAt < 0L || createdAt < 0L) throw new ProtectedProfileUnavailable(false);
             if (expiresAt > 0L && SecureTimeKeeper.isExpiredReadOnly(context, expiresAt, createdAt)) {
-                throw new IllegalStateException("انتهت صلاحية هذا الإعداد المقفول (Expired Locked Profile - Anti-Rollback Guard)");
+                throw new ProtectedProfileUnavailable(true);
             }
 
             iv = Base64.decode(wrapper.get(KEY_SEAL_IV).getAsString(), Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
             ciphertext = Base64.decode(wrapper.get(KEY_SEALED_BLOB).getAsString(), Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
 
             if (iv.length != 12 || ciphertext.length < 16) {
-                throw new IllegalStateException("Invalid locked profile");
+                throw new ProtectedProfileUnavailable(false);
             }
             key = VortexCryptoEngine.getLocalDeviceAndCertSealKey(context);
             String aadStr = (createdAt > 0L)
@@ -258,21 +270,22 @@ public class LockedProfileVault {
                 );
             }
             if (plain == null) {
-                throw new IllegalStateException("تعذر فك تشفير الإعداد المقفول (قد يكون مرتبطًا بجهاز آخر أو تم التلاعب بتوقيع التطبيق)");
+                throw new ProtectedProfileUnavailable(false);
             }
             if (createdAt > 0L) {
                 SecureTimeKeeper.observeAuthenticatedTimestamp(context, createdAt);
             }
             if (expiresAt > 0L && SecureTimeKeeper.isExpired(context, expiresAt, createdAt)) {
-                throw new IllegalStateException("انتهت صلاحية هذا الإعداد المقفول (Expired Locked Profile - Anti-Rollback Guard)");
+                throw new ProtectedProfileUnavailable(true);
             }
             byte[] result = plain;
             plain = null; // Transfer ownership to the caller.
             return result;
-        } catch (IllegalStateException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new IllegalStateException("تعذر فك تشفير الإعداد المقفول (قد يكون مرتبطًا بجهاز آخر أو تم التلاعب بتوقيع التطبيق)", e);
+        } catch (ProtectedProfileUnavailable failure) {
+            throw failure;
+        } catch (RuntimeException malformed) {
+            // Do not surface parser exceptions containing protected configuration values.
+            throw new ProtectedProfileUnavailable(false);
         } finally {
             VortexCryptoEngine.zeroize(plain);
             VortexCryptoEngine.zeroize(key);
@@ -316,8 +329,14 @@ public class LockedProfileVault {
         try {
             wipeableBytes = unsealToWipeableBytes(context, configJson);
             try (VortexNativeBridge.WipeableUtf8Reader reader = new VortexNativeBridge.WipeableUtf8Reader(wipeableBytes)) {
-                return gson.fromJson(reader, targetType);
+                T result = gson.fromJson(reader, targetType);
+                if (result == null) throw new ProtectedProfileUnavailable(false);
+                return result;
             }
+        } catch (ProtectedProfileUnavailable failure) {
+            throw failure;
+        } catch (RuntimeException malformed) {
+            throw new ProtectedProfileUnavailable(false);
         } finally {
             VortexCryptoEngine.zeroize(wipeableBytes);
         }

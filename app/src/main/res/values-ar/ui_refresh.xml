@@ -36,7 +36,6 @@
     <string name="ui_device_copy">نسخ معرّف الجهاز</string>
     <string name="ui_device_copied">نُسخ معرّف الجهاز</string>
     <string name="ui_network_tools">أدوات الشبكة</string>
-    <string name="ui_log_privacy">لا يتضمّن السجل المنسوخ رسائل الخادم.</string>
     <string name="editor_input_invalid">تحقّق من هذه القيمة</string>
     <string name="editor_port_required">أدخل عنوان خادم ومنفذًا صالحين</string>
     <string name="editor_length_invalid">أدخل نطاقًا مثل 50-100</string>
