@@ -1,0 +1,44 @@
+--- a/infra/conf/transport_method.go
++++ b/infra/conf/transport_method.go
+@@ -257,0 +258 @@
++	VortexPayloadRelay   bool              `json:"vortexPayloadRelay"`
+@@ -307,0 +309 @@
++	payloadRelay := c.VortexPayloadRelay
+@@ -461,0 +464 @@
++		VortexPayloadRelay:   payloadRelay,
+--- a/transport/internet/splithttp/config.proto
++++ b/transport/internet/splithttp/config.proto
+@@ -54,0 +55 @@
++  bool vortexPayloadRelay = 30;
+--- a/transport/internet/splithttp/config.pb.go
++++ b/transport/internet/splithttp/config.pb.go
+@@ -191,0 +192 @@
++	VortexPayloadRelay   bool                   `protobuf:"varint,30,opt,name=vortexPayloadRelay,proto3" json:"vortexPayloadRelay,omitempty"`
+@@ -426,0 +428,7 @@
++}
++
++func (x *Config) GetVortexPayloadRelay() bool {
++	if x != nil {
++		return x.VortexPayloadRelay
++	}
++	return false
+@@ -444 +452 @@
+-	"\x10hKeepAlivePeriod\x18\x06 \x01(\x03R\x10hKeepAlivePeriod\"\xcc\f\n" +
++	"\x10hKeepAlivePeriod\x18\x06 \x01(\x03R\x10hKeepAlivePeriod\"\xfc\f\n" +
+@@ -475 +483,2 @@
+-	"\x0fsessionIDLength\x18\x1d \x01(\v2..xray.transport.internet.splithttp.RangeConfigR\x0fsessionIDLength\x1a:\n" +
++	"\x0fsessionIDLength\x18\x1d \x01(\v2..xray.transport.internet.splithttp.RangeConfigR\x0fsessionIDLength\x12.\n" +
++	"\x12vortexPayloadRelay\x18\x1e \x01(\bR\x12vortexPayloadRelay\x1a:\n" +
+--- a/transport/internet/splithttp/dialer.go
++++ b/transport/internet/splithttp/dialer.go
+@@ -497,3 +497,7 @@
+-	conn.writer = uploadWriter{
+-		uploadPipeWriter,
+-		maxUploadSize,
++	if usePayloadWriter(transportConfiguration.VortexPayloadRelay, dest.Address) {
++		conn.writer = payloadUploadWriter{uploadPipeWriter}
++	} else {
++		conn.writer = uploadWriter{
++			uploadPipeWriter,
++			maxUploadSize,
++		}

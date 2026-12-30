@@ -2,7 +2,6 @@ package com.github.vortexvpn.ui.proxy;
 
 import android.content.Intent;
 import android.os.Bundle;
-import android.util.Log;
 import android.view.Menu;
 import android.view.MenuItem;
 import android.widget.Toast;
@@ -20,30 +19,19 @@ import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
 import com.google.android.material.floatingactionbutton.FloatingActionButton;
-import com.google.common.reflect.TypeToken;
-import com.google.gson.Gson;
-import com.google.gson.GsonBuilder;
 
 import java.util.ArrayList;
 import java.util.List;
 
 import com.github.vortexvpn.R;
-import com.github.vortexvpn.database.AppDatabase;
-import com.github.vortexvpn.database.Proxy;
-import com.github.vortexvpn.database.ProxyDao;
 import com.github.vortexvpn.ui.BlackBackground;
 import com.github.vortexvpn.ui.ProxySelectActivity;
-import com.github.vortexvpn.xrayconfig.Outbound;
 import com.github.vortexvpn.xrayconfig.LabelSubscription;
-import com.github.vortexvpn.xrayconfig.ProxyChainSettings;
 
 public class ProxyChainActivity extends AppCompatActivity {
 
-    private final static String TAG = "ProxyChainActivity";
-
     private final ArrayList<LabelSubscription> proxyChains = new ArrayList<>();
-    private String label = "";
-    private String subscription = "";
+    private ProfileFields profileFields;
 
     private ProxyChainAdapter adapter;
     private ActivityResultLauncher<Intent> proxySelectLauncher;
@@ -60,23 +48,15 @@ public class ProxyChainActivity extends AppCompatActivity {
             return insets;
         });
 
-        label = getIntent().getStringExtra("LABEL");
-        subscription = getIntent().getStringExtra("SUBSCRIPTION");
+        profileFields = new ProfileFields(this, getString(R.string.proxy_chain));
+        if (isFinishing()) return;
 
         if (getSupportActionBar() != null) {
             getSupportActionBar().setDisplayHomeAsUpEnabled(true);
-            getSupportActionBar().setTitle(label != null && !label.isEmpty() ? label : getString(R.string.proxy_chain));
+            getSupportActionBar().setTitle(getString(R.string.proxy_chain));
         }
 
-        // load config
-        String config = getIntent().getStringExtra("CONFIG");
-        if (config != null) {
-            Gson gson = new Gson();
-            Outbound<ProxyChainSettings> outbound = gson.fromJson(config, new TypeToken<Outbound<ProxyChainSettings>>() {
-
-            }.getType());
-            proxyChains.addAll(outbound.settings.proxies);
-        }
+        if (!profileFields.loadMembers(proxyChains)) return;
 
         // recycler view
         RecyclerView recyclerView = findViewById(R.id.recycler_view);
@@ -122,10 +102,10 @@ public class ProxyChainActivity extends AppCompatActivity {
                 new ActivityResultContracts.StartActivityForResult(),
                 result -> {
                     if (result.getResultCode() == RESULT_OK && result.getData() != null) {
-                        String labels = result.getData().getStringExtra(ProxySelectActivity.RESULT_LABEL);
-                        String subscriptions = result.getData().getStringExtra(ProxySelectActivity.RESULT_SUBSCRIPTION);
-                        if (labels == null || subscriptions == null) return;
-                        proxyChains.add(new LabelSubscription(labels, subscriptions));
+                        String label = result.getData().getStringExtra(ProxySelectActivity.RESULT_LABEL);
+                        String subscription = result.getData().getStringExtra(ProxySelectActivity.RESULT_SUBSCRIPTION);
+                        if (label == null || subscription == null) return;
+                        proxyChains.add(new LabelSubscription(label, subscription));
                         adapter.notifyItemInserted(proxyChains.size() - 1);
                     }
                 }
@@ -154,31 +134,7 @@ public class ProxyChainActivity extends AppCompatActivity {
                 return true;
             }
 
-            Outbound<ProxyChainSettings> outbound = new Outbound<>();
-            outbound.protocol = "proxy-chain";
-            outbound.settings = new ProxyChainSettings();
-            outbound.settings.proxies = proxyChains;
-
-            Gson gson = new GsonBuilder().setPrettyPrinting().create();
-            String json = gson.toJson(outbound);
-            Log.d(TAG, json);
-
-            // save
-            ProxyDao proxyDao = AppDatabase.getInstance().proxyDao();
-            if (proxyDao.exists(label, subscription) > 0) {
-                // update
-                proxyDao.updateConfig(label, subscription, json);
-            } else {
-                // insert
-                Proxy proxy = new Proxy();
-                proxy.subscription = subscription;
-                proxy.label = label;
-                proxy.config = json;
-                proxy.protocol = "proxy-chain";
-                proxyDao.add(proxy);
-            }
-
-            com.github.vortexvpn.service.VortexVpnService.markConfigStaleIfProfileActive(this, label, subscription);
+            if (!profileFields.saveMembers("proxy-chain", proxyChains)) return true;
             finish();
             return true;
 

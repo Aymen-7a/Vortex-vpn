@@ -14,7 +14,6 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import androidx.lifecycle.ViewModelProvider;
 import androidx.activity.EdgeToEdge;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
@@ -44,8 +43,6 @@ import java.util.List;
 import com.github.vortexvpn.R;
 import com.github.vortexvpn.database.AppDatabase;
 import com.github.vortexvpn.database.Proxy;
-import com.github.vortexvpn.database.ProxyDao;
-import com.github.vortexvpn.service.VortexVpnService;
 import com.github.vortexvpn.tunnel.OvpnParser;
 import com.github.vortexvpn.tunnel.VortexTunnelSettings;
 import com.github.vortexvpn.ui.BlackBackground;
@@ -55,10 +52,7 @@ import com.github.vortexvpn.xrayconfig.Outbound;
 
 public class OpenVpnActivity extends AppCompatActivity {
 
-    private ProfileFormDraft formDraft;
-
-    private String label;
-    private String subscription;
+    private ProfileFields profileFields;
     private boolean inline;
 
     private MaterialCardView cardMethod;
@@ -72,11 +66,13 @@ public class OpenVpnActivity extends AppCompatActivity {
     private LinearLayout layoutTlsFields;
 
     private TextInputEditText editPayload;
+    private PayloadModeControl payloadMode;
     private TextInputEditText editRemoteProxy;
     private TextInputEditText editSni;
     private AutoCompleteTextView spinnerTlsVersion;
     private MaterialSwitch switchAllowInsecure;
 
+    private MaterialSwitch switchMux;
     private MaterialSwitch switchFragment;
     private LinearLayout layoutFragmentFields;
     private TextInputEditText editFragPackets;
@@ -96,7 +92,6 @@ public class OpenVpnActivity extends AppCompatActivity {
     private TextView headerOvpnGeneral;
     private TextInputLayout layoutOvpnRawConfig;
     private TextInputEditText editOvpnRawConfig;
-    private String initialLoadedConfig = null;
 
     private final ActivityResultLauncher<String[]> openOvpnFileLauncher = registerForActivityResult(
             new ActivityResultContracts.OpenDocument(),
@@ -116,24 +111,13 @@ public class OpenVpnActivity extends AppCompatActivity {
             return insets;
         });
 
-        label = getIntent().getStringExtra("LABEL");
-        subscription = getIntent().getStringExtra("SUBSCRIPTION");
-        String config = getIntent().getStringExtra("CONFIG");
+        profileFields = new ProfileFields(this, "OpenVPN");
+        if (isFinishing()) return;
+        String config = profileFields.config;
         inline = getIntent().getBooleanExtra("INLINE", false);
 
-        if (!inline && label != null && subscription != null) {
-            try {
-                Proxy fresh = AppDatabase.getInstance().proxyDao().find(label, subscription);
-                if (fresh != null && fresh.config != null && !fresh.config.isEmpty()) {
-                    config = fresh.config;
-                }
-            } catch (Exception ignored) {
-            }
-        }
-        initialLoadedConfig = config;
-
         if (getSupportActionBar() != null) {
-            getSupportActionBar().setTitle(label != null && !label.isEmpty() ? label : "OpenVPN");
+            getSupportActionBar().setTitle("OpenVPN");
             getSupportActionBar().setDisplayHomeAsUpEnabled(true);
         }
 
@@ -148,15 +132,17 @@ public class OpenVpnActivity extends AppCompatActivity {
         layoutTlsFields = findViewById(R.id.layout_tls_fields);
 
         editPayload = findViewById(R.id.edit_payload);
+        payloadMode = new PayloadModeControl(this);
         editRemoteProxy = findViewById(R.id.edit_remote_proxy);
         editSni = findViewById(R.id.edit_sni);
         spinnerTlsVersion = findViewById(R.id.spinner_tls_version);
         switchAllowInsecure = findViewById(R.id.switch_allow_insecure);
         if (switchAllowInsecure != null) {
-            switchAllowInsecure.setChecked(true);
+            switchAllowInsecure.setChecked(false);
             switchAllowInsecure.setVisibility(View.VISIBLE);
         }
 
+        switchMux = TransportOptions.bindMux(this, true);
         switchFragment = findViewById(R.id.switch_fragment);
         layoutFragmentFields = findViewById(R.id.layout_fragment_fields);
         editFragPackets = findViewById(R.id.edit_frag_packets);
@@ -171,17 +157,6 @@ public class OpenVpnActivity extends AppCompatActivity {
         editFragLength = findViewById(R.id.edit_frag_length);
         editFragInterval = findViewById(R.id.edit_frag_interval);
         switchFragPayload = findViewById(R.id.switch_frag_payload);
-
-        if (switchFragment != null) {
-            switchFragment.setOnCheckedChangeListener((btn, isChecked) -> {
-                if (editFragPackets != null && (editFragPackets.getText() == null || editFragPackets.getText().toString().trim().isEmpty())) {
-                    editFragPackets.setText("tlshello");
-                }
-                if (layoutFragmentFields != null) {
-                    layoutFragmentFields.setVisibility(isChecked ? View.VISIBLE : View.GONE);
-                }
-            });
-        }
 
         spinnerOvpnProto = findViewById(R.id.spinner_ovpn_proto);
         editOvpnRemote = findViewById(R.id.edit_ovpn_remote);
@@ -243,11 +218,13 @@ public class OpenVpnActivity extends AppCompatActivity {
 
                 if (outbound.vortexTunnel != null && !"udp".equalsIgnoreCase(outbound.settings != null ? outbound.settings.proto : "tcp")) {
                     outbound.vortexTunnel.normalizeAndMigrate();
+                    switchMux.setChecked(outbound.vortexTunnel.mux);
                     chipPayload.setChecked(outbound.vortexTunnel.usePayload);
                     if (chipProxy != null) {
                         chipProxy.setChecked(outbound.vortexTunnel.useProxy);
                     }
                     chipTls.setChecked(outbound.vortexTunnel.useTls);
+                    payloadMode.restore(outbound.vortexTunnel);
                     editPayload.setText(outbound.vortexTunnel.customPayload);
                     editRemoteProxy.setText(outbound.vortexTunnel.remoteProxy);
                     editSni.setText(outbound.vortexTunnel.sni);
@@ -278,20 +255,14 @@ public class OpenVpnActivity extends AppCompatActivity {
                 }
             }
         }
-        formDraft = new ViewModelProvider(this).get(ProfileFormDraft.class);
-        ProfileFormDraft.excludeFromViewState(editPayload, editRemoteProxy, editOvpnUsername, editOvpnPassword, editOvpnRawConfig, editOvpnCustomOptions);
+        TransportOptions.bind(switchFragment, switchFragPayload, layoutFragmentFields, editFragPackets);
+        profileFields.rememberControls(null);
     }
 
     @Override
-    protected void onSaveInstanceState(@NonNull Bundle outState) {
-        formDraft.capturePrivateFields(editPayload, editRemoteProxy, editOvpnUsername, editOvpnPassword, editOvpnRawConfig, editOvpnCustomOptions);
-        super.onSaveInstanceState(outState);
-    }
-
-    @Override
-    protected void onRestoreInstanceState(@NonNull Bundle savedInstanceState) {
-        super.onRestoreInstanceState(savedInstanceState);
-        formDraft.restorePrivateFields(editPayload, editRemoteProxy, editOvpnUsername, editOvpnPassword, editOvpnRawConfig, editOvpnCustomOptions);
+    protected void onRestoreInstanceState(@NonNull Bundle state) {
+        super.onRestoreInstanceState(state);
+        applyProtocolConstraint(spinnerOvpnProto.getText().toString());
     }
 
     /**
@@ -299,7 +270,9 @@ public class OpenVpnActivity extends AppCompatActivity {
      */
     private void applyProtocolConstraint(String proto) {
         boolean isUdp = "udp".equalsIgnoreCase(proto);
+        switchMux.setVisibility(isUdp ? View.GONE : View.VISIBLE);
         if (isUdp) {
+            switchMux.setChecked(false);
             chipPayload.setChecked(false);
             if (chipProxy != null) {
                 chipProxy.setChecked(false);
@@ -333,15 +306,13 @@ public class OpenVpnActivity extends AppCompatActivity {
         boolean usePayload = chipPayload != null && chipPayload.isChecked();
         boolean useProxy = chipProxy != null && chipProxy.isChecked();
         boolean useTls = chipTls != null && chipTls.isChecked();
-        cardTunnel.setVisibility(View.VISIBLE);
+        cardTunnel.setVisibility((usePayload || useProxy || useTls) ? View.VISIBLE : View.GONE);
         layoutPayloadFields.setVisibility(usePayload ? View.VISIBLE : View.GONE);
         if (layoutProxyFields != null) {
             layoutProxyFields.setVisibility(useProxy ? View.VISIBLE : View.GONE);
         }
         layoutTlsFields.setVisibility(useTls ? View.VISIBLE : View.GONE);
-        if (switchFragPayload != null) {
-            switchFragPayload.setVisibility(usePayload ? View.VISIBLE : View.GONE);
-        }
+        TransportOptions.update(this, usePayload, switchFragment, switchFragPayload);
     }
 
     private void applyParsedOvpn(String rawOvpnText) {
@@ -421,7 +392,7 @@ public class OpenVpnActivity extends AppCompatActivity {
     }
 
     private Proxy pendingShareProxy = null;
-    private boolean pendingShareIncludeCreds = false;
+    private boolean pendingShareIncludeCreds = true;
     private com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy pendingSharePolicy = null;
 
     @Override
@@ -470,7 +441,7 @@ public class OpenVpnActivity extends AppCompatActivity {
                                 exportIntent.addCategory(Intent.CATEGORY_OPENABLE);
                                 exportIntent.setType("application/octet-stream");
                                 exportIntent.putExtra(Intent.EXTRA_TITLE,
-                                        "vortex-config.vtx");
+                                        com.github.vortexvpn.ui.ShareUiHelper.sanitizeFilename(proxyToExport.label, ".vtx"));
                                 startActivityForResult(exportIntent, 1001);
                             }
                         },
@@ -497,13 +468,6 @@ public class OpenVpnActivity extends AppCompatActivity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if ((requestCode == 1001 || requestCode == 1002)
-                && (resultCode != RESULT_OK || data == null || data.getData() == null)) {
-            if (pendingSharePolicy != null) pendingSharePolicy.password = "";
-            pendingSharePolicy = null;
-            pendingShareProxy = null;
-            return;
-        }
         if (resultCode == RESULT_OK && data != null && data.getData() != null && pendingShareProxy != null) {
             final android.net.Uri targetUri = data.getData();
             final Proxy proxyToExport = pendingShareProxy;
@@ -515,17 +479,29 @@ public class OpenVpnActivity extends AppCompatActivity {
             if (requestCode == 1001) {
                 AppDatabase.getIoExecutor().execute(() -> {
                     try {
-                        com.github.vortexvpn.ui.ShareUiHelper.writeProtectedVtx(
-                                appCtx, targetUri, proxyToExport, includeCreds, policy);
-                        runOnUiThread(() -> {
-                            if (!isFinishing() && !isDestroyed()) {
-                                Toast.makeText(this, R.string.export_vtx_success, Toast.LENGTH_SHORT).show();
+                        if (policy != null && (policy.expiresAtMillis > 0L || policy.presetDurationMillis > 0L)) {
+                            com.github.vortexvpn.service.sharing.SecureTimeKeeper.syncTrustedTimeBlocking(appCtx, false);
+                        }
+                        try (java.io.OutputStream os = appCtx.getContentResolver().openOutputStream(targetUri)) {
+                            if (os != null) {
+                                byte[] bytes = com.github.vortexvpn.service.sharing.ShareEngine.exportVtxBytes(
+                                        appCtx,
+                                        java.util.Collections.singletonList(proxyToExport),
+                                        includeCreds,
+                                        policy
+                                );
+                                os.write(bytes);
+                                runOnUiThread(() -> {
+                                    if (!isFinishing() && !isDestroyed()) {
+                                        Toast.makeText(this, R.string.export_vtx_success, Toast.LENGTH_SHORT).show();
+                                    }
+                                });
                             }
-                        });
+                        }
                     } catch (Exception e) {
                         runOnUiThread(() -> {
                             if (!isFinishing() && !isDestroyed()) {
-                                Toast.makeText(this, com.github.vortexvpn.ui.ShareUiHelper.shareExportFailureMessage(this, e), Toast.LENGTH_LONG).show();
+                                Toast.makeText(this, e.getMessage(), Toast.LENGTH_LONG).show();
                             }
                         });
                     }
@@ -558,7 +534,7 @@ public class OpenVpnActivity extends AppCompatActivity {
         }
 
         if (!ProxyActivity.isValidHostPortSpec(remoteHostPort)) {
-            editOvpnRemote.setError("Valid Host:Port is required");
+            editOvpnRemote.setError(getString(R.string.editor_port_required));
             Toast.makeText(this, R.string.ovpn_remote_host_port, Toast.LENGTH_SHORT).show();
             return null;
         }
@@ -586,24 +562,18 @@ public class OpenVpnActivity extends AppCompatActivity {
             String customPayload = editPayload.getText() != null ? editPayload.getText().toString() : "";
             String remoteProxy = editRemoteProxy.getText() != null ? editRemoteProxy.getText().toString().trim() : "";
 
-            if (usePayload && customPayload.trim().isEmpty()) {
-                editPayload.setError("Payload cannot be empty when Payload mode is enabled");
-                return null;
-            }
-            if (useProxy && !ProxyActivity.isValidHostPortSpec(remoteProxy)) {
-                editRemoteProxy.setError("Valid Host:Port is required when Proxy mode is enabled");
-                return null;
-            }
+            if (!payloadMode.validate(usePayload, useProxy)) return null;
             if (fragmentEnabled && editFragLength != null && editFragInterval != null) {
                 String fragLen = editFragLength.getText() != null ? editFragLength.getText().toString().trim() : "";
                 String fragInt = editFragInterval.getText() != null ? editFragInterval.getText().toString().trim() : "";
+                if (!ProxyActivity.validateFragmentPackets(editFragPackets)) return null;
                 if (!ProxyActivity.isValidNumericRange(fragLen, 1, 16384)) {
-                    editFragLength.setError("Invalid range (e.g. 50-100)");
+                    editFragLength.setError(getString(R.string.editor_length_invalid));
                     return null;
                 }
                 editFragLength.setError(null);
                 if (!ProxyActivity.isValidNumericRange(fragInt, 0, 5000)) {
-                    editFragInterval.setError("Invalid interval in ms (e.g. 10-20)");
+                    editFragInterval.setError(getString(R.string.editor_interval_invalid));
                     return null;
                 }
                 editFragInterval.setError(null);
@@ -611,6 +581,7 @@ public class OpenVpnActivity extends AppCompatActivity {
 
             VortexTunnelSettings vt = new VortexTunnelSettings();
             vt.usePayload = usePayload;
+            vt.payloadMode = payloadMode.selectedMode();
             vt.useProxy = useProxy;
             vt.proxyEnabled = useProxy;
             vt.useTls = useTls;
@@ -619,6 +590,7 @@ public class OpenVpnActivity extends AppCompatActivity {
             vt.sni = editSni.getText() != null ? editSni.getText().toString().trim() : "";
             vt.tlsVersion = spinnerTlsVersion.getText() != null ? spinnerTlsVersion.getText().toString() : "Default";
             vt.allowInsecure = switchAllowInsecure == null || switchAllowInsecure.isChecked();
+            vt.mux = switchMux.isChecked();
             vt.fragmentEnabled = fragmentEnabled;
             String fragPackets = (editFragPackets != null && editFragPackets.getText() != null)
                     ? editFragPackets.getText().toString().trim() : "";
@@ -629,7 +601,7 @@ public class OpenVpnActivity extends AppCompatActivity {
                     ? editFragInterval.getText().toString().trim() : "10-20";
             vt.payloadFragmentation = usePayload && switchFragPayload != null && switchFragPayload.isChecked();
 
-            if (vt.hasAnyConfiguredValues() || !vt.allowInsecure) {
+            if (vt.hasAnyConfiguredValues() || vt.mux || !vt.allowInsecure) {
                 outbound.vortexTunnel = vt;
             } else {
                 outbound.vortexTunnel = null;
@@ -639,12 +611,7 @@ public class OpenVpnActivity extends AppCompatActivity {
         }
 
         Gson gson = new GsonBuilder().setPrettyPrinting().create();
-        Proxy proxy = new Proxy();
-        proxy.subscription = subscription != null ? subscription : "none";
-        proxy.label = label != null && !label.isEmpty() ? label : "OpenVPN";
-        proxy.protocol = "openvpn";
-        proxy.config = gson.toJson(outbound);
-        return proxy;
+        return profileFields.draft(outbound.protocol, gson.toJson(outbound));
     }
 
     private void saveConfig() {
@@ -653,19 +620,7 @@ public class OpenVpnActivity extends AppCompatActivity {
         String json = snapshot.config;
 
         if (!inline) {
-            ProxyDao proxyDao = AppDatabase.getInstance().proxyDao();
-            boolean configChanged = initialLoadedConfig == null || !initialLoadedConfig.trim().equals(json.trim());
-            if (proxyDao.exists(label, subscription) > 0) {
-                if (configChanged) {
-                    proxyDao.updateConfig(label, subscription, json);
-                }
-            } else {
-                proxyDao.add(snapshot);
-                configChanged = true;
-            }
-            if (configChanged) {
-                VortexVpnService.markConfigStaleIfProfileActive(this, label, subscription);
-            }
+            if (!profileFields.save(snapshot)) return;
         } else {
             Intent intent = new Intent();
             intent.putExtra("CONFIG", json);

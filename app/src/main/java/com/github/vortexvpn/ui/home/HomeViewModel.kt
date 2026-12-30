@@ -2,7 +2,6 @@ package com.github.vortexvpn.ui.home
 
 import android.app.Application
 import android.content.SharedPreferences
-import android.util.Log
 import android.util.Pair
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -15,12 +14,14 @@ import com.github.vortexvpn.database.Proxy
 import com.github.vortexvpn.database.Rules
 import com.github.vortexvpn.service.VortexVpnService
 import com.github.vortexvpn.xrayconfig.LabelSubscription
-import com.github.vortexvpn.xrayconfig.Outbound
-import com.github.vortexvpn.xrayconfig.ProxyChainSettings
 import com.github.vortexvpn.xrayconfig.ProxyGroupSettings
-import com.google.common.reflect.TypeToken
 import com.google.gson.Gson
-import com.google.gson.GsonBuilder
+import com.google.gson.JsonParser
+import com.google.gson.JsonObject
+import com.google.gson.JsonParseException
+import com.github.vortexvpn.service.sharing.LockedProfileVault
+import kotlinx.coroutines.Job
+import java.util.concurrent.Callable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -28,13 +29,8 @@ import okio.IOException
 
 class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val TAG = "HomeViewModel"
-
-    data class QuickStatusPopupData(
-        val id: Long,
-        val event: VortexVpnService.QuickPopupEvent,
-        val attemptNumber: Int
-    )
+    private val gson = Gson()
+    private var refresh: Job? = null
 
     var vpnState by mutableStateOf(VortexVpnService.VPNState.DISCONNECTED)
         private set
@@ -42,7 +38,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     var message by mutableStateOf("")
         private set
 
-    var quickPopup by mutableStateOf<QuickStatusPopupData?>(null)
+    var proxyNotice by mutableStateOf("")
         private set
 
     /**
@@ -61,29 +57,18 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     var activeTab by mutableStateOf<LabelSubscription?>(null)
         private set
 
-    fun updateVpnState(state: VortexVpnService.VPNState) {
+    fun updateVpnState(state: VortexVpnService.VPNState, notice: String = "") {
         vpnState = state
-        if (state == VortexVpnService.VPNState.DISCONNECTED) {
-            quickPopup = null
+        proxyNotice = if (state == VortexVpnService.VPNState.CONNECTED) notice else ""
+        if (state == VortexVpnService.VPNState.CONNECTED || state == VortexVpnService.VPNState.STOPPING_VPN) {
+            message = ""
         }
     }
+
+    fun clearNotice() { proxyNotice = "" }
 
     fun updateMessage(msg: String) {
         message = msg
-    }
-
-    fun triggerQuickPopup(event: VortexVpnService.QuickPopupEvent, attemptNumber: Int = 0) {
-        quickPopup = QuickStatusPopupData(
-            id = System.nanoTime(),
-            event = event,
-            attemptNumber = attemptNumber
-        )
-    }
-
-    fun dismissQuickPopup(id: Long) {
-        if (quickPopup?.id == id) {
-            quickPopup = null
-        }
     }
 
     fun updateActiveTab(tab: LabelSubscription?) {
@@ -100,138 +85,93 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             selectedLabel == "Direct" ||
             selectedLabel == "Block"
         ) {
-            if (selectedLabel.isNotEmpty()) {
-                Rules.setCatchAll(sp, "", "none")
-            }
             return null
         }
 
-        val found = try {
-            AppDatabase.getInstance()?.proxyDao()?.find(selectedLabel, selectedSubscription)
-        } catch (e: Exception) {
-            null
-        }
-
-        val proto = (found?.protocol ?: "").lowercase()
-        return if (found != null && proto != "freedom" && proto != "blackhole" && proto != "dns") {
-            found
-        } else {
-            Rules.setCatchAll(sp, "", "none")
-            null
-        }
-    }
-
-    fun refreshSelectedProxy() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val proxy = resolveSelectedProxyBlocking()
-            withContext(Dispatchers.Main.immediate) {
-                selectedProxy = proxy
-            }
-        }
+        // A tab refresh is read-only. In particular it must never clear a newer selection.
+        val found = AppDatabase.getInstance()?.proxyDao()?.find(selectedLabel, selectedSubscription)
+        return found?.takeUnless { it.protocol in setOf("freedom", "blackhole", "dns") }
     }
 
     fun refreshGroups() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val proxy = resolveSelectedProxyBlocking()
-            val map = HashMap<LabelSubscription, Pair<List<LabelSubscription>, LabelSubscription>>()
-            for (groupProxy in findUsedProxyGroups()) {
-                val key = LabelSubscription(groupProxy.label, groupProxy.subscription)
-
-                val gson = Gson()
-                val proxyGroupSettings: Outbound<ProxyGroupSettings> =
-                    gson.fromJson(groupProxy.config, object : TypeToken<Outbound<ProxyGroupSettings>>() {}.type)
-
-                if (proxyGroupSettings.settings.selected == null && proxyGroupSettings.settings.proxies.isNotEmpty()) {
-                    proxyGroupSettings.settings.selected = proxyGroupSettings.settings.proxies[0]
-                }
-
-                if (proxyGroupSettings.settings.selected != null) {
-                    map[key] = Pair(proxyGroupSettings.settings.proxies, proxyGroupSettings.settings.selected)
-                }
+        refresh?.cancel()
+        refresh = viewModelScope.launch {
+            val (profile, available) = withContext(Dispatchers.IO) {
+                val row = resolveSelectedProxyBlocking()
+                row to findUsedProxyGroups(row)
             }
-            val firstTab = map.keys.firstOrNull()
-            withContext(Dispatchers.Main.immediate) {
-                selectedProxy = proxy
-                groups = map
-                activeTab = firstTab
-            }
+            selectedProxy = profile
+            groups = available
+            activeTab = activeTab?.takeIf { it in available } ?: available.keys.firstOrNull()
         }
     }
 
     fun onServerSelected(group: LabelSubscription, selected: LabelSubscription) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val db = AppDatabase.getInstance() ?: return@launch
-            val proxyGroup = db.proxyDao().find(group.label, group.subscription) ?: return@launch
+        viewModelScope.launch {
+            val changed = withContext(Dispatchers.IO) {
+                val db = AppDatabase.getInstance() ?: return@withContext false
+                db.runInTransaction(Callable {
+                    val row = db.proxyDao().find(group.label, group.subscription) ?: return@Callable false
+                    if (row.protocol != "proxy-group") return@Callable false
+                    val (root, settings) = readableGroup(row) ?: return@Callable false
+                    if (selected !in settings.proxies) return@Callable false
+                    // Preserve unknown properties as well as the creator's note.
+                    root.getAsJsonObject("settings").add("selected", gson.toJsonTree(selected))
+                    db.proxyDao().updateConfig(group.label, group.subscription, gson.toJson(root))
+                    true
+                })
+            }
+            if (changed) VortexVpnService.markConfigStale(getApplication())
+            refreshGroups()
+        }
+    }
 
-            val gson = GsonBuilder().setPrettyPrinting().create()
-            val proxyGroupSettings: Outbound<ProxyGroupSettings> =
-                gson.fromJson(proxyGroup.config, object : TypeToken<Outbound<ProxyGroupSettings>>() {}.type)
+    // Groups and chains both reference children via settings.proxies. A protected
+    // envelope or an incomplete import cannot supply a list of selectable servers.
+    private fun readableGroup(row: Proxy): kotlin.Pair<JsonObject, ProxyGroupSettings>? {
+        if (row.protocol != "proxy-group" && row.protocol != "proxy-chain") return null
+        if (row.config.isNullOrEmpty() || LockedProfileVault.isLockedConfig(row.config)) return null
+        return try {
+            val json = JsonParser.parseString(row.config).takeIf { it.isJsonObject }?.asJsonObject ?: return null
+            val obj = json.get("settings")?.takeIf { it.isJsonObject } ?: return null
+            val settings = gson.fromJson(obj, ProxyGroupSettings::class.java) ?: return null
+            settings.proxies = settings.proxies.orEmpty().filterNotNull().filter { !it.label.isNullOrBlank() }
+            json to settings
+        } catch (_: JsonParseException) {
+            null
+        }
+    }
 
-            proxyGroupSettings.settings.selected = selected
-
-            val json = gson.toJson(proxyGroupSettings)
-
-            db.proxyDao().updateConfig(group.label, group.subscription, json)
-
-            VortexVpnService.markConfigStale(getApplication())
-
-            withContext(Dispatchers.Main.immediate) {
-                val current = groups[group] ?: return@withContext
-                groups = groups.toMutableMap().apply {
-                    put(group, Pair(current.first, selected))
+    private fun findUsedProxyGroups(profile: Proxy?): Map<LabelSubscription, Pair<List<LabelSubscription>, LabelSubscription>> {
+        val dao = AppDatabase.getInstance()?.proxyDao() ?: return emptyMap()
+        val groups = linkedMapOf<LabelSubscription, Pair<List<LabelSubscription>, LabelSubscription>>()
+        val pending = ArrayDeque<LabelSubscription>()
+        val visited = HashSet<LabelSubscription>()
+        if (profile != null) pending.add(LabelSubscription(profile.label, profile.subscription))
+        try {
+            for (rule in Rules.readRules(getApplication<Application>().filesDir).orEmpty().filterNotNull()) {
+                if (!rule.outboundLabel.isNullOrBlank()) {
+                    pending.add(LabelSubscription(rule.outboundLabel, rule.outboundSubscription))
                 }
             }
+        } catch (_: IOException) {
+            // New installations can have a selected profile before their first rules file.
+        } catch (_: JsonParseException) {
+            // An unreadable rules list must not hide the selected profile.
         }
-    }
-
-    private fun findUsedProxyGroups(): ArrayList<Proxy> {
-        val proxies = ArrayList<Proxy>()
-        val visited = HashSet<LabelSubscription>()
-
-        val sp: SharedPreferences? = MyApplication.getSecureSharedPreferences(getApplication())
-        val selectedLabel = sp?.getString("SELECTED_LABEL", "No Proxy (Bypass Mode)") ?: "No Proxy (Bypass Mode)"
-        val selectedSubscription = sp?.getString("SELECTED_SUBSCRIPTION", "none") ?: "none"
-        recurseUsedProxyGroups(LabelSubscription(selectedLabel, selectedSubscription), proxies, visited)
-
-        try {
-            val rules = Rules.readRules(getApplication<Application>().filesDir)
-            for (rule in rules) {
-                recurseUsedProxyGroups(LabelSubscription(rule.outboundLabel, rule.outboundSubscription), proxies, visited)
+        while (pending.isNotEmpty()) {
+            val key = pending.removeFirst()
+            if (!visited.add(key)) continue
+            val row = dao.find(key.label, key.subscription) ?: continue
+            val (_, settings) = readableGroup(row) ?: continue
+            val children = settings.proxies
+            if (children.isEmpty()) continue
+            if (row.protocol == "proxy-group") {
+                val active = settings.selected?.takeIf { it in children } ?: children.first()
+                groups[key] = Pair(children, active)
             }
-        } catch (e: IOException) {
-            Log.wtf(TAG, "build xray config", e)
+            for (child in children.asReversed()) pending.addFirst(child)
         }
-
-        return proxies
-    }
-
-    private fun recurseUsedProxyGroups(labelSub: LabelSubscription, proxies: ArrayList<Proxy>, visited: HashSet<LabelSubscription>) {
-        if (visited.contains(labelSub)) {
-            return
-        }
-        visited.add(labelSub)
-
-        val newProxy = AppDatabase.getInstance()?.proxyDao()?.find(labelSub.label, labelSub.subscription) ?: return
-
-        if (newProxy.protocol == "proxy-group") {
-            proxies.add(newProxy)
-
-            val gson = Gson()
-            val proxyGroupSettings: Outbound<ProxyGroupSettings> =
-                gson.fromJson(newProxy.config, object : TypeToken<Outbound<ProxyGroupSettings>>() {}.type)
-
-            for (newLabelSub in proxyGroupSettings.settings.proxies) {
-                recurseUsedProxyGroups(newLabelSub, proxies, visited)
-            }
-        } else if (newProxy.protocol == "proxy-chain") {
-            val gson = Gson()
-            val proxyChainSettings: Outbound<ProxyChainSettings> =
-                gson.fromJson(newProxy.config, object : TypeToken<Outbound<ProxyChainSettings>>() {}.type)
-
-            for (newLabelSub in proxyChainSettings.settings.proxies) {
-                recurseUsedProxyGroups(newLabelSub, proxies, visited)
-            }
-        }
+        return groups
     }
 }
-

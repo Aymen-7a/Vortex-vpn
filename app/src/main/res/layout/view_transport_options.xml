@@ -1,0 +1,105 @@
+<?xml version="1.0" encoding="utf-8"?>
+<merge xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+
+    <com.google.android.material.divider.MaterialDivider
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginVertical="8dp" />
+
+    <com.google.android.material.materialswitch.MaterialSwitch
+        android:id="@+id/switch_mux"
+        style="@style/Widget.VortexVPN.TransportSwitch"
+        android:drawableStart="@drawable/ic_ui_mux"
+        android:text="@string/editor_mux"
+        android:visibility="gone" />
+
+    <TextView
+        android:id="@+id/mux_scope"
+        style="@style/Widget.VortexVPN.OptionHelp"
+        android:text="@string/editor_mux_hint"
+        android:visibility="gone" />
+
+    <com.google.android.material.materialswitch.MaterialSwitch
+        android:id="@+id/switch_fragment"
+        style="@style/Widget.VortexVPN.TransportSwitch"
+        android:drawableStart="@drawable/ic_ui_fragment"
+        android:text="@string/editor_fragment" />
+
+    <com.google.android.material.materialswitch.MaterialSwitch
+        android:id="@+id/switch_frag_payload"
+        style="@style/Widget.VortexVPN.TransportSwitch"
+        android:drawableStart="@drawable/ic_ui_split"
+        android:text="@string/payload_fragmentation" />
+
+    <TextView
+        android:id="@+id/payload_fragment_hint"
+        style="@style/Widget.VortexVPN.OptionHelp"
+        android:text="@string/editor_payload_hint" />
+
+    <LinearLayout
+        android:id="@+id/layout_fragment_fields"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:orientation="vertical"
+        android:visibility="gone">
+
+        <com.google.android.material.textfield.TextInputLayout
+            android:id="@+id/layout_frag_packets"
+            style="?attr/textInputOutlinedStyle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            app:placeholderText="tlshello"
+            android:hint="@string/packets">
+
+            <com.google.android.material.textfield.TextInputEditText
+                android:id="@+id/edit_frag_packets"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textDirection="ltr"
+                android:inputType="text|textNoSuggestions"
+                android:singleLine="true"
+                android:text="tlshello" />
+
+        </com.google.android.material.textfield.TextInputLayout>
+
+        <com.google.android.material.textfield.TextInputLayout
+            android:id="@+id/layout_frag_length"
+            style="?attr/textInputOutlinedStyle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:hint="@string/length">
+
+            <com.google.android.material.textfield.TextInputEditText
+                android:id="@+id/edit_frag_length"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textDirection="ltr"
+                android:inputType="text|textNoSuggestions"
+                android:singleLine="true"
+                android:text="100-200" />
+
+        </com.google.android.material.textfield.TextInputLayout>
+
+        <com.google.android.material.textfield.TextInputLayout
+            android:id="@+id/layout_frag_interval"
+            style="?attr/textInputOutlinedStyle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:hint="@string/interval">
+
+            <com.google.android.material.textfield.TextInputEditText
+                android:id="@+id/edit_frag_interval"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textDirection="ltr"
+                android:inputType="text|textNoSuggestions"
+                android:singleLine="true"
+                android:text="10-20" />
+
+        </com.google.android.material.textfield.TextInputLayout>
+    </LinearLayout>
+</merge>

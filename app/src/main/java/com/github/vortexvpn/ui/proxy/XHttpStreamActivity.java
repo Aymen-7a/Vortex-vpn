@@ -10,6 +10,18 @@ import com.github.vortexvpn.xrayconfig.XHttpSettings;
 
 public class XHttpStreamActivity extends ProxyActivity<XHttpSettings> {
 
+    // This child editor only exposes security and finalmask. Preserve the
+    // separate download transport while the parent edits its address and port.
+    private XHttpSettings downloadTransport;
+
+    @Override
+    protected Outbound<XHttpSettings> buildOutboundConfig(IProxyEditor editor) {
+        Outbound<XHttpSettings> outbound = super.buildOutboundConfig(editor);
+        outbound.streamSettings.network = "xhttp";
+        outbound.streamSettings.xHttpSettings = downloadTransport;
+        return outbound;
+    }
+
     @Override
     protected XHttpSettings buildProtocolSettings(IProxyEditor adapter) {
         return new XHttpSettings();
@@ -17,12 +29,14 @@ public class XHttpStreamActivity extends ProxyActivity<XHttpSettings> {
 
     @Override
     protected LinkedHashMap<String, String> decodeOutboundConfig(Outbound<XHttpSettings> outbound) {
+        downloadTransport = outbound.streamSettings == null ? null : outbound.streamSettings.xHttpSettings;
+        if (outbound.streamSettings != null) outbound.streamSettings.network = "xhttp";
         return super.decodeOutboundConfig(outbound);
     }
 
     @Override
     protected Type getType() {
-        return new TypeToken<Outbound<Object>>() {
+        return new TypeToken<Outbound<XHttpSettings>>() {
         }.getType();
     }
 

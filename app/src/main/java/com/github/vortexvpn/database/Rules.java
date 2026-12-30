@@ -2,7 +2,6 @@ package com.github.vortexvpn.database;
 
 import android.content.SharedPreferences;
 import android.util.AtomicFile;
-import android.util.Log;
 
 import com.google.common.reflect.TypeToken;
 import com.google.gson.Gson;
@@ -53,16 +52,23 @@ public class Rules {
      * currently selected catch all does not exist.
      */
     public static void resetDeletedProxies(SharedPreferences sp, File filesDir) throws IOException {
-        List<RoutingRule> rules = readRules(filesDir);
-        for (RoutingRule rule : rules) {
-            Proxy proxy = AppDatabase.getInstance().proxyDao().find(rule.outboundLabel, rule.outboundSubscription);
-            if (proxy == null) {
-                Log.d("Rules", "deleted outbound: " + rule.outboundLabel + " " + rule.outboundSubscription);
-                rule.outboundLabel = "No Proxy (Bypass Mode)";
-                rule.outboundSubscription = "none";
+        if (new File(filesDir, "rules.json").exists()) {
+            List<RoutingRule> rules = readRules(filesDir);
+            boolean changed = false;
+            if (rules != null) {
+                for (RoutingRule rule : rules) {
+                    if (rule == null || rule.outboundLabel == null) continue;
+                    Proxy proxy = AppDatabase.getInstance().proxyDao().find(
+                            rule.outboundLabel, rule.outboundSubscription == null ? "none" : rule.outboundSubscription);
+                    if (proxy == null) {
+                        rule.outboundLabel = "No Proxy (Bypass Mode)";
+                        rule.outboundSubscription = "none";
+                        changed = true;
+                    }
+                }
             }
+            if (changed) writeRules(filesDir, rules);
         }
-        writeRules(filesDir, rules);
 
         String selectedLabel = sp.getString("SELECTED_LABEL", "");
         String selectedSubscription = sp.getString("SELECTED_SUBSCRIPTION", "none");

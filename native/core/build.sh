@@ -76,35 +76,11 @@ fi
 
 echo "Using Android NDK toolchain: $NDK"
 
-# 3. Resolve xray-core module directory and apply Vortex Go source overlays
-if ! XRAY_MOD_DIR="$(go list -m -f '{{.Dir}}' github.com/xtls/xray-core 2>/dev/null)" || [ -z "$XRAY_MOD_DIR" ] || [ ! -d "$XRAY_MOD_DIR" ]; then
-  go mod download
-  XRAY_MOD_DIR="$(go list -m -f '{{.Dir}}' github.com/xtls/xray-core)"
-fi
-if [ -z "$XRAY_MOD_DIR" ] || [ ! -d "$XRAY_MOD_DIR" ]; then
-  echo "ERROR: Failed to resolve github.com/xtls/xray-core module directory." >&2
-  exit 1
-fi
-
-if ! cmp -s "$SCRIPT_DIR/overlays/transport_security.go" "$XRAY_MOD_DIR/infra/conf/transport_security.go"; then
-  chmod u+w "$XRAY_MOD_DIR/infra/conf" "$XRAY_MOD_DIR/infra/conf/transport_security.go" 2>/dev/null || true
-  cp -f "$SCRIPT_DIR/overlays/transport_security.go" "$XRAY_MOD_DIR/infra/conf/transport_security.go"
-fi
-if ! cmp -s "$SCRIPT_DIR/overlays/tls_config.go" "$XRAY_MOD_DIR/transport/internet/tls/config.go"; then
-  chmod u+w "$XRAY_MOD_DIR/transport/internet/tls" "$XRAY_MOD_DIR/transport/internet/tls/config.go" 2>/dev/null || true
-  cp -f "$SCRIPT_DIR/overlays/tls_config.go" "$XRAY_MOD_DIR/transport/internet/tls/config.go"
-fi
-
-apply_transport_patch() {
-  local patch_file="$SCRIPT_DIR/overlays/$1"
-  local target_file="$XRAY_MOD_DIR/transport/internet/$2"
-  if ! patch --force --fuzz=0 --dry-run -R -p1 -d "$XRAY_MOD_DIR" < "$patch_file" >/dev/null 2>&1; then
-    chmod u+w "$(dirname "$target_file")" "$target_file"
-    patch --batch --fuzz=0 --forward -p1 -d "$XRAY_MOD_DIR" < "$patch_file"
-  fi
-}
-apply_transport_patch hysteria_client_tls.patch hysteria/dialer.go
-apply_transport_patch httpupgrade_client.patch httpupgrade/dialer.go
+# 3. Apply the same checked patches as the host tests, outside GOMODCACHE.
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+source "$SCRIPT_DIR/overlays/prepare.sh"
+prepare_vortex_modules "$work"
 
 export GOOS=android
 export CGO_ENABLED=1
@@ -124,10 +100,15 @@ is_so_up_to_date() {
     "$SCRIPT_DIR/build.sh" \
     "$SCRIPT_DIR/go.mod" \
     "$SCRIPT_DIR/go.sum" \
-    "$SCRIPT_DIR"/*.go \
-    "$SCRIPT_DIR"/overlays/* \
-    "$SCRIPT_DIR"/openvpn/* \
-    "$SCRIPT_DIR"/openvpn/native/*; do
+    "$SCRIPT_DIR/main.go" \
+    "$SCRIPT_DIR/vortexcore.go" \
+    "$SCRIPT_DIR/hev_stack.go" "$SCRIPT_DIR"/hev/* \
+    "$SCRIPT_DIR/openvpn_outbound.go" "$SCRIPT_DIR"/openvpn/*.go \
+    "$SCRIPT_DIR"/ovpnwire/*.go "$SCRIPT_DIR"/openvpn/native/* "$SCRIPT_DIR"/openvpn/build.sh \
+    "$SCRIPT_DIR/overlays/transport_security.go" \
+    "$SCRIPT_DIR/overlays/xhttp/payload_writer.go" \
+    "$SCRIPT_DIR"/overlays/*.patch "$SCRIPT_DIR/overlays/prepare.sh" \
+    "$SCRIPT_DIR/overlays/tls_config.go"; do
     if [ "$src_file" -nt "$so_file" ]; then
       return 1
     fi
@@ -141,8 +122,8 @@ build_abi() {
   local target_triple="$3"
   local abi_dir="$4"
 
-  local cc_bin="$NDK/bin/${target_triple}28-clang"
-  local cxx_bin="$NDK/bin/${target_triple}28-clang++"
+  local cc_bin="$NDK/bin/${target_triple}21-clang"
+  local cxx_bin="$NDK/bin/${target_triple}21-clang++"
   if [ ! -x "$cc_bin" ]; then
     echo "ERROR: NDK compiler not found: $cc_bin" >&2
     exit 1
@@ -152,15 +133,17 @@ build_abi() {
   local out_so="${out_dir}/libvortexcore.so"
   mkdir -p "$out_dir"
 
-  if is_so_up_to_date "$out_so"; then
+  local hev_so="$out_dir/libhev-socks5-tunnel.so"
+  if is_so_up_to_date "$out_so" && [[ -s "$hev_so" ]]; then
     echo "Up-to-date libvortexcore.so for ABI ${abi_dir} (${out_so})"
     return 0
   fi
 
   rm -f "$out_so"
+  NDK="$NDK" bash "$SCRIPT_DIR/hev/build.sh" "$abi_dir" "$out_dir"
 
   echo "Building libvortexcore.so for ABI ${abi_dir} (${target_triple})..."
-  export CGO_CFLAGS="-target ${target_triple}28"
+  export CGO_CFLAGS="-target ${target_triple}21"
   export GOARCH="$goarch"
   if [ -n "$goarm" ]; then
     export GOARM="$goarm"
@@ -171,9 +154,10 @@ build_abi() {
   export CXX="$cxx_bin"
   export TARGET="$target_triple"
 
-  NDK="$NDK" bash "$SCRIPT_DIR/openvpn/build.sh" "$abi_dir"
-  go build \
-    -buildmode=pie \
+  local ovpn_flags
+  ovpn_flags="$(NDK="$NDK" bash "$SCRIPT_DIR/openvpn/build.sh" "$abi_dir")"
+  CGO_LDFLAGS="$CGO_LDFLAGS $ovpn_flags" go build \
+    -mod=readonly -modfile="$work/vortex.mod" -buildmode=pie \
     -trimpath \
     -buildvcs=false \
     -ldflags="-s -w -buildid=" \

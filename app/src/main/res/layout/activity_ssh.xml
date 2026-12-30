@@ -14,13 +14,15 @@
         android:orientation="vertical"
         android:paddingBottom="24dp">
 
+        <include layout="@layout/view_profile_details" />
+
         <!-- Method Card -->
         <com.google.android.material.card.MaterialCardView
             android:id="@+id/card_method"
             style="?attr/materialCardViewFilledStyle"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginHorizontal="12dp"
+            android:layout_marginHorizontal="16dp"
             android:layout_marginTop="12dp">
 
             <LinearLayout
@@ -71,17 +73,19 @@
 
                 </com.google.android.material.chip.ChipGroup>
 
+                <include layout="@layout/view_transport_options" />
+
             </LinearLayout>
 
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- Tunnel & Fragmentation Settings Card -->
+        <!-- Fields for the selected connection methods -->
         <com.google.android.material.card.MaterialCardView
             android:id="@+id/card_tunnel"
             style="?attr/materialCardViewFilledStyle"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginHorizontal="12dp"
+            android:layout_marginHorizontal="16dp"
             android:layout_marginTop="12dp"
             android:visibility="visible">
 
@@ -108,11 +112,14 @@
 
                         <com.google.android.material.textfield.TextInputEditText
                             android:id="@+id/edit_payload"
+                            android:textDirection="ltr"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:gravity="top"
                             android:inputType="textMultiLine|textNoSuggestions"
-                            android:lines="4" />
+                            android:minLines="4"
+                            android:maxLines="9"
+                            android:scrollbars="vertical" />
 
                     </com.google.android.material.textfield.TextInputLayout>
 
@@ -190,95 +197,16 @@
 
                     <com.google.android.material.materialswitch.MaterialSwitch
                         android:id="@+id/switch_allow_insecure"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="12dp"
-                        android:checked="true"
-                        android:visibility="visible"
-                        android:text="@string/allow_insecure" />
-
-                </LinearLayout>
-
-                <!-- Fragment Toggle -->
-                <com.google.android.material.materialswitch.MaterialSwitch
-                    android:id="@+id/switch_fragment"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="12dp"
-                    android:checked="false"
-                    android:text="@string/fragment_settings" />
-
-                <!-- Fragment Fields -->
-                <LinearLayout
-                    android:id="@+id/layout_fragment_fields"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
-                    android:orientation="vertical"
-                    android:visibility="gone">
-
-                    <com.google.android.material.textfield.TextInputLayout
-                        android:id="@+id/layout_frag_packets"
-                        style="?attr/textInputOutlinedStyle"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        app:placeholderText="tlshello"
-                        android:hint="@string/packets">
-
-                        <com.google.android.material.textfield.TextInputEditText
-                            android:id="@+id/edit_frag_packets"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:inputType="text|textNoSuggestions"
-                            android:singleLine="true"
-                            android:text="tlshello" />
-
-                    </com.google.android.material.textfield.TextInputLayout>
-
-                    <com.google.android.material.textfield.TextInputLayout
-                        android:id="@+id/layout_frag_length"
-                        style="?attr/textInputOutlinedStyle"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="12dp"
-                        android:hint="@string/length">
-
-                        <com.google.android.material.textfield.TextInputEditText
-                            android:id="@+id/edit_frag_length"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:inputType="text|textNoSuggestions"
-                            android:singleLine="true"
-                            android:text="100-200" />
-
-                    </com.google.android.material.textfield.TextInputLayout>
-
-                    <com.google.android.material.textfield.TextInputLayout
-                        android:id="@+id/layout_frag_interval"
-                        style="?attr/textInputOutlinedStyle"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="12dp"
-                        android:hint="@string/interval">
-
-                        <com.google.android.material.textfield.TextInputEditText
-                            android:id="@+id/edit_frag_interval"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:inputType="text|textNoSuggestions"
-                            android:singleLine="true"
-                            android:text="10-20" />
-
-                    </com.google.android.material.textfield.TextInputLayout>
-
-                    <com.google.android.material.materialswitch.MaterialSwitch
-                        android:id="@+id/switch_frag_payload"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="12dp"
+                        style="@style/Widget.VortexVPN.TransportSwitch"
+                        android:layout_marginTop="8dp"
                         android:checked="false"
-                        android:visibility="gone"
-                        android:text="@string/payload_fragmentation" />
+                        android:drawableStart="@drawable/ic_ui_cert"
+                        android:drawableTint="?attr/colorError"
+                        android:text="@string/editor_tls_opt_out" />
+
+                    <TextView
+                        style="@style/Widget.VortexVPN.OptionHelp"
+                        android:text="@string/editor_tls_warning" />
 
                 </LinearLayout>
 
@@ -292,7 +220,7 @@
             style="?attr/materialCardViewFilledStyle"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginHorizontal="12dp"
+            android:layout_marginHorizontal="16dp"
             android:layout_marginTop="12dp">
 
             <LinearLayout
@@ -308,6 +236,7 @@
                     android:textColor="?attr/colorOnSurface"
                     android:textStyle="bold"
                     android:text="@string/ssh_account_title" />
+
 
                 <com.google.android.material.textfield.TextInputLayout
                     android:id="@+id/layout_ssh_host_port"

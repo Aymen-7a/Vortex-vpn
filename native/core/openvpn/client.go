@@ -1,80 +1,125 @@
+// Package openvpn connects Xray outbounds to OpenVPN 3. Each instance has its
+// own layer-3 stack. Only the OpenVPN transport socket leaves the tunnel.
 package openvpn
 
 import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 )
 
-// Config is delivered over the same private stdin pipe as Xray's configuration.
+// Host and Port are the physical endpoint. For a wrapped TCP connection this
+// is the local relay. Peer authentication still comes from the original profile.
 type Config struct {
-	Host       string
-	Port       uint16
-	Proto      string
-	Profile    string
-	Username   string
-	Password   string
-	ClientCert bool
+	Profile    string `json:"profile"`
+	Host       string `json:"host"`
+	Port       int    `json:"port"`
+	Proto      string `json:"proto"`
+	Username   string `json:"username"`
+	Password   string `json:"password"`
+	ClientCert bool   `json:"clientCert"`
+	Wrapped    bool   `json:"wrapped"`
 }
 
-// Client owns one authenticated session. Concurrent Xray flows wait on the same
-// state change, including during OpenVPN's own ping-restart/reconnect cycle.
 type Client struct {
-	config    Config
-	protect   func(uintptr) bool
-	ctx       context.Context
-	cancel    context.CancelFunc
-	start     sync.Once
-	mu        sync.Mutex
-	network   *tunnelNet
-	connected bool
-	changed   chan struct{}
+	config  Config
+	protect func(int) bool
+	event   func(string)
+
+	stopped            atomic.Bool
+	mu                 sync.Mutex
+	started, connected bool
+	tun                *tunnel
+	err                error
+	// Each transition wakes all concurrent TCP and DNS waiters.
+	changed chan struct{}
 }
 
-func New(config Config, protect func(uintptr) bool) (*Client, error) {
-	if config.Port == 0 || config.Host == "" || config.Profile == "" ||
-		(config.Proto != "tcp" && config.Proto != "udp") || protect == nil ||
-		strings.ContainsAny(config.Host, "\x00\r\n ") || strings.ContainsRune(config.Profile, 0) ||
-		strings.ContainsRune(config.Username, 0) || strings.ContainsRune(config.Password, 0) {
-		return nil, errors.New("invalid OpenVPN configuration")
+func New(config Config, protect func(int) bool, event func(string)) (*Client, error) {
+	addr, err := netip.ParseAddr(config.Host)
+	if err != nil || addr.Zone() != "" || addr.IsUnspecified() || addr.IsMulticast() ||
+		config.Port < 1 || config.Port > 65535 ||
+		(config.Proto != "tcp" && config.Proto != "udp") ||
+		(config.Wrapped && (!addr.IsLoopback() || config.Proto != "tcp")) ||
+		(!config.Wrapped && protect == nil) ||
+		len(config.Profile) == 0 || len(config.Profile) > 1<<20 || strings.Contains(config.Profile, "\x00") ||
+		strings.ContainsAny(config.Username, "\x00\r\n") || strings.ContainsAny(config.Password, "\x00\r\n") {
+		return nil, errors.New("OpenVPN: CONFIG_ERROR")
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	return &Client{config: config, protect: protect, ctx: ctx, cancel: cancel, changed: make(chan struct{})}, nil
+	return &Client{config: config, protect: protect, event: event, changed: make(chan struct{})}, nil
 }
 
-func (c *Client) run() {
-	defer c.Close()
-	// Resolve only the VPN endpoint on the underlying network, before the
-	// OpenVPN client starts. All user destinations use tunnelNet.resolve.
-	cfg := c.config
-	ips, err := net.DefaultResolver.LookupNetIP(c.ctx, "ip", cfg.Host)
-	if err != nil || len(ips) == 0 || c.ctx.Err() != nil {
-		return
+// An assigned IP alone is insufficient. OpenVPN must also report CONNECTED
+// after authenticating the peer and configuring the data channel.
+func (c *Client) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	if network != "tcp" && network != "udp" && network != "tcp4" && network != "tcp6" &&
+		network != "udp4" && network != "udp6" {
+		return nil, errors.New("OpenVPN: unsupported network")
 	}
-	cfg.Host = ips[0].Unmap().String()
-	runNative(c, cfg)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		c.mu.Lock()
+		if c.err != nil {
+			err := c.err
+			c.mu.Unlock()
+			return nil, err
+		}
+		if !c.started {
+			c.started = true
+			go c.run()
+		}
+		if c.connected && c.tun != nil {
+			t := c.tun
+			t.wg.Add(1)
+			c.mu.Unlock()
+			defer t.wg.Done()
+			stop := context.AfterFunc(t.ctx, cancel)
+			defer stop()
+			conn, err := t.dial(ctx, network, address)
+			if err != nil {
+				return nil, err
+			}
+			if ctx.Err() != nil || t.ctx.Err() != nil {
+				conn.Close()
+				return nil, net.ErrClosed
+			}
+			return conn, nil
+		}
+		changed := c.changed
+		c.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-changed:
+		}
+	}
 }
 
-func (c *Client) setConnected(ready bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.connected = ready && c.network != nil && c.ctx.Err() == nil
+func (c *Client) notifyLocked() {
 	close(c.changed)
 	c.changed = make(chan struct{})
 }
 
-func (c *Client) setNetwork(n *tunnelNet) bool {
+// A route or address change gets a new stack; never reuse an old IP session.
+func (c *Client) attach(t *tunnel) bool {
 	c.mu.Lock()
-	if n != nil && c.ctx.Err() != nil {
+	if c.err != nil {
 		c.mu.Unlock()
-		n.close()
+		t.close()
 		return false
 	}
-	old := c.network
-	c.network = n
-	c.connected = false // TUN creation alone does not prove authentication.
+	old := c.tun
+	c.tun = t
+	c.connected = false
 	c.mu.Unlock()
 	if old != nil {
 		old.close()
@@ -82,42 +127,39 @@ func (c *Client) setNetwork(n *tunnelNet) bool {
 	return true
 }
 
-func (c *Client) wait(ctx context.Context) (*tunnelNet, error) {
-	c.start.Do(func() { go c.run() })
-	for {
-		c.mu.Lock()
-		n, ready, changed := c.network, c.connected, c.changed
+func (c *Client) transition(code string) {
+	c.mu.Lock()
+	if c.err != nil {
 		c.mu.Unlock()
-		if c.ctx.Err() != nil {
-			return nil, errors.New("OpenVPN session unavailable")
-		}
-		if ready && n != nil {
-			return n, nil
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-c.ctx.Done():
-			return nil, errors.New("OpenVPN session closed")
-		case <-changed:
+		return
+	}
+	var release *tunnel
+	if code == "CONNECTED" && c.tun == nil {
+		code = "TUN_FAILED"
+	}
+	c.connected = code == "CONNECTED"
+	if !c.connected {
+		release, c.tun = c.tun, nil
+		if code != "RECONNECTING" {
+			c.stopped.Store(true)
+			if code == "" {
+				c.err = net.ErrClosed
+			} else {
+				c.err = errors.New("OpenVPN: " + code)
+			}
 		}
 	}
-}
-
-func (c *Client) Dial(ctx context.Context, network, host string, port uint16) (net.Conn, error) {
-	n, err := c.wait(ctx)
-	if err != nil {
-		return nil, err
+	c.notifyLocked()
+	c.mu.Unlock()
+	if release != nil {
+		release.close()
 	}
-	ip, err := n.resolve(ctx, host)
-	if err != nil {
-		return nil, err
+	if code != "" && c.event != nil {
+		c.event(code)
 	}
-	return n.dialIP(ctx, network, ip, port)
 }
 
 func (c *Client) Close() error {
-	c.cancel()
-	c.setNetwork(nil)
+	c.transition("")
 	return nil
 }

@@ -1,14 +1,13 @@
 package com.github.vortexvpn.xrayconfig;
 
 /**
- * Xray-core per-level policy configuration (`policy.levels["0"]`).
- * Prevents Xray-core's default 300-second (5-minute) `connIdle` timeout and 1-second half-close
- * (`uplinkOnly` / `downlinkOnly`) timeouts from dropping long-lived or screen-off VPN connections.
+ * Generated Xray policy for each active user level.
  */
 public class LevelPolicy {
     public int handshake = 8;
     public int connIdle = 86400; // 24 hours (eliminates Xray's default 300s / 5-minute idle drop)
-    // Xray's CancelAfterInactivity treats 0 as immediate cancellation.
+    // ActivityTimer.SetTimeout(0) cancels immediately. Give the remaining
+    // direction time to deliver a delayed response after a TCP half-close.
     public int uplinkOnly = 120;
     public int downlinkOnly = 120;
     public boolean statsUserUplink = false;

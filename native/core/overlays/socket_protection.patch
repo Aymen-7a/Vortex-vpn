@@ -1,0 +1,8 @@
+--- a/transport/internet/system_dialer.go
++++ b/transport/internet/system_dialer.go
+@@ -68 +68 @@
+-					errors.LogInfoInner(ctx, err, "failed to apply external controller")
++					return err
+@@ -125 +125 @@
+-					errors.LogInfoInner(ctx, err, "failed to apply external controller")
++					return err

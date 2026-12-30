@@ -3,8 +3,20 @@ package com.github.vortexvpn.tunnel;
 import com.google.gson.annotations.Expose;
 
 public class VortexTunnelSettings {
+    public static final String PAYLOAD_MODE_LEGACY = "legacy";
+    public static final String PAYLOAD_MODE_ACCEPT_PAYLOADS = "acceptPayloads";
+
+    public static boolean hasNativeHttpTransport(String network) {
+        return "ws".equalsIgnoreCase(network) || "websocket".equalsIgnoreCase(network)
+                || "httpupgrade".equalsIgnoreCase(network) || "xhttp".equalsIgnoreCase(network)
+                || "splithttp".equalsIgnoreCase(network) || "grpc".equalsIgnoreCase(network);
+    }
+
     @Expose
     public boolean usePayload = false;
+
+    @Expose
+    public String payloadMode = PAYLOAD_MODE_LEGACY;
 
     @Expose
     public boolean useProxy = false;
@@ -26,6 +38,9 @@ public class VortexTunnelSettings {
 
     @Expose
     public String tlsVersion = "Default";
+    // Runtime only, for a native TLS layer delegated to the Java TCP relay.
+    // The listener's HTTP preface always negotiates its own ALPN separately.
+    public transient String[] streamAlpn;
 
     @Expose
     public boolean allowInsecure = true;
@@ -61,6 +76,7 @@ public class VortexTunnelSettings {
      * Normalizes flags and migrates legacy configurations where proxyEnabled was not explicitly stored.
      */
     public void normalizeAndMigrate() {
+        if (payloadMode == null || payloadMode.trim().isEmpty()) payloadMode = PAYLOAD_MODE_LEGACY;
         if (customPayload == null) customPayload = "";
         if (remoteProxy == null) remoteProxy = "";
         if (sni == null) sni = "";
@@ -80,8 +96,9 @@ public class VortexTunnelSettings {
 
         if (proxyEnabled != null) {
             useProxy = proxyEnabled;
-        } else if (useProxy) {
-            proxyEnabled = true;
+        } else if (useProxy || !PAYLOAD_MODE_LEGACY.equals(payloadMode)) {
+            // A saved proxy address can be an inactive draft in newer profiles.
+            proxyEnabled = useProxy;
         } else {
             // Legacy config migration: previously remoteProxy was nested inside payload fields.
             // Only migrate as active proxy if remoteProxy is non-empty AND either payload was enabled
@@ -94,6 +111,10 @@ public class VortexTunnelSettings {
 
     public boolean isPayloadActive() {
         return usePayload && customPayload != null && !customPayload.trim().isEmpty();
+    }
+
+    public boolean isAcceptPayloads() {
+        return usePayload && PAYLOAD_MODE_ACCEPT_PAYLOADS.equals(payloadMode);
     }
 
     public boolean isProxyActive() {
@@ -116,6 +137,7 @@ public class VortexTunnelSettings {
     public boolean hasAnyConfiguredValues() {
         normalizeAndMigrate();
         return usePayload || useProxy || useTls || fragmentEnabled
+                || !PAYLOAD_MODE_LEGACY.equals(payloadMode)
                 || !customPayload.trim().isEmpty()
                 || !remoteProxy.trim().isEmpty()
                 || !sni.trim().isEmpty();

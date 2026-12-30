@@ -1,5 +1,10 @@
 package com.github.vortexvpn.service.sharing;
 
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
+
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.util.Arrays;
@@ -20,10 +25,15 @@ public final class ZeroStringFieldSanitizer {
 
     private static final Set<String> SENSITIVE_FIELD_NAMES = Set.of(
             "password",
+            "pass",
+            "username",
+            "user",
+            "customOptions",
             "passphrase",
             "privateKey",
             "customPayload",
             "ovpnConfig",
+            "profile",
             "remoteProxy",
             "sni",
             "id",
@@ -116,6 +126,28 @@ public final class ZeroStringFieldSanitizer {
 
         int scrubbedCount = 0;
 
+        // The runtime pipe receives a Gson tree. Its primitive values would
+        // otherwise be visited without the key that identifies the secret.
+        if (obj instanceof JsonObject) {
+            for (Map.Entry<String, JsonElement> e : ((JsonObject) obj).entrySet()) {
+                JsonElement value = e.getValue();
+                if (value.isJsonPrimitive() && value.getAsJsonPrimitive().isString()
+                        && SENSITIVE_FIELD_NAMES.contains(e.getKey())) {
+                    e.setValue(new JsonPrimitive(""));
+                    scrubbedCount++;
+                } else {
+                    scrubbedCount += sanitizeRecursive(value, visited, depth + 1);
+                }
+            }
+            return scrubbedCount;
+        }
+        if (obj instanceof JsonArray) {
+            for (JsonElement value : (JsonArray) obj) {
+                scrubbedCount += sanitizeRecursive(value, visited, depth + 1);
+            }
+            return scrubbedCount;
+        }
+        if (obj instanceof JsonElement) return 0;
         if (obj instanceof byte[]) {
             wipeByteBuffer((byte[]) obj);
             return 1;

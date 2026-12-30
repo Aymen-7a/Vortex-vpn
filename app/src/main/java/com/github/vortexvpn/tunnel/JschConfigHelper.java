@@ -90,8 +90,15 @@ public final class JschConfigHelper {
         session.setUserInfo(new InteractivePasswordUserInfo(safePass));
     }
 
+    static CharSequence authenticatedNotice(Session session) {
+        if (session == null || !session.isConnected()
+                || !(session.getUserInfo() instanceof InteractivePasswordUserInfo info)) return "";
+        return info.notice;
+    }
+
     private static final class InteractivePasswordUserInfo implements UserInfo, UIKeyboardInteractive {
         private final String password;
+        private volatile CharSequence notice = "";
 
         InteractivePasswordUserInfo(String password) {
             this.password = password;
@@ -124,18 +131,21 @@ public final class JschConfigHelper {
 
         @Override
         public void showMessage(String message) {
-            if (message != null && !message.isEmpty()) {
-                VortexLogManager.log("SSH", "Received server banner");
-            }
+            // Pool members also receive banners. Only the authenticated primary
+            // session may publish a message, after the tunnel has been verified.
+            if (notice.length() == 0) notice = TunnelNotice.serverMessage(message, password);
         }
 
         @Override
         public String[] promptKeyboardInteractive(String destination, String name, String instruction, String[] prompt, boolean[] echo) {
-            if (prompt == null || echo == null || prompt.length != echo.length) return null;
-            if (prompt.length == 0) return new String[0];
-            // Never disclose a password to an echoed prompt or a multi-factor challenge.
-            if (prompt.length != 1 || echo[0]) return null;
-            return new String[]{password};
+            if (prompt == null) {
+                return null;
+            }
+            String[] responses = new String[prompt.length];
+            for (int i = 0; i < prompt.length; i++) {
+                responses[i] = password;
+            }
+            return responses;
         }
     }
 }

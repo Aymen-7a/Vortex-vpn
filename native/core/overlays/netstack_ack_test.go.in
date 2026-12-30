@@ -1,0 +1,20 @@
+package tcp
+
+import "testing"
+
+func TestZeroWindowACK(t *testing.T) {
+	var s sender
+	s.SndUna, s.SndNxt = 100, 1456
+	s.SndWnd = 65535
+	if s.ackSequence() != 1456 {
+		t.Fatal("open window did not use next sequence")
+	}
+	s.SndWnd = 0
+	if s.ackSequence() != 100 || s.SndNxt != 1456 || s.SndUna != 100 {
+		t.Fatal("zero window ACK moved the data cursor")
+	}
+	s.SndWnd = 4096
+	if s.ackSequence() != 1456 {
+		t.Fatal("window recovery changed next sequence")
+	}
+}

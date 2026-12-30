@@ -4,7 +4,8 @@
 
     <item
         android:id="@+id/copy_logs"
-        android:icon="@drawable/ic_clipboard_paste"
+        android:icon="@drawable/ic_ui_copy"
+        app:iconTint="?attr/colorControlNormal"
         android:title="@string/copy_logs"
         app:showAsAction="always" />
 

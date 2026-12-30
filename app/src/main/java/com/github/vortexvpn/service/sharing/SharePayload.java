@@ -84,6 +84,10 @@ public class SharePayload {
         @Expose
         public String subscription = "none";
 
+        /** Optional UI metadata for Vortex shares, kept outside the engine config. */
+        @Expose
+        public String note;
+
         @Expose
         public JsonObject outboundConfig = new JsonObject();
 
@@ -168,6 +172,8 @@ public class SharePayload {
         entry.label = proxy.label != null ? proxy.label : "";
         entry.protocol = proxy.protocol != null ? proxy.protocol.toLowerCase(Locale.ROOT) : "";
         entry.subscription = proxy.subscription != null && !proxy.subscription.isEmpty() ? proxy.subscription : "none";
+        // A free-form note may itself contain sensitive information. Omit it from redacted templates.
+        if (includeCredentials && proxy.note != null && !proxy.note.trim().isEmpty()) entry.note = proxy.note;
 
         JsonObject configObj = new JsonObject();
         if (proxy.config != null && !proxy.config.trim().isEmpty()) {
@@ -200,6 +206,7 @@ public class SharePayload {
     public static Proxy entryToProxy(ProfileEntry entry) {
         Proxy proxy = new Proxy();
         proxy.id = 0; // Never trust external Room IDs
+        proxy.note = entry.note == null || entry.note.trim().isEmpty() ? null : entry.note;
         proxy.label = entry.label != null && !entry.label.trim().isEmpty() ? entry.label.trim() : "Imported Profile";
         proxy.protocol = entry.protocol != null ? entry.protocol.toLowerCase(Locale.ROOT).trim() : "vless";
         proxy.subscription = (entry.subscription != null && !entry.subscription.trim().isEmpty())
@@ -239,19 +246,47 @@ public class SharePayload {
      * that warrant asking the user whether to include credentials when sharing.
      */
     public static boolean hasSensitiveCredentials(Proxy proxy) {
-        if (proxy == null || proxy.config == null || proxy.config.isEmpty()) return false;
-        try {
-            JsonObject config = JsonParser.parseString(proxy.config).getAsJsonObject();
-            return !config.equals(profileToEntry(proxy, false).outboundConfig);
-        } catch (RuntimeException malformedProfile) {
-            return true;
+        if (proxy == null || proxy.config == null || proxy.config.isEmpty()) {
+            return false;
         }
+        try {
+            JsonObject root = JsonParser.parseString(proxy.config).getAsJsonObject();
+            String proto = proxy.protocol != null ? proxy.protocol.toLowerCase(Locale.ROOT) : "";
+            if (processTransportCredentials(root, false)) return true;
+            if (root.has("settings") && root.get("settings").isJsonObject()) {
+                JsonObject settings = root.getAsJsonObject("settings");
+                if ("ssh".equals(proto)) {
+                    String pass = getStr(settings, "password");
+                    if (!pass.isEmpty()) return true;
+                } else if ("openvpn".equals(proto)) {
+                    String pass = getStr(settings, "password");
+                    String ovpn = getStr(settings, "ovpnConfig").toLowerCase(Locale.ROOT);
+                    if (!pass.isEmpty()
+                            || ovpn.contains("<key>")
+                            || ovpn.contains("<tls-auth>")
+                            || ovpn.contains("<tls-crypt>")
+                            || ovpn.contains("<auth-user-pass>")) {
+                        return true;
+                    }
+                } else if ("wireguard".equals(proto)) {
+                    if (!getStr(settings, "secretKey").isEmpty()) return true;
+                }
+            }
+            if (root.has("vortexTunnel") && root.get("vortexTunnel").isJsonObject()) {
+                JsonObject vt = root.getAsJsonObject("vortexTunnel");
+                String rp = getStr(vt, "remoteProxy");
+                if (rp.contains("@")) return true;
+                String payload = getStr(vt, "customPayload").toLowerCase(Locale.ROOT);
+                if (payload.contains("proxy-authorization:")) return true;
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
     }
 
     /**
      * Strips sensitive passwords/keys when user chooses to share a template without secrets.
-     * Preserves structured connection fields. Free-form payload/options are omitted because they
-     * can contain secrets in arbitrary headers, URLs or directives.
+     * Preserves all non-secret connection fields (host, port, username, SNI, Payload, Proxy host, etc.).
      */
     public static void stripCredentialsFromConfig(String protocol, JsonObject configObj) {
         if (configObj == null) return;
@@ -261,13 +296,8 @@ public class SharePayload {
         if (configObj.has("settings") && configObj.get("settings").isJsonObject()) {
             JsonObject settings = configObj.getAsJsonObject("settings");
             if ("ssh".equals(proto) || "openvpn".equals(proto)) {
-                processSecret(settings, "password", true);
-                processSecret(settings, "username", true);
-                if ("openvpn".equals(proto)) {
-                    processSecret(settings, "customOptions", true);
-                    if (settings.has("customOptionsEnabled")) {
-                        settings.addProperty("customOptionsEnabled", false);
-                    }
+                if (settings.has("password")) {
+                    settings.addProperty("password", "");
                 }
             } else if ("wireguard".equals(proto)) {
                 if (settings.has("secretKey")) {
@@ -311,18 +341,7 @@ public class SharePayload {
             if (atIdx >= 0) {
                 int schemeIdx = rp.indexOf("://");
                 String prefix = schemeIdx >= 0 ? rp.substring(0, schemeIdx + 3) : "";
-                rp = prefix + rp.substring(atIdx + 1);
-            }
-            if (vt.has("remoteProxy")) {
-                int suffix = rp.indexOf('?');
-                if (suffix >= 0) rp = rp.substring(0, suffix);
-                suffix = rp.indexOf('#');
-                if (suffix >= 0) rp = rp.substring(0, suffix);
-                vt.addProperty("remoteProxy", rp);
-            }
-            if (processSecret(vt, "customPayload", true)) {
-                vt.addProperty("usePayload", false);
-                vt.addProperty("payloadFragmentation", false);
+                vt.addProperty("remoteProxy", prefix + rp.substring(atIdx + 1));
             }
         }
     }
@@ -336,9 +355,8 @@ public class SharePayload {
         if (ovpnText == null || ovpnText.isEmpty()) return "";
         String processed = ovpnText;
         if (!includeCredentials) {
-            processed = processed.replaceAll(
-                    "(?is)<(key|tls-auth|tls-crypt|tls-crypt-v2|secret|pkcs12|auth-user-pass|http-proxy-user-pass)\\s*>.*?(?:</\\1\\s*>|\\z)",
-                    "\n");
+            processed = processed.replaceAll("(?is)<key>.*?</key>", "<key>\n# [REDACTED PRIVATE KEY]\n</key>");
+            processed = processed.replaceAll("(?is)<auth-user-pass>.*?</auth-user-pass>", "<auth-user-pass>\n</auth-user-pass>");
         }
         String[] lines = processed.split("\\r?\\n", -1);
         StringBuilder out = new StringBuilder(processed.length());
@@ -355,11 +373,9 @@ public class SharePayload {
                 // Comment out external file path directives that point to device-specific storage paths
                 if ((lower.startsWith("ca ") || lower.startsWith("cert ") || lower.startsWith("key ")
                         || lower.startsWith("tls-auth ") || lower.startsWith("tls-crypt ")
-                        || lower.startsWith("tls-crypt-v2 ") || lower.startsWith("secret ")
-                        || lower.startsWith("pkcs12 ") || lower.startsWith("auth-user-pass ")
-                        || lower.startsWith("http-proxy-user-pass "))
-                        && (!includeCredentials || trimmed.contains("/") || trimmed.contains("\\"))) {
-                    rawLine = "# [stripped-device-path]";
+                        || lower.startsWith("auth-user-pass "))
+                        && (trimmed.contains("/") || trimmed.contains("\\"))) {
+                    rawLine = "# [stripped-device-path] " + rawLine;
                 }
             }
             out.append(rawLine);

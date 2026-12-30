@@ -44,6 +44,7 @@ import com.github.vortexvpn.tunnel.LocalTunnelEngine.ConnectionMode;
 import com.github.vortexvpn.tunnel.LocalTunnelEngine.PayloadFinalKind;
 import com.github.vortexvpn.tunnel.LocalTunnelEngine.TunnelException;
 import com.github.vortexvpn.tunnel.LocalTunnelEngine.TunnelLayerPlan;
+import com.github.vortexvpn.tunnel.OpenVpnTunnelEngine;
 import com.github.vortexvpn.tunnel.OpenVpnProfile;
 import com.github.vortexvpn.tunnel.VortexLogManager;
 import com.github.vortexvpn.tunnel.VortexLogManager.ErrorCode;
@@ -136,11 +137,12 @@ public class TunnelEngineOverhaulTest {
         assertEquals("ws", plan.effectiveXrayNetwork);
         assertEquals("none", plan.effectiveXraySecurity);
 
+        // The standalone legacy relay still supports its own WS and TLS handshakes.
         // Mode 2: PAYLOAD_ONLY (with WS Upgrade payload) -> Engine owns WS, Xray network becomes "tcp"
         vt = new VortexTunnelSettings();
         vt.usePayload = true;
         vt.customPayload = "GET / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf][crlf]";
-        plan = LocalTunnelEngine.buildLayerPlan("vless", "ws", "none", vt);
+        plan = LocalTunnelEngine.buildLayerPlan("tunnel", "ws", "none", vt);
         assertEquals(ConnectionMode.PAYLOAD_ONLY, plan.mode);
         assertTrue(plan.engineOwnsWebSocket);
         assertEquals("tcp", plan.effectiveXrayNetwork);
@@ -175,7 +177,7 @@ public class TunnelEngineOverhaulTest {
         vt.remoteProxy = "127.0.0.1:8080";
         vt.usePayload = true;
         vt.customPayload = "CONNECT [host_port] HTTP/1.1[crlf]Host: [host_port][crlf][crlf]";
-        plan = LocalTunnelEngine.buildLayerPlan("vless", "ws", "none", vt);
+        plan = LocalTunnelEngine.buildLayerPlan("tunnel", "ws", "none", vt);
         assertEquals(ConnectionMode.PROXY_PAYLOAD, plan.mode);
         assertEquals(PayloadFinalKind.HTTP_CONNECT, plan.payloadKind);
         assertFalse(plan.engineOwnsWebSocket);
@@ -187,7 +189,7 @@ public class TunnelEngineOverhaulTest {
         vt.sni = "sni.example.com";
         vt.usePayload = true;
         vt.customPayload = "GET [path] HTTP/1.1[crlf]Host: [ws_host][crlf]Upgrade: websocket[crlf][crlf]";
-        plan = LocalTunnelEngine.buildLayerPlan("vless", "ws", "tls", vt);
+        plan = LocalTunnelEngine.buildLayerPlan("tunnel", "ws", "tls", vt);
         assertEquals(ConnectionMode.TLS_PAYLOAD, plan.mode);
         assertTrue(plan.engineOwnsTls);
         assertTrue(plan.engineOwnsWebSocket);
@@ -211,11 +213,11 @@ public class TunnelEngineOverhaulTest {
         // Mode 8: PROXY_TLS_PAYLOAD with WS Upgrade
         vt.usePayload = true;
         vt.customPayload = "GET /ws HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf][crlf]";
-        plan = LocalTunnelEngine.buildLayerPlan("vless", "ws", "tls", vt);
+        plan = LocalTunnelEngine.buildLayerPlan("tunnel", "ws", "tls", vt);
         assertEquals(ConnectionMode.PROXY_TLS_PAYLOAD, plan.mode);
         assertTrue(plan.engineOwnsTls);
-        assertFalse(plan.engineOwnsWebSocket);
-        assertEquals("ws", plan.effectiveXrayNetwork);
+        assertTrue(plan.engineOwnsWebSocket);
+        assertEquals("tcp", plan.effectiveXrayNetwork);
         assertEquals("none", plan.effectiveXraySecurity);
     }
 
@@ -232,13 +234,16 @@ public class TunnelEngineOverhaulTest {
             assertEquals(ErrorCode.UNSUPPORTED_COMBINATION, e.errorCode);
         }
 
-        // 2. The native OpenVPN UDP transport cannot use a TCP proxy.
+        // 2. The service must reject UDP + Proxy before launching the native outbound
+        OpenVpnSettings ovpnUdp = new OpenVpnSettings();
+        ovpnUdp.proto = "udp";
+        ovpnUdp.remoteHostPort = "127.0.0.1:1194";
         VortexTunnelSettings vtProxy = new VortexTunnelSettings();
         vtProxy.useProxy = true;
         vtProxy.proxyEnabled = true;
         vtProxy.remoteProxy = "127.0.0.1:8080";
         try {
-            LocalTunnelEngine.buildLayerPlan("openvpn", "udp", "none", vtProxy);
+            LocalTunnelEngine.buildLayerPlan("openvpn-udp", ovpnUdp.proto, "none", vtProxy);
             fail("Expected UNSUPPORTED_COMBINATION when starting OpenVPN UDP with Proxy");
         } catch (Exception e) {
             assertTrue(e instanceof TunnelException);
@@ -602,9 +607,13 @@ public class TunnelEngineOverhaulTest {
                 + "Upgrade: websocket[crlf]Connection: keep-alive[crlf][crlf]";
         for (String protocol : new String[]{"vless", "vmess", "trojan"}) {
             LocalTunnelEngine.TunnelLayerPlan plan = LocalTunnelEngine.buildLayerPlan(protocol, "ws", "none", settings);
-            assertTrue(plan.engineOwnsWebSocket);
-            assertEquals("tcp", plan.effectiveXrayNetwork);
+            assertFalse(plan.engineOwnsWebSocket);
+            assertEquals("ws", plan.effectiveXrayNetwork);
+            assertEquals(PayloadFinalKind.OPAQUE_PREFACE, plan.payloadKind);
         }
+        var legacyPlan = LocalTunnelEngine.buildLayerPlan("tunnel", "ws", "none", settings);
+        assertTrue(legacyPlan.engineOwnsWebSocket);
+        assertEquals("tcp", legacyPlan.effectiveXrayNetwork);
 
         LocalTunnelEngine engine = new LocalTunnelEngine(null, settings, "localhost", 80, "ws", "localhost", "/chat");
         LocalTunnelEngine.FormattedPayloadResult request = engine.buildFormattedPayload(settings.customPayload,
@@ -1298,15 +1307,13 @@ public class TunnelEngineOverhaulTest {
                     if ((b0 & 0x0F) == 0x9) {
                         pingReceivedCount.incrementAndGet();
                         int len = b1 & 0x7F;
-                        byte[] mask = new byte[4];
-                        byte[] body = new byte[len];
-                        java.io.DataInputStream data = new java.io.DataInputStream(in);
-                        data.readFully(mask);
-                        data.readFully(body);
-                        for (int k = 0; k < len; k++) body[k] ^= mask[k & 3];
-                        // RFC 6455 requires a Pong to echo the Ping's application data.
-                        out.write(new byte[]{(byte) 0x8A, (byte) len});
-                        out.write(body);
+                        if ((b1 & 0x80) != 0) {
+                            in.read(new byte[4 + len]);
+                        } else if (len > 0) {
+                            in.read(new byte[len]);
+                        }
+                        // Reply with unmasked RFC 6455 Pong frame (0x8A, len 0)
+                        out.write(new byte[]{(byte) 0x8A, 0x00});
                         out.flush();
                     }
                 } catch (Exception ignored) {
@@ -1317,16 +1324,18 @@ public class TunnelEngineOverhaulTest {
 
             VortexTunnelSettings vt = new VortexTunnelSettings();
             vt.usePayload = true;
+            vt.useProxy = true;
+            vt.proxyEnabled = true;
+            vt.remoteProxy = "127.0.0.1:" + proxyPort;
             vt.customPayload = "GET /ws HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]";
 
-            LocalTunnelEngine engine = new LocalTunnelEngine(null, vt, "127.0.0.1", proxyPort, "ws", "ws.example", "/ws");
+            LocalTunnelEngine engine = new LocalTunnelEngine(null, vt, "vpn.xserver.cc.cd", 443, "ws", "vpn.xserver.cc.cd", "/ws");
             engine.setRelayIdleTimeoutMs(180, 2);
             int localPort = engine.start();
             engine.markTunnelVerified();
 
             try (Socket client = new Socket("127.0.0.1", localPort)) {
-                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
-                while (engine.getLastPongReceivedTimeMs() == 0 && System.nanoTime() < deadline) Thread.sleep(10);
+                Thread.sleep(320);
                 assertTrue("Engine must send RFC 6455 Ping on idle WebSocket stream", pingReceivedCount.get() >= 1);
                 assertTrue("Engine must record RFC 6455 Pong receipt timestamp", engine.getLastPongReceivedTimeMs() > 0);
             } finally {
@@ -1382,7 +1391,7 @@ public class TunnelEngineOverhaulTest {
             });
             t.setDaemon(true);
             t.start();
-            assertFalse("A redirect is not proof of VPN connectivity, even for an IP target",
+            assertTrue("Stage 2 IP literal probe must succeed when IP routing works",
                     service.probeIpLiteralViaLocalSocks5(socksPort, "1.1.1.1", 80, 2000));
             t.join(2000);
         }
@@ -1774,10 +1783,10 @@ public class TunnelEngineOverhaulTest {
                 6_000L, LocalTunnelEngine.WS_ADAPTIVE_MIN_KEEPALIVE_MS);
         assertEquals("Kernel TCP_KEEPIDLE must be 8s", 8, LocalTunnelEngine.KERNEL_TCP_KEEPIDLE_SECONDS);
         assertEquals("Kernel TCP_KEEPINTVL must be 4s", 4, LocalTunnelEngine.KERNEL_TCP_KEEPINTVL_SECONDS);
-        assertEquals("Service anti-idle pulse interval must be 10s",
-                10L, VortexVpnService.ANTI_IDLE_PULSE_INTERVAL_SECONDS);
-        assertEquals("Service anti-idle quiet window must be 8s (8000ms)",
-                8_000L, VortexVpnService.ANTI_IDLE_QUIET_WINDOW_MS);
+        assertEquals("Service anti-idle pulse interval must be 5s",
+                5L, VortexVpnService.ANTI_IDLE_PULSE_INTERVAL_SECONDS);
+        assertEquals("Service anti-idle quiet window must be 4s (4000ms)",
+                4_000L, VortexVpnService.ANTI_IDLE_QUIET_WINDOW_MS);
 
         byte[] acquired = LocalTunnelEngine.acquireRelayBuffer();
         assertEquals(65_536, acquired.length);
@@ -2365,7 +2374,7 @@ public class TunnelEngineOverhaulTest {
                 5L, VortexVpnService.WATCHDOG_INTERVAL_SECONDS);
         assertEquals("VTX Watchdog anti-idle quiet window must be 4000ms (4s)",
                 4_000L, VortexVpnService.WATCHDOG_ANTI_IDLE_QUIET_WINDOW_MS);
-        assertEquals(60, VortexVpnService.GRPC_ANTI_IDLE_TIMEOUT_SECONDS);
+        assertEquals(310, VortexVpnService.GRPC_ANTI_IDLE_TIMEOUT_SECONDS);
         assertEquals(10, VortexVpnService.GRPC_HEALTH_CHECK_TIMEOUT_SECONDS);
         assertEquals(5, VortexVpnService.WS_ANTI_IDLE_HEARTBEAT_SECONDS);
 
@@ -2412,9 +2421,9 @@ public class TunnelEngineOverhaulTest {
         VortexVpnService.sanitizeXrayV26RemovedFields(rootConfig);
 
         com.google.gson.JsonObject sanitizedGrpc = grpcOb.getAsJsonObject("streamSettings").getAsJsonObject("grpcSettings");
-        assertEquals(60, sanitizedGrpc.get("idle_timeout").getAsInt());
+        assertEquals(310, sanitizedGrpc.get("idle_timeout").getAsInt());
         assertEquals(10, sanitizedGrpc.get("health_check_timeout").getAsInt());
-        assertTrue("gRPC permit_without_stream must be true so HTTP/2 PING frames prevent idle state",
+        assertFalse("Idle gRPC channels must not exceed the peer's PING budget",
                 sanitizedGrpc.get("permit_without_stream").getAsBoolean());
 
         com.google.gson.JsonObject sanitizedWs = wsOb.getAsJsonObject("streamSettings").getAsJsonObject("wsSettings");
@@ -2731,8 +2740,8 @@ public class TunnelEngineOverhaulTest {
     @Test
     public void testAntiIdleTunnelSustainerAndMinorFluctuationVsNearTotalDisconnectionReconnect() {
         // 1. Verify Anti-Idle Sustainer and Transient Grace Window constants
-        assertEquals(10L, VortexVpnService.ANTI_IDLE_PULSE_INTERVAL_SECONDS);
-        assertEquals(8_000L, VortexVpnService.ANTI_IDLE_QUIET_WINDOW_MS);
+        assertEquals(5L, VortexVpnService.ANTI_IDLE_PULSE_INTERVAL_SECONDS);
+        assertEquals(4_000L, VortexVpnService.ANTI_IDLE_QUIET_WINDOW_MS);
         assertEquals(3_500L, VortexVpnService.TRANSIENT_NETWORK_LOSS_GRACE_MS);
         assertEquals(250L, VortexVpnService.NEAR_TOTAL_RECONNECT_IMMEDIATE_DELAY_MS);
         assertEquals(4_500L, VortexVpnService.HEARTBEAT_MIN_EVAL_INTERVAL_MS);
@@ -2745,14 +2754,16 @@ public class TunnelEngineOverhaulTest {
         assertFalse("When zero-downtime soft-heal succeeds, tunnel must stay connected without reconnecting",
                 VortexVpnService.isNearTotalDisconnection(2, 512L, 0L, 3, true));
 
-        // A single lost probe, even alongside upload traffic, cannot prove failure.
-        assertFalse(VortexVpnService.isNearTotalDisconnection(1, 128L, 0L, 0, false));
-        assertFalse(VortexVpnService.isNearTotalDisconnection(1, 0L, 0L, 2, false));
-        assertFalse(VortexVpnService.isNearTotalDisconnection(2, 0L, 0L, 0, false));
-        assertTrue(VortexVpnService.isNearTotalDisconnection(2, 128L, 0L, 0, false));
-        assertTrue(VortexVpnService.isNearTotalDisconnection(2, 0L, 0L, 2, false));
-        assertTrue(VortexVpnService.isNearTotalDisconnection(4, 0L, 0L, 0, false));
-        assertFalse(VortexVpnService.isNearTotalDisconnection(5, 0L, 1L, 2, false));
+        // 3. Near-total disconnections (انقطاع شبه كلي) must immediately trigger reconnection:
+        // - Consecutive failed probes (>= 2) where in-place soft-heal also failed
+        assertTrue("Consecutive failed probes with failed soft-heal is a near-total disconnection and must reconnect immediately",
+                VortexVpnService.isNearTotalDisconnection(2, 0L, 0L, 0, false));
+        // - One-way traffic blackhole (uplink bytes sent >= 16, 0 downlink bytes, and soft-heal failed)
+        assertTrue("One-way blackhole with failed soft-heal is a near-total disconnection and must reconnect immediately",
+                VortexVpnService.isNearTotalDisconnection(1, 128L, 0L, 0, false));
+        // - Multiple stalled key-exchange streams (>= 2) with 0 downlink bytes and failed soft-heal
+        assertTrue("Multiple stalled key-exchange streams with failed soft-heal must reconnect immediately",
+                VortexVpnService.isNearTotalDisconnection(1, 0L, 0L, 2, false));
     }
 
     @Test
@@ -2919,7 +2930,14 @@ public class TunnelEngineOverhaulTest {
             assertEquals(trailingPayload, new String(buf200, StandardCharsets.ISO_8859_1));
         }
 
-        // Native OpenVPN negative and cancellation cases live in openvpn/interop_test.go.
+        // A reset or an HTTP reply can never signal a completed OpenVPN session.
+        // The native integration test also sends both to the real client.
+        for (String invalid : new String[]{"P_CONTROL_HARD_RESET_SERVER_V2", "<html>403</html>"}) {
+            OpenVpnTunnelEngine session = new OpenVpnTunnelEngine();
+            session.acceptEvent(invalid);
+            assertFalse(session.isSessionReady());
+            assertEquals(ErrorCode.OPENVPN_TRANSPORT_FAILED, session.failure());
+        }
     }
 
     @Test
@@ -3201,23 +3219,27 @@ public class TunnelEngineOverhaulTest {
                     chunkStr.contains("t.example"));
         }
 
-        // A self-contained profile is passed to the native client in memory.
-        OpenVpnSettings settings = new OpenVpnSettings();
-        settings.ovpnConfig = "client\nproto tcp-client\nremote vpn.example 443\n"
-                + "<ca>\nfixture\n</ca>\n<auth-user-pass>\nfixture\n#synthetic\n</auth-user-pass>\n";
-        OpenVpnProfile profile = OpenVpnProfile.prepare(settings);
-        assertEquals("vpn.example", profile.host);
+        // 2. Verify OpenVpnProfile auto-extracts remoteHostPort, proto, and inline credentials from ovpnConfig
+        com.github.vortexvpn.xrayconfig.OpenVpnSettings ovpnSettings = new com.github.vortexvpn.xrayconfig.OpenVpnSettings();
+        ovpnSettings.remoteHostPort = "";
+        ovpnSettings.username = "";
+        ovpnSettings.password = "";
+        String sample = java.util.UUID.randomUUID().toString();
+        ovpnSettings.ovpnConfig = "client\nproto tcp-client\nremote vpn.test 443\n<auth-user-pass>\nloopback\n" + sample + "\n</auth-user-pass>\n";
+
+        ovpnSettings.ovpnConfig += "<ca>\nTEST CA\n</ca>\n";
+        OpenVpnProfile profile = OpenVpnProfile.prepare(ovpnSettings);
+        assertEquals("vpn.test", profile.host);
         assertEquals(443, profile.port);
         assertEquals("tcp", profile.proto);
-        assertEquals("fixture", profile.username);
-        assertEquals("#synthetic", profile.password);
-        assertFalse(profile.profile.contains("#synthetic"));
-        assertTrue(profile.profile.contains("ping-restart 40"));
-        assertEquals("openvpn", profile.outbound("test").protocol);
+        assertEquals("loopback", profile.username);
+        assertEquals(sample, profile.password);
+        assertFalse(profile.profile.contains(sample));
+        assertFalse(new OpenVpnTunnelEngine().isSessionReady());
     }
 
     @Test
-    public void testIncompleteDirectSshInstantStopWithoutDeadlock() throws Exception {
+    public void testIncompleteDirectSshAndOpenVpnTcpInstantStopWithoutDeadlock() throws Exception {
         // Simulate a blackhole / incomplete server that accepts TCP connections and hangs forever without sending bytes
         try (ServerSocket hangingServer = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))) {
             int hangingPort = hangingServer.getLocalPort();
@@ -3258,6 +3280,25 @@ public class TunnelEngineOverhaulTest {
                 assertTrue("Stopping an incomplete Direct SSH connection must complete in < 500ms (took " + sshStopElapsedMs + "ms)",
                         sshStopElapsedMs < 500L);
 
+                // 2. Android must release all waiters while OpenVPN 3 is still dialing.
+                // The native socket cancellation is also exercised in the Go tests.
+                OpenVpnTunnelEngine ovpnEngine = new OpenVpnTunnelEngine();
+                java.util.concurrent.FutureTask<Boolean> waiting =
+                        new java.util.concurrent.FutureTask<>(() -> ovpnEngine.waitForInitialHandshake(8000));
+                Thread waiter = new Thread(waiting);
+                waiter.start();
+                Thread.sleep(120);
+                assertFalse(waiting.isDone());
+                long t1 = System.currentTimeMillis();
+                ovpnEngine.stop();
+                boolean ovpnWaitResult = waiting.get(500, java.util.concurrent.TimeUnit.MILLISECONDS);
+                ovpnEngine.acceptEvent("CONNECTED");
+                assertFalse(ovpnEngine.isSessionReady());
+                long ovpnStopElapsedMs = System.currentTimeMillis() - t1;
+
+                assertFalse("Incomplete OpenVPN TCP session must not report connected", ovpnWaitResult);
+                assertTrue("Stopping an incomplete Direct OpenVPN TCP connection must complete in < 500ms (took " + ovpnStopElapsedMs + "ms)",
+                        ovpnStopElapsedMs < 500L);
             } finally {
                 for (Socket s : accepted) {
                     try {

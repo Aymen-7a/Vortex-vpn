@@ -1,5 +1,6 @@
 package com.github.vortexvpn.tunnel;
 
+import com.github.vortexvpn.xrayconfig.SshSettings;
 import com.jcraft.jsch.HostKey;
 import com.jcraft.jsch.HostKeyRepository;
 import com.jcraft.jsch.UserInfo;
@@ -15,10 +16,12 @@ final class SshHostKeys implements HostKeyRepository {
     private volatile boolean mismatch;
 
     SshHostKeys(String fingerprint) {
+        mismatch = !SshSettings.validHostKey(fingerprint);
         expected = fingerprint == null ? "" : fingerprint.trim().replaceFirst("^SHA256:", "").replaceFirst("=$", "");
     }
 
     @Override public synchronized int check(String host, byte[] key) {
+        if (mismatch) return CHANGED;
         try {
             byte[] digest = MessageDigest.getInstance("SHA-256").digest(key);
             String current = Base64.getEncoder().withoutPadding().encodeToString(digest);

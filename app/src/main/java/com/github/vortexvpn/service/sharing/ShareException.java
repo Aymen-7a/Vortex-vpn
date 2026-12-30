@@ -15,8 +15,6 @@ public class ShareException extends Exception {
         QR_PAYLOAD_TOO_LARGE,
         PASSWORD_REQUIRED,
         INVALID_PASSWORD,
-        INTEGRITY_CHECK_FAILED,
-        PROTECTED_FILE_REQUIRED,
         PROFILE_EXPIRED,
         HWID_MISMATCH,
         PROFILE_LOCKED

@@ -1,0 +1,29 @@
+--- a/pkg/tcpip/transport/tcp/snd.go
++++ b/pkg/tcpip/transport/tcp/snd.go
+@@ -428,3 +428,14 @@
+ func (s *sender) sendAck() {
+-	s.sendEmptySegment(header.TCPFlagAck, s.SndNxt)
++	s.sendEmptySegment(header.TCPFlagAck, s.ackSequence())
++}
++
++// +checklocks:s.ep.mu
++func (s *sender) ackSequence() seqnum.Value {
++	// When the peer closes its receive window with data still in flight,
++	// a pure ACK must start at its next expected byte (RFC 9293, Table 6).
++	// SndNxt may already be ahead. Do not change data or probe sequencing.
++	if s.SndWnd == 0 {
++		return s.SndUna
++	}
++	return s.SndNxt
+ }
+--- a/pkg/tcpip/transport/tcp/sack_scoreboard.go
++++ b/pkg/tcpip/transport/tcp/sack_scoreboard.go
+@@ -186 +186 @@
+-	r := header.SACKBlock{seq, seq.Add(1)}
++	r := header.SACKBlock{Start: seq, End: seq.Add(1)}
+@@ -196 +196 @@
+-			newSB := header.SACKBlock{seq, sb.End}
++			newSB := header.SACKBlock{Start: seq, End: sb.End}
+@@ -284 +284 @@
+-	return s.IsRangeLost(header.SACKBlock{seq, seq.Add(1)})
++	return s.IsRangeLost(header.SACKBlock{Start: seq, End: seq.Add(1)})

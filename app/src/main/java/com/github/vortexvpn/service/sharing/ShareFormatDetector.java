@@ -101,6 +101,8 @@ public class ShareFormatDetector {
         if (proxy == null || proxy.protocol == null || proxy.config == null) {
             return false;
         }
+        // Standard protocol links have no lossless field for creator instructions.
+        if (proxy.note != null && !proxy.note.trim().isEmpty()) return false;
         String proto = proxy.protocol.trim().toLowerCase(Locale.ROOT);
         if (!"vless".equals(proto)
                 && !"vmess".equals(proto)
@@ -131,7 +133,8 @@ public class ShareFormatDetector {
                     if (vt.usePayload || vt.useProxy || vt.useTls || vt.mux || vt.fragmentEnabled || vt.payloadFragmentation) {
                         return false;
                     }
-                    if (!vt.customPayload.isEmpty() || !vt.remoteProxy.isEmpty()) {
+                    if (!VortexTunnelSettings.PAYLOAD_MODE_LEGACY.equals(vt.payloadMode)
+                            || !vt.customPayload.isEmpty() || !vt.remoteProxy.isEmpty()) {
                         return false;
                     }
                     if (!"Default".equalsIgnoreCase(vt.tlsVersion)) {

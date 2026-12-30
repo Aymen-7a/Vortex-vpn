@@ -17,8 +17,8 @@
             android:id="@+id/check_include_credentials"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:checked="false"
-            android:text="@string/share_include_credentials" />
+            android:checked="true"
+            android:text="@string/profile_backup_credentials" />
 
         <CheckBox
             android:id="@+id/check_include_subscriptions"
@@ -58,7 +58,7 @@
 
         <TextView
             android:layout_marginTop="8dp"
-            android:text="@string/backup_help"
+            android:text="@string/profile_backup_help"
             android:textAppearance="?attr/textAppearanceBody2"
             android:layout_width="match_parent"
             android:layout_height="wrap_content" />

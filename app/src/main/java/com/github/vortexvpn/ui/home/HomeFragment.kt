@@ -1,42 +1,29 @@
 package com.github.vortexvpn.ui.home
 
 import android.app.Activity
-import android.content.ComponentName
-import android.content.Context
 import android.content.Intent
-import android.content.ServiceConnection
 import android.os.Bundle
-import android.os.IBinder
 import android.util.Log
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -47,57 +34,73 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.PrimaryScrollableTabRow
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.ViewModelProvider
-import kotlinx.coroutines.delay
 import com.github.vortexvpn.R
 import com.github.vortexvpn.database.Proxy
 import com.github.vortexvpn.database.Rules
 import com.github.vortexvpn.service.VortexVpnService
+import com.github.vortexvpn.service.VortexVpnService.VPNState
 import com.github.vortexvpn.service.sharing.LockedProfileVault
 import com.github.vortexvpn.ui.GeoAssetsActivity
-import com.github.vortexvpn.ui.ui.theme.ExpiredRedBorder
-import com.github.vortexvpn.ui.ui.theme.ExpiredRedContainerDark
-import com.github.vortexvpn.ui.ui.theme.ExpiredRedContainerLight
-import com.github.vortexvpn.ui.ui.theme.ExpiredRedTextDark
-import com.github.vortexvpn.ui.ui.theme.ExpiredRedTextLight
+import com.github.vortexvpn.ui.SafeRichText
 import com.github.vortexvpn.ui.ui.theme.VortexVpnTheme
-import okio.IOException
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import java.io.File
+import okio.IOException
 
 class HomeFragment : Fragment() {
 
     private val TAG = "HomeFragment"
 
     private val viewModel: HomeViewModel by lazy {
-        ViewModelProvider(this)[HomeViewModel::class.java]
+        ViewModelProvider(requireActivity())[HomeViewModel::class.java]
     }
 
     private val vpnPermissionLauncher = registerForActivityResult(
@@ -108,53 +111,6 @@ class HomeFragment : Fragment() {
         }
     }
 
-    private var binder: VortexVpnService.VortexVpnBinder? = null
-
-    private val vpnStatusListener = object : VortexVpnService.VPNStateListener {
-        override fun onStateChanged(state: VortexVpnService.VPNState) {
-            Log.i(TAG, "onStatusChanged $state")
-            viewModel.updateVpnState(state)
-        }
-
-        override fun onMessage(msg: String) {
-            viewModel.updateMessage(msg)
-        }
-
-        override fun onQuickPopupEvent(
-            event: VortexVpnService.QuickPopupEvent,
-            attemptNumber: Int
-        ) {
-            viewModel.triggerQuickPopup(event, attemptNumber)
-        }
-    }
-
-    private val connection = object : ServiceConnection {
-        override fun onServiceConnected(name: ComponentName, service: IBinder) {
-            binder = service as VortexVpnService.VortexVpnBinder
-            viewModel.updateVpnState(binder!!.state)
-            binder!!.addListener(vpnStatusListener)
-        }
-
-        override fun onServiceDisconnected(name: ComponentName) {
-            binder = null
-        }
-    }
-
-    override fun onStart() {
-        super.onStart()
-        requireContext().bindService(
-            Intent(requireContext(), VortexVpnService::class.java),
-            connection,
-            Context.BIND_AUTO_CREATE
-        )
-    }
-
-    override fun onStop() {
-        super.onStop()
-        binder?.removeListener(vpnStatusListener)
-        requireContext().unbindService(connection)
-    }
-
     override fun onCreateView(
         inflater: LayoutInflater, container: ViewGroup?,
         savedInstanceState: Bundle?
@@ -163,7 +119,6 @@ class HomeFragment : Fragment() {
     }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
-        viewModel.refreshGroups()
         val composeView = view.findViewById<ComposeView>(R.id.compose_view)
         composeView.setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
         composeView.setContent {
@@ -180,469 +135,163 @@ class HomeFragment : Fragment() {
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable
     private fun HomeScreen() {
-        val vpnState = viewModel.vpnState
-        val message = viewModel.message
-        val quickPopup = viewModel.quickPopup
+        val state = viewModel.vpnState
         val groups = viewModel.groups
-        val activeTab = viewModel.activeTab
-        val selectedProxy = viewModel.selectedProxy
-
-        LaunchedEffect(quickPopup?.id) {
-            val currentPopup = quickPopup ?: return@LaunchedEffect
-            delay(3000L)
-            viewModel.dismissQuickPopup(currentPopup.id)
-        }
-
-        val connected = vpnState != VortexVpnService.VPNState.DISCONNECTED
-
-        val enabled = vpnState != VortexVpnService.VPNState.STOPPING_VPN
-        val checked = vpnState != VortexVpnService.VPNState.DISCONNECTED &&
-            vpnState != VortexVpnService.VPNState.STOPPING_VPN
-
+        val active = viewModel.activeTab
+        val showGroups = state != VPNState.DISCONNECTED && groups.isNotEmpty()
+        val tabs = groups.keys.toList()
+        val selected = if (showGroups) active?.let { groups[it] } else null
         Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(MaterialTheme.colorScheme.background)
+            modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
+            contentAlignment = Alignment.TopCenter
         ) {
-            Column(
-                modifier = Modifier.fillMaxSize(),
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(minSize = 152.dp),
+                modifier = Modifier.widthIn(max = 680.dp).fillMaxSize(),
+                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 20.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp, if (showGroups) Alignment.Top else Alignment.CenterVertically)
             ) {
-            if (connected && groups.isNotEmpty()) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 16.dp, start = 16.dp, end = 16.dp, bottom = 12.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    BigSwitch(
-                        checked = checked,
-                        vpnState = vpnState,
-                        enabled = enabled,
-                        onCheckedChange = { onSwitchCheckedChange(it) }
-                    )
-
-                    AnimatedVisibility(visible = message.isNotEmpty() && quickPopup == null) {
-                        Text(
-                            text = message,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onBackground,
-                            modifier = Modifier.padding(top = 8.dp)
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(16.dp))
-
-                    SelectedProfileCard(
-                        proxy = selectedProxy,
-                        onClick = { navigateToProxiesTab() }
-                    )
-                }
-
-                val tabs = groups.keys.toList()
-
-                PrimaryScrollableTabRow(
-                    tabs.indexOfFirst { it == activeTab }.coerceAtLeast(0),
-                    edgePadding = 0.dp,
-                ) {
-                    for (tab in tabs) {
-                        Tab(
-                            selected = tab == activeTab,
-                            onClick = { viewModel.updateActiveTab(tab) },
-                            text = { Text(tab.label) }
-                        )
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        ConnectionControl(state, showGroups, ::onSwitchCheckedChange)
+                        val message = viewModel.message
+                        if (message.isNotBlank() && state != VPNState.CONNECTED) {
+                            Text(
+                                text = message, style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                            )
+                        }
+                        Spacer(Modifier.height(if (showGroups) 18.dp else 30.dp))
+                        SelectedProfileCard(viewModel.selectedProxy, ::navigateToProxiesTab)
+                        ConnectionNoticeCard("", viewModel.proxyNotice)
                     }
                 }
-
-                val selected = activeTab?.let { groups[it] }
-
-                LazyVerticalGrid(
-                    modifier = Modifier.padding(10.dp),
-                    columns = GridCells.Adaptive(minSize = 160.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    items(count = selected?.first?.size ?: 0) { i ->
-                        val proxy = selected!!.first[i]
-                        val highlighted = selected.second == proxy
-
+                if (showGroups) {
+                    item(span = { GridItemSpan(maxLineSpan) }) {
+                        PrimaryScrollableTabRow(
+                            selectedTabIndex = tabs.indexOf(active).coerceAtLeast(0),
+                            edgePadding = 0.dp,
+                            containerColor = MaterialTheme.colorScheme.background
+                        ) {
+                            tabs.forEach { tab ->
+                                Tab(selected = tab == active,
+                                    onClick = { viewModel.updateActiveTab(tab) },
+                                    text = { Text(tab.label, maxLines = 1, overflow = TextOverflow.Ellipsis) })
+                            }
+                        }
+                    }
+                }
+                if (active != null && selected != null) {
+                    items(selected.first.size) { i ->
+                        val profile = selected.first[i]
+                        val chosen = selected.second == profile
                         Card(
-                            shape = RoundedCornerShape(14.dp),
-                            border = if (highlighted) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null,
-                            colors = CardDefaults.cardColors(
-                                containerColor = if (highlighted) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer
-                            ),
-                            modifier = Modifier.fillMaxWidth(),
+                            shape = MaterialTheme.shapes.medium,
+                            border = BorderStroke(1.dp, if (chosen) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.outlineVariant),
+                            colors = CardDefaults.cardColors(containerColor = if (chosen)
+                                MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow),
+                            modifier = Modifier.fillMaxWidth().semantics { this.selected = chosen },
                             onClick = {
-                                if (!highlighted) {
-                                    AlertDialog.Builder(requireContext())
+                                if (!chosen) {
+                                    MaterialAlertDialogBuilder(requireContext())
                                         .setTitle(R.string.switch_profile_confirm_title)
                                         .setMessage(R.string.switch_profile_confirm_message)
                                         .setPositiveButton(R.string.yes_action) { _, _ ->
-                                            viewModel.onServerSelected(activeTab!!, proxy)
+                                            viewModel.onServerSelected(active, profile)
                                         }
                                         .setNegativeButton(R.string.no_action, null)
                                         .show()
                                 }
                             }
                         ) {
-                            Column(modifier = Modifier.padding(12.dp)) {
-                                Text(
-                                    proxy.label,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    fontWeight = if (highlighted) FontWeight.SemiBold else FontWeight.Medium
-                                )
-                                Text(proxy.subscription ?: "", style = MaterialTheme.typography.bodySmall)
+                            Row(
+                                modifier = Modifier.padding(14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(profile.label, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                        style = MaterialTheme.typography.titleSmall)
+                                    profile.subscription?.takeIf { it.isNotBlank() && it != "none" }?.let {
+                                        Text(it, style = MaterialTheme.typography.bodySmall, maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                                if (chosen) Icon(painterResource(R.drawable.baseline_check_24), null,
+                                    tint = MaterialTheme.colorScheme.primary)
                             }
                         }
                     }
                 }
-            } else {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(horizontal = 20.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .widthIn(max = 420.dp)
-                    ) {
-                        BigSwitch(
-                            checked = checked,
-                            vpnState = vpnState,
-                            enabled = enabled,
-                            onCheckedChange = { onSwitchCheckedChange(it) }
-                        )
-
-                        AnimatedVisibility(visible = message.isNotEmpty() && quickPopup == null) {
-                            Text(
-                                text = message,
-                                color = MaterialTheme.colorScheme.onBackground,
-                                style = MaterialTheme.typography.bodyMedium,
-                                modifier = Modifier.padding(top = 12.dp)
-                            )
-                        }
-
-                        Spacer(modifier = Modifier.height(24.dp))
-
-                        SelectedProfileCard(
-                            proxy = selectedProxy,
-                            onClick = { navigateToProxiesTab() }
-                        )
-                    }
-                }
-            }
-            }
-
-            QuickStatusPopupOverlay(
-                popup = quickPopup,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 16.dp, start = 24.dp, end = 24.dp)
-            )
-        }
-    }
-
-    @Composable
-    private fun QuickStatusPopupOverlay(
-        popup: HomeViewModel.QuickStatusPopupData?,
-        modifier: Modifier = Modifier
-    ) {
-        val darkTheme = isSystemInDarkTheme()
-        AnimatedVisibility(
-            visible = popup != null,
-            enter = fadeIn(animationSpec = tween(180)) + scaleIn(initialScale = 0.94f, animationSpec = tween(180)),
-            exit = fadeOut(animationSpec = tween(180)) + scaleOut(targetScale = 0.94f, animationSpec = tween(180)),
-            modifier = modifier
-        ) {
-            val current = popup ?: return@AnimatedVisibility
-            val isSuccess = current.event == VortexVpnService.QuickPopupEvent.CONNECTED_SUCCESS
-            val isFailure = current.event == VortexVpnService.QuickPopupEvent.CONNECTION_FAILED_RETRYING
-
-            val containerColor = when {
-                isSuccess -> if (darkTheme) Color(0xFF0A2E22) else Color(0xFFE6F8F0)
-                isFailure -> if (darkTheme) ExpiredRedContainerDark else ExpiredRedContainerLight
-                else -> MaterialTheme.colorScheme.secondaryContainer
-            }
-            val borderColor = when {
-                isSuccess -> if (darkTheme) Color(0xFF10B981) else Color(0xFF059669)
-                isFailure -> ExpiredRedBorder
-                else -> MaterialTheme.colorScheme.primary
-            }
-            val contentColor = when {
-                isSuccess -> if (darkTheme) Color(0xFF6EE7B7) else Color(0xFF065F46)
-                isFailure -> if (darkTheme) ExpiredRedTextDark else ExpiredRedTextLight
-                else -> MaterialTheme.colorScheme.onSecondaryContainer
-            }
-            val iconRes = when (current.event) {
-                VortexVpnService.QuickPopupEvent.CONNECTED_SUCCESS -> R.drawable.baseline_check_24
-                VortexVpnService.QuickPopupEvent.CONNECTION_FAILED_RETRYING -> R.drawable.baseline_refresh_24
-                VortexVpnService.QuickPopupEvent.PAUSED_AIRPLANE_MODE -> R.drawable.outline_info_24
-                VortexVpnService.QuickPopupEvent.NETWORK_RESTORED_RESUMING -> R.drawable.baseline_refresh_24
-            }
-            val titleText = when (current.event) {
-                VortexVpnService.QuickPopupEvent.CONNECTED_SUCCESS -> getString(R.string.quick_popup_connected_title)
-                VortexVpnService.QuickPopupEvent.CONNECTION_FAILED_RETRYING -> getString(R.string.quick_popup_failed_retrying_title)
-                VortexVpnService.QuickPopupEvent.PAUSED_AIRPLANE_MODE -> getString(R.string.quick_popup_airplane_paused_title)
-                VortexVpnService.QuickPopupEvent.NETWORK_RESTORED_RESUMING -> getString(R.string.quick_popup_network_restored_title)
-            }
-
-            Card(
-                shape = RoundedCornerShape(50),
-                border = BorderStroke(1.2.dp, borderColor),
-                colors = CardDefaults.cardColors(containerColor = containerColor),
-                elevation = CardDefaults.cardElevation(defaultElevation = 6.dp),
-                modifier = Modifier.widthIn(max = 340.dp)
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
-                ) {
-                    Icon(
-                        painter = painterResource(iconRes),
-                        tint = contentColor,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = titleText,
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = contentColor,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        textAlign = TextAlign.Center
-                    )
-                }
             }
         }
     }
 
-    /**
-     * Displays ONLY the currently selected profile card directly below the main Connect switch,
-     * matching the exact visual styling of the profile cards on the Proxies screen:
-     * - Line 1: Selected profile name
-     * - Locked / Expired status badge (if applicable)
-     * - Protocol subtitle (e.g., `ssh / ssh`)
-     * - Tapping the card navigates to the Proxies tab to change the selected profile.
-     */
     @Composable
-    private fun SelectedProfileCard(
-        proxy: Proxy?,
-        onClick: () -> Unit
-    ) {
-        val darkTheme = isSystemInDarkTheme()
+    private fun SelectedProfileCard(proxy: Proxy?, onClick: () -> Unit) {
         AnimatedContent(
             targetState = proxy,
-            transitionSpec = {
-                (fadeIn(animationSpec = tween(220)) + scaleIn(initialScale = 0.96f, animationSpec = tween(220)))
-                    .togetherWith(fadeOut(animationSpec = tween(150)) + scaleOut(targetScale = 0.96f, animationSpec = tween(150)))
-            },
-            label = "SelectedProfileCardTransition"
-        ) { p ->
-            if (p != null) {
-                val isLocked = LockedProfileVault.isLockedConfig(p.config)
-                val isExpired = LockedProfileVault.isExpired(requireContext(), p.config)
-
-                val targetContainerColor = if (isExpired) {
-                    if (darkTheme) ExpiredRedContainerDark else ExpiredRedContainerLight
-                } else {
-                    MaterialTheme.colorScheme.primaryContainer
-                }
-                val animatedContainerColor by animateColorAsState(
-                    targetValue = targetContainerColor,
-                    animationSpec = tween(250),
-                    label = "SelectedCardContainerColor"
-                )
-
-                val cardBorder = if (isExpired) {
-                    BorderStroke(1.5.dp, ExpiredRedBorder)
-                } else {
-                    BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
-                }
-
-                val expiredTextColor = if (darkTheme) ExpiredRedTextDark else ExpiredRedTextLight
-
-                val displayLabel = p.label ?: getString(R.string.no_proxy_selected)
-
-                val protoLower = (p.protocol ?: "").lowercase()
-                val protocolSubtitle = if (p.subscription != null && p.subscription != "none" && p.subscription.isNotEmpty()) {
-                    "$protoLower / ${p.subscription}"
-                } else {
-                    "$protoLower / $protoLower"
-                }
-
-                Card(
-                    shape = RoundedCornerShape(16.dp),
-                    border = cardBorder,
-                    colors = CardDefaults.cardColors(
-                        containerColor = animatedContainerColor
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                    onClick = onClick
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 14.dp)
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = displayLabel,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.bodyLarge,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (isExpired) expiredTextColor else MaterialTheme.colorScheme.onPrimaryContainer
-                            )
-
-                            if (isLocked) {
-                                Spacer(modifier = Modifier.height(2.dp))
-                                Text(
-                                    text = getString(R.string.profile_locked_badge),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.Medium,
-                                    color = if (isExpired) expiredTextColor else MaterialTheme.colorScheme.primary
-                                )
-                            }
-
-                            if (isExpired) {
-                                Spacer(modifier = Modifier.height(2.dp))
-                                Text(
-                                    text = getString(R.string.profile_expired_badge),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.Bold,
-                                    color = expiredTextColor
-                                )
-                            }
-
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = protocolSubtitle,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (isExpired) expiredTextColor.copy(alpha = 0.85f) else MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
-                            )
-                        }
-
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Icon(
-                            painter = painterResource(R.drawable.baseline_chevron_right_24),
-                            tint = if (isExpired) expiredTextColor else MaterialTheme.colorScheme.onPrimaryContainer,
-                            contentDescription = null,
-                            modifier = Modifier.size(22.dp)
-                        )
+            transitionSpec = { fadeIn(tween(160)) togetherWith fadeOut(tween(110)) },
+            label = "Profile selection"
+        ) { profile ->
+            val colors = MaterialTheme.colorScheme
+            val locked = remember(profile) { profile != null && LockedProfileVault.isLockedConfig(profile.config) }
+            val expired = profile != null && LockedProfileVault.isExpired(requireContext(), profile.config)
+            val accent = if (expired) colors.error else colors.primary
+            val title = profile?.label ?: getString(R.string.ui_select_profile)
+            val subtitle = if (profile == null) getString(R.string.no_proxy_selected_subtitle) else {
+                listOfNotNull(
+                    profile.protocol?.uppercase(java.util.Locale.ROOT),
+                    profile.subscription?.takeIf { it.isNotEmpty() && it != "none" },
+                    when {
+                        expired -> getString(R.string.profile_expired_badge)
+                        locked -> getString(R.string.profile_locked_badge)
+                        else -> null
                     }
-                }
-            } else {
-                Card(
-                    shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                    onClick = onClick
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 14.dp)
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = getString(R.string.no_proxy_selected),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.bodyLarge,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = getString(R.string.no_proxy_selected_subtitle),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Icon(
-                            painter = painterResource(R.drawable.baseline_chevron_right_24),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            contentDescription = null,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-                }
+                ).joinToString("  ·  ")
             }
-        }
-    }
-
-    @Composable
-    private fun BigSwitch(
-        checked: Boolean,
-        vpnState: VortexVpnService.VPNState,
-        enabled: Boolean,
-        onCheckedChange: (Boolean) -> Unit
-    ) {
-        val isConnecting = vpnState == VortexVpnService.VPNState.ESTABLISHING_VPN ||
-            vpnState == VortexVpnService.VPNState.STARTING_LIBXI
-
-        val pulseScale = if (isConnecting) {
-            val scale by rememberInfiniteTransition(label = "ConnectPulse").animateFloat(
-                initialValue = 1.0f,
-                targetValue = 1.08f,
-                animationSpec = infiniteRepeatable(
-                    animation = tween(durationMillis = 750, easing = FastOutSlowInEasing),
-                    repeatMode = RepeatMode.Reverse
-                ),
-                label = "PulseScale"
-            )
-            scale
-        } else 1.0f
-
-        val switchScale by animateFloatAsState(
-            targetValue = if (checked) 2.08f else 1.95f,
-            animationSpec = spring(
-                dampingRatio = Spring.DampingRatioMediumBouncy,
-                stiffness = Spring.StiffnessLow
-            ),
-            label = "SwitchScale"
-        )
-
-        val haloColor by animateColorAsState(
-            targetValue = when {
-                vpnState == VortexVpnService.VPNState.CONNECTED -> MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
-                isConnecting -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.16f)
-                else -> MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.45f)
-            },
-            animationSpec = tween(300),
-            label = "HaloColor"
-        )
-
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Surface(
-                shape = CircleShape,
-                color = haloColor,
-                modifier = Modifier
-                    .scale(pulseScale)
-                    .size(width = 148.dp, height = 88.dp)
+            Card(
+                onClick = onClick,
+                modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth(),
+                shape = MaterialTheme.shapes.large,
+                colors = CardDefaults.cardColors(containerColor = if (expired)
+                    colors.errorContainer else colors.surfaceContainerLow),
+                border = BorderStroke(1.dp, if (expired) colors.error else colors.outlineVariant)
             ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Switch(
-                        checked = checked,
-                        enabled = enabled,
-                        onCheckedChange = onCheckedChange,
-                        modifier = Modifier.scale(switchScale)
-                    )
+                Row(
+                    Modifier.padding(start = 16.dp, end = 12.dp, top = 16.dp, bottom = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        Modifier.size(44.dp).background(
+                            if (expired) colors.surface else colors.primaryContainer, RoundedCornerShape(14.dp)
+                        ), contentAlignment = Alignment.Center
+                    ) {
+                        Icon(painterResource(if (locked) R.drawable.baseline_lock_24 else R.drawable.ic_ui_profiles),
+                            contentDescription = null, tint = accent)
+                    }
+                    Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+                        if (profile != null) Text(stringResource(R.string.ui_selected_profile),
+                            color = accent, style = MaterialTheme.typography.labelMedium)
+                        Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 2,
+                            overflow = TextOverflow.Ellipsis)
+                        Text(subtitle, style = MaterialTheme.typography.bodySmall,
+                            color = if (expired) colors.onErrorContainer else colors.onSurfaceVariant,
+                            maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                    val note = profile?.note
+                    if (!note.isNullOrBlank()) {
+                        IconButton(onClick = { SafeRichText.show(requireContext(), title, note) }) {
+                            Icon(painterResource(R.drawable.ic_profile_note),
+                                stringResource(R.string.profile_view_note), tint = accent)
+                        }
+                    }
+                    Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                        stringResource(R.string.ui_change_profile), tint = colors.onSurfaceVariant)
                 }
             }
         }
@@ -709,7 +358,7 @@ class HomeFragment : Fragment() {
                 }
             }
             if ((geoip && !File(requireContext().filesDir, "geoip.dat").isFile) || (geosite && !File(requireContext().filesDir, "geosite.dat").isFile)) {
-                AlertDialog.Builder(requireContext())
+                MaterialAlertDialogBuilder(requireContext())
                     .setTitle(R.string.warning)
                     .setMessage(R.string.geoip_not_downloaded)
                     .setPositiveButton(R.string.download) { _, _ ->
@@ -728,5 +377,99 @@ class HomeFragment : Fragment() {
         intent2.action = VortexVpnService.ACTION_START
         intent2.putExtra("always-on", false)
         requireContext().startForegroundService(intent2)
+    }
+}
+
+@Composable
+internal fun ConnectionNoticeCard(ssh: String, proxy: String) {
+    val entries = listOf(
+        R.string.ssh_server_notice to ssh,
+        R.string.proxy_server_notice to proxy
+    ).filter { it.second.isNotEmpty() }
+    if (entries.isEmpty()) return
+    var expanded by remember(ssh, proxy) { mutableStateOf(false) }
+    Card(
+        onClick = { expanded = true },
+        modifier = Modifier.fillMaxWidth().padding(top = 10.dp)
+    ) {
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+            entries.forEach { (title, text) ->
+                Text(stringResource(title), style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary)
+                Text(text, style = MaterialTheme.typography.bodyMedium, maxLines = 2,
+                    overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
+    if (expanded) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { expanded = false },
+            properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    entries.forEach { (title, text) ->
+                        Text(stringResource(title), style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.primary)
+                        Text(text, modifier = Modifier.padding(vertical = 8.dp))
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { expanded = false }) { Text(stringResource(android.R.string.ok)) }
+            }
+        )
+    }
+}
+
+@Composable
+internal fun ConnectionControl(state: VPNState, compact: Boolean, onChange: (Boolean) -> Unit) {
+    val active = state == VPNState.CONNECTED
+    val starting = state == VPNState.ESTABLISHING_VPN || state == VPNState.STARTING_LIBXI
+    val stopping = state == VPNState.STOPPING_VPN || state == VPNState.STOPPING_LIBXI
+    val checked = active || starting
+    val scheme = MaterialTheme.colorScheme
+    val action = stringResource(if (checked) R.string.ui_disconnect else R.string.ui_connect)
+    val status = stringResource(when {
+        active -> R.string.vpn_connected_status
+        starting -> R.string.ui_status_connecting
+        stopping -> R.string.ui_status_stopping
+        else -> R.string.ui_status_off
+    })
+    val size = if (compact) 128.dp else 190.dp
+    val accent by animateColorAsState(
+        if (active) scheme.tertiary else scheme.primary, tween(240), label = "Connection accent"
+    )
+    val scale by animateFloatAsState(if (active) 1f else .94f,
+        spring(dampingRatio = .8f, stiffness = 440f), label = "Connection button")
+    Box(Modifier.size(size), contentAlignment = Alignment.Center) {
+        Canvas(Modifier.fillMaxSize()) {
+            val radius = this.size.minDimension / 2f
+            drawCircle(accent.copy(alpha = .065f), radius)
+            drawCircle(accent.copy(alpha = .16f), radius * .85f, style = Stroke(width = 1.dp.toPx()))
+        }
+        if (starting || stopping) {
+            CircularProgressIndicator(modifier = Modifier.size(size * .86f),
+                color = accent, strokeWidth = 3.dp, trackColor = scheme.surfaceVariant)
+        }
+        Box(
+            Modifier.size(size * .71f).scale(scale).clip(CircleShape)
+                .background(Brush.verticalGradient(listOf(accent, accent.copy(alpha = .91f))))
+                .semantics {
+                    contentDescription = action
+                    stateDescription = status
+                }
+                .toggleable(value = checked, enabled = !stopping, role = Role.Switch, onValueChange = onChange),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(painterResource(R.drawable.ic_ui_power), contentDescription = null,
+                tint = if (active) scheme.onTertiary else scheme.onPrimary,
+                modifier = Modifier.size(size * .31f))
+        }
+    }
+    Spacer(Modifier.height(18.dp))
+    AnimatedContent(targetState = status, label = "Connection state",
+        transitionSpec = { fadeIn(tween(140)) togetherWith fadeOut(tween(80)) }) {
+        Text(it, style = MaterialTheme.typography.headlineSmall,
+            color = if (active) accent else scheme.onSurface, textAlign = TextAlign.Center)
     }
 }

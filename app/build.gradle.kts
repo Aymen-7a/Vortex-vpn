@@ -20,10 +20,9 @@ android {
     applicationId = "com.github.vortexvpn"
     minSdk = 28
     targetSdk = 36
-    // Local baseline: 72. Official GitHub signed builds use a monotonically increasing
-    // VORTEX_VERSION_CODE derived from the release workflow run number.
-    versionCode = System.getenv("VORTEX_VERSION_CODE")?.toIntOrNull() ?: 72
-    versionName = "2.0.28"
+    // Stable builds use the same increasing number for Android and for the visible version.
+    versionCode = System.getenv("VORTEX_VERSION_CODE")?.toInt() ?: 1
+    versionName = versionCode.toString()
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -40,9 +39,9 @@ android {
     }
     create("debugConfig") {
       storeFile = file("${rootDir}/debug.keystore")
-      storePassword = "__LOCAL_DEBUG_PASSWORD__"
+      storePassword = "android"
       keyAlias = "androiddebugkey"
-      keyPassword = "__LOCAL_DEBUG_PASSWORD__"
+      keyPassword = "android"
     }
   }
 
@@ -75,6 +74,10 @@ android {
     buildConfig = true
   }
   sourceSets {
+    // Requires the host loopback peers built by native/core/test.sh.
+    if (providers.gradleProperty("vortexInterop").orNull == "true") {
+      getByName("test").java.srcDir("src/interop/java")
+    }
     getByName("main") {
       jniLibs.directories.add(vortexCoreOutputDir.get().asFile.path)
     }
@@ -164,7 +167,6 @@ dependencies {
   implementation(libs.androidx.lifecycle.viewmodel.compose)
   implementation(libs.androidx.room.ktx)
   implementation(libs.androidx.room.runtime)
-  compileOnly("org.jspecify:jspecify:1.0.0") // Java DAO return types for Room/KSP.
   implementation(libs.androidx.security.crypto)
   implementation(libs.androidx.sqlite.ktx)
   implementation(libs.kotlinx.coroutines.android)
@@ -765,11 +767,18 @@ val buildVortexCore by tasks.registering {
   val cppSourceFile = layout.projectDirectory.file("src/main/cpp/vortex_shield_jni.cpp").asFile
   val cppHeaderFile = layout.projectDirectory.file("src/main/cpp/vortex_generated_polymorphic.h").asFile
   inputs.dir(File(srcDir, "overlays"))
-  val coreSources = fileTree(srcDir) {
-    include("build.sh", "go.mod", "go.sum", "*.go", "overlays/**", "openvpn/**", "goruntime-boottime-over-monotonic.diff")
-  }
+  inputs.dir(File(srcDir, "hev"))
+  inputs.file(File(srcDir, "hev_stack.go"))
+  inputs.dir(File(srcDir, "openvpn"))
+  inputs.dir(File(srcDir, "ovpnwire"))
+  inputs.file(File(srcDir, "openvpn_outbound.go"))
   inputs.files(
-    coreSources,
+    File(srcDir, "build.sh"),
+    File(srcDir, "go.mod"),
+    File(srcDir, "go.sum"),
+    File(srcDir, "main.go"),
+    File(srcDir, "vortexcore.go"),
+    File(srcDir, "goruntime-boottime-over-monotonic.diff"),
     cppSourceFile,
     cppHeaderFile
   )
@@ -777,6 +786,9 @@ val buildVortexCore by tasks.registering {
     File(outputRoot, "arm64-v8a/libvortexcore.so"),
     File(outputRoot, "x86_64/libvortexcore.so"),
     File(outputRoot, "armeabi-v7a/libvortexcore.so"),
+    File(outputRoot, "arm64-v8a/libhev-socks5-tunnel.so"),
+    File(outputRoot, "x86_64/libhev-socks5-tunnel.so"),
+    File(outputRoot, "armeabi-v7a/libhev-socks5-tunnel.so"),
     File(outputRoot, "arm64-v8a/libvortex_shield.so"),
     File(outputRoot, "x86_64/libvortex_shield.so"),
     File(outputRoot, "armeabi-v7a/libvortex_shield.so")
@@ -811,7 +823,7 @@ val buildVortexCore by tasks.registering {
       list
     }
 
-    var ndkToolchain = collectNdkCandidates().firstOrNull { File(it, "bin/aarch64-linux-android28-clang").canExecute() }
+    var ndkToolchain = collectNdkCandidates().firstOrNull { File(it, "bin/aarch64-linux-android21-clang").canExecute() }
     if (ndkToolchain == null) {
       val sdkManager = File(sdkRoot, "cmdline-tools/latest/bin/sdkmanager")
       if (sdkManager.canExecute()) {
@@ -819,7 +831,7 @@ val buildVortexCore by tasks.registering {
           .redirectErrorStream(true)
           .start()
         installProc.waitFor()
-        ndkToolchain = collectNdkCandidates().firstOrNull { File(it, "bin/aarch64-linux-android28-clang").canExecute() }
+        ndkToolchain = collectNdkCandidates().firstOrNull { File(it, "bin/aarch64-linux-android21-clang").canExecute() }
       }
     }
     if (ndkToolchain == null) {
@@ -838,16 +850,32 @@ val buildVortexCore by tasks.registering {
     if (!buildScript.isFile) {
       throw GradleException("VortexCore build script missing at: ${buildScript.absolutePath}")
     }
-    val goSrcStamp = coreSources.files.maxOf { it.lastModified() }
+    buildScript.setExecutable(true, false)
+
+    val goSrcStamp = maxOf(
+      File(srcDir, "vortexcore.go").lastModified(),
+      File(srcDir, "hev_stack.go").lastModified(),
+      File(srcDir, "hev").walkTopDown().filter { it.isFile }.maxOf { it.lastModified() },
+      File(srcDir, "openvpn_outbound.go").lastModified(),
+      File(srcDir, "openvpn").walkTopDown().filter { it.isFile }.maxOf { it.lastModified() },
+      File(srcDir, "ovpnwire").walkTopDown().filter { it.isFile }.maxOf { it.lastModified() },
+      File(srcDir, "main.go").lastModified(),
+      File(srcDir, "go.mod").lastModified(),
+      File(srcDir, "go.sum").lastModified(),
+      buildScript.lastModified(),
+      File(srcDir, "overlays").walkTopDown().filter { it.isFile }.maxOf { it.lastModified() }
+    )
 
     for ((abiName, goArch, targetTriple) in requiredAbis) {
-      val ccBin = File(ndkToolchain, "bin/${targetTriple}28-clang")
-      val cxxBin = File(ndkToolchain, "bin/${targetTriple}28-clang++")
+      val ccBin = File(ndkToolchain, "bin/${targetTriple}21-clang")
+      val cxxBin = File(ndkToolchain, "bin/${targetTriple}21-clang++")
       if (!ccBin.canExecute() || !cxxBin.canExecute()) {
         throw GradleException("Missing NDK clang compiler for ABI $abiName at: ${ccBin.absolutePath}")
       }
       val builtSo = File(outputRoot, "$abiName/libvortexcore.so")
-      if (!builtSo.isFile || builtSo.length() <= 64L || builtSo.lastModified() < goSrcStamp) {
+      val hevSo = File(outputRoot, "$abiName/libhev-socks5-tunnel.so")
+      if (!builtSo.isFile || builtSo.length() <= 64L || builtSo.lastModified() < goSrcStamp ||
+          !hevSo.isFile || hevSo.length() <= 64L) {
         val proc = ProcessBuilder("bash", buildScript.absolutePath, abiName, "patch", outputRoot.absolutePath)
           .directory(srcDir)
           .redirectErrorStream(true)
@@ -867,13 +895,15 @@ val buildVortexCore by tasks.registering {
         }
       }
 
-      if (!builtSo.isFile || builtSo.length() <= 64L) {
-        throw GradleException("buildVortexCore did not produce a valid binary at: ${builtSo.absolutePath}")
-      }
-      val header = ByteArray(4)
-      builtSo.inputStream().use { it.read(header) }
-      if (header[0] != 0x7F.toByte() || header[1] != 'E'.code.toByte() || header[2] != 'L'.code.toByte() || header[3] != 'F'.code.toByte()) {
-        throw GradleException("Invalid ELF header in generated binary: ${builtSo.absolutePath}")
+      for (binary in listOf(builtSo, hevSo)) {
+        if (!binary.isFile || binary.length() <= 64L) {
+          throw GradleException("buildVortexCore did not produce a valid binary at: ${binary.absolutePath}")
+        }
+        val header = ByteArray(4)
+        binary.inputStream().use { it.read(header) }
+        if (header[0] != 0x7F.toByte() || header[1] != 'E'.code.toByte() || header[2] != 'L'.code.toByte() || header[3] != 'F'.code.toByte()) {
+          throw GradleException("Invalid ELF header in generated binary: ${binary.absolutePath}")
+        }
       }
 
       if (cppSourceFile.exists()) {

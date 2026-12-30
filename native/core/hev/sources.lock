@@ -1,0 +1,6 @@
+# Path in HEV, repository under github.com/heiher, commit, tree
+. hev-socks5-tunnel b6a06542a08ab274074513228b8cb59bb03411eb b83997fcbd00097f33b1abac65e918a1c6a44dc6
+src/core hev-socks5-core 43a6091b18a5fc006d520f270f97dd7532c24d8b 61096577147f7702362eae859baf3bb3a7554e97
+third-part/hev-task-system hev-task-system 8c47bfcc579e79a44117949bff2d46242093fa24 57ad7986e7419231ebeda48a3b681405f30cba09
+third-part/lwip lwip ae5742fa28faf0337f1c21d19116c99ea8a310e4 d7d739a89ca8d282996fbf2d73c89c140bd6b2aa
+third-part/yaml yaml 0c82efd10dc67b9e7f159d2c7f5d1dc3c1b5bc11 1240f9f716492989440cb4462a4c8384d50e3bdb

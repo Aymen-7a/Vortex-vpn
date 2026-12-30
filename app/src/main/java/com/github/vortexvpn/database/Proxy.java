@@ -14,6 +14,8 @@ import java.util.Objects;
         }
 )
 public class Proxy {
+    public static final int MAX_NOTE_LENGTH = 8192;
+
     @PrimaryKey(autoGenerate = true)
     public long id;
     @Expose
@@ -25,6 +27,10 @@ public class Proxy {
     @Expose
     public String config;
 
+    /** Display-only creator instructions. Never part of the outbound or its sealed config. */
+    @Expose
+    public String note;
+
     @Ignore
     public int ping = 0;
 
@@ -32,11 +38,13 @@ public class Proxy {
     public boolean equals(Object o) {
         if (o == null || getClass() != o.getClass()) return false;
         Proxy proxy = (Proxy) o;
-        return id == proxy.id && Objects.equals(subscription, proxy.subscription) && Objects.equals(protocol, proxy.protocol) && Objects.equals(label, proxy.label) && Objects.equals(config, proxy.config);
+        return id == proxy.id && Objects.equals(subscription, proxy.subscription)
+                && Objects.equals(protocol, proxy.protocol) && Objects.equals(label, proxy.label)
+                && Objects.equals(config, proxy.config) && Objects.equals(note, proxy.note);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(id, subscription, protocol, label, config);
+        return Objects.hash(id, subscription, protocol, label, config, note);
     }
 }

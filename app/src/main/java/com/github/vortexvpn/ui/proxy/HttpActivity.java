@@ -1,6 +1,5 @@
 package com.github.vortexvpn.ui.proxy;
 
-import com.github.vortexvpn.R;
 import com.google.common.reflect.TypeToken;
 
 import java.lang.reflect.Type;
@@ -69,8 +68,8 @@ public class HttpActivity extends ProxyActivity<HttpSettings> {
 
     @Override
     protected void initializeInputs(IProxyEditor adapter) {
-        adapter.addInput("ADDRESS", getString(R.string.address));
-        adapter.addInput("PORT", getString(R.string.port));
+        adapter.addInput("ADDRESS", "Address");
+        adapter.addInput("PORT", "Port");
         adapter.addInput("HTTP_AUTH", "Auth", List.of("none", "basic"));
     }
 

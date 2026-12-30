@@ -143,15 +143,13 @@
     <string name="app">Application</string>
     <string name="backup_or_restore">Backup &amp; Restore</string>
     <string name="restore">Restore</string>
-    <string name="backup_help">Backups are encrypted. Keep the original encrypted files for protected profiles, which are not exported in backups.</string>
+    <string name="backup_help">Includes:\n- All profiles\n- Routing rules\n- DNS settings\n- Subscriptions</string>
     <string name="restore_help">Select a backup file (.vtx or .zip) to restore your profiles and settings.</string>
     <string name="backup_finished">Backup saved successfully</string>
-    <string name="backup_password_title">Protect the backup</string>
-    <string name="backup_password_message">Set a password for this backup. Keep it separate from the backup file.</string>
     <string name="backup_error">"Backup error: "</string>
     <string name="restore_error">"Restore error: "</string>
     <string name="restore_finished">Restore completed successfully</string>
-    <string name="proxies_help">Tap a profile card to select it for connection. Long-press a card to edit, rename, share, or delete it.</string>
+    <string name="proxies_help">Tap a profile to select it. Rename it in the editor. Long-pressing a locked profile only offers deletion.</string>
     <string name="unsaved_changes">You have unsaved changes</string>
     <string name="cancel">Cancel</string>
     <string name="discard_changes">Discard changes</string>
@@ -203,6 +201,14 @@
     <!-- Tunnel Configuration Strings -->
     <string name="tunnel_method">Tunnel Method</string>
     <string name="payload">Payload</string>
+    <string name="v2ray_payload_invalid">Check the payload, macros and split points.</string>
+    <string name="v2ray_proxy_invalid">Check the proxy address, scheme and port.</string>
+    <string name="v2ray_address_invalid">Check references between server, proxy and SNI. Use a literal address to resolve a cycle.</string>
+    <string name="payload_required">Enter a payload.</string>
+    <string name="payload_accept_invalid">Use one header without [ssl_split] or proxy credentials. Put proxy credentials in the proxy field.</string>
+    <string name="payload_proxy_required">Enter a proxy host and port.</string>
+    <string name="payload_accept_proxy_invalid">Use host:port without credentials, or specify an http:// or socks5:// proxy.</string>
+    <string name="payload_accept_transport_invalid">Use a TCP transport without HTTP obfuscation, REALITY or HTTP/3.</string>
     <string name="proxy_method">Proxy</string>
     <string name="tls">TLS</string>
     <string name="custom_payload">Custom Payload</string>
@@ -222,7 +228,6 @@
     <string name="ssh_account_title">SSH Account</string>
     <string name="ssh_host_port">SSH Host:Port</string>
     <string name="ssh_username">SSH Username</string>
-    <string name="ssh_host_key">SSH host key SHA256 fingerprint (optional)</string>
     <string name="ssh_password">SSH Password</string>
     <string name="ovpn_connection_title">Connection</string>
     <string name="ovpn_remote_host_port">Remote Host:Port</string>
@@ -267,15 +272,6 @@
     <string name="share_copy_vortex_link">Copy Vortex Link</string>
     <string name="share_copy_standard_link">Copy Standard Link</string>
     <string name="share_show_qr_code">QR Code</string>
-    <string name="share_vtx_via_apps">Share encrypted file</string>
-    <string name="share_file_export_failed">Could not create or share the encrypted file.</string>
-    <string name="share_file_import_failed">Could not open this settings file.</string>
-    <string name="share_file_integrity_failed">The app could not verify its integrity. Encrypted sharing is unavailable; your VPN connection was not changed.</string>
-    <string name="protected_profile_expired">The protected profile has expired. Select an active profile.</string>
-    <string name="protected_profile_unavailable">This protected profile could not be authenticated.</string>
-    <string name="share_file_protected_required">This share must contain an encrypted .vtx file.</string>
-    <string name="share_set_password_for_credentials">Set a password before sharing credentials.</string>
-    <string name="share_use_vtx_for_protection">Use the encrypted .vtx file to keep these protections.</string>
     <string name="share_via_apps">Share Link</string>
     <string name="share_export_vtx_file">Export File (.vtx)</string>
     <string name="share_export_ovpn_file">Export File (.ovpn)</string>
@@ -333,8 +329,8 @@
     <!-- App Language Switcher -->
     <string name="app_language">App Language</string>
     <string name="language_system_default">System Default</string>
-    <string name="language_arabic" translatable="false">العربية (Arabic)</string>
-    <string name="language_english" translatable="false">English (الإنجليزية)</string>
+    <string name="language_arabic" translatable="false">العربية</string>
+    <string name="language_english" translatable="false">English</string>
 
     <!-- Default None Profile & Proxies Search/Categories -->
     <string name="no_proxy_selected">None</string>
@@ -352,10 +348,12 @@
     <string name="no_matching_proxies_subtitle">Try a different search term or switch the selected category</string>
 
     <!-- Cellular Resilience, Airplane Mode IP Hunting & Bottom Status Bar -->
+    <string name="ssh_server_notice">SSH server message</string>
+    <string name="proxy_server_notice">Proxy message</string>
     <string name="quick_popup_connected_title">Connected Successfully</string>
     <string name="quick_popup_connected_subtitle">VPN tunnel is active and ready</string>
     <string name="quick_popup_failed_retrying_title">Connection Failed — Retrying…</string>
-    <string name="quick_popup_failed_retrying_subtitle">Authentication not completed, retrying automatically</string>
+    <string name="quick_popup_failed_retrying_subtitle">Retrying the connection automatically</string>
     <string name="quick_popup_airplane_paused_title">Network Disconnected — Waiting to Connect</string>
     <string name="quick_popup_airplane_paused_subtitle">Will resume automatically when network returns</string>
     <string name="quick_popup_network_restored_title">Reconnecting…</string>
@@ -381,4 +379,7 @@
     <string name="no_action">No</string>
     <string name="wireguard_interface_import_notice">WireGuard uses the VPN app settings for DNS. The local listen port is assigned automatically.</string>
     <string name="download_profile_from_host">Download the profile from %1$s?</string>
+    <string name="choose_tls_alpn">Choose TLS ALPN</string>
+    <string name="ssh_host_key">SSH host key SHA256 fingerprint (optional)</string>
+    <string name="protected_profile_expired">The protected profile has expired. Select an active profile.</string>
 </resources>

@@ -26,6 +26,8 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.UUID;
 
 import javax.net.ssl.X509TrustManager;
@@ -37,6 +39,8 @@ import com.github.vortexvpn.R;
 import com.github.vortexvpn.Utils;
 import com.github.vortexvpn.database.AppDatabase;
 import com.github.vortexvpn.database.Proxy;
+import com.github.vortexvpn.database.ProxyDao;
+import com.github.vortexvpn.service.sharing.LockedProfileVault;
 import com.github.vortexvpn.database.Rules;
 import com.github.vortexvpn.database.Subscription;
 import com.github.vortexvpn.service.sharelink.BadShareLinkException;
@@ -115,18 +119,10 @@ public class SubscriptionWork extends Worker {
 
                 response = client.newCall(request).execute();
 
-                AppDatabase.getInstance().proxyDao().deleteBySubscription(subscription.label);
-
                 statusCode = response.code();
+                if (!response.isSuccessful() || response.body() == null) throw new IOException("Subscription unavailable");
                 String body = response.body().string();
-
-                if ("v2rayng".equals(subscription.type)) {
-                    parseV2rayng(body, subscription.label);
-                } else if ("xray-json".equals(subscription.type)) {
-                    parseXrayJson(body, subscription.label);
-                } else {
-                    throw new IllegalArgumentException("unknown subscription type: " + subscription.type);
-                }
+                refreshProfiles(subscription, body);
 
                 Notification notification = new Notification.Builder(getApplicationContext(), "VortexVPNSubscriptions")
                         .setContentTitle(getApplicationContext().getString(R.string.subscription_updated) + subscription.label)
@@ -189,7 +185,39 @@ public class SubscriptionWork extends Worker {
         return Result.success();
     }
 
-    public void parseXrayJson(String text, String subscription) {
+    // A refresh replaces rows. Restore only local annotations owned by this subscription,
+    // never carrying them to a protected profile or overwriting a new creator note.
+    static void refreshProfiles(Subscription subscription, String body) {
+        AppDatabase db = AppDatabase.getInstance();
+        db.runInTransaction(() -> {
+            Subscription owner = db.subscriptionDao().findByLabel(subscription.label);
+            if (owner == null || owner.id != subscription.id || !java.util.Objects.equals(owner.url, subscription.url)) return;
+            ProxyDao dao = db.proxyDao();
+            Map<String, Proxy> annotated = new HashMap<>();
+            for (Proxy old : dao.findBySubscription(subscription.label)) {
+                if (old.note != null && !LockedProfileVault.isLockedConfig(old.config)) annotated.put(old.label, old);
+            }
+            dao.deleteBySubscription(subscription.label);
+            if ("v2rayng".equals(subscription.type)) {
+                parseV2rayng(body, subscription.label);
+            } else if ("xray-json".equals(subscription.type)) {
+                parseXrayJson(body, subscription.label);
+            } else {
+                throw new IllegalArgumentException("Unknown subscription type");
+            }
+            if (!annotated.isEmpty()) {
+                for (Proxy fresh : dao.findBySubscription(subscription.label)) {
+                    Proxy old = annotated.get(fresh.label);
+                    if (old != null && fresh.note == null && java.util.Objects.equals(old.protocol, fresh.protocol)
+                            && !LockedProfileVault.isLockedConfig(fresh.config)) {
+                        dao.restoreSubscriptionNote(fresh.id, old.note);
+                    }
+                }
+            }
+        });
+    }
+
+    public static void parseXrayJson(String text, String subscription) {
         Gson gson = new Gson();
         JsonArray jsonArray = gson.fromJson(text, JsonArray.class);
 

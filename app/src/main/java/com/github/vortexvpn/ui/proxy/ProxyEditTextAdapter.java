@@ -5,7 +5,6 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.text.Editable;
 import android.text.InputType;
-import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.util.Log;
 import android.view.LayoutInflater;
@@ -18,10 +17,12 @@ import androidx.appcompat.widget.AppCompatTextView;
 import androidx.recyclerview.widget.RecyclerView;
 
 import com.google.android.material.button.MaterialButton;
+import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.android.material.textfield.TextInputEditText;
 import com.google.android.material.textfield.TextInputLayout;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Objects;
@@ -34,7 +35,12 @@ public class ProxyEditTextAdapter extends RecyclerView.Adapter<RecyclerView.View
 
     private final static String TAG = "ProxyEditTextAdapter";
 
+    static final List<String> TLS_ALPN_PRESETS = List.of(
+            "h3", "h2", "http/1.1", "h3,h2,http/1.1", "h3,h2", "h2,http/1.1");
+
     private final ArrayList<Input> inputs;
+    private final HashMap<String, List<Input>> networkDrafts = new HashMap<>();
+    private String visibleNetwork = "tcp";
     private BiConsumer<String, String> onInputChanged;
 
     public ProxyEditTextAdapter() {
@@ -173,6 +179,30 @@ public class ProxyEditTextAdapter extends RecyclerView.Adapter<RecyclerView.View
         }
     }
 
+    // Keep an editor-local copy of the complete row group, including nested
+    // XHTTP download fields. Restoring it without firing selection callbacks
+    // avoids rebuilding children with default values over the user's draft.
+    boolean switchNetworkFields(String network) {
+        if (network.equals(visibleNetwork)) return true;
+        List<Input> rows = new ArrayList<>();
+        for (Input item : inputs) {
+            if (item.key.startsWith("NETWORK_")) rows.add(item);
+        }
+        networkDrafts.put(visibleNetwork, rows);
+        removeInputByPrefix("NETWORK_");
+        visibleNetwork = network;
+        List<Input> stored = networkDrafts.remove(network);
+        if (stored == null || stored.isEmpty()) return false;
+        for (int i = 0; i < inputs.size(); i++) {
+            if (inputs.get(i).key.equals("NETWORK")) {
+                inputs.addAll(i + 1, stored);
+                notifyItemRangeInserted(i + 1, stored.size());
+                return true;
+            }
+        }
+        return false;
+    }
+
     @Override
     public void removeInputByPrefix(String prefix) {
         Iterator<Input> iterator = inputs.iterator();
@@ -223,33 +253,29 @@ public class ProxyEditTextAdapter extends RecyclerView.Adapter<RecyclerView.View
             EditTextViewHolder holder = (EditTextViewHolder) h;
 
             holder.onTextChanged = null;
-            if (!TextUtils.equals(holder.editText.getText(), input.value)) holder.editText.setText(input.value);
-            holder.layout.setHint(input.title);
+            holder.editText.setText(input.value);
+            holder.layout.setHint(title(holder.itemView.getContext(), input));
             holder.layout.setHelperText(null); // Clean interface: no helper text
             if (input.validated) {
                 holder.layout.setError(null);
             } else {
-                holder.layout.setError(holder.itemView.getResources().getString(R.string.ui_editor_invalid_value));
+                holder.layout.setError(holder.itemView.getContext().getString(R.string.editor_input_invalid));
             }
 
             if (input.readonly) {
-                if (holder.editText.getInputType() != InputType.TYPE_NULL) {
-                    holder.editText.setInputType(InputType.TYPE_NULL);
-                }
+                holder.editText.setInputType(InputType.TYPE_NULL);
                 holder.editText.setFocusable(false);
                 holder.editText.setOnClickListener((view) -> {
                     ClipboardManager clipman = (ClipboardManager) view.getContext().getSystemService(Context.CLIPBOARD_SERVICE);
                     ClipData clip = ClipData.newPlainText("", input.value);
-                    if (clipman != null) clipman.setPrimaryClip(clip);
+                    clipman.setPrimaryClip(clip);
                 });
-            } else {
-                if (holder.editText.getInputType() != holder.initialInputType) {
-                    holder.editText.setInputType(holder.initialInputType);
-                }
-                holder.editText.setFocusable(holder.initialFocusable);
-                holder.editText.setFocusableInTouchMode(holder.initialFocusableInTouchMode);
+            } else if (holder.editText.getInputType() == InputType.TYPE_NULL) {
+                // A read-only row may have used this same holder.
                 holder.editText.setOnClickListener(null);
-                holder.editText.setClickable(holder.initialClickable);
+                holder.editText.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+                holder.editText.setFocusableInTouchMode(true);
+                holder.editText.setFocusable(true);
             }
 
             holder.onTextChanged = () -> {
@@ -265,8 +291,31 @@ public class ProxyEditTextAdapter extends RecyclerView.Adapter<RecyclerView.View
                 }
             };
 
+            boolean password = "PASSWORD".equals(input.key) || "PASS".equals(input.key)
+                    || "PEER_PRE_SHARED_KEY".equals(input.key);
+            if (!(input instanceof TextInputGen) && !input.readonly) {
+                holder.layout.setEndIconMode(TextInputLayout.END_ICON_NONE);
+                holder.editText.setInputType(InputType.TYPE_CLASS_TEXT | (password
+                        ? InputType.TYPE_TEXT_VARIATION_PASSWORD : InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS));
+                if (!password) holder.editText.setTransformationMethod(null);
+                holder.editText.setTextDirection(View.TEXT_DIRECTION_LTR);
+            }
             if (input instanceof TextInputGen) {
+                holder.layout.setEndIconContentDescription(R.string.editor_generate);
                 holder.layout.setEndIconOnClickListener(((TextInputGen) input).onClickListener);
+            } else if (password) {
+                holder.layout.setEndIconMode(TextInputLayout.END_ICON_PASSWORD_TOGGLE);
+            } else if ("SECURITY_TLS_ALPN".equals(input.key)) {
+                holder.layout.setEndIconMode(TextInputLayout.END_ICON_CUSTOM);
+                holder.layout.setEndIconDrawable(R.drawable.baseline_keyboard_arrow_down_24);
+                holder.layout.setEndIconCheckable(false);
+                holder.layout.setEndIconContentDescription(R.string.choose_tls_alpn);
+                holder.layout.setEndIconOnClickListener(v -> showAlpnPresets(v.getContext(), input));
+            } else if (holder.layout.getEndIconMode() == TextInputLayout.END_ICON_CUSTOM) {
+                // A regular text field can reuse the former ALPN row.
+                holder.layout.setEndIconOnClickListener(null);
+                holder.layout.setEndIconContentDescription(null);
+                holder.layout.setEndIconMode(TextInputLayout.END_ICON_NONE);
             }
         }
 
@@ -275,13 +324,13 @@ public class ProxyEditTextAdapter extends RecyclerView.Adapter<RecyclerView.View
             EditTextMultilineViewHolder holder = (EditTextMultilineViewHolder) h;
 
             holder.onTextChanged = null;
-            if (!TextUtils.equals(holder.editText.getText(), input.value)) holder.editText.setText(input.value);
-            holder.layout.setHint(input.title);
+            holder.editText.setText(input.value);
+            holder.layout.setHint(title(holder.itemView.getContext(), input));
             holder.layout.setHelperText(null); // Clean interface: no helper text
             if (input.validated) {
                 holder.layout.setError(null);
             } else {
-                holder.layout.setError(holder.itemView.getResources().getString(R.string.ui_editor_invalid_value));
+                holder.layout.setError(holder.itemView.getContext().getString(R.string.editor_input_invalid));
             }
 
             holder.onTextChanged = () -> {
@@ -302,9 +351,9 @@ public class ProxyEditTextAdapter extends RecyclerView.Adapter<RecyclerView.View
             holder.onTextChanged = null;
             holder.editText.setAdapter(new NonFilterableArrayAdapter(holder.editText.getContext(), R.layout.list_item, input.selections));
             holder.editText.setText(input.value, false);
-            holder.layout.setHint(input.title);
+            holder.layout.setHint(title(holder.itemView.getContext(), input));
             holder.layout.setHelperText(null); // Clean interface: no helper text
-            holder.layout.setContentDescription(input.title);
+            holder.layout.setContentDescription(null);
 
             holder.onTextChanged = () -> {
                 String newValue = holder.editText.getText() != null ? holder.editText.getText().toString() : "";
@@ -326,13 +375,63 @@ public class ProxyEditTextAdapter extends RecyclerView.Adapter<RecyclerView.View
             holder.btn.setText(input.title);
             holder.btn.setError(null);
             if (!input.validated) {
-                holder.btn.setError("Invalid input");
+                holder.btn.setError(holder.itemView.getContext().getString(R.string.editor_input_invalid));
             }
         }
 
         if (h instanceof TitleViewHolder) {
-            ((TitleViewHolder) h).textView.setText(inputs.get(position).title);
+            ((TitleViewHolder) h).textView.setText(title(h.itemView.getContext(), inputs.get(position)));
         }
+    }
+
+    // Display labels are localized independently of the exact tokens serialized by Xray.
+    private static String title(Context context, Input input) {
+        return switch (input.key) {
+            case "ADDRESS", "NETWORK_XHTTP_EXTRA_DOWNLOAD_ADDRESS" -> context.getString(R.string.address);
+            case "PORT", "NETWORK_XHTTP_EXTRA_DOWNLOAD_PORT" -> context.getString(R.string.port);
+            case "NETWORK" -> context.getString(R.string.editor_network);
+            case "SECURITY" -> context.getString(R.string.editor_security_title);
+            case "USER" -> context.getString(R.string.ovpn_username);
+            case "PASSWORD", "PASS" -> context.getString(R.string.password_label);
+            case "HTTP_AUTH", "SOCKS5_AUTH" -> context.getString(R.string.editor_auth);
+            case "METHOD" -> context.getString(R.string.editor_method);
+            case "VLESS_ENCRYPTION" -> context.getString(R.string.editor_encryption);
+            case "SECURITY_TLS_SNI" -> context.getString(R.string.editor_tls_server);
+            case "SECURITY_TLS_ALLOW_INSECURE" -> context.getString(R.string.editor_tls_opt_out);
+            case "SECURITY_TLS_FINGERPRINT" -> context.getString(R.string.editor_tls_fingerprint);
+            case "SECURITY_TLS_PINNED_PEER_CERT_SHA256" -> context.getString(R.string.editor_tls_pin);
+            case "SECURITY_TLS_VERIFY_PEER_CERT_BY_NAME" -> context.getString(R.string.editor_tls_verify);
+            case "NETWORK_WS_HOST" -> context.getString(R.string.editor_host, "WebSocket");
+            case "NETWORK_WS_PATH" -> context.getString(R.string.editor_path, "WebSocket");
+            case "NETWORK_XHTTP_HOST" -> context.getString(R.string.editor_host, "XHTTP");
+            case "NETWORK_XHTTP_PATH" -> context.getString(R.string.editor_path, "XHTTP");
+            case "NETWORK_HTTPUPGRADE_HOST" -> context.getString(R.string.editor_host, "HTTP Upgrade");
+            case "NETWORK_HTTPUPGRADE_PATH" -> context.getString(R.string.editor_path, "HTTP Upgrade");
+            case "NETWORK_GRPC_AUTHORITY" -> context.getString(R.string.editor_grpc_authority);
+            case "NETWORK_GRPC_MODE" -> context.getString(R.string.editor_grpc_mode);
+            case "NETWORK_GRPC_SERVICE_NAME" -> context.getString(R.string.editor_grpc_service);
+            case "NETWORK_TCP_HEADER" -> context.getString(R.string.editor_header);
+            case "PRIVATE_KEY" -> context.getString(R.string.editor_private_key);
+            case "SECURITY_REALITY_PUBLIC_KEY", "PEER_PUBLIC_KEY" -> context.getString(R.string.editor_server_key);
+            case "PEER_PRE_SHARED_KEY" -> context.getString(R.string.editor_preshared_key);
+            case "PEER_ENDPOINT" -> context.getString(R.string.editor_endpoint);
+            case "PEER_ALLOWED_IPS" -> context.getString(R.string.editor_peer_ips);
+            case "NETWORK_XHTTP_TITLE_EXTRA", "NETWORK_XHTTP_EXTRA" -> context.getString(R.string.editor_extra);
+            case "NETWORK_XHTTP_EXTRA_SEPARATE_DOWNLOAD" -> context.getString(R.string.editor_download);
+            default -> input.title;
+        };
+    }
+
+    private void showAlpnPresets(Context context, TextInput input) {
+        int selected = TLS_ALPN_PRESETS.indexOf(input.value);
+        new MaterialAlertDialogBuilder(context)
+                .setTitle(R.string.choose_tls_alpn)
+                .setSingleChoiceItems(TLS_ALPN_PRESETS.toArray(new String[0]), selected, (dialog, position) -> {
+                    if (inputs.contains(input)) setValue(input.key, TLS_ALPN_PRESETS.get(position));
+                    dialog.dismiss();
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
     }
 
     @Override
@@ -457,19 +556,10 @@ public class ProxyEditTextAdapter extends RecyclerView.Adapter<RecyclerView.View
         private final TextInputEditText editText;
         private Runnable onTextChanged;
 
-        final int initialInputType;
-        final boolean initialFocusable;
-        final boolean initialFocusableInTouchMode;
-        final boolean initialClickable;
-
         public EditTextViewHolder(@NonNull View itemView) {
             super(itemView);
             layout = itemView.findViewById(R.id.layout);
             editText = itemView.findViewById(R.id.edittext);
-            initialInputType = editText.getInputType();
-            initialFocusable = editText.isFocusable();
-            initialFocusableInTouchMode = editText.isFocusableInTouchMode();
-            initialClickable = editText.isClickable();
             editText.addTextChangedListener(this);
         }
 

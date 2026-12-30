@@ -1,5 +1,8 @@
 package com.github.vortexvpn.tunnel;
 
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -38,111 +41,137 @@ public class OvpnParser {
                 || lower.contains("<auth-user-pass>");
     }
 
-    public static ParsedOvpn parse(String ovpnText) {
-        ParsedOvpn result = new ParsedOvpn();
-        if (ovpnText == null) {
+    // The editor and the core must agree about the first remote and the
+    // credentials. Neither reads external files referenced by an import.
+    static final class Directive {
+        final String name;
+        final String value;
+        final boolean inline;
+
+        Directive(String name, String value, boolean inline) {
+            this.name = name;
+            this.value = value;
+            this.inline = inline;
+        }
+
+        // Only used for simple options, e.g. remote, proto and port.
+        String[] words() {
+            String[] result = value.replaceFirst("[ \\t]+[#;].*$", "").split("[ \\t]+");
+            for (int i = 0; i < result.length; ++i) {
+                String token = result[i];
+                if (token.length() >= 2 && (token.startsWith("\"") || token.startsWith("'"))
+                        && token.charAt(0) == token.charAt(token.length() - 1)) {
+                    result[i] = token.substring(1, token.length() - 1);
+                }
+            }
             return result;
         }
+    }
+
+    private static final Pattern OPTION = Pattern.compile("(?:--)?([a-zA-Z0-9_-]+)(?:[ \\t]+(.*))?");
+    private static final Pattern INLINE = Pattern.compile("<([a-zA-Z0-9_-]+)>(.*)");
+
+    static List<Directive> directives(String text) throws IOException {
+        if (text.indexOf('\0') >= 0) throw new IOException("Invalid OpenVPN profile");
+        List<Directive> options = new ArrayList<>();
+        String[] lines = text.replaceFirst("^\\uFEFF", "").replace("\r\n", "\n").replace('\r', '\n').split("\n");
+        for (int i = 0; i < lines.length; i++) {
+            String line = lines[i].trim();
+            if (line.isEmpty() || line.startsWith("#") || line.startsWith(";")) continue;
+            Matcher open = INLINE.matcher(line);
+            if (!open.matches()) {
+                Matcher option = OPTION.matcher(line);
+                if (!option.matches()) throw new IOException("Invalid OpenVPN directive");
+                options.add(new Directive(option.group(1).toLowerCase(Locale.ROOT),
+                        option.group(2) == null ? "" : option.group(2), false));
+                continue;
+            }
+            String name = open.group(1).toLowerCase(Locale.ROOT);
+            String end = "</" + name + ">";
+            String rest = open.group(2);
+            StringBuilder body = new StringBuilder();
+            if (rest.toLowerCase(Locale.ROOT).endsWith(end)) {
+                body.append(rest, 0, rest.length() - end.length());
+            } else {
+                if (!rest.isEmpty()) throw new IOException("Invalid OpenVPN inline block");
+                while (++i < lines.length && !lines[i].trim().equalsIgnoreCase(end)) {
+                    body.append(lines[i]).append('\n');
+                }
+                if (i == lines.length) throw new IOException("Incomplete OpenVPN inline block");
+            }
+            options.add(new Directive(name, body.toString(), true));
+        }
+        return options;
+    }
+
+    static int port(String token) throws IOException {
+        if (token.matches("[0-9]{1,5}")) {
+            int value = Integer.parseInt(token);
+            if (value >= 1 && value <= 65535) return value;
+        }
+        throw new IOException("Invalid OpenVPN port");
+    }
+
+    static String protocol(String token) throws IOException {
+        String proto = token.toLowerCase(Locale.ROOT);
+        if (proto.matches("tcp[46]?(-client)?")) return "tcp";
+        if (proto.matches("udp[46]?")) return "udp";
+        throw new IOException("Unsupported OpenVPN client transport");
+    }
+
+    static ParsedOvpn parseOptions(List<Directive> options) throws IOException {
+        ParsedOvpn result = new ParsedOvpn();
+        String[] firstRemote = null;
+        boolean cert = false, key = false, hasLogin = false;
+        for (Directive option : options) {
+            if (option.inline) {
+                if (option.name.equals("cert")) cert = true;
+                if (option.name.equals("key")) key = true;
+                if (option.name.equals("auth-user-pass")) {
+                    if (hasLogin) throw new IOException("Duplicate OpenVPN credentials");
+                    hasLogin = true;
+                    result.requiresUserPass = true;
+                    // The second line may start with # or ; and may contain spaces.
+                    String[] pair = option.value.split("\n", 3);
+                    result.username = pair[0].trim();
+                    if (pair.length > 1) result.password = pair[1];
+                }
+                continue;
+            }
+            switch (option.name) {
+                case "proto": result.proto = protocol(option.words()[0]); break;
+                case "port":
+                case "rport": result.remotePort = port(option.words()[0]); break;
+                case "remote":
+                    if (firstRemote == null) firstRemote = option.words();
+                    break;
+                case "auth-user-pass": result.requiresUserPass = true; break;
+            }
+        }
+        // Per-remote port and protocol override global defaults regardless of order.
+        if (firstRemote != null) {
+            if (firstRemote.length > 3 || firstRemote[0].isEmpty()) throw new IOException("Invalid OpenVPN remote");
+            result.remoteHost = firstRemote[0];
+            if (result.remoteHost.startsWith("[") && result.remoteHost.endsWith("]")) {
+                result.remoteHost = result.remoteHost.substring(1, result.remoteHost.length() - 1);
+            }
+            if (firstRemote.length >= 2) result.remotePort = port(firstRemote[1]);
+            if (firstRemote.length >= 3) result.proto = protocol(firstRemote[2]);
+        }
+        result.hasInlineCertAndKey = cert && key;
+        return result;
+    }
+
+    public static ParsedOvpn parse(String ovpnText) {
+        if (ovpnText == null) return new ParsedOvpn();
+        ParsedOvpn result;
+        try {
+            result = parseOptions(directives(ovpnText));
+        } catch (IOException malformed) {
+            // Keep the text editable. Connection-time validation reports the error.
+            result = new ParsedOvpn();
+        }
         result.rawConfig = ovpnText;
-
-        // 1. Extract <auth-user-pass> ... </auth-user-pass> anywhere in the file
-        Pattern authBlockPattern = Pattern.compile("(?is)<auth-user-pass>(.*?)</auth-user-pass>");
-        Matcher authMatcher = authBlockPattern.matcher(ovpnText);
-        if (authMatcher.find()) {
-            result.requiresUserPass = true;
-            String inner = authMatcher.group(1);
-            if (inner != null) {
-                // Inside an auth block, '#' and ';' can be password characters.
-                String[] rawLines = inner.replaceFirst("^\\r?\\n", "").split("\\r?\\n", -1);
-                result.username = rawLines[0].trim();
-                if (rawLines.length > 1) result.password = rawLines[1];
-            }
-        }
-
-        // 2. Check for inline <cert> and <key> blocks
-        String lowerAll = ovpnText.toLowerCase(Locale.ROOT);
-        if (lowerAll.contains("<cert>") && lowerAll.contains("</cert>")
-                && lowerAll.contains("<key>") && lowerAll.contains("</key>")) {
-            result.hasInlineCertAndKey = true;
-        }
-
-        // 3. Scan line-by-line outside XML tags for remote, proto, and auth-user-pass directives
-        boolean insideTag = false;
-        result.proto = "udp"; // OpenVPN default if neither proto nor remote specifies it
-        boolean remoteProto = false;
-        boolean remotePort = false;
-        boolean remoteFound = false;
-
-        String[] lines = ovpnText.split("\\r?\\n");
-        for (String rawLine : lines) {
-            String line = rawLine.trim();
-            if (line.isEmpty() || line.startsWith("#") || line.startsWith(";")) {
-                continue;
-            }
-            if (line.equalsIgnoreCase("<connection>") || line.equalsIgnoreCase("</connection>")) continue;
-            if (line.startsWith("<") && !line.startsWith("</")) {
-                if (!line.contains("</")) {
-                    insideTag = true;
-                }
-                continue;
-            }
-            if (line.startsWith("</")) {
-                insideTag = false;
-                continue;
-            }
-            if (insideTag) {
-                continue;
-            }
-
-            // Strip inline comments (# or ;)
-            int hashIdx = line.indexOf('#');
-            if (hashIdx >= 0) {
-                line = line.substring(0, hashIdx).trim();
-            }
-            int semiIdx = line.indexOf(';');
-            if (semiIdx >= 0) {
-                line = line.substring(0, semiIdx).trim();
-            }
-            if (line.isEmpty()) {
-                continue;
-            }
-
-            String[] tokens = line.split("\\s+");
-            String directive = tokens[0].toLowerCase(Locale.ROOT);
-
-            if ("proto".equals(directive) && tokens.length >= 2 && !remoteProto) {
-                String p = tokens[1].toLowerCase(Locale.ROOT);
-                if (p.startsWith("udp")) {
-                    result.proto = "udp";
-                } else if (p.startsWith("tcp")) {
-                    result.proto = "tcp";
-                }
-            } else if (("port".equals(directive) || "rport".equals(directive)) && tokens.length >= 2 && !remotePort) {
-                try { result.remotePort = Integer.parseInt(tokens[1]); } catch (NumberFormatException ignored) {}
-            } else if ("remote".equals(directive) && tokens.length >= 2 && !remoteFound) {
-                result.remoteHost = tokens[1].replace("\"", "").replace("[", "").replace("]", "");
-                if (tokens.length >= 3) {
-                    try {
-                        result.remotePort = Integer.parseInt(tokens[2]);
-                        remotePort = true;
-                    } catch (NumberFormatException ignored) {
-                    }
-                }
-                if (tokens.length >= 4) {
-                    String rp = tokens[3].toLowerCase(Locale.ROOT);
-                    remoteProto = rp.startsWith("udp") || rp.startsWith("tcp");
-                    if (rp.startsWith("udp")) {
-                        result.proto = "udp";
-                    } else if (rp.startsWith("tcp")) {
-                        result.proto = "tcp";
-                    }
-                }
-                remoteFound = true;
-            } else if ("auth-user-pass".equals(directive)) {
-                result.requiresUserPass = true;
-            }
-        }
-
         return result;
     }
 
@@ -152,12 +181,8 @@ public class OvpnParser {
             settings.remoteHostPort = parsed.getRemoteHostPort();
         }
         settings.proto = parsed.proto;
-        if (!parsed.username.isEmpty()) {
-            settings.username = parsed.username;
-        }
-        if (!parsed.password.isEmpty()) {
-            settings.password = parsed.password;
-        }
+        settings.username = parsed.username;
+        settings.password = parsed.password;
         settings.ovpnConfig = parsed.rawConfig;
     }
 
@@ -184,7 +209,7 @@ public class OvpnParser {
             }
         }
         int lastColon = s.lastIndexOf(':');
-        if (lastColon > 0 && lastColon == s.indexOf(':') && lastColon < s.length() - 1) {
+        if (lastColon > 0 && lastColon < s.length() - 1) {
             res.host = s.substring(0, lastColon).trim();
             try {
                 res.port = Integer.parseInt(s.substring(lastColon + 1).trim());

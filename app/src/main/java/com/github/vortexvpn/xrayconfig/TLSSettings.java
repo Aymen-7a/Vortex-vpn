@@ -6,6 +6,8 @@ import java.util.Locale;
 
 public class TLSSettings {
     public String serverName;
+    public String minVersion;
+    public String maxVersion;
     public String[] alpn;
     public String fingerprint;
     public String verifyPeerCertByName;

@@ -4,14 +4,12 @@ import androidx.room.Dao;
 import androidx.room.Insert;
 import androidx.room.Query;
 
-import org.jspecify.annotations.NonNull;
-
 import java.util.List;
 
 @Dao
 public interface SubscriptionDao {
     @Query("SELECT * FROM subscription")
-    @NonNull List<@NonNull Subscription> findAll();
+    List<Subscription> findAll();
 
     @Query("SELECT * FROM subscription WHERE label=:label")
     Subscription findByLabel(String label);

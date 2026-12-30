@@ -1,81 +1,129 @@
 package com.github.vortexvpn.database;
 
-import android.app.Activity;
 import android.content.Context;
 import android.content.SharedPreferences;
-import android.os.Handler;
-import android.os.Looper;
-import android.view.LayoutInflater;
-import android.view.View;
-import android.widget.Toast;
-
-import androidx.appcompat.app.AlertDialog;
 
 import com.github.vortexvpn.MyApplication;
-import com.github.vortexvpn.R;
 import com.github.vortexvpn.service.VortexVpnService;
 import com.github.vortexvpn.service.sharing.LockedProfileVault;
+import com.github.vortexvpn.service.sharing.SharePayload;
 import com.github.vortexvpn.xrayconfig.RoutingRule;
-import com.google.android.material.textfield.TextInputEditText;
 
 import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.List;
 import java.util.Objects;
-import java.util.function.Consumer;
 
-/** Renames one user profile without changing its ID or connection configuration. */
+/** Saves an editor draft against its original row, preserving subscription-scoped references. */
 public final class ProfileRenameHelper {
 
     private ProfileRenameHelper() {}
 
+    static boolean canEdit(Proxy proxy) {
+        return proxy != null && !SharePayload.isInternalOutbound(proxy)
+                && !LockedProfileVault.isLockedConfig(proxy.config);
+    }
+
+    private static boolean validName(String name) {
+        return !name.isEmpty() && !"No Proxy (Bypass Mode)".equals(name)
+                && !"Direct".equals(name) && !"Block".equals(name)
+                && !"Built-in DNS Server".equals(name);
+    }
+
     /**
-     * Room's update and all composite references share one transaction. Rule files are replaced
-     * atomically if needed; the selected profile and live-session display key follow a successful
-     * Room update. These stores do not share a durable transaction.
+     * An id of zero means create only. An edit must still target the same row, owner and
+     * protocol. A subscription refresh must never turn a stale form into an overwrite.
+     * The config, note, name, and composite updates share one Room transaction.
      */
-    public static boolean renameProfile(
-            Context context, String oldLabel, String newLabel, String subscription
-    ) {
-        if (oldLabel == null || newLabel == null) return false;
-        String next = newLabel.trim();
-        if (next.isEmpty() || "No Proxy (Bypass Mode)".equals(next)
-                || "Direct".equals(next) || "Block".equals(next)) return false;
-        String sub = subscriptionOrDefault(subscription);
+    public static boolean saveProfile(Context context, long id, String oldLabel, Proxy draft) {
+        if (!canEdit(draft) || id < 0 || draft.label == null || !validName(draft.label.trim())
+                || draft.protocol == null || draft.protocol.trim().isEmpty()
+                || draft.config == null || draft.config.trim().isEmpty()
+                || (draft.note != null && draft.note.length() > Proxy.MAX_NOTE_LENGTH)) return false;
+        String next = draft.label.trim();
+        String sub = subscriptionOrDefault(draft.subscription);
+        String note = draft.note == null || draft.note.trim().isEmpty() ? null : draft.note;
         AppDatabase db = AppDatabase.getInstance();
         if (db == null) return false;
         ProxyDao dao = db.proxyDao();
 
-        boolean renamed = db.runInTransaction(() -> {
-            Proxy existing = dao.find(oldLabel, sub);
-            if (existing == null || LockedProfileVault.isLockedConfig(existing.config)
-                    || "freedom".equals(existing.protocol) || "blackhole".equals(existing.protocol)
-                    || "dns".equals(existing.protocol)) return false;
-            if (oldLabel.equals(next)) return true;
-            if (dao.exists(next, sub) > 0) return false;
-            dao.updateLabel(oldLabel, next, sub);
-            for (String protocol : new String[] {"proxy-group", "proxy-chain"}) {
-                for (Proxy composite : dao.findByProtocol(protocol)) {
-                    String updated = ProfileReferenceRewrite.rewriteCompositeLabel(composite.config, oldLabel, next, sub);
-                    if (!Objects.equals(updated, composite.config)) {
-                        dao.updateConfig(composite.label, composite.subscription, updated);
-                    }
-                }
+        SaveResult result = db.runInTransaction(() -> {
+            if (id == 0) {
+                if (draft.id != 0 || dao.exists(next, sub) > 0) return SaveResult.REJECTED;
+                Proxy created = new Proxy();
+                created.label = next;
+                created.subscription = sub;
+                created.protocol = draft.protocol;
+                created.config = draft.config;
+                created.note = note;
+                dao.add(created);
+                return SaveResult.SAVED;
             }
-            if (context != null) updateRoutingRules(context.getFilesDir(), oldLabel, next, sub);
-            return true;
+            Proxy previous = dao.findById(id);
+            if (!canEdit(previous) || !Objects.equals(oldLabel, previous.label)
+                    || !sub.equals(previous.subscription) || !draft.protocol.equals(previous.protocol)
+                    || (draft.id != 0 && draft.id != id)) return SaveResult.REJECTED;
+            boolean renamed = !next.equals(oldLabel);
+            if (renamed && dao.exists(next, sub) > 0) return SaveResult.REJECTED;
+            boolean configChanged = !Objects.equals(previous.config, draft.config);
+            if (renamed || configChanged || !Objects.equals(previous.note, note)) {
+                if (dao.updateProfile(id, next, draft.config, note) != 1) return SaveResult.REJECTED;
+            }
+            if (renamed) updateReferences(context, dao, oldLabel, next, sub);
+            return configChanged ? SaveResult.CONFIG_CHANGED : SaveResult.SAVED;
         });
-        if (!renamed || oldLabel.equals(next)) return renamed;
-        if (context != null) {
-            SharedPreferences sp = MyApplication.getSecureSharedPreferences(context);
-            if (sp != null && oldLabel.equals(sp.getString("SELECTED_LABEL", ""))
-                    && sub.equals(subscriptionOrDefault(sp.getString("SELECTED_SUBSCRIPTION", "none")))) {
-                sp.edit().putString("SELECTED_LABEL", next).apply();
-            }
-            VortexVpnService.onProfileRenamedInPlace(context, oldLabel, next, sub);
+
+        if (result == SaveResult.REJECTED) return false;
+        if (id != 0 && !next.equals(oldLabel)) afterRename(context, oldLabel, next, sub);
+        if (result == SaveResult.CONFIG_CHANGED && context != null) {
+            VortexVpnService.markConfigStaleIfProfileActive(context, next, sub);
         }
         return true;
+    }
+
+    private enum SaveResult { REJECTED, SAVED, CONFIG_CHANGED }
+
+    public static boolean renameProfile(Context context, String oldLabel, String newLabel, String subscription) {
+        if (oldLabel == null || newLabel == null || !validName(newLabel.trim())) return false;
+        String next = newLabel.trim();
+        String sub = subscriptionOrDefault(subscription);
+        AppDatabase db = AppDatabase.getInstance();
+        if (db == null) return false;
+        ProxyDao dao = db.proxyDao();
+        boolean renamed = db.runInTransaction(() -> {
+            if (!canEdit(dao.find(oldLabel, sub))) return false;
+            if (oldLabel.equals(next)) return true;
+            if (dao.exists(next, sub) > 0 || dao.updateLabel(oldLabel, next, sub) != 1) return false;
+            updateReferences(context, dao, oldLabel, next, sub);
+            return true;
+        });
+        if (renamed && !oldLabel.equals(next)) afterRename(context, oldLabel, next, sub);
+        return renamed;
+    }
+
+    private static void updateReferences(Context context, ProxyDao dao, String oldLabel, String next, String sub) {
+        for (String protocol : new String[] {"proxy-group", "proxy-chain"}) {
+            for (Proxy composite : dao.findByProtocol(protocol)) {
+                if (!canEdit(composite)) continue;
+                String updated = ProfileReferenceRewrite.rewriteCompositeLabel(composite.config, oldLabel, next, sub);
+                if (!Objects.equals(updated, composite.config)) {
+                    dao.updateConfig(composite.label, composite.subscription, updated);
+                }
+            }
+        }
+        if (context != null) updateRoutingRules(context.getFilesDir(), oldLabel, next, sub);
+    }
+
+    // Preferences and the live session follow a successful database commit.
+    private static void afterRename(Context context, String oldLabel, String next, String sub) {
+        if (context == null) return;
+        SharedPreferences sp = MyApplication.getSecureSharedPreferences(context);
+        if (sp != null && oldLabel.equals(sp.getString("SELECTED_LABEL", ""))
+                && sub.equals(subscriptionOrDefault(sp.getString("SELECTED_SUBSCRIPTION", "none")))) {
+            sp.edit().putString("SELECTED_LABEL", next).apply();
+        }
+        VortexVpnService.onProfileRenamedInPlace(context, oldLabel, next, sub);
     }
 
     private static void updateRoutingRules(File filesDir, String oldLabel, String next, String sub) {
@@ -101,64 +149,5 @@ public final class ProfileRenameHelper {
 
     private static String subscriptionOrDefault(String subscription) {
         return subscription == null || subscription.isEmpty() ? "none" : subscription;
-    }
-
-    public static void showRenameDialog(
-            Context context, String currentLabel, String subscription, Consumer<String> onRenamed
-    ) {
-        View view = LayoutInflater.from(context).inflate(R.layout.label_edit_text, null);
-        TextInputEditText field = view.findViewById(R.id.edit_text);
-        field.setText(currentLabel);
-        if (currentLabel != null) field.setSelection(currentLabel.length());
-
-        AlertDialog dialog = new AlertDialog.Builder(context)
-                .setTitle(R.string.rename_profile)
-                .setView(view)
-                .setPositiveButton(R.string.save, null)
-                .setNegativeButton(R.string.cancel, null)
-                .create();
-        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
-            String name = field.getText() != null ? field.getText().toString().trim() : "";
-            if (name.isEmpty()) {
-                field.setError(context.getString(R.string.empty_label_or_url));
-                return;
-            }
-            if (name.equals(currentLabel)) {
-                dialog.dismiss();
-                return;
-            }
-            field.setError(null);
-            dialog.setCancelable(false);
-            v.setEnabled(false);
-            dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(false);
-            Context appContext = context.getApplicationContext();
-            Handler ui = new Handler(Looper.getMainLooper());
-            AppDatabase.getIoExecutor().execute(() -> {
-                boolean result = false;
-                boolean failed = false;
-                try {
-                    result = renameProfile(appContext, currentLabel, name, subscription);
-                } catch (RuntimeException e) {
-                    failed = true;
-                }
-                boolean renamed = result;
-                boolean error = failed;
-                ui.post(() -> {
-                    if (!dialog.isShowing() || (context instanceof Activity
-                            && (((Activity) context).isFinishing() || ((Activity) context).isDestroyed()))) return;
-                    if (renamed) {
-                        dialog.dismiss();
-                        Toast.makeText(context, R.string.profile_renamed_success, Toast.LENGTH_SHORT).show();
-                        if (onRenamed != null) onRenamed.accept(name);
-                    } else {
-                        dialog.setCancelable(true);
-                        v.setEnabled(true);
-                        dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(true);
-                        field.setError(context.getString(error ? R.string.error : R.string.conflict_label));
-                    }
-                });
-            });
-        }));
-        dialog.show();
     }
 }

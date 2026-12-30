@@ -53,9 +53,6 @@ public class ImportManager {
                                       ShareFormatDetector.FormatType formatType,
                                       List<Proxy> existingProxies) throws ShareException {
         ShareValidator.validatePayload(payload);
-        if (SecureTimeKeeper.isExpiredReadOnly(context, payload.expiresAtMillis, payload.createdAt)) {
-            throw new ShareException(ShareException.Code.PROFILE_EXPIRED, "Protected profile expired.");
-        }
 
         Map<String, Proxy> existingByKey = new LinkedHashMap<>();
         if (existingProxies != null) {
@@ -131,7 +128,6 @@ public class ImportManager {
             ImportPreview.ConflictResolutionPolicy policy,
             List<Proxy> currentProxies
     ) {
-        ensurePreviewFresh(null, preview);
         ImportCommitResult result = new ImportCommitResult();
         Map<String, Proxy> workingMap = new LinkedHashMap<>();
 
@@ -210,7 +206,6 @@ public class ImportManager {
 
         // 1. Stage and validate rules.json and dns.json BEFORE touching Room database
         try {
-            ensurePreviewFresh(context, preview);
             if (importRulesAndDns && filesDir != null) {
                 if (preview.hasRules()) {
                     ShareValidator.validateRulesJson(preview.rulesJson);
@@ -231,7 +226,6 @@ public class ImportManager {
             }
 
             db.runInTransaction(() -> {
-                ensurePreviewFresh(context, preview);
                 ProxyDao proxyDao = db.proxyDao();
                 SubscriptionDao subDao = db.subscriptionDao();
 
@@ -359,12 +353,10 @@ public class ImportManager {
             }
 
             return result;
-        } catch (ExpiredImportPreview expired) {
-            throw new ShareException(ShareException.Code.PROFILE_EXPIRED, "Protected profile expired.");
         } catch (ShareException e) {
             throw e;
         } catch (Exception e) {
-            throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Could not commit settings import.");
+            throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Failed to commit import: " + e.getMessage(), e);
         } finally {
             if (stagedRules != null && stagedRules.exists()) stagedRules.delete();
             if (stagedDns != null && stagedDns.exists()) stagedDns.delete();
@@ -375,16 +367,6 @@ public class ImportManager {
         String l = label != null ? label.trim() : "";
         String s = (subscription != null && !subscription.trim().isEmpty()) ? subscription.trim() : "none";
         return s + "::" + l;
-    }
-
-    private static final class ExpiredImportPreview extends IllegalStateException {
-        private ExpiredImportPreview() { super("Protected profile expired."); }
-    }
-
-    private static void ensurePreviewFresh(Context context, ImportPreview preview) {
-        if (SecureTimeKeeper.isExpiredReadOnly(context, preview.expiresAtMillis, 0L)) {
-            throw new ExpiredImportPreview();
-        }
     }
 
     private static void requireSealedPreview(Proxy proxy, ImportPreview preview) {
@@ -400,6 +382,7 @@ public class ImportManager {
         copy.protocol = p.protocol;
         copy.subscription = p.subscription;
         copy.config = p.config;
+        copy.note = p.note;
         return copy;
     }
 }

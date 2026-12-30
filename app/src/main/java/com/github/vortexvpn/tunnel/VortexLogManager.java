@@ -32,8 +32,19 @@ public class VortexLogManager {
         RATE_LIMITED(true),
         SERVER_ERROR(true),
         PROTOCOL_AUTH_FAILED(false),
+        TUNNEL_VERIFICATION_FAILED(true),
+        SOCKET_PROTECTION_FAILED(false),
+        SSH_AUTH_REJECTED(false),
+        SSH_HOST_KEY_MISMATCH(false),
         PROTECTED_PROFILE_EXPIRED(false),
         PROTECTED_PROFILE_UNAVAILABLE(false),
+        SSH_TRANSPORT_FAILED(true),
+        OPENVPN_CONFIG_INVALID(false),
+        OPENVPN_CREDENTIALS_REQUIRED(false),
+        OPENVPN_AUTH_REJECTED(false),
+        OPENVPN_TLS_FAILED(false),
+        OPENVPN_TUN_FAILED(true),
+        OPENVPN_TRANSPORT_FAILED(true),
         KEY_EXCHANGE_FAILED(true),
         PAYLOAD_INVALID(false),
         REMOTE_TIMEOUT(true),
@@ -42,7 +53,8 @@ public class VortexLogManager {
         RECONNECT_SCHEDULED(true),
         TUNNEL_DEGRADED(true),
         RESOURCE_EXHAUSTED(true),
-        UNSUPPORTED_COMBINATION(false);
+        UNSUPPORTED_COMBINATION(false),
+        PAYLOAD_HTTP_FORBIDDEN(false);
 
         private final boolean retryable;
 
@@ -96,9 +108,13 @@ public class VortexLogManager {
     private static final Pattern AUTH_HEADER_PATTERN = Pattern.compile(
             "(?i)(Proxy-Authorization|Authorization)\\s*:\\s*(Basic|Bearer|Digest)\\s+[^\\r\\n\\s]+");
     private static final Pattern URL_CREDENTIAL_PATTERN = Pattern.compile(
-            "(?i)((?:socks5|http|https|ssh|vless|vmess|trojan|ss|hysteria2?)://[^:\\s/@]+:)([^@\\s]+)(@)");
+            "(?i)((?:socks5?|http|https|ssh|vless|vmess|trojan|ss|hysteria2?)://)([^@\\s/]+)(@)");
     private static final Pattern JSON_SECRET_PATTERN = Pattern.compile(
-            "(?i)(\"(?:password|id|uuid|privateKey|secretKey|publicKey|shortId|auth|secret|token|customPayload|remoteProxy|sni|pinnedCertSha256|verifyPeerCertByName)\"\\s*:\\s*\")([^\"]*)(\")");
+            "(?i)\"(?:user|username|pass|password|id|uuid|privateKey|secretKey|publicKey|shortId|auth|secret|token|customPayload|remoteProxy|sni|pinnedCertSha256|verifyPeerCertByName)\"\\s*:\\s*\"");
+    private static final Pattern PRIVATE_CONFIG_PATTERN = Pattern.compile(
+            "(?i)(?:\"(?:ovpnConfig|profile|customOptions|accounts|verifierToken|sshSettings)\"\\s*:"
+            + "|</?(?:auth-user-pass|ca|cert|key|tls-auth|tls-crypt(?:-v2)?|extra-certs|crl-verify)>"
+            + "|-----BEGIN (?:CERTIFICATE|OpenVPN [^-]+)-----)");
     private static final Pattern CORE_START_CONFIG_PATTERN = Pattern.compile(
             "(?is)\\bstart\\s*\\{.*");
     private static final Pattern PAYLOAD_MARKER_PATTERN = Pattern.compile(
@@ -110,13 +126,18 @@ public class VortexLogManager {
     private static final SimpleDateFormat sdf = new SimpleDateFormat("HH:mm:ss", Locale.US);
     private static final AtomicBoolean uiNotifyScheduled = new AtomicBoolean(false);
 
+    // Keep server messages out of Logcat and diagnostics. Only the explicit copy action includes them.
+    // These display fields are guarded by logs, and live only for this connection.
+    private static boolean protectedSessionLogging;
+    private static CharSequence serverMessage;
+    private static int messageIndex;
+    private static boolean messageShown;
     private static String lastRawKey = "";
     private static long lastLogTimeMs = 0L;
     private static String latestLine = "";
     private static volatile ErrorCode lastErrorCode = null;
     private static volatile String lastErrorMessage = "";
     private static volatile DiagnosticRecord lastDiagnosticRecord = null;
-    private static volatile boolean protectedSessionLogging;
 
     private static Handler pickMainHandler() {
         try {
@@ -134,14 +155,22 @@ public class VortexLogManager {
         void onLogsCleared();
     }
 
-    /** Enable once the process handles a protected profile, including late transport callbacks. */
+    /** Suppress unstructured diagnostics until teardown and selection of the next session. */
     public static void setProtectedSessionLogging(boolean enabled) {
         synchronized (logs) {
             if (enabled && !protectedSessionLogging) {
                 lastDiagnosticRecord = null;
                 lastErrorMessage = "";
+                serverMessage = null;
+                messageShown = false;
             }
             protectedSessionLogging = enabled;
+        }
+    }
+
+    public static boolean isProtectedSession() {
+        synchronized (logs) {
+            return protectedSessionLogging;
         }
     }
 
@@ -154,6 +183,7 @@ public class VortexLogManager {
             return "[REDACTED_PROTECTED_PROFILE]";
         }
         if (CORE_START_CONFIG_PATTERN.matcher(input).find()
+                || PRIVATE_CONFIG_PATTERN.matcher(input).find()
                 || input.contains("\"vortexTunnel\"")
                 || input.contains("\"customPayload\"")
                 || input.contains("\"vnext\"")) {
@@ -162,10 +192,11 @@ public class VortexLogManager {
         if (PAYLOAD_MARKER_PATTERN.matcher(input).find()) {
             return "[REDACTED_PAYLOAD]";
         }
+        // An escaped quote or truncated JSON value must not expose a credential suffix.
+        if (JSON_SECRET_PATTERN.matcher(input).find()) return "[REDACTED]";
         String sanitized = UUID_PATTERN.matcher(input).replaceAll("****-****-****");
         sanitized = AUTH_HEADER_PATTERN.matcher(sanitized).replaceAll("$1: $2 [REDACTED]");
         sanitized = URL_CREDENTIAL_PATTERN.matcher(sanitized).replaceAll("$1[REDACTED]$3");
-        sanitized = JSON_SECRET_PATTERN.matcher(sanitized).replaceAll("$1[REDACTED]$3");
         if (sanitized.contains("-----BEGIN") && sanitized.contains("PRIVATE KEY-----")) {
             sanitized = "[REDACTED_PRIVATE_KEY]";
         }
@@ -245,6 +276,8 @@ public class VortexLogManager {
             logs.add(line);
             while (logs.size() > MAX_LINES) {
                 logs.remove(0);
+                if (messageIndex > 0) messageIndex--;
+                else serverMessage = null;
             }
         }
 
@@ -253,6 +286,59 @@ public class VortexLogManager {
         } catch (Throwable ignored) {
         }
 
+        notifyDisplay();
+    }
+
+    public static void showVerifiedServerMessage(CharSequence message) {
+        message = TunnelNotice.bounded(TunnelNotice.safeLines(message));
+        if (message.length() == 0) return;
+        synchronized (logs) {
+            if (protectedSessionLogging || messageShown) return;
+            messageShown = true;
+            messageIndex = logs.size();
+            String timestamp;
+            synchronized (sdf) {
+                timestamp = sdf.format(new Date());
+            }
+            serverMessage = new android.text.SpannedString(new android.text.SpannableStringBuilder()
+                    .append("[").append(timestamp).append("] [SSH]\n").append(message));
+        }
+        notifyDisplay();
+    }
+
+    public static void endServerMessage() {
+        synchronized (logs) {
+            messageShown = false;
+            if (serverMessage == null) return;
+            serverMessage = null;
+        }
+        notifyDisplay();
+    }
+
+    public static CharSequence getDisplayLogs() {
+        synchronized (logs) {
+            if (serverMessage == null) return getAllLogsAsText();
+            android.text.SpannableStringBuilder out = new android.text.SpannableStringBuilder();
+            for (int i = 0; i <= logs.size(); i++) {
+                if (i == messageIndex) {
+                    if (out.length() != 0) out.append('\n');
+                    out.append(serverMessage);
+                }
+                if (i < logs.size()) {
+                    if (out.length() != 0) out.append('\n');
+                    out.append(logs.get(i));
+                }
+            }
+            return new android.text.SpannedString(out);
+        }
+    }
+
+    /** Same chronological rows as the UI. Never put spans, HTML, or raw SSH input on the clipboard. */
+    public static String getClipboardLogs() {
+        return getDisplayLogs().toString();
+    }
+
+    private static void notifyDisplay() {
         if (!listeners.isEmpty() && mainHandler != null && uiNotifyScheduled.compareAndSet(false, true)) {
             mainHandler.postDelayed(() -> {
                 uiNotifyScheduled.set(false);
@@ -272,6 +358,7 @@ public class VortexLogManager {
     public static void clear() {
         synchronized (logs) {
             logs.clear();
+            serverMessage = null; // No replay of a cleared message on a repeated CONNECTED event.
             lastRawKey = "";
             lastLogTimeMs = 0L;
             latestLine = "";

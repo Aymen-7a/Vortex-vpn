@@ -129,6 +129,14 @@
 
     <string name="tunnel_method">الطريقة</string>
     <string name="payload">Payload</string>
+    <string name="v2ray_payload_invalid">Проверьте Payload, макросы и разделители.</string>
+    <string name="v2ray_proxy_invalid">Проверьте адрес, схему и порт прокси.</string>
+    <string name="v2ray_address_invalid">Проверьте ссылки между сервером, прокси и SNI. Укажите адрес явно, чтобы исключить цикл.</string>
+    <string name="payload_required">Введите Payload.</string>
+    <string name="payload_accept_invalid">Укажите один заголовок без [ssl_split] и данных для входа. Укажите данные для входа в поле прокси.</string>
+    <string name="payload_proxy_required">Введите адрес и порт прокси.</string>
+    <string name="payload_accept_proxy_invalid">Укажите host:port без данных для входа или задайте прокси http:// или socks5://.</string>
+    <string name="payload_accept_transport_invalid">Выберите транспорт TCP без маскировки HTTP, REALITY и HTTP/3.</string>
     <string name="tls">TLS</string>
     <string name="custom_payload">Payload مخصص</string>
     <string name="remote_proxy">وكيل بعيد</string>

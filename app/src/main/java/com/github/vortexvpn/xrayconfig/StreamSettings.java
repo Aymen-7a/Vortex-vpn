@@ -3,17 +3,16 @@ package com.github.vortexvpn.xrayconfig;
 import com.google.gson.annotations.SerializedName;
 import com.google.gson.JsonObject;
 
-
 public class StreamSettings {
     public String network;
     public String security;
     public WsSettings wsSettings;
-    @SerializedName(value = "httpupgradeSettings", alternate = {"httpUpgradeSettings"})
     public HttpUpgradeSettings httpupgradeSettings;
     public TLSSettings tlsSettings;
     public RealitySettings realitySettings;
-    @SerializedName(value = "xHttpSettings", alternate = {"xhttpSettings", "splithttpSettings", "splitHttpSettings"})
+    @SerializedName(value = "xHttpSettings", alternate = {"xhttpSettings", "splithttpSettings"})
     public XHttpSettings xHttpSettings;
+    @SerializedName(value = "rawSettings", alternate = {"tcpSettings"})
     public RawSettings rawSettings;
     public Sockopt sockopt;
     public KcpSettings kcpSettings;

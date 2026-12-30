@@ -72,6 +72,17 @@ public final class HevSocks5Pipeline {
     public interface UdpDatagramForwarder {
         @Nullable
         byte[] forwardDatagram(@NonNull String destHost, int destPort, @NonNull byte[] payload, int timeoutMs) throws Exception;
+
+        // A UDP transfer can have zero, one or several replies, in any order.
+        // Synchronous DNS adapters keep the original request/reply contract.
+        default void accept(Socks5UdpPacket packet, UdpReply reply) throws Exception {
+            byte[] answer = forwardDatagram(packet.host, packet.port, packet.data, 5_000);
+            if (answer != null && answer.length > 0) reply.send(answer);
+        }
+    }
+
+    public interface UdpReply {
+        void send(byte[] payload) throws IOException;
     }
 
     public interface SocketOrChannel extends AutoCloseable {
@@ -109,8 +120,15 @@ public final class HevSocks5Pipeline {
     }
 
     public static final class Socks5UdpPacket extends Socks5UdpFrame {
+        final byte[] address;
+
         public Socks5UdpPacket(int frag, int atyp, @NonNull String host, int port, @NonNull byte[] data) {
+            this(frag, atyp, host, port, data, null);
+        }
+
+        private Socks5UdpPacket(int frag, int atyp, String host, int port, byte[] data, byte[] address) {
             super(frag, atyp, host, port, data);
+            this.address = address;
         }
     }
 
@@ -119,7 +137,7 @@ public final class HevSocks5Pipeline {
      */
     @Nullable
     public static Socks5UdpPacket parseSocks5UdpPacket(@NonNull byte[] packet, int offset, int length) {
-        if (length < 10 || offset < 0 || offset + length > packet.length) {
+        if (length < 10 || offset < 0 || offset > packet.length - length) {
             return null;
         }
         int pos = offset;
@@ -137,11 +155,12 @@ public final class HevSocks5Pipeline {
         pos += 4;
 
         String host;
+        byte[] address = null;
         try {
             if (atyp == 0x01) { // IPv4
                 if (pos + 4 + 2 > end) return null;
-                byte[] ip4 = Arrays.copyOfRange(packet, pos, pos + 4);
-                host = InetAddress.getByAddress(ip4).getHostAddress();
+                address = Arrays.copyOfRange(packet, pos, pos + 4);
+                host = InetAddress.getByAddress(address).getHostAddress();
                 pos += 4;
             } else if (atyp == 0x03) { // Domain
                 if (pos + 1 > end) return null;
@@ -151,8 +170,8 @@ public final class HevSocks5Pipeline {
                 pos += dlen;
             } else if (atyp == 0x04) { // IPv6
                 if (pos + 16 + 2 > end) return null;
-                byte[] ip6 = Arrays.copyOfRange(packet, pos, pos + 16);
-                host = InetAddress.getByAddress(ip6).getHostAddress();
+                address = Arrays.copyOfRange(packet, pos, pos + 16);
+                host = InetAddress.getByAddress(address).getHostAddress();
                 pos += 16;
             } else {
                 return null;
@@ -164,7 +183,7 @@ public final class HevSocks5Pipeline {
         int port = ((packet[pos] & 0xFF) << 8) | (packet[pos + 1] & 0xFF);
         pos += 2;
         byte[] payload = Arrays.copyOfRange(packet, pos, end);
-        return new Socks5UdpPacket(frag, atyp, host, port, payload);
+        return new Socks5UdpPacket(frag, atyp, host, port, payload, address);
     }
 
     /**
@@ -241,7 +260,6 @@ public final class HevSocks5Pipeline {
             }
             byte[] resp = new byte[respLen];
             dis.readFully(resp);
-            totalUdpRelayedPackets.incrementAndGet();
             return resp;
         } catch (Exception e) {
             return null;
@@ -293,9 +311,13 @@ public final class HevSocks5Pipeline {
             controlOut.write(reply);
             controlOut.flush();
 
+            // The RFC 1928 control connection is normally silent even while
+            // UDP is flowing. Count datagrams rather than TCP read timeouts.
+            AtomicLong lastPacket = new AtomicLong(System.nanoTime());
             controlSocket.setSoTimeout(UDP_ASSOCIATE_IDLE_TIMEOUT_MS);
             final Thread udpWorker = new Thread(() -> {
-                byte[] recvBuf = new byte[4096];
+                byte[] recvBuf = new byte[MAX_UDP_PAYLOAD_BYTES];
+                java.net.SocketAddress sender = null;
                 while (!controlSocket.isClosed() && !udpRelay.isClosed()) {
                     try {
                         DatagramPacket dp = new DatagramPacket(recvBuf, recvBuf.length);
@@ -304,13 +326,26 @@ public final class HevSocks5Pipeline {
                         if (frame == null || frame.data.length == 0) {
                             continue;
                         }
-                        byte[] respPayload = forwarder.forwardDatagram(frame.host, frame.port, frame.data, 5_000);
-                        if (respPayload != null && respPayload.length > 0) {
+                        if (!dp.getAddress().isLoopbackAddress()) continue;
+                        // DatagramSocket.connect may discard packets already
+                        // queued by the sender. Pin the source without reconnecting.
+                        if (sender == null) sender = dp.getSocketAddress();
+                        if (!sender.equals(dp.getSocketAddress())) continue;
+                        lastPacket.set(System.nanoTime());
+                        // Retain only the pinned local endpoint and the original
+                        // address bytes. Do not retain the reused packet buffer
+                        // or resolve an ATYP=DOMAIN through the device resolver.
+                        java.net.SocketAddress endpoint = sender;
+                        byte[] header = Arrays.copyOf(recvBuf, dp.getLength() - frame.data.length);
+                        forwarder.accept(frame, payload -> {
+                            if (udpRelay.isClosed() || controlSocket.isClosed()
+                                    || payload.length > MAX_UDP_PAYLOAD_BYTES - header.length) return;
+                            byte[] wrapped = Arrays.copyOf(header, header.length + payload.length);
+                            System.arraycopy(payload, 0, wrapped, header.length, payload.length);
+                            udpRelay.send(new DatagramPacket(wrapped, wrapped.length, endpoint));
+                            lastPacket.set(System.nanoTime());
                             totalUdpRelayedPackets.incrementAndGet();
-                            byte[] wrapped = buildSocks5UdpPacket(frame.host, frame.port, respPayload, 0, respPayload.length);
-                            DatagramPacket outDp = new DatagramPacket(wrapped, wrapped.length, dp.getAddress(), dp.getPort());
-                            udpRelay.send(outDp);
-                        }
+                        });
                     } catch (SocketTimeoutException ignored) {
                     } catch (Exception e) {
                         break;
@@ -322,8 +357,13 @@ public final class HevSocks5Pipeline {
 
             byte[] sink = new byte[16];
             try {
-                while (controlIn.read(sink) != -1) {
-                    // Wait for EOF on TCP control socket
+                while (udpWorker.isAlive() && !controlSocket.isClosed()) {
+                    try {
+                        if (controlIn.read(sink) == -1) break;
+                    } catch (SocketTimeoutException quiet) {
+                        long quietMs = (System.nanoTime() - lastPacket.get()) / 1_000_000L;
+                        if (quietMs >= UDP_ASSOCIATE_IDLE_TIMEOUT_MS) break;
+                    }
                 }
             } catch (IOException ignored) {
             }
@@ -332,7 +372,7 @@ public final class HevSocks5Pipeline {
 
     /**
      * Handles a SOCKS5 {@code UDP ASSOCIATE} (cmd = 0x03) session on a local SOCKS5 server
-     * (`SshTunnelEngine`), binding an ephemeral local UDP relay socket
+     * (`SshTunnelEngine` or `OpenVpnTunnelEngine`), binding an ephemeral local UDP relay socket
      * and bridging datagrams over the tunnel until the TCP control connection closes.
      */
     public static void handleSocks5UdpAssociate(
@@ -356,13 +396,14 @@ public final class HevSocks5Pipeline {
     }
 
     public static int readCoalescedBurst(@NonNull InputStream in, @NonNull byte[] buffer, int maxCoalesceBytes) throws IOException {
+        if (buffer.length == 0) return 0;
         int limit = Math.max(1, Math.min(buffer.length, maxCoalesceBytes));
-        int initialReadMax = buffer.length;
+        int initialReadMax = limit;
         if (in instanceof java.io.PushbackInputStream) {
             try {
                 int avail = in.available();
                 if (avail > 0) {
-                    initialReadMax = Math.min(buffer.length, avail);
+                    initialReadMax = Math.min(limit, avail);
                 }
             } catch (IOException ignored) {
             }
@@ -382,7 +423,7 @@ public final class HevSocks5Pipeline {
             if (avail <= 0) {
                 break;
             }
-            int toRead = Math.min(avail, buffer.length - total);
+            int toRead = Math.min(avail, limit - total);
             int r = in.read(buffer, total, toRead);
             if (r <= 0) {
                 break;

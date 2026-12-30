@@ -1,6 +1,5 @@
 package com.github.vortexvpn.ui.proxy;
 
-import com.github.vortexvpn.R;
 import com.google.common.reflect.TypeToken;
 
 import java.lang.reflect.Type;
@@ -53,8 +52,8 @@ public class HysteriaActivity extends ProxyActivity<HysteriaSettings> {
 
     @Override
     protected void initializeInputs(IProxyEditor adapter) {
-        adapter.addInput("ADDRESS", getString(R.string.address));
-        adapter.addInput("PORT", getString(R.string.port));
+        adapter.addInput("ADDRESS", "Address");
+        adapter.addInput("PORT", "Port");
     }
 
 }
