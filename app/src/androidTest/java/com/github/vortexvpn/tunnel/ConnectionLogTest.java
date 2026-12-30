@@ -23,7 +23,32 @@ import static org.junit.Assert.*;
 public class ConnectionLogTest {
     @Before @After public void reset() {
         VortexLogManager.endServerMessage();
+        VortexLogManager.setProtectedSessionLogging(false);
         VortexLogManager.clear();
+    }
+
+    @Test public void lockedProfileShowsOneFormattedGreetingOnlyOnScreen() {
+        VortexLogManager.setProtectedSessionLogging(true);
+        VortexLogManager.log("SSH", "private-endpoint.test");
+        CharSequence greeting = TunnelNotice.serverMessage(
+                "<b>أهلاً بك</b><br>Username: private-user<br>private-pass<br>Welcome", "private-pass");
+        VortexLogManager.showVerifiedServerMessage(greeting);
+        VortexLogManager.showVerifiedServerMessage(greeting);
+        try (ActivityScenario<LogActivity> screen = ActivityScenario.launch(LogActivity.class)) {
+            screen.onActivity(activity -> {
+                TextView view = activity.findViewById(R.id.text_logs);
+                assertTrue(view.isShown());
+                Spanned rich = (Spanned) view.getText();
+                String text = rich.toString();
+                assertTrue(text.contains("[SSH]\nأهلاً بك\nWelcome"));
+                assertEquals(text.indexOf("Welcome"), text.lastIndexOf("Welcome"));
+                int start = text.indexOf("أهلاً");
+                assertTrue(rich.getSpans(start, start + 1, StyleSpan.class).length > 0);
+                assertFalse(text.contains("private-"));
+                assertFalse(ConnectionLog.clipboard().getItemAt(0).getText().toString().contains("Welcome"));
+                assertFalse(VortexLogManager.getAllLogsAsText().contains("Welcome"));
+            });
+        }
     }
 
     @Test public void sshGreetingIsInlineOnceAndCopiesAsSafeText() {

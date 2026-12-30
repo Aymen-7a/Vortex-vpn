@@ -39,11 +39,24 @@ func serveSSH(mode string) error {
 	}
 	password := hex.EncodeToString(pass)
 	config := &ssh.ServerConfig{PasswordCallback: func(c ssh.ConnMetadata, p []byte) (*ssh.Permissions, error) {
-		if mode == "reject" || c.User() != "loopback" || string(p) != password {
+		if mode == "staged-reject" {
+			_, _ = io.WriteString(os.Stdout, "SSH_PASSWORD_REQUEST\n")
+		}
+		if mode == "reject" || mode == "staged-reject" || c.User() != "loopback" || string(p) != password {
 			return nil, errors.New("invalid test credentials")
 		}
 		return nil, nil
 	}}
+	if mode == "interactive" {
+		config.PasswordCallback = nil
+		config.KeyboardInteractiveCallback = func(c ssh.ConnMetadata, challenge ssh.KeyboardInteractiveChallenge) (*ssh.Permissions, error) {
+			answers, err := challenge(c.User(), "", []string{"Password: "}, []bool{false})
+			if err != nil || c.User() != "loopback" || len(answers) != 1 || answers[0] != password {
+				return nil, errors.New("invalid test response")
+			}
+			return nil, nil
+		}
+	}
 	config.BannerCallback = func(ssh.ConnMetadata) string {
 		if mode == "legacy" {
 			return "<html><head><style>b{color:blue}</style></head><body>" +
@@ -60,13 +73,23 @@ func serveSSH(mode string) error {
 	}); err != nil {
 		return err
 	}
+	// A single authenticated profile can be refused during a short session
+	// overlap. The next connection must use the same credentials and host key.
+	busy := *config
+	busy.PasswordCallback = func(ssh.ConnMetadata, []byte) (*ssh.Permissions, error) {
+		return nil, errors.New("previous test session is being released")
+	}
 	go func() {
-		for {
+		for attempt := 1; ; attempt++ {
 			c, err := listener.Accept()
 			if err != nil {
 				return
 			}
-			go sshEcho(c, mode, config)
+			if mode == "recover" && attempt == 2 {
+				go sshEcho(c, mode, &busy)
+			} else {
+				go sshEcho(c, mode, config)
+			}
 		}
 	}()
 	_, err = io.Copy(io.Discard, os.Stdin)
@@ -83,10 +106,12 @@ func sshEcho(c net.Conn, mode string, config *ssh.ServerConfig) {
 	if mode == "closed" {
 		return
 	}
-	if mode != "direct" && mode != "reject" {
+	if mode != "direct" && mode != "reject" && mode != "interactive" {
 		count := 1
 		if mode == "legacy" {
 			count = 2
+		} else if mode == "staged" || mode == "staged-reject" {
+			count = 3
 		}
 		for range count {
 			var header []byte
@@ -104,6 +129,11 @@ func sshEcho(c net.Conn, mode string, config *ssh.ServerConfig) {
 		response := "HTTP/1.1 101 <b>Payload</b>\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
 		if count == 2 {
 			response = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n" + response
+		} else if count == 3 {
+			// Three independent requests on the local test connection. Only the
+			// last one upgrades, with the SSH decision still to come.
+			response = "HTTP/1.1 421 Misdirected Request\r\nContent-Length: 0\r\n\r\n" +
+				"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n" + response
 		}
 		if _, err := io.WriteString(c, response); err != nil {
 			return
@@ -111,6 +141,9 @@ func sshEcho(c net.Conn, mode string, config *ssh.ServerConfig) {
 	}
 	server, channels, reqs, err := ssh.NewServerConn(c, config)
 	if err != nil {
+		if mode == "staged-reject" {
+			_, _ = io.WriteString(os.Stdout, "SSH_AUTH_END\n")
+		}
 		return
 	}
 	defer server.Close()

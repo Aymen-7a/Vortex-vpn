@@ -5,6 +5,8 @@ import android.text.SpannedString;
 
 import java.nio.charset.StandardCharsets;
 import java.text.Normalizer;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.regex.Pattern;
 
@@ -95,18 +97,27 @@ final class TunnelNotice {
         }
     }
 
+    // Both proxy parsers produce an HTTP Basic header. A server may echo just
+    // the encoded value, too short to match the general opaque-token filter.
+    static String basicToken(String header) {
+        return header != null && header.startsWith("Basic ") ? header.substring(6) : header;
+    }
+
     /** Only safe rows, preserving the formatting spans of the original greeting. */
     static CharSequence safeLines(CharSequence rendered, String... credentials) {
         if (rendered == null || rendered.length() == 0) return "";
         String visible = rendered.toString();
         if (visible.length() > MAX_HTML || KEY_BLOCK.matcher(visible).find()) return "";
-        // Check a credential split over a line break before removing rows or clipping the display.
+        // Normalize each account once, not once per line while completing a handshake.
         String normalizedVisible = normalized(visible);
         String joined = normalizedVisible.replace("\n", "").replace("\r", "");
+        List<String> secrets = new ArrayList<>(credentials.length);
         for (String credential : credentials) {
             if (credential == null || credential.isEmpty()) continue;
             String value = normalized(credential);
-            if (value.length() > 1 && joined.contains(value) && !normalizedVisible.contains(value)) return "";
+            if (value.isEmpty()) continue;
+            if (splitAcrossRows(normalizedVisible, joined, value)) return "";
+            secrets.add(value);
         }
         SpannableStringBuilder out = new SpannableStringBuilder();
         boolean skipValue = false;
@@ -123,7 +134,7 @@ final class TunnelNotice {
                 boolean valueFollows = account && check.substring(label.end()).matches("[\\s:=：-]*");
                 if (!skipValue && !account && !LOG_PREFIX.matcher(check).find()
                         && !OPAQUE.matcher(check).find() && !plain(check).isEmpty()
-                        && !containsCredential(check, credentials)) {
+                        && !containsCredential(check, secrets)) {
                     if (out.length() != 0) out.append('\n');
                     out.append(rendered, start, end);
                 }
@@ -149,12 +160,20 @@ final class TunnelNotice {
                 .trim().toLowerCase(Locale.ROOT);
     }
 
-    private static boolean containsCredential(String check, String[] credentials) {
-        for (String credential : credentials) {
-            if (credential == null || credential.isEmpty()) continue;
-            String value = normalized(credential);
-            if (!value.isEmpty() && check.contains(value)) return true;
+    // Joining rows must never reveal an extra occurrence, even if a different
+    // row already echoed the same value intact. Include overlapping matches.
+    private static boolean splitAcrossRows(String text, String joined, String value) {
+        if (value.length() < 2 || text.length() == joined.length()) return false;
+        int intact = -1;
+        for (int i = joined.indexOf(value); i >= 0; i = joined.indexOf(value, i + 1)) {
+            intact = text.indexOf(value, intact + 1);
+            if (intact < 0) return true;
         }
+        return false;
+    }
+
+    private static boolean containsCredential(String check, List<String> secrets) {
+        for (String secret : secrets) if (check.contains(secret)) return true;
         return false;
     }
 

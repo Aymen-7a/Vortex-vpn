@@ -52,6 +52,11 @@ final class V2RayProxy {
                 : "Basic " + Base64.getEncoder().encodeToString(info.getBytes(StandardCharsets.UTF_8));
     }
 
+    CharSequence filterNotice(CharSequence notice) {
+        return TunnelNotice.safeLines(notice, host, TunnelNotice.basicToken(authorization),
+                new String(user, StandardCharsets.UTF_8), new String(password, StandardCharsets.UTF_8));
+    }
+
     static V2RayProxy parse(String address, boolean ssl) throws TunnelException {
         String spec = address.trim();
         int at = spec.indexOf("://");

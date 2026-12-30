@@ -5,6 +5,7 @@ import static org.junit.Assert.*;
 import com.github.vortexvpn.service.VortexVpnService;
 import com.github.vortexvpn.service.VortexVpnService.VPNState;
 import com.github.vortexvpn.tunnel.LocalTunnelEngine;
+import com.github.vortexvpn.tunnel.RelayNoticeFilter;
 import com.github.vortexvpn.tunnel.SshTunnelEngine;
 import com.github.vortexvpn.tunnel.VortexLogManager;
 import com.github.vortexvpn.tunnel.VortexLogManager.ErrorCode;
@@ -39,6 +40,11 @@ public class SshPayloadIntegrationTest {
     @Test public void legacyTwoStage() throws Exception { exercise("legacy"); }
 
     @Test public void actualAuthenticationRejection() throws Exception { exercise("reject"); }
+    @Test public void keyboardInteractiveOnlyServer() throws Exception { exercise("interactive"); }
+    @Test public void httpUpgradeAndSshAuthenticationAreIndependent() throws Exception {
+        exercise("staged-reject");
+        exercise("staged");
+    }
     @Test public void incorrectServerPinDoesNotPublishABanner() throws Exception {
         exercise("pin-mismatch");
         exercise("pin-malformed");
@@ -62,6 +68,7 @@ public class SshPayloadIntegrationTest {
         ProcessBuilder builder = new ProcessBuilder(System.getenv("VORTEX_INTEROP_PEER"));
         builder.environment().clear();
         boolean invalidPin = "pin-mismatch".equals(mode) || "pin-malformed".equals(mode);
+        boolean staged = mode.equals("staged") || mode.equals("staged-reject");
         builder.environment().put("VORTEX_TEST_SSH", invalidPin ? "direct" : mode);
         boolean longIdle = "legacy".equals(mode) && "true".equals(System.getenv("VORTEX_CI_IDLE_PROOF"));
         if (longIdle) builder.environment().put("VORTEX_CI_IDLE_PROOF", "true");
@@ -80,13 +87,14 @@ public class SshPayloadIntegrationTest {
             if ("direct".equals(mode) && authenticated) config.hostKeySha256 = info.get("hostKey").getAsString();
             config.password = info.get("password").getAsString();
             VortexTunnelSettings vt = new VortexTunnelSettings();
-            if ("accept".equals(mode) || "legacy".equals(mode)) {
+            if ("accept".equals(mode) || "legacy".equals(mode) || staged) {
                 boolean accept = "accept".equals(mode);
                 vt.usePayload = vt.useProxy = true;
                 vt.remoteProxy = config.hostPort;
                 vt.payloadMode = accept ? VortexTunnelSettings.PAYLOAD_MODE_ACCEPT_PAYLOADS
                         : VortexTunnelSettings.PAYLOAD_MODE_LEGACY;
                 vt.customPayload = "GET /prelude HTTP/1.1[crlf]Host: outer.test[crlf][crlf]";
+                if (staged) vt.customPayload += "[split]GET /second HTTP/1.1[crlf]Host: outer.test[crlf][crlf]";
                 if (!accept) vt.customPayload += "[split]GET / HTTP/1.1[crlf]Host: inner.test[crlf]"
                         + "Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]";
                 relay = new LocalTunnelEngine(null, vt, "inner.test", 22,
@@ -104,17 +112,45 @@ public class SshPayloadIntegrationTest {
                 assertFalse(VortexLogManager.getClipboardLogs().contains("Welcome"));
                 return;
             }
-            if ("reject".equals(mode) || "closed".equals(mode)) {
-                assertFalse(ssh.waitForInitialHandshake(10000));
-                assertEquals("reject".equals(mode) ? ErrorCode.SSH_AUTH_REJECTED
-                        : ErrorCode.SSH_TRANSPORT_FAILED, ssh.failure());
+            boolean connected = ssh.waitForInitialHandshake(10000);
+            if (staged) {
+                assertNotNull(relay);
+                var transport = VortexLogManager.getLastDiagnosticRecord();
+                assertNotNull(transport);
+                assertEquals(101, transport.responseStatus);
+                assertEquals("ORIGIN", transport.responseLayer);
+                assertFalse(relay.isTunnelVerified());
+                assertEquals("", relay.getVerifiedProxyNotice());
+                assertFalse(VortexLogManager.getDisplayLogs().toString().contains("Welcome"));
+            }
+            if ("reject".equals(mode) || "staged-reject".equals(mode) || "closed".equals(mode)) {
+                assertFalse(connected);
+                assertEquals("closed".equals(mode) ? ErrorCode.SSH_TRANSPORT_FAILED
+                        : ErrorCode.SSH_AUTH_REJECTED, ssh.failure());
                 assertEquals("", ssh.getServerNotice());
+                if (staged) {
+                    // The client has a single configured password. Never submit it twice in one handshake.
+                    long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                    int submissions = 0;
+                    while (true) {
+                        while (!reader.ready() && System.nanoTime() < until) Thread.sleep(10);
+                        assertTrue("No end-of-auth from local peer", reader.ready());
+                        String event = reader.readLine();
+                        if ("SSH_AUTH_END".equals(event)) break;
+                        assertEquals("SSH_PASSWORD_REQUEST", event);
+                        submissions++;
+                    }
+                    assertEquals(1, submissions);
+                }
                 return;
             }
-            assertTrue(mode, ssh.waitForInitialHandshake(10000));
+            assertTrue(mode, connected);
             assertNull(ssh.failure());
             assertEquals("Welcome\nمرحباً", ssh.getServerNotice());
-            if (relay != null) assertEquals("", relay.getVerifiedProxyNotice());
+            if (relay != null) {
+                assertEquals("", relay.getVerifiedProxyNotice());
+                assertEquals("", relay.getVerifiedRelayGreeting(RelayNoticeFilter.forSettings(local)).toString());
+            }
             if (authenticated) {
                 exerciseProtectedRelay(socksPort, local, "direct".equals(mode));
                 long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
@@ -308,9 +344,40 @@ public class SshPayloadIntegrationTest {
         try {
             VortexLogManager.setProtectedSessionLogging(true);
             state.invoke(service, VPNState.CONNECTED);
+            state.invoke(service, VPNState.CONNECTED);
+            String protectedLog = VortexLogManager.getDisplayLogs().toString();
+            assertTrue(protectedLog.contains("[SSH]\nWelcome\nمرحباً"));
+            assertEquals(protectedLog.indexOf("Welcome"), protectedLog.lastIndexOf("Welcome"));
+            assertFalse(protectedLog.contains("loopback"));
+            assertFalse(protectedLog.contains("hidden"));
+            assertFalse(protectedLog.contains("[SSH]\nPayload"));
+            assertFalse(protectedLog.contains("[Tunnel]\nPayload"));
             assertNull(binder.getConnectionNotices());
             assertFalse(VortexLogManager.getClipboardLogs().contains("Welcome"));
+            assertFalse(VortexLogManager.getAllLogsAsText().contains("Welcome"));
             state.invoke(service, VPNState.DISCONNECTED);
+            assertFalse(VortexLogManager.getDisplayLogs().toString().contains("Welcome"));
+            if (relay != null) {
+                // A verified, selected non-SSH relay has its own display-only notice.
+                selected.set(service, null);
+                var filter = VortexVpnService.class.getDeclaredField("selectedNoticeFilter");
+                filter.setAccessible(true);
+                var account = new Socks5Settings();
+                account.pass = "Payload";
+                filter.set(service, RelayNoticeFilter.forSettings(account));
+                state.invoke(service, VPNState.CONNECTED);
+                assertFalse(VortexLogManager.getDisplayLogs().toString().contains("[Tunnel]\nPayload"));
+                assertNull(filter.get(service));
+                state.invoke(service, VPNState.DISCONNECTED);
+                account.pass = "different";
+                filter.set(service, RelayNoticeFilter.forSettings(account));
+                state.invoke(service, VPNState.CONNECTED);
+                assertTrue(VortexLogManager.getDisplayLogs().toString().contains("[Tunnel]\nPayload"));
+                assertFalse(VortexLogManager.getClipboardLogs().contains("[Tunnel]\nPayload"));
+                assertNull(binder.getConnectionNotices());
+                state.invoke(service, VPNState.DISCONNECTED);
+                selected.set(service, ssh);
+            }
         } finally {
             VortexLogManager.setProtectedSessionLogging(false);
         }

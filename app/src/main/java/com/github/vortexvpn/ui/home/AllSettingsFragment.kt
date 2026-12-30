@@ -337,7 +337,7 @@ class AllSettingsFragment : Fragment() {
                             MyListItem(
                                 R.drawable.info,
                                 getString(R.string.app_version),
-                                supportingText = BuildConfig.VERSION_NAME + " (" + BuildConfig.VERSION_CODE + ")"
+                                supportingText = BuildConfig.VERSION_LABEL
                             )
 
                             MyListItem(

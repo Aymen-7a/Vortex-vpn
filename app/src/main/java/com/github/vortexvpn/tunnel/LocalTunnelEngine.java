@@ -843,6 +843,24 @@ public class LocalTunnelEngine {
         return selectedSsh == null ? TunnelNotice.bounded(proxyNotice) : selectedSsh.filterNotice(proxyNotice);
     }
 
+    /** A verified response from this relay only. Never display arbitrary headers or the HTTP body. */
+    public CharSequence getVerifiedRelayGreeting(RelayNoticeFilter filter) {
+        if (!isRunning || !tunnelVerified.get() || filter == null || proxyNotice.length() == 0) return "";
+        try {
+            CharSequence greeting = proxyNotice;
+            if (customV2Ray != null && customV2Ray.proxy != null) {
+                greeting = customV2Ray.proxy.filterNotice(greeting);
+            }
+            RemoteProxyInfo proxy = settings.useProxy ? parseRemoteProxy(settings.remoteProxy) : null;
+            return filter.display(greeting, serverHost, wsHost, settings.sni, settings.verifyPeerCertByName,
+                    customV2Ray == null ? null : customV2Ray.sni, proxy == null ? null : proxy.host,
+                    proxy == null ? null : proxy.username, proxy == null ? null : proxy.password,
+                    proxy == null ? null : TunnelNotice.basicToken(proxy.authHeader));
+        } catch (RuntimeException invalidNotice) {
+            return "";
+        }
+    }
+
     public TunnelState getTunnelState() {
         return tunnelState;
     }

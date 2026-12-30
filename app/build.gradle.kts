@@ -12,6 +12,21 @@ plugins {
   alias(libs.plugins.google.services)
 }
 
+// Keep Android's integer upgrade order separate from the version people see.
+// The original build-1 used code 1. 1.1 -> 10001, 1.2 -> 10002, 2 -> 20000.
+val vortexVersion = providers.environmentVariable("VORTEX_VERSION_NAME")
+  .orElse(providers.gradleProperty("vortexVersion")).get()
+require(vortexVersion.matches(Regex("""[1-9][0-9]{0,5}(?:\.[1-9][0-9]{0,3})?"""))) {
+  "Expected a stable version N or a test version N.M (M = 1..9999)"
+}
+val vortexMajor = vortexVersion.substringBefore('.').toLong()
+val vortexMinor = vortexVersion.substringAfter('.', "0").toInt()
+val vortexCode = if (vortexVersion == "1") 1L else vortexMajor * 10_000 + vortexMinor
+require(vortexCode in 1L..2_100_000_000L) { "Android versionCode limit exceeded" }
+providers.environmentVariable("VORTEX_VERSION_CODE").orNull?.let { expected ->
+  require(expected == vortexCode.toString()) { "Version does not match the reviewed Android versionCode" }
+}
+
 android {
   namespace = "com.github.vortexvpn"
   compileSdk { version = release(36) { minorApiLevel = 1 } }
@@ -20,9 +35,9 @@ android {
     applicationId = "com.github.vortexvpn"
     minSdk = 28
     targetSdk = 36
-    // Stable builds use the same increasing number for Android and for the visible version.
-    versionCode = System.getenv("VORTEX_VERSION_CODE")?.toInt() ?: 1
-    versionName = versionCode.toString()
+    versionCode = vortexCode.toInt()
+    versionName = vortexVersion
+    buildConfigField("String", "VERSION_LABEL", "\"$vortexVersion ($vortexVersion)\"")
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

@@ -57,7 +57,9 @@ public final class JschConfigHelper {
         Properties config = new Properties();
         config.put("StrictHostKeyChecking", "yes");
         config.put("PreferredAuthentications", "password,publickey,keyboard-interactive");
-        config.put("MaxAuthTries", "2");
+        // A profile has one password. JSch otherwise asks UserInfo for the same
+        // password again immediately. Recovery belongs to the paced session retry.
+        config.put("MaxAuthTries", "1");
         config.put("Compression", "none");
 
         // Ensure BouncyCastle backed Ed25519 & XDH implementations on session config

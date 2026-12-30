@@ -98,7 +98,7 @@ public:
             vortexEvent(handle, VORTEX_DISCONNECTED);
         else if (name == "AUTH_FAILED")
             fail(VORTEX_AUTH_FAILED);
-        else if (name == "NEED_CREDS" || name == "DYNAMIC_CHALLENGE")
+        else if (name == "NEED_CREDS" || name == "DYNAMIC_CHALLENGE" || name == "SESSION_EXPIRED")
             fail(VORTEX_CREDENTIALS_REQUIRED);
         else if (name == "CERT_VERIFY_FAIL" || name.rfind("TLS_", 0) == 0 || name.rfind("SSL_", 0) == 0)
             fail(VORTEX_TLS_FAILED);

@@ -33,7 +33,7 @@ public class CrashActivity extends AppCompatActivity {
                 "Android SDK: " + Build.VERSION.SDK_INT + "\n" +
                 "Device: " + Build.MANUFACTURER + " " + Build.MODEL + "\n" +
                 "Supported ABIs: " + String.join(", ", Build.SUPPORTED_ABIS) + "\n" +
-                "App Version: " + BuildConfig.VERSION_NAME + " (" + BuildConfig.VERSION_CODE + ")\n" +
+                "App Version: " + BuildConfig.VERSION_LABEL + "\n" +
                 "\n" +
                 "Exception:\n" +
                 exception;

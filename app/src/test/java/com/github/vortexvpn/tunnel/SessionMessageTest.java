@@ -24,6 +24,7 @@ import static org.junit.Assert.*;
 public class SessionMessageTest {
     @Before @After public void reset() {
         VortexLogManager.endServerMessage();
+        VortexLogManager.setProtectedSessionLogging(false);
         VortexLogManager.clear();
     }
 
@@ -116,6 +117,8 @@ public class SessionMessageTest {
         assertEquals("Welcome\nمرحباً", TunnelNotice.bounded(
                 TunnelNotice.safeLines(relay, "alice", "proxypass")).toString());
         assertEquals("", TunnelNotice.serverMessage("pri<br>vate", "private"));
+        assertEquals("", TunnelNotice.serverMessage("private<br>pri<br>vate", "private"));
+        assertEquals("مرحباً", TunnelNotice.serverMessage("private<br>مرحباً<br>private", "private").toString());
         assertEquals("Hello", TunnelNotice.serverMessage("<html><head><style>" + " ".repeat(4100)
                 + "</style></head><body>Hello</body></html>", "").toString());
         assertEquals("", TunnelNotice.serverMessage("<b>" + "x".repeat(8192) + "</b>", ""));
@@ -133,6 +136,11 @@ public class SessionMessageTest {
             VortexLogManager.logError("synthetic-profile", VortexLogManager.ErrorCode.PROTECTED_PROFILE_EXPIRED,
                     "synthetic-detail");
             assertEquals("PROTECTED_PROFILE_EXPIRED", VortexLogManager.getLastErrorMessage());
+            String display = VortexLogManager.getDisplayLogs().toString();
+            assertTrue(display.contains("[SSH]\nsynthetic-greeting"));
+            assertFalse(display.contains("synthetic-login"));
+            assertFalse(display.contains("synthetic-detail"));
+            assertFalse(VortexLogManager.getAllLogsAsText().contains("synthetic-"));
             assertFalse(VortexLogManager.getClipboardLogs().contains("synthetic-"));
             assertNull(VortexLogManager.getLastDiagnosticRecord());
             assertFalse(VortexLogManager.ErrorCode.PROTECTED_PROFILE_EXPIRED.isRetryable());
@@ -143,6 +151,42 @@ public class SessionMessageTest {
         VortexLogManager.showVerifiedServerMessage("Second login");
         assertTrue(VortexLogManager.getClipboardLogs().contains("Second login"));
         assertFalse(VortexLogManager.getDisplayLogs().toString().contains("synthetic-"));
+    }
+
+    @Test public void switchingProtectionCannotExportARemainingGreeting() {
+        VortexLogManager.setProtectedSessionLogging(true);
+        VortexLogManager.showVerifiedRelayMessage(SafeRichText.render("<b>أهلاً</b>"));
+        VortexLogManager.showVerifiedRelayMessage("Second relay");
+        assertTrue(VortexLogManager.getDisplayLogs().toString().contains("[Tunnel]\nأهلاً"));
+        assertFalse(VortexLogManager.getDisplayLogs().toString().contains("Second relay"));
+        assertEquals("", VortexLogManager.getClipboardLogs());
+        VortexLogManager.setProtectedSessionLogging(false);
+        assertEquals("", VortexLogManager.getClipboardLogs());
+        VortexLogManager.showVerifiedServerMessage("New profile");
+        assertTrue(VortexLogManager.getClipboardLogs().contains("New profile"));
+        assertFalse(VortexLogManager.getDisplayLogs().toString().contains("أهلاً"));
+    }
+
+    @Test public void relayGreetingsRemoveDecodedAccountsAndEndpointValuesBeforeClipping() throws Exception {
+        var ovpn = new OpenVpnProfile();
+        ovpn.username = "test-account";
+        ovpn.password = "pass-value";
+        RelayNoticeFilter filter = RelayNoticeFilter.forSettings(ovpn);
+        var proxy = V2RayProxy.parse("http://user%2Da:proxy%2Dpwd@relay.test:443", false);
+        assertEquals("", proxy.filterNotice(proxy.authorization).toString());
+        assertEquals("", proxy.filterNotice(proxy.authorization.substring(6)).toString());
+        var text = TunnelNotice.serverMessage("<b>Welcome</b><br>Test&#45;Account<br>pass-value<br>"
+                + "edge.test<br>user-a<br>proxy-pwd<br>relay.test<br>أهلاً", "");
+        var cleaned = filter.display(proxy.filterNotice(text), "edge.test");
+        assertEquals("Welcome\nأهلاً", cleaned.toString());
+        assertEquals(1, ((Spanned) cleaned).getSpans(0, 7, StyleSpan.class).length);
+        assertEquals("", filter.display("pass-\nvalue").toString());
+        var trojan = new com.github.vortexvpn.xrayconfig.TrojanSettings();
+        var server = new com.github.vortexvpn.xrayconfig.TrojanServerSettings();
+        server.password = "private-value";
+        trojan.servers.add(server);
+        assertEquals("", RelayNoticeFilter.forSettings(trojan).display("ك".repeat(638) + "private-value").toString());
+        assertNull(RelayNoticeFilter.forSettings(new Object()));
     }
 
     @Test public void plainTextAndEntitiesDoNotIntroduceHiddenOverrides() {

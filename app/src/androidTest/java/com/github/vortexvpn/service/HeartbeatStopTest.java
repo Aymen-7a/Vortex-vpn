@@ -19,6 +19,7 @@ import java.lang.reflect.Field;
 import java.net.InetAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import javax.net.ssl.SSLSocket;
@@ -29,6 +30,48 @@ public class HeartbeatStopTest {
         Field f = VortexVpnService.class.getDeclaredField(name);
         f.setAccessible(true);
         return f;
+    }
+
+    @Test public void destroyDoesNotWaitForStalledWorker() throws Exception {
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch interrupted = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        Thread blocked = new Thread(() -> {
+            started.countDown();
+            try {
+                release.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException stopped) {
+                interrupted.countDown();
+                try {
+                    // Simulate native cleanup consuming the interrupt.
+                    release.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {}
+            }
+        }, "VPN-TestStalledWorker");
+        blocked.setDaemon(true);
+        blocked.start();
+        try {
+            assertTrue(started.await(5, TimeUnit.SECONDS));
+            FutureTask<Void> destroy = new FutureTask<>(() -> {
+                VortexVpnService service = new VortexVpnService();
+                field("stateThread").set(service, blocked);
+                long before = android.os.SystemClock.elapsedRealtime();
+                service.onDestroy();
+                assertTrue("onDestroy waited for the worker",
+                        android.os.SystemClock.elapsedRealtime() - before < 1_000);
+                assertTrue(field("destroyed").getBoolean(service));
+                assertFalse(service.hasPendingReconnectAttempt());
+                return null;
+            });
+            InstrumentationRegistry.getInstrumentation().runOnMainSync(destroy);
+            destroy.get(5, TimeUnit.SECONDS);
+            assertTrue(interrupted.await(2, TimeUnit.SECONDS));
+            assertTrue(blocked.isAlive());
+        } finally {
+            release.countDown();
+            blocked.join(2_000);
+        }
+        assertFalse(blocked.isAlive());
     }
 
     /** Exercise Android's real Conscrypt shutdown with the normal main-thread policy. */

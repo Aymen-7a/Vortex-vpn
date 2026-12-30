@@ -126,7 +126,7 @@ public class VortexLogManager {
     private static final SimpleDateFormat sdf = new SimpleDateFormat("HH:mm:ss", Locale.US);
     private static final AtomicBoolean uiNotifyScheduled = new AtomicBoolean(false);
 
-    // Keep server messages out of Logcat and diagnostics. Only the explicit copy action includes them.
+    // Keep server messages out of Logcat and diagnostics. Locked greetings are display-only.
     // These display fields are guarded by logs, and live only for this connection.
     private static boolean protectedSessionLogging;
     private static CharSequence serverMessage;
@@ -157,15 +157,20 @@ public class VortexLogManager {
 
     /** Suppress unstructured diagnostics until teardown and selection of the next session. */
     public static void setProtectedSessionLogging(boolean enabled) {
+        boolean refresh;
         synchronized (logs) {
-            if (enabled && !protectedSessionLogging) {
+            if (enabled == protectedSessionLogging) return;
+            refresh = serverMessage != null;
+            // A protected greeting must not become copyable when the next profile is opened.
+            serverMessage = null;
+            messageShown = false;
+            if (enabled) {
                 lastDiagnosticRecord = null;
                 lastErrorMessage = "";
-                serverMessage = null;
-                messageShown = false;
             }
             protectedSessionLogging = enabled;
         }
+        if (refresh) notifyDisplay();
     }
 
     public static boolean isProtectedSession() {
@@ -290,10 +295,18 @@ public class VortexLogManager {
     }
 
     public static void showVerifiedServerMessage(CharSequence message) {
+        showGreeting("SSH", message);
+    }
+
+    public static void showVerifiedRelayMessage(CharSequence message) {
+        showGreeting("Tunnel", message);
+    }
+
+    private static void showGreeting(String source, CharSequence message) {
         message = TunnelNotice.bounded(TunnelNotice.safeLines(message));
         if (message.length() == 0) return;
         synchronized (logs) {
-            if (protectedSessionLogging || messageShown) return;
+            if (messageShown) return;
             messageShown = true;
             messageIndex = logs.size();
             String timestamp;
@@ -301,7 +314,7 @@ public class VortexLogManager {
                 timestamp = sdf.format(new Date());
             }
             serverMessage = new android.text.SpannedString(new android.text.SpannableStringBuilder()
-                    .append("[").append(timestamp).append("] [SSH]\n").append(message));
+                    .append("[").append(timestamp).append("] [").append(source).append("]\n").append(message));
         }
         notifyDisplay();
     }
@@ -333,9 +346,11 @@ public class VortexLogManager {
         }
     }
 
-    /** Same chronological rows as the UI. Never put spans, HTML, or raw SSH input on the clipboard. */
+    /** A protected session may display a greeting, but only its redacted event log is exportable. */
     public static String getClipboardLogs() {
-        return getDisplayLogs().toString();
+        synchronized (logs) {
+            return protectedSessionLogging ? getAllLogsAsText() : getDisplayLogs().toString();
+        }
     }
 
     private static void notifyDisplay() {
@@ -362,6 +377,7 @@ public class VortexLogManager {
             lastRawKey = "";
             lastLogTimeMs = 0L;
             latestLine = "";
+            lastDiagnosticRecord = null;
             lastErrorCode = null;
             lastErrorMessage = "";
         }

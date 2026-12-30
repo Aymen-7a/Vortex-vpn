@@ -86,6 +86,8 @@ public class SshTunnelEngine {
     private final Session[] sessionCylinders = new Session[MAX_SSH_CYLINDERS];
     private final AtomicInteger[] cylinderActiveChannels = new AtomicInteger[MAX_SSH_CYLINDERS];
     private final AtomicBoolean standbyScaleInFlight = new AtomicBoolean(false);
+    private volatile long nextScaleAttempt;
+    private volatile boolean singleSessionOnly;
     private final java.util.concurrent.CountDownLatch initialHandshakeLatch = new java.util.concurrent.CountDownLatch(1);
     private final AtomicLong totalBytesUplink = new AtomicLong(0L);
     private final AtomicLong totalBytesDownlink = new AtomicLong(0L);
@@ -265,6 +267,7 @@ public class SshTunnelEngine {
     }
 
     public boolean isAnySessionConnected() {
+        if (!isRunning) return false;
         Session primary = sshSession;
         if (isRunning && primary != null && primary.isConnected()) return true;
         synchronized (sessionLock) {
@@ -279,6 +282,7 @@ public class SshTunnelEngine {
     }
 
     public ErrorCode failure() { return failure; }
+    public String checkedHostKey() { return hostKeys.checkedKey(); }
 
     // sshSession is assigned only after JSch has completed authentication.
     public String getServerNotice() {
@@ -299,8 +303,11 @@ public class SshTunnelEngine {
         try {
             LocalTunnelEngine.RemoteProxyInfo proxy = tunnelSettings == null || !tunnelSettings.useProxy
                     ? null : LocalTunnelEngine.parseRemoteProxy(tunnelSettings.remoteProxy);
+            String host = OvpnParser.splitHostPort(sshSettings.hostPort, 22).host;
             return TunnelNotice.bounded(TunnelNotice.safeLines(notice, current.getUserName(), sshSettings.password,
-                    proxy == null ? null : proxy.username, proxy == null ? null : proxy.password));
+                    host, connectHost, tunnelSettings == null ? null : tunnelSettings.sni,
+                    proxy == null ? null : proxy.host, proxy == null ? null : proxy.username,
+                    proxy == null ? null : proxy.password, proxy == null ? null : TunnelNotice.basicToken(proxy.authHeader)));
         } catch (RuntimeException invalidNotice) {
             return "";
         }
@@ -624,7 +631,7 @@ public class SshTunnelEngine {
                 return sshSession;
             }
 
-            long now = System.currentTimeMillis();
+            long now = TimeUnit.NANOSECONDS.toMillis(System.nanoTime());
             if (failure != null && !failure.isRetryable()) {
                 throw new IOException("SSH session rejected");
             }
@@ -632,49 +639,40 @@ public class SshTunnelEngine {
                 throw new IOException("SSH reconnect cooldown active");
             }
 
-            Exception lastErr = null;
-            for (int attempt = 0; attempt < 2; attempt++) {
-                try {
-                    Session primary = createConnectedSshSession(attempt == 0);
-                    sessionCylinders[0] = primary;
-                    cylinderActiveChannels[0].set(0);
-                    primaryNotice = JschConfigHelper.authenticatedNotice(primary);
-                    sshSession = primary;
-                    lastFailureTimeMs = 0L;
-                    failure = null;
-                    reserve(reservation, 0);
-                    return primary;
-                } catch (Exception e) {
-                    lastErr = e;
-                    if (hostKeys.mismatch()) {
-                        failure = ErrorCode.SSH_HOST_KEY_MISMATCH;
-                        break;
-                    }
-                    // Only the local JSch authentication result is meaningful here.
-                    // A proxy error, timeout or missing banner says nothing about credentials.
-                    if (e instanceof JSchException && e.getMessage() != null
-                            && ("Auth fail".equals(e.getMessage()) || e.getMessage().startsWith("Auth fail for methods '"))) {
-                        failure = ErrorCode.SSH_AUTH_REJECTED;
-                        break;
-                    }
-                    if (!isRunning) break;
-                    if (attempt == 0) {
-                        try {
-                            Thread.sleep(40L);
-                        } catch (InterruptedException ie) {
-                            Thread.currentThread().interrupt();
-                            break;
-                        }
-                    }
+            // The service owns startup retries. Do not start a second SSH
+            // handshake on the same failed route just before it is torn down.
+            try {
+                Session primary = createConnectedSshSession(true);
+                if (!isRunning) {
+                    primary.disconnect();
+                    throw new IOException("SSH engine stopped");
                 }
+                sessionCylinders[0] = primary;
+                cylinderActiveChannels[0].set(0);
+                primaryNotice = JschConfigHelper.authenticatedNotice(primary);
+                sshSession = primary;
+                lastFailureTimeMs = 0L;
+                failure = null;
+                reserve(reservation, 0);
+                return primary;
+            } catch (Exception e) {
+                lastFailureTimeMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime());
+                if (isRunning) {
+                    failure = hostKeys.mismatch() ? ErrorCode.SSH_HOST_KEY_MISMATCH
+                            : authenticationRejected(e) ? ErrorCode.SSH_AUTH_REJECTED
+                            : ErrorCode.SSH_TRANSPORT_FAILED;
+                    VortexLogManager.logError("SSH", failure, "SSH connection failed");
+                }
+                throw e;
             }
-            lastFailureTimeMs = System.currentTimeMillis();
-            if (isRunning) {
-                if (failure == null) failure = ErrorCode.SSH_TRANSPORT_FAILED;
-                VortexLogManager.logError("SSH", failure, "SSH connection failed");
-            }
-            throw lastErr != null ? lastErr : new IOException("SSH connection failed");
         }
+    }
+
+    private static boolean authenticationRejected(Exception e) {
+        // Only a local JSch result, never HTTP, a timeout or a missing banner.
+        String message = e.getMessage();
+        return e instanceof JSchException && message != null
+                && ("Auth fail".equals(message) || message.startsWith("Auth fail for methods '"));
     }
 
     private void scheduleCylinderScaleOutAsync() {
@@ -682,7 +680,8 @@ public class SshTunnelEngine {
         if (!isRunning || exec == null || exec.isShutdown()) {
             return;
         }
-        if (!standbyScaleInFlight.compareAndSet(false, true)) {
+        if (singleSessionOnly || TimeUnit.NANOSECONDS.toMillis(System.nanoTime()) < nextScaleAttempt
+                || !standbyScaleInFlight.compareAndSet(false, true)) {
             return;
         }
         try {
@@ -712,7 +711,11 @@ public class SshTunnelEngine {
                             extra.disconnect();
                         }
                     }
-                } catch (Exception ignored) {
+                } catch (Exception refused) {
+                    // A server can allow the primary but deny additional logins.
+                    // Keep the live session and avoid a login on every new flow.
+                    if (authenticationRejected(refused) || hostKeys.mismatch()) singleSessionOnly = true;
+                    nextScaleAttempt = TimeUnit.NANOSECONDS.toMillis(System.nanoTime()) + 30_000L;
                 } finally {
                     standbyScaleInFlight.set(false);
                 }
@@ -724,7 +727,7 @@ public class SshTunnelEngine {
 
     /**
      * Zero-downtime soft-heal of the SSH session pool:
-     * Evicts any disconnected sessions, resets the failure cooldown, and ensures at least one
+     * Evicts any disconnected sessions and ensures at least one
      * live SSH session cylinder is ready without closing the local SOCKS5 ServerSocket.
      */
     public boolean softHealSessionPool() {
@@ -732,7 +735,6 @@ public class SshTunnelEngine {
             return false;
         }
         synchronized (sessionLock) {
-            lastFailureTimeMs = 0L;
             for (int i = 0; i < MAX_SSH_CYLINDERS; i++) {
                 Session s = sessionCylinders[i];
                 if (s != null && !s.isConnected()) {
@@ -785,9 +787,6 @@ public class SshTunnelEngine {
             }
             if (anyAlive) {
                 return true;
-            }
-            synchronized (sessionLock) {
-                lastFailureTimeMs = 0L;
             }
             Session reconnected = ensureSshSession();
             return reconnected != null && reconnected.isConnected();

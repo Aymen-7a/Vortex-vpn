@@ -2,6 +2,19 @@
 
 Use Linux x86-64, JDK 21 and the [native build prerequisites](../native/core/README.md#build-requirements). Set `ANDROID_HOME` to an Android SDK with platform 36.1, Build Tools 36.0.0, NDK 27.0.12077973 and Platform Tools. The repository includes the Gradle wrapper.
 
+## Versions
+
+The test branch `dev/from-1083` uses `vortexVersion` in `gradle.properties`. Increment the last number for each reviewed test build. A retry of the same build keeps its number. The signed test APK stays in Actions. Stable releases on `main` take the next whole number from the last published `build-N` tag.
+
+| Channel | App label | Android versionCode |
+| --- | --- | ---: |
+| Original release | 1 (1) | 1 |
+| Test | 1.1 (1.1) | 10001 |
+| Next test | 1.2 (1.2) | 10002 |
+| Next stable | 2 (2) | 20000 |
+
+Both channels use the same application ID and signing certificate. A test APK updates the installed app in place. Android blocks a downgrade to the older stable APK. Uninstalling clears local data, including locked profiles.
+
 ## Debug APK
 
 1. Place a standard Android **debug** keystore at `debug.keystore` in the repository root.

@@ -18,7 +18,8 @@ Install the APK on **Android 9 or later**. In **Profiles**, add your server or i
 - **Choose a protocol** such as SSH, OpenVPN (TCP or UDP), WireGuard, VLESS, VMess, Trojan or Shadowsocks.
 - **Configure Xray** with WebSocket, HTTP Upgrade, XHTTP or gRPC. Add TLS and custom payloads where supported.
 - **Search your profiles**, add formatted notes and select several profiles for a single backup.
-- **Follow the connection log** to see each step and the SSH server greeting when available. Copy it as plain text with detected credentials removed.
+- **Reconnect automatically** after a temporary interruption. Vortex checks that traffic flows through the tunnel before reporting a connection.
+- **Read the SSH server greeting** in the connection log, even on a locked profile. For locked profiles, the greeting stays on screen and is excluded from copied logs.
 
 > **Keep backups private.** They can contain unencrypted credentials. Locked profiles are excluded.
 

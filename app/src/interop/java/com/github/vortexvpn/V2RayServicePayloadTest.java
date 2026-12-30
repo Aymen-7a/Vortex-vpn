@@ -5,6 +5,7 @@ import static org.junit.Assert.*;
 import com.github.vortexvpn.service.VortexVpnService;
 import com.github.vortexvpn.tunnel.HeartbeatChecks;
 import com.github.vortexvpn.tunnel.LocalTunnelEngine;
+import com.github.vortexvpn.tunnel.RelayNoticeFilter;
 import com.github.vortexvpn.tunnel.V2RayPayload;
 import com.github.vortexvpn.tunnel.VortexTunnelSettings;
 import com.github.vortexvpn.xrayconfig.*;
@@ -308,6 +309,8 @@ public class V2RayServicePayloadTest {
                 assertEquals(verified, engine.isKeyExchangeVerified());
                 if ("resource-page".equals(outer)) {
                     assertEquals(verified ? "Payload" : "", engine.getVerifiedProxyNotice());
+                    assertEquals(verified ? "Payload" : "",
+                            engine.getVerifiedRelayGreeting(RelayNoticeFilter.forSettings(ob.settings)).toString());
                 }
             }
         } finally {
