@@ -1,0 +1,8 @@
+--- a/common/buf/writer.go
++++ b/common/buf/writer.go
+@@ -119 +119,4 @@
+-		nBytes, err := w.buffer.Write(b)
++		// A handshake header may already occupy part of the buffer. Limit
++		// each copy to the remaining space so the loop flushes a full buffer
++		// and continues with the tail instead of returning ErrBufferFull.
++		nBytes, err := w.buffer.Write(b[:min(len(b), int(w.buffer.Available()))])
