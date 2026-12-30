@@ -14,6 +14,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -75,7 +76,7 @@ func listen() net.Listener {
 
 // The outer listener strips only the negotiated headers, then forwards raw bytes.
 // XHTTP can use multiple physical connections to serve a single exchange.
-func relay(front net.Conn, backend string, accepted *atomic.Int32, outer string) error {
+func relay(front net.Conn, backend net.Addr, accepted *atomic.Int32, outer string) error {
 	defer front.Close()
 	if encrypted, ok := front.(*tls.Conn); ok {
 		if err := encrypted.Handshake(); err != nil {
@@ -156,7 +157,7 @@ func relay(front net.Conn, backend string, accepted *atomic.Int32, outer string)
 	if _, err := io.ReadFull(front, header); err != nil || string(header) != request {
 		return errors.New("wrong or incomplete outer header")
 	}
-	inner, err := net.Dial("tcp4", backend)
+	inner, err := net.Dial(backend.Network(), backend.String())
 	if err != nil {
 		return err
 	}
@@ -316,11 +317,25 @@ func run() error {
 	default:
 		return errors.New("unsupported protocol")
 	}
-	available := listen()
-	backend := available.Addr().(*net.TCPAddr)
-	available.Close()
+	// A gRPC listener binds asynchronously. An unrelated parallel peer can
+	// acquire a probed port before Start, falsely passing the readiness check.
+	// Use a per-process abstract socket for the private Linux hop only. The
+	// client, Java tunnel, TLS and both message exchanges stay unchanged.
+	binding := object{"protocol": req.Protocol, "settings": inbound, "streamSettings": stream}
+	var backend net.Addr
+	if runtime.GOOS == "linux" && req.Stream["network"] == "grpc" {
+		socketID := uuid.New()
+		backend = &net.UnixAddr{Name: "@vortex-peer-" + socketID.String(), Net: "unix"}
+		binding["listen"] = backend.String()
+	} else {
+		available := listen()
+		backend = available.Addr()
+		available.Close()
+		binding["listen"] = "127.0.0.1"
+		binding["port"] = backend.(*net.TCPAddr).Port
+	}
 	server, err := start(object{
-		"inbounds": []object{{"listen": "127.0.0.1", "port": backend.Port, "protocol": req.Protocol, "settings": inbound, "streamSettings": stream}},
+		"inbounds": []object{binding},
 	})
 	if err != nil {
 		return fmt.Errorf("start inbound: %w", err)
@@ -331,7 +346,7 @@ func run() error {
 		// Wait for the loopback test fixture before the single client exchange.
 		deadline := time.Now().Add(2 * time.Second)
 		for {
-			ready, dialErr := net.DialTimeout("tcp4", backend.String(), 100*time.Millisecond)
+			ready, dialErr := net.DialTimeout(backend.Network(), backend.String(), 100*time.Millisecond)
 			if dialErr == nil {
 				ready.Close()
 				break
@@ -363,7 +378,7 @@ func run() error {
 				return
 			}
 			go func() {
-				if err := relay(c, backend.String(), count, req.Outer); err != nil {
+				if err := relay(c, backend, count, req.Outer); err != nil {
 					select {
 					case failure <- err:
 					default:
