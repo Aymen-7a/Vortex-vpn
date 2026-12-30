@@ -1,0 +1,101 @@
+--- a/transport/internet/splithttp/client.go
++++ b/transport/internet/splithttp/client.go
+@@ -10,0 +11 @@
++	"sync/atomic"
+@@ -35 +36 @@
+-	closed          bool
++	closed          atomic.Bool
+@@ -43 +44 @@
+-	return c.closed
++	return c.closed.Load()
+@@ -50,0 +52,2 @@
++	// Redirects may invoke GotConn again after OpenStream has returned.
++	var firstConn sync.Once
+@@ -53,3 +56,5 @@
+-			remoteAddr = connInfo.Conn.RemoteAddr()
+-			localAddr = connInfo.Conn.LocalAddr()
+-			gotConn.Close()
++			firstConn.Do(func() {
++				remoteAddr = connInfo.Conn.RemoteAddr()
++				localAddr = connInfo.Conn.LocalAddr()
++				gotConn.Close()
++			})
+@@ -75 +80 @@
+-				c.closed = true
++				c.closed.Store(true)
+@@ -78 +83 @@
+-			gotConn.Close()
++			firstConn.Do(func() { gotConn.Close() })
+@@ -111 +116 @@
+-			c.closed = true
++			c.closed.Store(true)
+@@ -151 +156 @@
+-						c.closed = true
++						c.closed.Store(true)
+@@ -188,0 +194,2 @@
++// Either Set or Close publishes the one result to all readers. A response
++// that arrives after cancellation must be closed without reviving the stream.
+@@ -190,2 +197,4 @@
+-	Wait chan struct{}
+-	io.ReadCloser
++	Wait   chan struct{}
++	ready  sync.Once
++	closed atomic.Bool
++	body   io.ReadCloser
+@@ -195,7 +204,9 @@
+-	w.ReadCloser = rc
+-	defer func() {
+-		if recover() != nil {
+-			rc.Close()
+-		}
+-	}()
+-	close(w.Wait)
++	accepted := false
++	w.ready.Do(func() {
++		w.body = rc
++		accepted = true
++		close(w.Wait)
++	})
++	if !accepted && rc != nil {
++		rc.Close()
++	}
+@@ -205,6 +216,5 @@
+-	if w.ReadCloser == nil {
+-		if <-w.Wait; w.ReadCloser == nil {
+-			return 0, io.ErrClosedPipe
+-		}
+-	}
+-	return w.ReadCloser.Read(b)
++	<-w.Wait
++	if w.body == nil || w.closed.Load() {
++		return 0, io.ErrClosedPipe
++	}
++	return w.body.Read(b)
+@@ -214,9 +224,4 @@
+-	if w.ReadCloser != nil {
+-		return w.ReadCloser.Close()
+-	}
+-	defer func() {
+-		if recover() != nil && w.ReadCloser != nil {
+-			w.ReadCloser.Close()
+-		}
+-	}()
+-	close(w.Wait)
++	w.ready.Do(func() { close(w.Wait) })
++	if !w.closed.Swap(true) && w.body != nil {
++		return w.body.Close()
++	}
+--- a/transport/internet/splithttp/dialer.go
++++ b/transport/internet/splithttp/dialer.go
+@@ -601 +601,4 @@
+-	for _, buff := range buffer.MultiBuffer {
++	for i, buff := range buffer.MultiBuffer {
++		// The consumer owns buff after WriteMultiBuffer and can immediately
++		// release it. Count the accepted bytes before transferring ownership.
++		size := int(buff.Len())
+@@ -603,0 +607,2 @@
++			// The pipe owns the attempted chunk even on error.
++			buf.ReleaseMulti(buffer.MultiBuffer[i+1:])
+@@ -606 +611 @@
+-		writed += int(buff.Len())
++		writed += size

@@ -1,0 +1,177 @@
+// Compiled inside the pinned Xray package to exercise its normal packet writer.
+package splithttp
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/transport/pipe"
+)
+
+func TestVortexXHTTPPacketAccounting(t *testing.T) {
+	reader, out := pipe.New(pipe.WithSizeLimit(0))
+	defer reader.Interrupt()
+	w := uploadWriter{Writer: out, maxLen: buf.Size}
+	// An immediate consumer can empty a chunk before the writer returns.
+	// WriteAllBytes resubmits any bytes the writer did not count.
+	const block = 4*buf.Size + 3
+	want := make([]byte, 128*block)
+	for i := range want {
+		want[i] = byte(i % 251)
+	}
+	complete := make(chan error, 1)
+	go func() {
+		defer out.Close()
+		for start := 0; start < len(want); start += block {
+			if err := buf.WriteAllBytes(w, want[start:start+block], nil); err != nil {
+				complete <- err
+				return
+			}
+		}
+		complete <- nil
+	}()
+	pos := 0
+	for {
+		parts, err := reader.ReadMultiBuffer()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, part := range parts {
+			stop := pos + int(part.Len())
+			if stop > len(want) || !bytes.Equal(part.Bytes(), want[pos:stop]) {
+				buf.ReleaseMulti(parts)
+				t.Fatalf("duplicate or changed upload at byte %d", pos)
+			}
+			pos = stop
+		}
+		buf.ReleaseMulti(parts)
+	}
+	if err := <-complete; err != nil || pos != len(want) {
+		t.Fatalf("received %d of %d bytes: %v", pos, len(want), err)
+	}
+}
+
+func TestVortexXHTTPInterruptedUpload(t *testing.T) {
+	reader, out := pipe.New(pipe.WithSizeLimit(0))
+	defer reader.Interrupt()
+	w := uploadWriter{Writer: out, maxLen: buf.Size}
+	type result struct {
+		n   int
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		n, err := w.Write(make([]byte, 4*buf.Size+3))
+		done <- result{n, err}
+	}()
+	first, err := reader.ReadMultiBuffer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted := int(first.Len())
+	buf.ReleaseMulti(first)
+	// At most one extra part can be queued between reading the first and closing.
+	if err := out.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rest, err := reader.ReadMultiBuffer()
+	if err != nil && err != io.EOF {
+		t.Fatal(err)
+	}
+	accepted += int(rest.Len())
+	buf.ReleaseMulti(rest)
+	if r := <-done; r.err != io.ErrClosedPipe || r.n != accepted || r.n < buf.Size || r.n > 2*buf.Size {
+		t.Fatalf("accepted %d bytes, reported %d: %v", accepted, r.n, r.err)
+	}
+}
+
+type vortexBody struct {
+	io.Reader
+	closes atomic.Int32
+}
+
+func (b *vortexBody) Close() error { b.closes.Add(1); return nil }
+
+func TestVortexXHTTPResponseHandoff(t *testing.T) {
+	for _, cancel := range []bool{false, true} {
+		r := &WaitReadCloser{Wait: make(chan struct{})}
+		body := &vortexBody{Reader: bytes.NewReader([]byte("ready"))}
+		read := make(chan error, 1)
+		started := make(chan struct{})
+		var got [5]byte
+		go func() { close(started); _, err := io.ReadFull(r, got[:]); read <- err }()
+		<-started
+		if cancel {
+			r.Close()
+		}
+		r.Set(body)
+		select {
+		case err := <-read:
+			if cancel && err != io.ErrClosedPipe || !cancel && (err != nil || string(got[:]) != "ready") {
+				t.Fatalf("cancel=%v read=%q error=%v", cancel, got, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("reader stuck waiting for handoff")
+		}
+		r.Close()
+		r.Close()
+		if body.closes.Load() != 1 {
+			t.Fatalf("closed body %d times", body.closes.Load())
+		}
+	}
+}
+
+func TestVortexXHTTPConcurrentClose(t *testing.T) {
+	for range 64 {
+		r := &WaitReadCloser{Wait: make(chan struct{})}
+		body := &vortexBody{Reader: bytes.NewReader(nil)}
+		var wg sync.WaitGroup
+		wg.Go(func() { r.Set(body) })
+		wg.Go(func() { r.Close() })
+		wg.Go(func() { r.Close() })
+		wg.Wait()
+		if body.closes.Load() != 1 {
+			t.Fatalf("closed body %d times", body.closes.Load())
+		}
+		if _, err := r.Read(make([]byte, 1)); err != io.ErrClosedPipe {
+			t.Fatalf("closed read: %v", err)
+		}
+	}
+}
+
+func TestVortexXHTTPRedirect(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/first" {
+			w.Header().Set("Connection", "close")
+			http.Redirect(w, req, "/second", http.StatusFound)
+			return
+		}
+		io.WriteString(w, "ready")
+	}))
+	defer srv.Close()
+	hc := srv.Client()
+	hc.Timeout = 4 * time.Second
+	client := &DefaultDialerClient{client: hc, transportConfig: &Config{}}
+	for range 6 {
+		rc, remote, local, err := client.OpenStream(context.Background(), srv.URL+"/first", "", nil, false)
+		if err != nil || local == nil || remote == nil {
+			t.Fatalf("missing connection: %v", err)
+		}
+		reply, err := io.ReadAll(rc)
+		rc.Close()
+		if err != nil || string(reply) != "ready" {
+			t.Fatalf("redirect: %q, %v", reply, err)
+		}
+	}
+}

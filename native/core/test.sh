@@ -32,6 +32,11 @@ fi
 packages=(. ./openvpn ./cmd/xray-peer ./ovpnwire ./overlays/xhttp ./hev gvisor.dev/gvisor/pkg/tcpip/transport/tcp)
 host_go vet "${modules[@]}" -tags interop "${packages[@]}"
 host_go test "${modules[@]}" -count=1 -timeout 2m -tags interop -v "${packages[@]}"
+# Exercise the standard XHTTP writer and cancellation on the exact Xray
+# sources used by the app. Silent upload duplication depends on timing.
+cp overlays/xhttp/stream_test.go.in "$work/xray/transport/internet/splithttp/vortex_stream_test.go"
+host_go test "${modules[@]}" -race -count=1 -timeout 1m -run '^TestVortexXHTTP' -v \
+    github.com/xtls/xray-core/transport/internet/splithttp
 # Exercise the packaged stack with the same adjacent library layout as Android.
 # Keep the existing untagged integration suite intact.
 bash hev/build.sh host "$work"
