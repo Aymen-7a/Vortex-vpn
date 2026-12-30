@@ -1,1 +1,8 @@
-/build
+/build/
+/google-services.json
+
+# Native libraries and sources generated during the build
+/src/main/jniLibs/
+/src/test/jniLibs/
+/src/main/cpp/vortex_generated_polymorphic.h
+/src/main/java/com/github/vortexvpn/service/sharing/VortexPolymorphicGenerated.java

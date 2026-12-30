@@ -1,6 +1,10 @@
+# Native builds and toolchain cache
 libvortexcore*
 build.local.sh
-.vscode
-.idea
 .go
 go*.tar.gz
+.ovpn/
+
+# Local editor settings
+.vscode
+.idea

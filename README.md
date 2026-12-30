@@ -1,29 +1,27 @@
-# Vortex VPN
+<p align="center">
+  <img src=".github/vortex.svg" alt="Vortex VPN" width="100%">
+</p>
 
-Vortex VPN is an Android VPN client designed to provide flexible and secure tunneling through multiple VPN and proxy protocols.
+<p align="center">Save VPN profiles on Android and switch between servers.</p>
+<p align="center">
+  <a href="https://github.com/Aymen-7a/Vortex-vpn/releases/latest/download/Vortex-VPN.apk"><strong>Download APK</strong></a> ·
+  <a href="https://github.com/Aymen-7a/Vortex-vpn/releases/latest">Release notes</a> ·
+  <a href="README.ar.md" lang="ar">العربية</a>
+</p>
 
-## Supported Protocols
+## First connection
 
-- **SSH**
-- **OpenVPN** — TCP and UDP
-- **VLESS**
-- **VMess**
-- **Trojan**
-
-Xray-based connections support configurable transport options, including TCP, WebSocket, TLS, and other supported configurations.
+Install the APK on **Android 9 or later**. In **Profiles**, add your server or import a profile from a trusted source. Select it, tap the power button on **Home** and approve Android’s VPN request.
 
 ## Features
 
-- Multiple connection protocols and transport options.
-- Custom connection and server configurations.
-- Secure tunnel management.
-- Import, export, and sharing of connection configurations.
-- Native VortexCore engine integration.
+- **Choose a protocol** such as SSH, OpenVPN (TCP or UDP), WireGuard, VLESS, VMess, Trojan or Shadowsocks.
+- **Configure Xray** with WebSocket, HTTP Upgrade, XHTTP or gRPC. Add TLS and custom payloads where supported.
+- **Search your profiles**, add formatted notes and select several profiles for a single backup.
+- **Follow the connection log** to see each step and the SSH server greeting when available. Copy it as plain text with detected credentials removed.
 
-## License
+> **Keep backups private.** They can contain unencrypted credentials. Locked profiles are excluded.
 
-Vortex VPN is licensed under the **GNU General Public License v3.0 or later (GPL-3.0-or-later)**.
+[Build guide](gradle/BUILD.md) · [VortexCore](native/core/) · [GPL-3.0-or-later](LICENSE) · [Third-party notices](NOTICE)
 
-See [LICENSE](LICENSE) for the main license and [NOTICE](NOTICE) for third-party attributions and licensing information.
-
-Third-party components may be subject to their respective licenses. Additional license texts are included in the repository.
+Vortex VPN is based on [XiVPN](https://github.com/Exclude0122/xivpn).

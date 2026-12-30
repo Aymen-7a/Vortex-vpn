@@ -1,3 +1,4 @@
+# Keep the HEV gitlink aligned with the root revision in native/core/hev/sources.lock.
 [submodule "native/hev-socks5-tunnel"]
 	path = native/hev-socks5-tunnel
 	url = https://github.com/heiher/hev-socks5-tunnel.git

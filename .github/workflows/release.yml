@@ -1,9 +1,19 @@
-name: Vortex VPN - Single Permanent Signed APK
+name: Android release
+run-name: Vortex VPN · Release
 
 on:
   push:
     branches:
       - main
+    # Documentation or repository metadata alone must never replace a published APK.
+    paths-ignore:
+      - '**/*.md'
+      - '**/.gitignore'
+      - '.env.example'
+      - '.gitmodules'
+      - '.github/**'
+      - 'LICENSE'
+      - 'NOTICE'
   workflow_dispatch:
 
 # Needed to publish the single verified APK and prune older releases/caches for Free-tier storage.
@@ -17,8 +27,8 @@ concurrency:
 
 jobs:
   release:
-    name: Build and verify permanently signed APK
-    # The integrated verification push must never enter signing-and-publication here.
+    name: Signed APK
+    # Keep verification pushes separate from publication.
     if: >-
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' ||

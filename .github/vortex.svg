@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="196" viewBox="0 0 1024 196" role="img" aria-labelledby="title">
+  <title id="title">Vortex VPN</title>
+  <defs>
+    <linearGradient id="night" x2="1" y2="1">
+      <stop stop-color="#0f172a"/>
+      <stop offset="1" stop-color="#1e1b4b"/>
+    </linearGradient>
+    <linearGradient id="wave" x2="1" y2="0">
+      <stop stop-color="#4f46e5"/>
+      <stop offset=".48" stop-color="#818cf8"/>
+      <stop offset="1" stop-color="#38bdf8"/>
+    </linearGradient>
+    <clipPath id="frame"><rect width="1024" height="196" rx="26"/></clipPath>
+    <g id="flow" fill="none" stroke="url(#wave)" stroke-width="1.5">
+      <path d="M-65 38C75 38 142 300 308 176S483 11 528 -54"/>
+      <path d="M-65 46C75 46 142 282 308 174S483 14 528 -54"/>
+      <path d="M-65 54C75 54 142 264 308 172S483 17 528 -54"/>
+      <path d="M-65 62C75 62 142 246 308 170S483 20 528 -54"/>
+      <path d="M-65 70C75 70 142 228 308 168S483 23 528 -54"/>
+      <path d="M-65 78C75 78 142 210 308 166S483 26 528 -54"/>
+      <path d="M-65 86C75 86 142 192 308 164S483 29 528 -54"/>
+      <path d="M-65 94C75 94 142 174 308 162S483 32 528 -54"/>
+      <path d="M-65 102C75 102 142 156 308 160S483 35 528 -54"/>
+      <path d="M-65 110C75 110 142 138 308 158S483 38 528 -54"/>
+      <path d="M-65 118C75 118 142 120 308 156S483 41 528 -54"/>
+      <path d="M-65 126C75 126 142 102 308 154S483 44 528 -54"/>
+      <path d="M-65 134C75 134 142 84 308 152S483 47 528 -54"/>
+    </g>
+  </defs>
+  <g clip-path="url(#frame)">
+    <rect width="1024" height="196" fill="url(#night)"/>
+    <g opacity=".68">
+      <use href="#flow" transform="translate(-238 -12)"/>
+      <use href="#flow" transform="translate(1262 208) rotate(180)"/>
+    </g>
+    <!-- Same shield and letter as the Android launcher. -->
+    <g transform="translate(227 8.4) scale(1.6)">
+      <path fill="#6366f1" d="M54,24L30,34v18c0,16.5 10.2,31.8 24,36c13.8,-4.2 24,-19.5 24,-36V34L54,24z"/>
+      <path fill="white" d="M43,43l11,26l11,-26h-6.5L54,58.5L47.5,43H43z"/>
+    </g>
+    <text x="378" y="123" textLength="370" lengthAdjust="spacingAndGlyphs" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-weight="700" font-size="72" letter-spacing="-2" fill="#f8fafc">Vortex <tspan fill="#a5b4fc">VPN</tspan></text>
+  </g>
+</svg>

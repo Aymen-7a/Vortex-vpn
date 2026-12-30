@@ -2,15 +2,11 @@
 
 `native/core/` contains the Go source code for **VortexCore** (`libvortexcore.so`), the native tunnel engine packaged with **Vortex VPN** (`com.github.vortexvpn`).
 
-## Role of VortexCore
+## How it works
 
-VortexCore runs as the native tunnel process managed by `VortexVpnService` and provides:
+The Android service passes the TUN descriptor over [local IPC](IPC.md) and the configuration over a private stdin pipe. VortexCore runs Xray, requests socket protection from `VpnService` and reports traffic counters to the app. Hostname lookups can fall back across the resolvers in `VORTEX_DNS_SERVERS`.
 
-- **TUN Interface & Xray-Core Execution**: Receives the Android VPN TUN file descriptor (`XRAY_TUN_FD`) over Unix domain socket IPC and routes traffic through the embedded Xray-core instance.
-- **Socket Protection & Kernel Tuning**: Protects outbound sockets via `VpnService.protect(fd)` over IPC and applies Vortex VPN's socket buffer (`SO_SNDBUF` / `SO_RCVBUF`) and TCP keepalive/nodelay tuning.
-- **Resilient Multi-Server DNS Resolution**: Resolves hostnames through the configured `VORTEX_DNS_SERVERS` list with automatic per-server fallback.
-- The Android service streams the runtime configuration to the core through its private stdin pipe.
-- **Traffic Telemetry**: Reports cumulative uplink and downlink byte counters across `tun-in` and `verifier-in` inbounds over IPC (`stats` / `stats_resp`).
+The [HEV build](hev/build.sh) checks the source revisions and trees in [sources.lock](hev/sources.lock). A recursive checkout supplies these sources locally. Otherwise the script fetches the pinned revisions into a private cache.
 
 ## Build Requirements
 
@@ -25,19 +21,17 @@ When invoked in `patch` mode, `build.sh` automatically provisions the Go `1.26.4
 
 ## Build
 
-From `native/core/`, run:
+Run the following command from `native/core/`.
 
 ```bash
 ./build.sh all patch
 ```
 
-The default output directory is `../../app/build/generated/jniLibs/`. To specify a custom output directory, pass it as the third argument:
+The default output directory is `../../app/build/generated/jniLibs/`. The third argument selects a different destination.
 
 ```bash
 ./build.sh all patch /path/to/jniLibs
 ```
-
-Supported targets:
 
 | Target | Android ABI | Output Binary |
 | --- | --- | --- |

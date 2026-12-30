@@ -2,24 +2,24 @@
 
 ## 1. Project License & Derivation Notice
 
-**Vortex VPN** incorporates code derived from **XiVPN** and **libxivpn**, which are licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**. See [`LICENSE`](./LICENSE) and [`native/libxivpn/LICENSE`](./native/libxivpn/LICENSE) for the full text of the GNU General Public License v3.0.
+**Vortex VPN** incorporates code derived from **XiVPN** and **libxivpn**, which are licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**. See [`LICENSE`](./LICENSE) and [`native/core/LICENSE`](./native/core/LICENSE) for the full text of the GNU General Public License v3.0.
 
 - **Upstream XiVPN Repository**: <https://github.com/Exclude0122/xivpn>
   - **Pinned Release Tag**: `v1.11.1`
   - **Pinned Commit**: `eeac17bf12c4a1fbee2980a2cd64fb4f55900c69`
 - **Upstream `libxivpn` Native Core Repository**: <https://github.com/Exclude0122/libxivpn>
   - **Pinned Commit**: `ebf47f43cea3922e8cfab2b85a404e89f7d761c1`
-  - **In-Repository Source Location**: [`native/libxivpn/`](./native/libxivpn/)
-  - **Upstream Attribution & Modification Log**: [`native/libxivpn/UPSTREAM_SOURCE.md`](./native/libxivpn/UPSTREAM_SOURCE.md)
+  - **In-Repository Source Location**: [`native/core/`](./native/core/)
+  - **Upstream Attribution & Modification Log**: [`native/core/SOURCE_NOTICES.md`](./native/core/SOURCE_NOTICES.md)
 
 ## 2. Modifications Made by Vortex VPN to `libxivpn`
 
 1. **In-Tree Source Build to `libvortexcore.so`**:
-   - Integrated `libxivpn` source into `native/libxivpn/` pinned at commit `ebf47f43cea3922e8cfab2b85a404e89f7d761c1`.
+   - Integrated `libxivpn` source into `native/core/` pinned at commit `ebf47f43cea3922e8cfab2b85a404e89f7d761c1`.
    - Replaced external APK binary extraction with direct compilation from Go source via Go `1.26.4` (with `goruntime-boottime-over-monotonic.diff`) and Android NDK `27.0.12077973` into `app/build/generated/jniLibs/<abi>/libvortexcore.so`.
-2. **Process & Log Identifier (`vtx_core`)**:
-   - Updated the Go module name and stderr log prefix from `libxivpn` to `vtx_core` while preserving the existing Unix domain socket IPC protocol (`ping`, `pong`, `protect`, `protect_ack`, `find_process`, `find_process_resp`, `stats`, `stats_resp`, `stop`), `XRAY_TUN_FD` file descriptor transfer, and `config.json` processing.
-3. **Go Source Overlays (`native/libxivpn/overlays/`)**:
+2. **Native process and IPC**:
+   - The native Go module is now `vortexcore`. The app passes the TUN descriptor over [Unix domain socket IPC](./native/core/IPC.md) and streams the configuration to the process over private standard input.
+3. **Go Source Overlays (`native/core/overlays/`)**:
    - Replaced post-build binary byte patching with Go source overlays (`transport_security.go` and `tls_config.go`) for `github.com/xtls/xray-core` so legacy `allowInsecure` configurations and carrier bug-host SNI (`verifyPeerCertByName`) handshakes work cleanly from source.
 
 ## 3. Embedded & Linked Components
