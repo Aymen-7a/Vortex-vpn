@@ -27,6 +27,8 @@ final class TunnelNotice {
                     + "pass(?:word|wd|code)?|pwd|token|secret|cookie|"
                     + "authorization|bearer|otp|(?:api|private|access)[ _-]?key)\\b"
                     + "|(?:اسم\\s*)?المستخدم|كلم[ةه]\\s*(?:ال)?(?:مرور|سر)|الرمز\\s*السري|اليوزر|الباسورد");
+    private static final Pattern SINGLE_VALUE = Pattern.compile("[^\\s:=：]+");
+    private static final Pattern LABEL_END = Pattern.compile("[\\s:=：-]*");
     private static final Pattern KEY_BLOCK = Pattern.compile(
             "(?i)-----\\s*(?:BEGIN|END)|</?(?:auth-user-pass|ca|cert|key|tls-auth|tls-crypt(?:-v2)?)>");
     private static final Pattern OPAQUE = Pattern.compile(
@@ -130,8 +132,12 @@ final class TunnelNotice {
             if (!check.isEmpty()) {
                 var label = ACCOUNT.matcher(check);
                 boolean account = label.find();
-                // Drop the value on the next line too for e.g. "Password:<br>...".
-                boolean valueFollows = account && check.substring(label.end()).matches("[\\s:=：-]*");
+                // A credential can end in a word such as "-pass". Hide that row,
+                // but only let an actual or ambiguous label hide the next row too.
+                boolean knownValue = account && label.start() > 0 && label.end() == check.length()
+                        && secrets.contains(check) && SINGLE_VALUE.matcher(check).matches();
+                boolean valueFollows = account && !knownValue
+                        && LABEL_END.matcher(check).region(label.end(), check.length()).matches();
                 if (!skipValue && !account && !LOG_PREFIX.matcher(check).find()
                         && !OPAQUE.matcher(check).find() && !plain(check).isEmpty()
                         && !containsCredential(check, secrets)) {

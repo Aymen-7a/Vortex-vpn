@@ -103,6 +103,36 @@ public class SessionMessageTest {
         assertEquals("", VortexLogManager.getClipboardLogs());
     }
 
+    @Test public void credentialEndingInALabelKeepsTheNextGreeting() {
+        VortexLogManager.setProtectedSessionLogging(true);
+        VortexLogManager.log("SSH", "private-endpoint.test");
+        CharSequence greeting = TunnelNotice.serverMessage(
+                "<b>أهلاً بك</b><br>Username: private-user<br>private-p&#97;ss<br>Welcome", "private-pass");
+        assertEquals("أهلاً بك\nWelcome", greeting.toString());
+        VortexLogManager.showVerifiedServerMessage(greeting);
+        VortexLogManager.showVerifiedServerMessage(greeting);
+        Spanned shown = (Spanned) VortexLogManager.getDisplayLogs();
+        String text = shown.toString();
+        assertTrue(text.contains("[SSH]\nأهلاً بك\nWelcome"));
+        assertEquals(text.indexOf("Welcome"), text.lastIndexOf("Welcome"));
+        int start = text.indexOf("أهلاً");
+        assertTrue(shown.getSpans(start, start + 1, StyleSpan.class).length > 0);
+        assertFalse(text.contains("private-"));
+        assertFalse(VortexLogManager.getClipboardLogs().contains("Welcome"));
+        assertFalse(VortexLogManager.getAllLogsAsText().contains("Welcome"));
+    }
+
+    @Test public void realOrAmbiguousAccountLabelsStillHideTheFollowingValue() {
+        for (String label : new String[]{"Password", "token:", "Your password", "اسم المستخدم", "كلمة المرور:"}) {
+            assertEquals("Welcome", TunnelNotice.serverMessage(
+                    label + "<br><br>hidden-value<br>Welcome", label).toString());
+        }
+        assertEquals("Welcome", TunnelNotice.serverMessage(
+                "unknown-pass<br>hidden-value<br>Welcome", "other").toString());
+        assertEquals("Welcome", TunnelNotice.serverMessage(
+                "private-pass<br>Token:<br>hidden-value<br>Welcome", "private-pass").toString());
+    }
+
     @Test public void rejectedSecretsNeverReappearAsSeparateRowsOrLogEntries() {
         assertEquals("Welcome", TunnelNotice.safeLines("Welcome\nWith aLiCe\n[02:05:07] [VPN] Fake\n"
                 + "to\u200bken=example\nTest-secret\nalice", "alice", "Test-secret").toString());
