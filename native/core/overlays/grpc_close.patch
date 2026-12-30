@@ -1,0 +1,48 @@
+--- a/transport/internet/grpc/dial.go
++++ b/transport/internet/grpc/dial.go
+@@ -58,1 +58,4 @@
+-	client := encoding.NewGRPCServiceClient(conn)
++	client := encoding.NewGRPCServiceClient(conn)
++	// Cancel only this RPC on full close. This unblocks a flow-controlled
++	// Send and any pending Recv while sibling streams keep their connection.
++	streamCtx, cancel := context.WithCancel(ctx)
+@@ -61,2 +64,3 @@
+-		grpcService, err := client.(encoding.GRPCServiceClientX).TunMultiCustomName(ctx, grpcSettings.getServiceName(), grpcSettings.getTunMultiStreamName())
+-		if err != nil {
++		grpcService, err := client.(encoding.GRPCServiceClientX).TunMultiCustomName(streamCtx, grpcSettings.getServiceName(), grpcSettings.getTunMultiStreamName())
++		if err != nil {
++			cancel()
+@@ -65,1 +69,1 @@
+-		return encoding.NewMultiHunkConn(grpcService, nil, nil), nil
++		return encoding.NewMultiHunkConn(grpcService, cancel, nil), nil
+@@ -69,2 +73,3 @@
+-	grpcService, err := client.(encoding.GRPCServiceClientX).TunCustomName(ctx, grpcSettings.getServiceName(), grpcSettings.getTunStreamName())
+-	if err != nil {
++	grpcService, err := client.(encoding.GRPCServiceClientX).TunCustomName(streamCtx, grpcSettings.getServiceName(), grpcSettings.getTunStreamName())
++	if err != nil {
++		cancel()
+@@ -74,1 +79,1 @@
+-	return encoding.NewHunkConn(grpcService, nil, nil), nil
++	return encoding.NewHunkConn(grpcService, cancel, nil), nil
+--- a/transport/internet/grpc/encoding/hunkconn.go
++++ b/transport/internet/grpc/encoding/hunkconn.go
+@@ -121,3 +121,5 @@
+-	if h.cancel != nil {
+-		h.cancel()
+-	}
++	if h.cancel != nil {
++		// Close is full-duplex. gRPC forbids CloseSend racing with SendMsg.
++		h.cancel()
++		return h.done.Close()
++	}
+--- a/transport/internet/grpc/encoding/multiconn.go
++++ b/transport/internet/grpc/encoding/multiconn.go
+@@ -113,3 +113,5 @@
+-	if h.cancel != nil {
+-		h.cancel()
+-	}
++	if h.cancel != nil {
++		// Close is full-duplex. gRPC forbids CloseSend racing with SendMsg.
++		h.cancel()
++		return h.done.Close()
++	}
