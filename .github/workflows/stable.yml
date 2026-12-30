@@ -1,15 +1,16 @@
-name: Vortex stable Android • signed APK in Actions
+name: Android verification
+run-name: Vortex VPN 1.1
 
 on:
   push:
-    branches: [main]
+    branches: [dev/from-1083]
     paths: ['.github/workflows/stable.yml']
 
 permissions:
   contents: read
 
 concurrency:
-  group: vortex-stable-${{ github.ref }}
+  group: vortex-test-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -26,10 +27,10 @@ jobs:
       github.repository_owner_id == '136937600' &&
       github.actor == 'Aymen-7a' && github.triggering_actor == 'Aymen-7a' &&
       github.event.sender.login == 'Aymen-7a' &&
-      github.ref == 'refs/heads/main' &&
+      github.ref == 'refs/heads/dev/from-1083' &&
       github.event_name == 'push' &&
       !github.event.deleted && !github.event.created && !github.event.forced &&
-      github.event.before == '04d078436abeec8c1aef1db8f230c0986e4af51f' &&
+      github.event.before == '2058e08c63c09997bcd667d762038a4876b35d6b' &&
       github.event.after == github.sha &&
       github.event.head_commit.id == github.sha &&
       startsWith(github.event.head_commit.message, 'artifact-only:')
@@ -44,39 +45,46 @@ jobs:
           fetch-depth: 0
 
       - &source-check
-        name: Verify the reviewed source, both parents and the stable version
+        name: Check reviewed test build and version
         id: reviewed
         shell: bash
         env:
-          SOURCE: 366353e560071fe989e28087d1251ff9b7efaf14
-          PREVIOUS: 90893756a73148b2e88359bf76d9a65aa5895608
+          SOURCE: 9901d008754bb5f7b42f6f43823443037011dbcb
+          EXPECTED_PARENT: 2058e08c63c09997bcd667d762038a4876b35d6b
           CATALOG_BASE: 1f0990da08d2f63b6ddad64fbe8561334fdfec4f
-          EXPECTED_PARENT: 04d078436abeec8c1aef1db8f230c0986e4af51f
-          STABLE_BASE: 04d078436abeec8c1aef1db8f230c0986e4af51f
         run: |
           set -euo pipefail
-          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
-          [[ "$(git log -1 --format=%P HEAD)" == "$EXPECTED_PARENT $SOURCE" ]]
-          [[ "$(git log -1 --format=%P "$SOURCE")" == "$PREVIOUS" ]]
-          [[ "$(git rev-parse "$SOURCE^{tree}")" == "5c5eb60a44f69e1b8808dd267ca33cd949fa4a73" ]]
-          [[ "$(git rev-parse "$PREVIOUS^{tree}")" == "fef1d7154f1c1016ed8b747824d8a3ead2c1ac7e" ]]
-          git diff --quiet "$SOURCE" HEAD -- . \
-            ':!.github/workflows/release.yml' ':!.github/workflows/verify-integrated.yml' ':!.github/workflows/stable.yml'
-          git diff --quiet "$EXPECTED_PARENT" HEAD -- .github/workflows/release.yml .github/workflows/verify-integrated.yml
-          git diff --name-only --no-renames "$PREVIOUS" "$SOURCE" | LC_ALL=C sort > "$RUNNER_TEMP/reviewed.paths"
-          [[ "$(wc -l < "$RUNNER_TEMP/reviewed.paths")" == 27 ]]
-          printf '%s  %s\n' 'ff3840cf4918517580502ff7b9aac83df0a6e660bfb23b1a52c3c524eaae7393' "$RUNNER_TEMP/reviewed.paths" | sha256sum --check
+          [[ "$GITHUB_REF" == "refs/heads/dev/from-1083" && "$GITHUB_EVENT_NAME" == push ]]
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" && "$(git log -1 --format=%P HEAD)" == "$SOURCE" ]]
+          git merge-base --is-ancestor "$EXPECTED_PARENT" "$SOURCE"
+          [[ "$(git rev-list --count "$EXPECTED_PARENT..$SOURCE")" == 1 ]]
+          [[ "$(git rev-parse "$SOURCE^{tree}")" == "2c78330ca38506ccdf517ad01245441e05f13452" ]]
+          [[ "$(git rev-parse "$EXPECTED_PARENT^{tree}")" == "fd1103dc70d1639e2b684a130fa8ea7865a5be25" ]]
+          git diff --quiet "$SOURCE" HEAD -- . ':!.github/workflows/stable.yml'
+          git diff --name-only --no-renames "$EXPECTED_PARENT" "$SOURCE" | LC_ALL=C sort > "$RUNNER_TEMP/reviewed.paths"
+          [[ "$(wc -l < "$RUNNER_TEMP/reviewed.paths")" == 28 ]]
+          printf '%s  %s\n' '90b68f6b9f40c6609d8043e6228f9d712474d11d567ec6e7dbbe0419afdd7bd5' "$RUNNER_TEMP/reviewed.paths" | sha256sum --check
           [[ "$(git rev-parse "$SOURCE:native/hev-socks5-tunnel")" == "b6a06542a08ab274074513228b8cb59bb03411eb" ]]
           [[ "$(awk '$1 == "." { print $3 }' native/core/hev/sources.lock)" == "$(git rev-parse "$SOURCE:native/hev-socks5-tunnel")" ]]
-          # Only reviewed main updates that change this pinned workflow advance the release number.
-          # The same commit always gets the same number, including a retry of a failed job.
-          git merge-base --is-ancestor "$STABLE_BASE" "$EXPECTED_PARENT"
-          version="$(git rev-list --first-parent --count "$STABLE_BASE..HEAD" -- .github/workflows/stable.yml)"
-          previous="$(git rev-list --first-parent --count "$STABLE_BASE..$EXPECTED_PARENT" -- .github/workflows/stable.yml)"
-          (( version == previous + 1 && version > 0 && version <= 2100000000 ))
-          printf 'VORTEX_VERSION_CODE=%s\n' "$version" >> "$GITHUB_ENV"
-          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
-          printf 'Verified stable version %s (%s)\n' "$version" "$version"
+
+          # Only approved test builds advance the minor number. Re-running this SHA keeps its version.
+          stable="$(git describe --first-parent --tags --match 'build-[0-9]*' --abbrev=0 "$EXPECTED_PARENT")"
+          [[ "$stable" == build-1 && "$(git rev-parse "$stable^{commit}")" == "5c7eb8b14b20a054296818de15b8e983ff9719b2" ]]
+          major="${stable#build-}"
+          previous="$(git show "$EXPECTED_PARENT:gradle.properties" | sed -n 's/^vortexVersion=//p')"
+          minor=1
+          if [[ "$previous" == "$major".* ]]; then
+            [[ "${previous#*.}" =~ ^[1-9][0-9]{0,3}$ ]]
+            minor="$((${previous#*.} + 1))"
+          fi
+          (( minor < 10000 ))
+          name="$major.$minor"
+          code="$((major * 10000 + minor))"
+          [[ "$(sed -n 's/^vortexVersion=//p' gradle.properties)" == "$name" ]]
+          [[ "$name" == '1.1' && "$code" == '10001' ]]
+          printf 'VORTEX_VERSION_NAME=%s\nVORTEX_VERSION_CODE=%s\n' "$name" "$code" >> "$GITHUB_ENV"
+          printf 'name=%s\ncode=%s\n' "$name" "$code" >> "$GITHUB_OUTPUT"
+          printf 'Vortex VPN %s (%s), Android versionCode %s\n' "$name" "$name" "$code"
           echo '01603ff4950fe3355ddbdf7e98414bb3e025842c3d25c93485e69fbac293532a  gradle/libs.versions.toml' | sha256sum --check
           git show "$CATALOG_BASE:gradle/libs.versions.toml" | sed 's/^googleDevtoolsKsp = "2.3.5"$/googleDevtoolsKsp = "2.3.6"/' | cmp - gradle/libs.versions.toml
           [[ "$(git rev-parse "$CATALOG_BASE^{tree}")" == "f8db9139f12db34c4a5f0487054a98a4c68eae3c" ]]
@@ -566,14 +574,16 @@ jobs:
               "separateNamesAndAlpnSurviveEditorRoundTrip",
               "installedHevRoutesLocalDnsAndCountsBothDirections",
               "stopOnMainRetiresReusableTlsHeartbeat",
+              "destroyDoesNotWaitForStalledWorker",
               "payloadSplitAndMuxNeverEnableCertificateBypass",
               "noteAndSingleNameSurviveEditorRecreation",
               "connectionControlFollowsVerifiedStatusAndDisablesWhileStopping",
               "sshGreetingIsInlineOnceAndCopiesAsSafeText",
+              "lockedProfileShowsOneFormattedGreetingOnlyOnScreen",
           }
           observed = set(re.findall(r"^INSTRUMENTATION_STATUS: test=(\w+)\s*$", data, re.M))
-          if (observed != expected or codes.count("0") != 21 or any(s.startswith("-") for s in codes)
-              or "OK (21 tests)" not in data or "INSTRUMENTATION_CODE: -1" not in data):
+          if (observed != expected or codes.count("0") != len(expected) or any(s.startswith("-") for s in codes)
+              or f"OK ({len(expected)} tests)" not in data or "INSTRUMENTATION_CODE: -1" not in data):
               sys.exit("Android tests failed, skipped or incomplete")
           PY
 
@@ -677,7 +687,7 @@ jobs:
           fi
 
       - &results
-        name: Require all 252 JVM tests and all 21 suites, including interoperability
+        name: Require all 272 JVM tests and all 23 suites, including interoperability
         if: ${{ !cancelled() && (steps.build.outcome == 'success' || hashFiles('app/build/test-results/testDebugUnitTest/TEST-*.xml') != '') }}
         shell: python
         run: |
@@ -702,7 +712,7 @@ jobs:
               "com.github.vortexvpn.OpenVpnTcpIntegrationTest": 9,
               "com.github.vortexvpn.OpenVpnVerifierIntegrationTest": 1,
               "com.github.vortexvpn.ProtocolImportTest": 7,
-              "com.github.vortexvpn.SshPayloadIntegrationTest": 8,
+              "com.github.vortexvpn.SshPayloadIntegrationTest": 10,
               "com.github.vortexvpn.TunnelEngineOverhaulTest": 39,
               "com.github.vortexvpn.TunnelWorkerPoolTest": 1,
               "com.github.vortexvpn.UniversalShareBackupTest": 22,
@@ -715,13 +725,15 @@ jobs:
               "com.github.vortexvpn.ui.proxy.PayloadModeControlTest": 21,
               "com.github.vortexvpn.database.ProfileStorageTest": 7,
               "com.github.vortexvpn.service.ProfileNotesTest": 5,
-              "com.github.vortexvpn.tunnel.SessionMessageTest": 11,
+              "com.github.vortexvpn.tunnel.SessionMessageTest": 13,
               "com.github.vortexvpn.ui.AppLanguageTest": 2,
               "com.github.vortexvpn.ui.home.ProfileBrowserTest": 8,
               "com.github.vortexvpn.ui.proxy.ProfilePresentationTest": 8,
+              "com.github.vortexvpn.service.ReconnectPeerTest": 1,
+              "com.github.vortexvpn.service.ReconnectPolicyTest": 15,
           }
           actual = {ET.parse(p).getroot().get("name"):len(ET.parse(p).getroot().findall("testcase")) for p in results}
-          if totals != [252,0,0,0] or len(results) != 21 or actual != expected:
+          if totals != [272,0,0,0] or len(results) != 23 or actual != expected:
               sys.exit("JVM suite incomplete or unsuccessful")
           editor_results = [ET.parse(p).getroot() for p in results
                             if ET.parse(p).getroot().get("name") == "com.github.vortexvpn.ui.proxy.PayloadModeControlTest"]
@@ -744,7 +756,7 @@ jobs:
           print("Confirmed all nine previous editor failures now pass")
 
   signed:
-    name: Owner-signed stable APK retained only in Actions
+    name: Sign the approved test APK
     needs: [engine, jvm, instrumentation]
     if: >-
       success() &&
@@ -753,41 +765,37 @@ jobs:
       github.repository_owner_id == '136937600' &&
       github.actor == 'Aymen-7a' && github.triggering_actor == 'Aymen-7a' &&
       github.event.sender.login == 'Aymen-7a' &&
-      github.ref == 'refs/heads/main' && github.event_name == 'push' &&
+      github.ref == 'refs/heads/dev/from-1083' && github.event_name == 'push' &&
       !github.event.deleted && !github.event.created && !github.event.forced &&
       startsWith(github.event.head_commit.message, 'artifact-only:') &&
-      github.event.before == '04d078436abeec8c1aef1db8f230c0986e4af51f' && github.event.after == github.sha &&
+      github.event.before == '2058e08c63c09997bcd667d762038a4876b35d6b' && github.event.after == github.sha &&
       github.event.head_commit.id == github.sha
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
       SIGNER_SHA256: '9b875f193f521cc06cb0fa72d74c853f11086a911dfcb5150de03c19a6f20778'
     outputs:
-      version: ${{ steps.reviewed.outputs.version }}
+      name: ${{ steps.reviewed.outputs.name }}
+      code: ${{ steps.reviewed.outputs.code }}
       artifact_id: ${{ steps.official_artifact.outputs.artifact-id }}
     steps:
       - *checkout
       - *source-check
-      - name: Verify owner push and unchanged project from the pinned source commit
+      - name: Confirm the approved test branch before signing
         shell: bash
         env:
-          EXPECTED_PARENT: 04d078436abeec8c1aef1db8f230c0986e4af51f
-          SOURCE: 366353e560071fe989e28087d1251ff9b7efaf14
+          SOURCE: 9901d008754bb5f7b42f6f43823443037011dbcb
         run: |
           set -euo pipefail
           [[ "$GITHUB_REPOSITORY" == "Aymen-7a/Vortex-vpn" && "$GITHUB_REPOSITORY_ID" == 1439484310 ]]
           [[ "$GITHUB_ACTOR" == "Aymen-7a" && "$GITHUB_TRIGGERING_ACTOR" == "Aymen-7a" ]]
-          [[ "$GITHUB_REF" == "refs/heads/main" && "$GITHUB_EVENT_NAME" == push ]]
+          [[ "$GITHUB_REF" == "refs/heads/dev/from-1083" && "$GITHUB_EVENT_NAME" == push ]]
           [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
-          [[ "$(git log -1 --format=%P HEAD)" == "$EXPECTED_PARENT $SOURCE" ]]
-          git diff --quiet "$SOURCE" HEAD -- . \
-            ':!.github/workflows/release.yml' ':!.github/workflows/verify-integrated.yml' ':!.github/workflows/stable.yml'
+          [[ "$(git log -1 --format=%P HEAD)" == "$SOURCE" ]]
+          git diff --quiet "$SOURCE" HEAD -- . ':!.github/workflows/stable.yml'
           git diff --exit-code --quiet HEAD --
-          [[ "$VORTEX_VERSION_CODE" =~ ^[1-9][0-9]*$ ]]
-          if [[ "$EXPECTED_PARENT" == 04d078436abeec8c1aef1db8f230c0986e4af51f ]]; then
-            [[ "$VORTEX_VERSION_CODE" == 1 ]]
-          fi
-          printf 'Verified reviewed parent %s and exact signing candidate %s\n' "$EXPECTED_PARENT" "$GITHUB_SHA"
+          [[ "$VORTEX_VERSION_NAME" == '1.1' && "$VORTEX_VERSION_CODE" == '10001' ]]
+          printf 'Verified test source %s on %s\n' "$SOURCE" "$GITHUB_SHA"
 
       - *java
       - *sdk
@@ -832,7 +840,7 @@ jobs:
           VORTEX_BUILD_SECRET_HEX: ${{ secrets.VORTEX_BUILD_SECRET_HEX }}
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF" == "refs/heads/main" && "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$GITHUB_REF" == "refs/heads/dev/from-1083" && "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
           git diff --exit-code --quiet HEAD --
           [[ -n "$SIGNING_KEY_BASE64" && -n "$STORE_PASSWORD" && -n "$KEY_PASSWORD" ]] || {
             echo "::error::Existing signing credentials are required"; exit 1;
@@ -884,14 +892,17 @@ jobs:
             "$RUNNER_TEMP/verification" | tr -d ':' | tr '[:upper:]' '[:lower:]' | sort -u)"
           [[ "$digests" == "$SIGNER_SHA256" ]] || { echo "::error::APK certificate mismatch"; exit 1; }
           "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging"
-          grep -F "package: name='com.github.vortexvpn' versionCode='$VORTEX_VERSION_CODE' versionName='$VORTEX_VERSION_CODE'" "$RUNNER_TEMP/badging"
+          grep -F "package: name='com.github.vortexvpn' versionCode='$VORTEX_VERSION_CODE' versionName='$VORTEX_VERSION_NAME'" "$RUNNER_TEMP/badging"
           grep -Fx "sdkVersion:'28'" "$RUNNER_TEMP/badging"
           grep -Fx "targetSdkVersion:'36'" "$RUNNER_TEMP/badging"
           if grep -Fq 'application-debuggable' "$RUNNER_TEMP/badging"; then exit 1; fi
           python3 - "$apk" <<'PY'
-          import sys, zipfile, struct
+          import os, sys, zipfile, struct
           with zipfile.ZipFile(sys.argv[1]) as z:
               assert z.testzip() is None
+              name = os.environ["VORTEX_VERSION_NAME"]
+              label = f"{name} ({name})".encode()
+              assert any(label in z.read(n) for n in z.namelist() if n.startswith('classes') and n.endswith('.dex'))
               paths = set(z.namelist())
               assert len(paths) == len(z.infolist()) and {"classes.dex","AndroidManifest.xml","resources.arsc"} <= paths
               assert not any(n.lower().endswith((".jks",".keystore",".p12",".key",".ovpn",".log",".env")) for n in paths)
@@ -916,7 +927,7 @@ jobs:
         id: official_artifact
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: Vortex-VPN-${{ env.VORTEX_VERSION_CODE }}-${{ github.sha }}
+          name: Vortex-VPN-${{ env.VORTEX_VERSION_NAME }}-${{ github.sha }}
           path: |
             ${{ runner.temp }}/verified/Vortex-VPN.apk
             ${{ runner.temp }}/verified/SHA256SUMS.txt
@@ -925,21 +936,22 @@ jobs:
           retention-days: 7
 
   install:
-    name: Verify Android 35 clean installation of the owner-signed APK
+    name: Android 35 installation and upgrade
     needs: [signed]
     if: >-
       success() && needs.signed.result == 'success' &&
       github.repository == 'Aymen-7a/Vortex-vpn' &&
-      github.ref == 'refs/heads/main' && github.event_name == 'push' &&
+      github.ref == 'refs/heads/dev/from-1083' && github.event_name == 'push' &&
       startsWith(github.event.head_commit.message, 'artifact-only:') &&
-      github.event.before == '04d078436abeec8c1aef1db8f230c0986e4af51f' && github.event.after == github.sha &&
+      github.event.before == '2058e08c63c09997bcd667d762038a4876b35d6b' && github.event.after == github.sha &&
       needs.signed.outputs.artifact_id != ''
     permissions:
       actions: read
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      VORTEX_VERSION_CODE: ${{ needs.signed.outputs.version }}
+      VORTEX_VERSION_NAME: ${{ needs.signed.outputs.name }}
+      VORTEX_VERSION_CODE: ${{ needs.signed.outputs.code }}
       SIGNER_SHA256: '9b875f193f521cc06cb0fa72d74c853f11086a911dfcb5150de03c19a6f20778'
     steps:
       - name: Fetch the exact newly signed artifact from this run only
@@ -949,7 +961,7 @@ jobs:
           repository: Aymen-7a/Vortex-vpn
           run-id: ${{ github.run_id }}
           artifact-ids: ${{ needs.signed.outputs.artifact_id }}
-          path: ${{ runner.temp }}/vortex-stable
+          path: ${{ runner.temp }}/vortex-test
           digest-mismatch: error
 
       - *java
@@ -959,11 +971,11 @@ jobs:
           set -euo pipefail
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'build-tools;36.0.0' platform-tools
 
-      - name: Confirm the exact artifact, package, stable version and signing certificate
+      - name: Verify the APK identity and test version
         shell: bash
         run: |
           set -euo pipefail
-          cd "$RUNNER_TEMP/vortex-stable"
+          cd "$RUNNER_TEMP/vortex-test"
           test "$(find . -type f | wc -l)" = 2
           [[ "$(wc -l < SHA256SUMS.txt)" == 1 ]]
           grep -Ex '[0-9a-f]{64}  Vortex-VPN\.apk' SHA256SUMS.txt
@@ -974,27 +986,56 @@ jobs:
           grep -Fx "Signer #1 certificate SHA-256 digest: $SIGNER_SHA256" "$RUNNER_TEMP/actual-signer"
           grep -Fx 'Verified using v2 scheme (APK Signature Scheme v2): true' "$RUNNER_TEMP/actual-signer"
           "$tools/aapt" dump badging Vortex-VPN.apk > "$RUNNER_TEMP/actual-package"
-          grep -F "package: name='com.github.vortexvpn' versionCode='$VORTEX_VERSION_CODE' versionName='$VORTEX_VERSION_CODE'" "$RUNNER_TEMP/actual-package"
+          grep -F "package: name='com.github.vortexvpn' versionCode='$VORTEX_VERSION_CODE' versionName='$VORTEX_VERSION_NAME'" "$RUNNER_TEMP/actual-package"
           if grep -Fq 'application-debuggable' "$RUNNER_TEMP/actual-package"; then exit 1; fi
 
+      - name: Verify the original signed Vortex VPN 1
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --max-time 300 \
+            https://github.com/Aymen-7a/Vortex-vpn/releases/download/build-1/Vortex-VPN.apk -o previous.apk
+          echo '49996938eec6777b60364abdc0c015c8dc261e5c039a4f9eabfdd085c762ef07  previous.apk' | sha256sum -c -
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          "$tools/apksigner" verify --print-certs previous.apk > previous.signer
+          grep -Fx "Signer #1 certificate SHA-256 digest: $SIGNER_SHA256" previous.signer
+          "$tools/aapt" dump badging previous.apk > previous.badging
+          grep -F "package: name='com.github.vortexvpn' versionCode='1' versionName='1'" previous.badging
+
       - *emulator
-      - name: Install on a clean emulator and launch the signed application
+      - name: Check clean install and in-place update from 1
         shell: bash
         run: |
           set -euo pipefail
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
           pkg=com.github.vortexvpn
-          apk="$RUNNER_TEMP/vortex-stable/Vortex-VPN.apk"
+          apk="$RUNNER_TEMP/vortex-test/Vortex-VPN.apk"
           test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = 35
           if adb shell pm path "$pkg" | grep -q '^package:'; then
             echo "::error::The emulator already contains the package"; exit 1
           fi
+          check_install() {
+            local expected="$1" row
+            row="$(adb shell pm list packages -U --show-versioncode "$pkg" | tr -d '\r' | grep -E '^package:com\.github\.vortexvpn([[:space:]]|$)')"
+            [[ "$row" != *$'\n'* && "$row" =~ (^|[[:space:]])versionCode:($expected)([[:space:]]|$) ]]
+            [[ "$row" =~ (^|[[:space:]])uid:([0-9]+)([[:space:]]|$) ]]
+            installed_uid="${BASH_REMATCH[2]}"
+            timeout 90 adb shell am start -W -n "$pkg/.ui.home.MainActivity" > "$RUNNER_TEMP/launch.txt"
+            tr -d '\r' < "$RUNNER_TEMP/launch.txt" | grep -Fx 'Status: ok'
+            adb shell pidof "$pkg" | grep -Eq '^[0-9]+'
+          }
           timeout 240 adb install "$apk"
-          rows="$(adb shell pm list packages -U --show-versioncode "$pkg" | tr -d '\r')"
-          row="$(printf '%s\n' "$rows" | grep -E '^package:com\.github\.vortexvpn([[:space:]]|$)')"
-          [[ "$row" != *$'\n'* && "$row" =~ (^|[[:space:]])versionCode:($VORTEX_VERSION_CODE)([[:space:]]|$) ]]
-          [[ "$row" =~ (^|[[:space:]])uid:([0-9]+)([[:space:]]|$) ]]
-          timeout 90 adb shell am start -W -n "$pkg/.ui.home.MainActivity" > "$RUNNER_TEMP/launch.txt"
-          tr -d '\r' < "$RUNNER_TEMP/launch.txt" | grep -Fx 'Status: ok'
-          adb shell pidof "$pkg" | grep -Eq '^[0-9]+'
-          printf 'Android 35 installed and launched %s version %s (%s) on a clean emulator.\n' "$pkg" "$VORTEX_VERSION_CODE" "$VORTEX_VERSION_CODE" | tee -a "$GITHUB_STEP_SUMMARY"
+          check_install "$VORTEX_VERSION_CODE"
+          timeout 90 adb uninstall "$pkg" | grep -F Success
+          timeout 240 adb install "$RUNNER_TEMP/previous.apk"
+          adb shell pm grant "$pkg" android.permission.POST_NOTIFICATIONS
+          check_install 1
+          previous_uid="$installed_uid"
+          timeout 240 adb install -r "$apk"
+          check_install "$VORTEX_VERSION_CODE"
+          [[ "$installed_uid" == "$previous_uid" ]]
+          adb shell dumpsys package "$pkg" > "$RUNNER_TEMP/current.package"
+          grep -F 'android.permission.POST_NOTIFICATIONS: granted=true' "$RUNNER_TEMP/current.package"
+          printf 'Android 35: clean installation and upgrade from 1 to %s (%s) passed. UID and notification permission retained.\n' \
+            "$VORTEX_VERSION_NAME" "$VORTEX_VERSION_NAME" | tee -a "$GITHUB_STEP_SUMMARY"
