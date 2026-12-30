@@ -30,7 +30,7 @@ jobs:
       github.ref == 'refs/heads/dev/from-1083' &&
       github.event_name == 'push' &&
       !github.event.deleted && !github.event.created && !github.event.forced &&
-      github.event.before == '2058e08c63c09997bcd667d762038a4876b35d6b' &&
+      github.event.before == '0bddd0043defa9a147c4603dbea5120980539fe1' &&
       github.event.after == github.sha &&
       github.event.head_commit.id == github.sha &&
       startsWith(github.event.head_commit.message, 'artifact-only:')
@@ -49,29 +49,32 @@ jobs:
         id: reviewed
         shell: bash
         env:
-          SOURCE: 9901d008754bb5f7b42f6f43823443037011dbcb
-          EXPECTED_PARENT: 2058e08c63c09997bcd667d762038a4876b35d6b
+          SOURCE: 0220d6204177e9e469d5e1f179687d530991c507
+          EXPECTED_PARENT: 0bddd0043defa9a147c4603dbea5120980539fe1
+          CANDIDATE_BASE: 2058e08c63c09997bcd667d762038a4876b35d6b
           CATALOG_BASE: 1f0990da08d2f63b6ddad64fbe8561334fdfec4f
         run: |
           set -euo pipefail
           [[ "$GITHUB_REF" == "refs/heads/dev/from-1083" && "$GITHUB_EVENT_NAME" == push ]]
           [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" && "$(git log -1 --format=%P HEAD)" == "$SOURCE" ]]
           git merge-base --is-ancestor "$EXPECTED_PARENT" "$SOURCE"
-          [[ "$(git rev-list --count "$EXPECTED_PARENT..$SOURCE")" == 1 ]]
-          [[ "$(git rev-parse "$SOURCE^{tree}")" == "2c78330ca38506ccdf517ad01245441e05f13452" ]]
-          [[ "$(git rev-parse "$EXPECTED_PARENT^{tree}")" == "fd1103dc70d1639e2b684a130fa8ea7865a5be25" ]]
+          [[ "$(git rev-list --count "$EXPECTED_PARENT..$SOURCE")" == 3 ]]
+          [[ "$(git rev-parse "$SOURCE^{tree}")" == "354c3ca8634b13834a39ab955d1c8aebdee5bce9" ]]
+          [[ "$(git rev-parse "$EXPECTED_PARENT^{tree}")" == "dd648f4af8cf72e61ce07b75b9916fd20bd06d24" ]]
           git diff --quiet "$SOURCE" HEAD -- . ':!.github/workflows/stable.yml'
           git diff --name-only --no-renames "$EXPECTED_PARENT" "$SOURCE" | LC_ALL=C sort > "$RUNNER_TEMP/reviewed.paths"
-          [[ "$(wc -l < "$RUNNER_TEMP/reviewed.paths")" == 28 ]]
-          printf '%s  %s\n' '90b68f6b9f40c6609d8043e6228f9d712474d11d567ec6e7dbbe0419afdd7bd5' "$RUNNER_TEMP/reviewed.paths" | sha256sum --check
+          [[ "$(wc -l < "$RUNNER_TEMP/reviewed.paths")" == 8 ]]
+          printf '%s  %s\n' 'f7d68850aec052bb7adce01714fcb36f0bc20260dd92dee82ccddaed04af1f96' "$RUNNER_TEMP/reviewed.paths" | sha256sum --check
           [[ "$(git rev-parse "$SOURCE:native/hev-socks5-tunnel")" == "b6a06542a08ab274074513228b8cb59bb03411eb" ]]
           [[ "$(awk '$1 == "." { print $3 }' native/core/hev/sources.lock)" == "$(git rev-parse "$SOURCE:native/hev-socks5-tunnel")" ]]
 
-          # Only approved test builds advance the minor number. Re-running this SHA keeps its version.
+          # Count from the previous delivered build. An unsigned, cancelled attempt
+          # of this same candidate does not consume another version number.
+          git merge-base --is-ancestor "$CANDIDATE_BASE" "$EXPECTED_PARENT"
           stable="$(git describe --first-parent --tags --match 'build-[0-9]*' --abbrev=0 "$EXPECTED_PARENT")"
           [[ "$stable" == build-1 && "$(git rev-parse "$stable^{commit}")" == "5c7eb8b14b20a054296818de15b8e983ff9719b2" ]]
           major="${stable#build-}"
-          previous="$(git show "$EXPECTED_PARENT:gradle.properties" | sed -n 's/^vortexVersion=//p')"
+          previous="$(git show "$CANDIDATE_BASE:gradle.properties" | sed -n 's/^vortexVersion=//p')"
           minor=1
           if [[ "$previous" == "$major".* ]]; then
             [[ "${previous#*.}" =~ ^[1-9][0-9]{0,3}$ ]]
@@ -189,11 +192,16 @@ jobs:
           passed = re.findall(r"^--- PASS: (Test\w+) ", log, re.M)
           required = {"TestZeroWindowACK"}
           for f in [*pathlib.Path('native/core').glob('*_test.go'), *pathlib.Path('native/core/openvpn').glob('*_test.go'),
-                    *pathlib.Path('native/core/hev').glob('*_test.go'), *pathlib.Path('native/core/overlays/xhttp').glob('*_test.go')]:
+                    *pathlib.Path('native/core/hev').glob('*_test.go'), *pathlib.Path('native/core/overlays/xhttp').glob('*_test.go'),
+                    *pathlib.Path('native/core/overlays/xhttp').glob('*_test.go.in')]:
               if f.name != "openvpn_soak_test.go":
                   required.update(re.findall(r"^func (Test\w+)\(t \*testing.T\)", f.read_text(), re.M))
-          assert len(passed) == 37 and required == set(passed), sorted(required - set(passed))
+          assert len(passed) == 44 and required == set(passed), sorted(required - set(passed))
           assert not re.search(r"--- (?:FAIL|SKIP):", log)
+          for mode in ("single", "multi"):
+              assert "--- PASS: TestGRPCStreamClose/" + mode + " " in log
+          for size in ("8117", "8118", "8119", "8192", "32771", "flush_failure"):
+              assert "--- PASS: TestBufferedHandshakeWrite/" + size + " " in log
           for proto in ("tcp","udp"):
               assert "--- PASS: TestOpenVPNDataChannel/" + proto + " " in log
               assert "--- PASS: TestOpenVPNBulkRoundTrip/" + proto + " " in log
@@ -768,7 +776,7 @@ jobs:
       github.ref == 'refs/heads/dev/from-1083' && github.event_name == 'push' &&
       !github.event.deleted && !github.event.created && !github.event.forced &&
       startsWith(github.event.head_commit.message, 'artifact-only:') &&
-      github.event.before == '2058e08c63c09997bcd667d762038a4876b35d6b' && github.event.after == github.sha &&
+      github.event.before == '0bddd0043defa9a147c4603dbea5120980539fe1' && github.event.after == github.sha &&
       github.event.head_commit.id == github.sha
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -784,7 +792,7 @@ jobs:
       - name: Confirm the approved test branch before signing
         shell: bash
         env:
-          SOURCE: 9901d008754bb5f7b42f6f43823443037011dbcb
+          SOURCE: 0220d6204177e9e469d5e1f179687d530991c507
         run: |
           set -euo pipefail
           [[ "$GITHUB_REPOSITORY" == "Aymen-7a/Vortex-vpn" && "$GITHUB_REPOSITORY_ID" == 1439484310 ]]
@@ -943,7 +951,7 @@ jobs:
       github.repository == 'Aymen-7a/Vortex-vpn' &&
       github.ref == 'refs/heads/dev/from-1083' && github.event_name == 'push' &&
       startsWith(github.event.head_commit.message, 'artifact-only:') &&
-      github.event.before == '2058e08c63c09997bcd667d762038a4876b35d6b' && github.event.after == github.sha &&
+      github.event.before == '0bddd0043defa9a147c4603dbea5120980539fe1' && github.event.after == github.sha &&
       needs.signed.outputs.artifact_id != ''
     permissions:
       actions: read
