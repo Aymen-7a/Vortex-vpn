@@ -41,6 +41,8 @@ public class VortexTunnelSettings {
     // Runtime only, for a native TLS layer delegated to the Java TCP relay.
     // The listener's HTTP preface always negotiates its own ALPN separately.
     public transient String[] streamAlpn;
+    // The .ovpn file owns these CONNECT options. Never serialize them separately.
+    public transient OpenVpnHttpProxy openVpnHttpProxy;
 
     @Expose
     public boolean allowInsecure = true;

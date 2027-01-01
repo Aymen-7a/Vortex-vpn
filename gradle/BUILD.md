@@ -6,12 +6,15 @@ Use Linux x86-64, JDK 21 and the [native build prerequisites](../native/core/REA
 
 The test branch `dev/from-1083` uses `vortexVersion` in `gradle.properties`. Increment the last number for each reviewed test build. A retry of the same build keeps its number. The signed test APK stays in Actions. Stable releases on `main` take the next whole number from the last published `build-N` tag.
 
-| Channel | App label | Android versionCode |
+Use the version name alone in the interface and reports. Android needs a separate integer for update ordering.
+
+| Channel | Version name | Android versionCode |
 | --- | --- | ---: |
-| Original release | 1 (1) | 1 |
-| Test | 1.1 (1.1) | 10001 |
-| Next test | 1.2 (1.2) | 10002 |
-| Next stable | 2 (2) | 20000 |
+| Original release | 1 | 1 |
+| Previous test | 1.1 | 10001 |
+| Current test | 1.2 | 10002 |
+| Next test | 1.3 | 10003 |
+| Next stable | 2 | 20000 |
 
 Both channels use the same application ID and signing certificate. A test APK updates the installed app in place. Android blocks a downgrade to the older stable APK. Uninstalling clears local data, including locked profiles.
 

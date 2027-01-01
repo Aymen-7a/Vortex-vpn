@@ -16,6 +16,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.annotation.Config;
+import org.robolectric.annotation.ConscryptMode;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
@@ -35,6 +36,23 @@ public class OpenVpnTcpIntegrationTest {
     @Test public void standalonePayload() throws Exception { exercise("proxy-payload"); }
     @Test public void standalonePayloadTls() throws Exception { exercise("proxy-payload-tls"); }
     @Test public void explicitConnectThenPayloadTls() throws Exception { exercise("connect-payload-tls"); }
+    @Test public void rawUpgradeViaProxy() throws Exception { exercise("proxy-upgrade"); }
+    // The desktop Conscrypt shim drops SSLParameters ALPN. Use JSSE for
+    // the peer that requires both SNI and an actual HTTP/1.1 negotiation.
+    @ConscryptMode(ConscryptMode.Mode.OFF)
+    @Test public void rawUpgradeInsideTls() throws Exception { exercise("proxy-upgrade-tls"); }
+    @ConscryptMode(ConscryptMode.Mode.OFF)
+    @Test public void secondHeaderOnlyAfterCompleteReplyInsideTls() throws Exception { exercise("proxy-upgrade-staged-tls"); }
+    @Test public void upgradeEndsPayloadAtFirstHeader() throws Exception { exercise("proxy-upgrade-multi"); }
+    @Test public void websocketGateway() throws Exception { exercise("proxy-rfc6455"); }
+    @ConscryptMode(ConscryptMode.Mode.OFF)
+    @Test public void websocketGatewayInsideTls() throws Exception { exercise("proxy-rfc6455-tls"); }
+    @Test public void explicitConnectToSameEndpointBeforeTls() throws Exception { exercise("connect-same-tls"); }
+    @Test public void encryptedProxyConnect() throws Exception { exercise("connect-https"); }
+    @Test public void encryptedProxyPayload() throws Exception { exercise("proxy-upgrade-https"); }
+    @Test public void encryptedProxyBeforeServerTls() throws Exception { exercise("connect-https-tls"); }
+    @Test public void silentGatewayAfterUpgradeNeverAuthenticates() throws Exception { exercise("proxy-upgrade-silent"); }
+    @Test public void wrongServiceAfterUpgradeNeverAuthenticates() throws Exception { exercise("proxy-upgrade-wrong"); }
 
     private static void exercise(String mode) throws Exception {
         String peer = System.getenv("VORTEX_INTEROP_PEER");
@@ -59,17 +77,33 @@ public class OpenVpnTcpIntegrationTest {
             input.username = info.get("user").getAsString();
             input.password = info.get("pass").getAsString();
             VortexTunnelSettings vt = new VortexTunnelSettings();
-            vt.usePayload = mode.contains("payload");
+            vt.usePayload = mode.contains("payload") || mode.contains("upgrade") || mode.contains("rfc6455");
             vt.useTls = mode.contains("tls");
             vt.allowInsecure = false;
             vt.sni = "server.test";
             vt.useProxy = mode.contains("proxy") || mode.contains("connect");
-            if (vt.usePayload) {
+            if (mode.contains("payload")) {
                 vt.payloadMode = VortexTunnelSettings.PAYLOAD_MODE_ACCEPT_PAYLOADS;
                 vt.customPayload = "GET /prelude HTTP/1.1[crlf]Host: outer.test[crlf][crlf]";
+            } else if (vt.usePayload) {
+                String path = vt.useTls ? "/tunnel" : "/openvpn-test-stream";
+                vt.customPayload = "GET " + path + " HTTP/1.1[crlf]Host: outer.test[crlf]"
+                        + "Upgrade: websocket[crlf]Connection: Upgrade[crlf]"
+                        + (mode.contains("rfc6455")
+                            ? "Sec-WebSocket-Key: [ws_key][crlf]Sec-WebSocket-Version: 13[crlf]" : "")
+                        + "[crlf]";
+                if (mode.contains("multi")) {
+                    vt.customPayload += "GET /unused HTTP/1.1[crlf]Host: [host][crlf][crlf]";
+                }
+                if (mode.contains("staged")) {
+                    vt.customPayload = "GET /status HTTP/1.1[crlf]Host: outer.test[crlf][crlf][split]"
+                            + vt.customPayload;
+                }
             }
             if (vt.useProxy) {
-                vt.remoteProxy = (mode.contains("connect") ? "http://" : "") + "127.0.0.1:" + front;
+                String scheme = mode.contains("https") ? "https://" : mode.contains("connect") ? "http://" : "";
+                vt.remoteProxy = scheme + "127.0.0.1:" + front;
+                if (mode.contains("same")) input.remoteHostPort = "127.0.0.1:" + front;
             } else {
                 input.remoteHostPort = "127.0.0.1:" + front;
             }
@@ -79,14 +113,14 @@ public class OpenVpnTcpIntegrationTest {
             original.vortexTunnel = vt;
             OpenVpnProfile profile = OpenVpnProfile.prepare(input);
             assertEquals("tcp", profile.proto);
-            assertEquals(vt.useProxy ? backend : front, profile.port);
+            assertEquals(vt.useProxy && !mode.contains("same") ? backend : front, profile.port);
             LocalTunnelEngine.TunnelLayerPlan plan = LocalTunnelEngine.buildLayerPlan(
                     "openvpn", "openvpn", "none", vt);
             if (!mode.equals("direct")) {
                 relay = new LocalTunnelEngine(null,
                         VortexVpnService.prepareEffectiveTunnelSettings(original, plan),
                         profile.host, profile.port, "openvpn", "", "/");
-                if (vt.useTls) {
+                if (vt.useTls || mode.contains("https")) {
                     LoopbackTls.trust(relay, info.get("ca").getAsString().getBytes(StandardCharsets.US_ASCII));
                 }
                 profile.host = "127.0.0.1";
@@ -99,7 +133,18 @@ public class OpenVpnTcpIntegrationTest {
             assertTrue(mode, process.waitFor(25, TimeUnit.SECONDS));
             assertEquals(mode, 0, process.exitValue());
             assertEquals(mode, "OK", reader.readLine());
-            if (relay != null) assertFalse(relay.isTunnelVerified());
+            if (relay != null) {
+                assertFalse(relay.isTunnelVerified());
+                assertTrue(mode, relay.getTotalBytesUplink() > 0);
+                if (mode.endsWith("silent")) {
+                    assertEquals(0, relay.getTotalBytesDownlink());
+                    assertEquals("OpenVPN client data sent, no reply from relay", relay.onOpenVpnStartupFailure());
+                } else if (mode.endsWith("wrong")) {
+                    assertEquals("Relay returned an SSH banner instead of OpenVPN", relay.onOpenVpnStartupFailure());
+                } else {
+                    assertTrue(mode, relay.getTotalBytesDownlink() > 0);
+                }
+            }
         } finally {
             if (relay != null) relay.stop();
             process.destroyForcibly();

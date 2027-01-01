@@ -2764,7 +2764,18 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                                     closeSocketQuietly(activeVerifierSocket);
                                     verifierLock.notifyAll();
                                 }
-                                VortexLogManager.logError("OpenVPN", ovpn.failure(), "Native session ended");
+                                String detail = "Native session ended";
+                                if (ovpn.failure() == ErrorCode.REMOTE_TIMEOUT
+                                        || ovpn.failure() == ErrorCode.OPENVPN_TRANSPORT_FAILED) {
+                                    for (LocalTunnelEngine relay : selectedRelays) {
+                                        String hint = relay.onOpenVpnStartupFailure();
+                                        if (hint != null) {
+                                            detail = hint;
+                                            break;
+                                        }
+                                    }
+                                }
+                                VortexLogManager.logError("OpenVPN", ovpn.failure(), detail);
                                 queueSessionFailure(generation);
                             }
                         }
@@ -3704,6 +3715,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         OpenVpnProfile profile;
         try {
             profile = OpenVpnProfile.prepare((OpenVpnSettings) raw.settings);
+            raw.vortexTunnel = profile.resolveTunnel(raw.vortexTunnel);
         } catch (OpenVpnProfile.CredentialsRequired missing) {
             setupFailure = ErrorCode.OPENVPN_CREDENTIALS_REQUIRED;
             throw missing;
@@ -3747,6 +3759,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         effective.useProxy = plan.useProxy;
         effective.proxyEnabled = plan.useProxy;
         effective.remoteProxy = src.remoteProxy;
+        effective.openVpnHttpProxy = src.openVpnHttpProxy;
         effective.useTls = plan.useTls;
         effective.sni = src.sni;
         effective.tlsVersion = src.tlsVersion;

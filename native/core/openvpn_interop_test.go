@@ -20,6 +20,7 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -34,6 +35,7 @@ import (
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/net/proxy"
+	"golang.org/x/net/websocket"
 	"vortexcore/openvpn"
 )
 
@@ -84,6 +86,9 @@ func ephemeralCertificates(t *testing.T) (ca, crt, key []byte) {
 	leaf := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "server.test"},
 		DNSNames: []string{"server.test"}, NotBefore: root.NotBefore, NotAfter: root.NotAfter, BasicConstraintsValid: true,
 		KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+	if strings.Contains(os.Getenv("VORTEX_JAVA_LAYERS"), "https") {
+		leaf.IPAddresses = []net.IP{net.IPv4(127, 0, 0, 1)}
+	}
 	der, err = x509.CreateCertificate(rand.Reader, leaf, root, &serverKey.PublicKey, caKey)
 	check(t, err)
 	crt = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
@@ -304,19 +309,59 @@ func TestOpenVPNXrayOutbound(t *testing.T) {
 func viaJava(t *testing.T, s testVPN, mode string) {
 	serverPort := s.cfg.Port
 	frontPort := serverPort
+	incomplete := strings.HasSuffix(mode, "-silent") || strings.HasSuffix(mode, "-wrong")
 	var accepted atomic.Bool
 	if mode != "direct" {
 		front, err := net.Listen("tcp4", "127.0.0.1:0")
 		check(t, err)
 		defer front.Close()
 		frontPort = front.Addr().(*net.TCPAddr).Port
+		forward := func(c net.Conn) {
+			backend, err := net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(serverPort)), time.Second)
+			if err != nil {
+				return
+			}
+			defer backend.Close()
+			accepted.Store(true)
+			go io.Copy(backend, c)
+			_, _ = io.Copy(c, backend)
+		}
 		go func() {
+			outer := &tls.Config{Certificates: []tls.Certificate{s.pair}, MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}}
+			if strings.Contains(mode, "rfc6455") {
+				srv := &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: websocket.Server{
+					Handler: func(ws *websocket.Conn) {
+						if strings.Contains(mode, "tls") {
+							negotiated := ws.Request().TLS
+							if negotiated == nil || negotiated.ServerName != "server.test" || negotiated.NegotiatedProtocol != "http/1.1" {
+								return
+							}
+						}
+						ws.PayloadType = websocket.BinaryFrame
+						ws.SetDeadline(time.Now().Add(20 * time.Second))
+						forward(ws)
+					},
+				}}
+				listener := front
+				if strings.Contains(mode, "tls") {
+					listener = tls.NewListener(front, outer)
+				}
+				_ = srv.Serve(listener)
+				return
+			}
 			c, err := front.Accept()
 			if err != nil {
 				return
 			}
 			defer c.Close()
 			c.SetDeadline(time.Now().Add(20 * time.Second))
+			if strings.Contains(mode, "https") {
+				proxy := tls.Server(c, outer)
+				if proxy.Handshake() != nil {
+					return
+				}
+				c = proxy
+			}
 			if strings.Contains(mode, "connect") {
 				var req []byte
 				b := make([]byte, 1)
@@ -326,7 +371,14 @@ func viaJava(t *testing.T, s testVPN, mode string) {
 					}
 					req = append(req, b[0])
 				}
-				if !bytes.HasPrefix(req, []byte(fmt.Sprintf("CONNECT 127.0.0.1:%d HTTP/1.1\r\n", serverPort))) {
+				port := serverPort
+				if strings.Contains(mode, "same") {
+					port = frontPort
+				}
+				if !bytes.HasPrefix(req, []byte(fmt.Sprintf("CONNECT 127.0.0.1:%d HTTP/1.1\r\n", port))) {
+					return
+				}
+				if strings.HasPrefix(mode, "file-") && !bytes.Contains(req, []byte("\r\nUser-Agent: Relay Check\r\n")) {
 					return
 				}
 				if _, err := io.WriteString(c, "HTTP/1.1 200 Connection established\r\n\r\n"); err != nil {
@@ -344,20 +396,56 @@ func viaJava(t *testing.T, s testVPN, mode string) {
 				}
 			}
 			if strings.Contains(mode, "tls") {
-				wrapped := tls.Server(c, &tls.Config{Certificates: []tls.Certificate{s.pair}, MinVersion: tls.VersionTLS12})
+				wrapped := tls.Server(c, outer)
 				if wrapped.Handshake() != nil || wrapped.ConnectionState().ServerName != "server.test" {
+					return
+				}
+				if strings.Contains(mode, "upgrade") && wrapped.ConnectionState().NegotiatedProtocol != "http/1.1" {
 					return
 				}
 				c = wrapped
 			}
-			backend, err := net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(serverPort)), time.Second)
-			if err != nil {
+			if strings.Contains(mode, "staged") {
+				status := "GET /status HTTP/1.1\r\nHost: outer.test\r\n\r\n"
+				got := make([]byte, len(status))
+				if _, err := io.ReadFull(c, got); err != nil || string(got) != status {
+					return
+				}
+				if _, err := io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"); err != nil {
+					return
+				}
+			}
+			if strings.Contains(mode, "upgrade") {
+				// This gateway strips exactly one header. Anything after its
+				// terminator is already part of the OpenVPN TCP byte stream.
+				path := "/openvpn-test-stream"
+				if strings.Contains(mode, "tls") {
+					path = "/tunnel"
+				}
+				header := "GET " + path + " HTTP/1.1\r\nHost: outer.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+				got := make([]byte, len(header))
+				if _, err := io.ReadFull(c, got); err != nil || string(got) != header {
+					return
+				}
+				if _, err := io.WriteString(c, "HTTP/1.1 101 <b>Payload</b>\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"); err != nil {
+					return
+				}
+			}
+			if incomplete {
+				var initial [3]byte
+				if _, err := io.ReadFull(c, initial[:]); err != nil || initial[2]>>3 != 7 {
+					return // require P_CONTROL_HARD_RESET_CLIENT_V2 on this test profile
+				}
+				if strings.HasSuffix(mode, "-wrong") {
+					if _, err := io.WriteString(c, "SSH-2.0-test-peer\r\n"); err != nil {
+						return
+					}
+				}
+				accepted.Store(true)
+				_, _ = io.Copy(io.Discard, c)
 				return
 			}
-			defer backend.Close()
-			accepted.Store(true)
-			go io.Copy(backend, c)
-			_, _ = io.Copy(c, backend)
+			forward(c)
 		}()
 	}
 	check(t, json.NewEncoder(os.Stdout).Encode(map[string]any{"profile": s.cfg.Profile, "user": s.cfg.Username,
@@ -367,7 +455,27 @@ func viaJava(t *testing.T, s testVPN, mode string) {
 		(!cfg.Wrapped && cfg.Port != serverPort) {
 		t.Fatal("incorrect runtime profile")
 	}
-	checkXrayVPN(t, cfg)
+	if incomplete {
+		var ready atomic.Bool
+		client, err := openvpn.New(cfg, func(int) bool { return true }, func(code string) {
+			if code == "CONNECTED" {
+				ready.Store(true)
+			}
+		})
+		check(t, err)
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		conn, err := client.DialContext(ctx, "tcp", "10.77.0.1:7341")
+		if conn != nil {
+			conn.Close()
+		}
+		client.Close()
+		if err == nil || conn != nil || ready.Load() {
+			t.Fatal("proxy reply was mistaken for a native OpenVPN session")
+		}
+	} else {
+		checkXrayVPN(t, cfg)
+	}
 	if mode != "direct" && !accepted.Load() {
 		t.Fatal("did not traverse Java relay")
 	}

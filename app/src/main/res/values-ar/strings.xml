@@ -238,6 +238,7 @@
     <string name="import_ovpn_file">استيراد ملف .ovpn</string>
     <string name="import_ovpn_clipboard">إضافة من الحافظة</string>
     <string name="ovpn_imported_success">تم استيراد إعدادات OpenVPN بنجاح</string>
+    <string name="ovpn_proxy_invalid">استخدم TCP وسطرًا واحدًا بصيغة ‎http-proxy HOST PORT‎. احذف ملفات اعتماد الوكيل الخارجية والخيارات غير المدعومة.</string>
     <string name="clipboard_empty">الحافظة فارغة</string>
     <string name="connection_log">السجلات</string>
     <string name="copy_logs">نسخ السجل</string>

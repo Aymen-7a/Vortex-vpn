@@ -37,7 +37,7 @@ android {
     targetSdk = 36
     versionCode = vortexCode.toInt()
     versionName = vortexVersion
-    buildConfigField("String", "VERSION_LABEL", "\"$vortexVersion ($vortexVersion)\"")
+    buildConfigField("String", "VERSION_LABEL", "\"$vortexVersion\"")
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

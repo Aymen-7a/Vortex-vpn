@@ -140,6 +140,10 @@ final class V2RayTemplate {
             case "auth" -> AUTH;
             default -> lookup.value(name);
         });
+        return splitStages(expanded);
+    }
+
+    static List<String> splitStages(String expanded) throws IOException {
         String wire = unmarked(expanded);
         if (expanded.length() - wire.length() > MAX_SPLITS
                 || wire.getBytes(StandardCharsets.UTF_8).length > LIMIT) throw invalid();

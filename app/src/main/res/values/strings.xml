@@ -241,6 +241,7 @@
     <string name="import_ovpn_file">Import .ovpn</string>
     <string name="import_ovpn_clipboard">Import from Clipboard</string>
     <string name="ovpn_imported_success">OpenVPN configuration imported</string>
+    <string name="ovpn_proxy_invalid">Use TCP and one http-proxy HOST PORT line. Remove external proxy credentials and unsupported proxy options.</string>
     <string name="clipboard_empty">Clipboard is empty</string>
     <string name="connection_log">Log</string>
     <string name="copy_logs">Copy Log</string>

@@ -36,7 +36,9 @@ import com.github.vortexvpn.database.Proxy;
 import com.github.vortexvpn.service.sharelink.BadShareLinkException;
 import com.github.vortexvpn.service.sharelink.ShareLinkRegistry;
 import com.github.vortexvpn.service.sharelink.WireguardConfigParser;
+import com.github.vortexvpn.tunnel.OpenVpnHttpProxy;
 import com.github.vortexvpn.tunnel.OvpnParser;
+import com.github.vortexvpn.tunnel.VortexTunnelSettings;
 import com.github.vortexvpn.xrayconfig.OpenVpnSettings;
 import com.github.vortexvpn.xrayconfig.Outbound;
 
@@ -204,7 +206,10 @@ public class ShareEngine {
                 rawOvpn = "client\ndev tun\nproto " + proto.toLowerCase(Locale.ROOT)
                         + "\nremote " + hp.host + " " + hp.port + "\nresolv-retry infinite\nnobind\n";
             }
-            return SharePayload.sanitizeOvpnExternalPaths(rawOvpn, includeCredentials);
+            boolean disabled = settings.has("ignoreFileProxy") && settings.get("ignoreFileProxy").getAsBoolean();
+            var tunnel = new GsonBuilder().create().fromJson(root.get("vortexTunnel"), VortexTunnelSettings.class);
+            String effective = OpenVpnHttpProxy.forExport(rawOvpn, disabled, tunnel);
+            return SharePayload.sanitizeOvpnExternalPaths(effective, includeCredentials);
         } catch (Exception e) {
             throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Failed to export .ovpn content: " + e.getMessage(), e);
         }
@@ -264,10 +269,14 @@ public class ShareEngine {
             }
             case OVPN_RAW: {
                 OvpnParser.ParsedOvpn parsed = OvpnParser.parse(trimmed);
+                if (parsed.invalidProxy || (!parsed.getHttpProxy().isEmpty() && !"tcp".equals(parsed.proto))) {
+                    throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Invalid OpenVPN HTTP proxy. Use http-proxy HOST PORT with TCP.");
+                }
                 Outbound<OpenVpnSettings> ovpnOutbound = new Outbound<>();
                 ovpnOutbound.protocol = "openvpn";
                 ovpnOutbound.settings = new OpenVpnSettings();
                 OvpnParser.applyToSettings(parsed, ovpnOutbound.settings);
+                ovpnOutbound.vortexTunnel = parsed.importedTunnel();
                 ovpnOutbound.settings.ovpnConfig = SharePayload.sanitizeOvpnExternalPaths(trimmed, true);
 
                 Proxy proxy = new Proxy();

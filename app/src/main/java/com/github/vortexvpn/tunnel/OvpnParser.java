@@ -20,6 +20,16 @@ public class OvpnParser {
         public boolean hasInlineCertAndKey = false;
         public boolean requiresUserPass = false;
         public String rawConfig = "";
+        public boolean invalidProxy;
+        OpenVpnHttpProxy httpProxy;
+
+        public String getHttpProxy() {
+            return httpProxy == null ? "" : httpProxy.endpoint();
+        }
+
+        public VortexTunnelSettings importedTunnel() {
+            return httpProxy != null && "tcp".equals(proto) ? httpProxy.apply(null) : null;
+        }
 
         public String getRemoteHostPort() {
             if (remoteHost == null || remoteHost.isEmpty()) {
@@ -36,7 +46,7 @@ public class OvpnParser {
         if (text == null || text.trim().isEmpty()) {
             return false;
         }
-        String lower = text.toLowerCase(Locale.ROOT);
+        String lower = text.toLowerCase(Locale.ROOT).replace('\t', ' ');
         return (lower.contains("remote ") && (lower.contains("dev tun") || lower.contains("client") || lower.contains("<ca>") || lower.contains("proto ")))
                 || lower.contains("<auth-user-pass>");
     }
@@ -47,11 +57,13 @@ public class OvpnParser {
         final String name;
         final String value;
         final boolean inline;
+        final int sourceLine;
 
-        Directive(String name, String value, boolean inline) {
+        Directive(String name, String value, boolean inline, int sourceLine) {
             this.name = name;
             this.value = value;
             this.inline = inline;
+            this.sourceLine = sourceLine;
         }
 
         // Only used for simple options, e.g. remote, proto and port.
@@ -83,7 +95,7 @@ public class OvpnParser {
                 Matcher option = OPTION.matcher(line);
                 if (!option.matches()) throw new IOException("Invalid OpenVPN directive");
                 options.add(new Directive(option.group(1).toLowerCase(Locale.ROOT),
-                        option.group(2) == null ? "" : option.group(2), false));
+                        option.group(2) == null ? "" : option.group(2), false, i));
                 continue;
             }
             String name = open.group(1).toLowerCase(Locale.ROOT);
@@ -99,7 +111,7 @@ public class OvpnParser {
                 }
                 if (i == lines.length) throw new IOException("Incomplete OpenVPN inline block");
             }
-            options.add(new Directive(name, body.toString(), true));
+            options.add(new Directive(name, body.toString(), true, -1));
         }
         return options;
     }
@@ -159,6 +171,13 @@ public class OvpnParser {
             if (firstRemote.length >= 3) result.proto = protocol(firstRemote[2]);
         }
         result.hasInlineCertAndKey = cert && key;
+        // Keep the remote and the original text editable on an unsupported proxy.
+        // Both the editor and connection path must reject it before dialing.
+        try {
+            result.httpProxy = OpenVpnHttpProxy.parse(options);
+        } catch (IOException invalid) {
+            result.invalidProxy = true;
+        }
         return result;
     }
 
@@ -184,6 +203,7 @@ public class OvpnParser {
         settings.username = parsed.username;
         settings.password = parsed.password;
         settings.ovpnConfig = parsed.rawConfig;
+        settings.ignoreFileProxy = false;
     }
 
     public static PairHostPort splitHostPort(String hostPort, int defaultPort) {

@@ -226,7 +226,7 @@ final class V2RayHandshake {
                 && (proxy == null || proxy.equalsIgnoreCase("keep-alive"));
     }
 
-    private static boolean hasAny(String text, String... names) throws TunnelException {
+    static boolean hasAny(String text, String... names) throws TunnelException {
         for (String line : text.substring(text.indexOf("\r\n") + 2).split("\r\n")) {
             int colon = line.indexOf(':');
             if (colon < 1 || line.charAt(0) <= ' ') throw invalid();
@@ -245,7 +245,7 @@ final class V2RayHandshake {
         return new TunnelException(PROXY_CONNECT_REJECTED, "Ambiguous or incomplete proxy reply");
     }
 
-    private static String unique(String headers, String name) throws TunnelException {
+    static String unique(String headers, String name) throws TunnelException {
         String result = null;
         for (String line : headers.substring(headers.indexOf("\r\n") + 2).split("\r\n")) {
             int colon = line.indexOf(':');
@@ -257,7 +257,7 @@ final class V2RayHandshake {
         return result;
     }
 
-    private static void checkEmptyTunnelResponse(String header) throws TunnelException {
+    static void checkEmptyTunnelResponse(String header) throws TunnelException {
         String length = unique(header, "Content-Length");
         String type = unique(header, "Content-Type");
         if ((length != null && !length.equals("0")) || unique(header, "Transfer-Encoding") != null
@@ -268,7 +268,7 @@ final class V2RayHandshake {
 
     private static final class UnsafeResource extends IOException {}
 
-    private static void drainIntermediate(InputStream in, String headers, int status, boolean head,
+    static void drainIntermediate(InputStream in, String headers, int status, boolean head,
                                           boolean resource) throws IOException {
         String encoding = unique(headers, "Transfer-Encoding");
         String size = unique(headers, "Content-Length");

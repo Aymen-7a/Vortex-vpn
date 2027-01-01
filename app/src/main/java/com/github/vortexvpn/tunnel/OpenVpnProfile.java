@@ -13,6 +13,12 @@ public final class OpenVpnProfile {
     public String profile, host, proto, username, password;
     public int port;
     public boolean clientCert, wrapped;
+    private transient OpenVpnHttpProxy fileProxy;
+
+    public VortexTunnelSettings resolveTunnel(VortexTunnelSettings configured) {
+        if (configured != null) configured.openVpnHttpProxy = null;
+        return fileProxy == null ? configured : fileProxy.apply(configured);
+    }
 
     private static String value(String s) { return s == null ? "" : s; }
 
@@ -44,6 +50,9 @@ public final class OpenVpnProfile {
         p.port = OvpnParser.port(endpoint.substring(endpoint.lastIndexOf(':') + 1));
         p.proto = OvpnParser.protocol(imported || value(settings.proto).trim().isEmpty()
                 ? parsed.proto : settings.proto.trim());
+        if (parsed.invalidProxy) throw invalid();
+        p.fileProxy = settings.ignoreFileProxy ? null : parsed.httpProxy;
+        if (p.fileProxy != null && !"tcp".equals(p.proto)) throw invalid();
 
         boolean manual = !value(settings.username).isEmpty() || !value(settings.password).isEmpty();
         p.username = manual ? value(settings.username) : parsed.username;
@@ -57,7 +66,8 @@ public final class OpenVpnProfile {
         boolean checkPurpose = false, fingerprint = false, explicitPing = false;
         for (OvpnParser.Directive opt : directives) {
             String name = opt.name;
-            if (name.equals("auth-user-pass")) continue;
+            // Only the relay negotiates the proxy, even if it shares the remote's address.
+            if (name.equals("auth-user-pass") || OpenVpnHttpProxy.handles(name)) continue;
             if (opt.inline) {
                 if (!INLINE.contains(name) || !inline.add(name) || opt.value.trim().isEmpty()) throw invalid();
                 body.append('<').append(name).append(">\n").append(opt.value);
@@ -89,7 +99,7 @@ public final class OpenVpnProfile {
                 case "connection": case "config": case "cd": case "pkcs12": case "capath":
                 case "askpass": case "secret": case "daemon": case "management":
                 case "up": case "down": case "script-security": case "plugin":
-                case "route-up": case "ipchange": case "tls-verify": case "http-proxy":
+                case "route-up": case "ipchange": case "tls-verify":
                 case "socks-proxy": case "proto-force": case "setenv-safe": case "log": case "log-append":
                     throw invalid();
             }

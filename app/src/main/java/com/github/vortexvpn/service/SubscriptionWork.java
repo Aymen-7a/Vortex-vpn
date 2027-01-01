@@ -114,7 +114,7 @@ public class SubscriptionWork extends Worker {
 
                 Request request = new Request.Builder()
                         .url(subscription.url)
-                        .header("User-Agent", "VortexVPN/" + BuildConfig.VERSION_NAME + " (" + BuildConfig.VERSION_CODE + ")")
+                        .header("User-Agent", "VortexVPN/" + BuildConfig.VERSION_LABEL)
                         .build();
 
                 response = client.newCall(request).execute();

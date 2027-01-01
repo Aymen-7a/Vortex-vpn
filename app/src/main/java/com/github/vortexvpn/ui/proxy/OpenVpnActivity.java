@@ -92,6 +92,10 @@ public class OpenVpnActivity extends AppCompatActivity {
     private TextView headerOvpnGeneral;
     private TextInputLayout layoutOvpnRawConfig;
     private TextInputEditText editOvpnRawConfig;
+    private String fileProxy = "";
+    private boolean proxyBeforeUdp;
+    private String pinnedCertSha256 = "";
+    private String verifyPeerCertByName = "";
 
     private final ActivityResultLauncher<String[]> openOvpnFileLauncher = registerForActivityResult(
             new ActivityResultContracts.OpenDocument(),
@@ -170,6 +174,9 @@ public class OpenVpnActivity extends AppCompatActivity {
         headerOvpnGeneral = findViewById(R.id.header_ovpn_general);
         layoutOvpnRawConfig = findViewById(R.id.layout_ovpn_raw_config);
         editOvpnRawConfig = findViewById(R.id.edit_ovpn_raw_config);
+        editOvpnRawConfig.setOnFocusChangeListener((view, focused) -> {
+            if (!focused) syncFileProxy(OvpnParser.parse(editOvpnRawConfig.getText().toString()), false);
+        });
 
         spinnerTlsVersion.setAdapter(new NonFilterableArrayAdapter(this, R.layout.list_item, List.of("Default", "TLSv1.2", "TLSv1.3")));
         spinnerTlsVersion.setText("Default", false);
@@ -227,6 +234,8 @@ public class OpenVpnActivity extends AppCompatActivity {
                     payloadMode.restore(outbound.vortexTunnel);
                     editPayload.setText(outbound.vortexTunnel.customPayload);
                     editRemoteProxy.setText(outbound.vortexTunnel.remoteProxy);
+                    pinnedCertSha256 = outbound.vortexTunnel.pinnedCertSha256;
+                    verifyPeerCertByName = outbound.vortexTunnel.verifyPeerCertByName;
                     editSni.setText(outbound.vortexTunnel.sni);
                     spinnerTlsVersion.setText(outbound.vortexTunnel.tlsVersion, false);
                     if (switchAllowInsecure != null) {
@@ -253,6 +262,9 @@ public class OpenVpnActivity extends AppCompatActivity {
                     }
                     updateTunnelCardVisibility();
                 }
+                if (outbound.settings != null) {
+                    syncFileProxy(OvpnParser.parse(outbound.settings.ovpnConfig), outbound.settings.ignoreFileProxy);
+                }
             }
         }
         TransportOptions.bind(switchFragment, switchFragPayload, layoutFragmentFields, editFragPackets);
@@ -262,7 +274,16 @@ public class OpenVpnActivity extends AppCompatActivity {
     @Override
     protected void onRestoreInstanceState(@NonNull Bundle state) {
         super.onRestoreInstanceState(state);
+        fileProxy = state.getString("fileProxy", fileProxy);
         applyProtocolConstraint(spinnerOvpnProto.getText().toString());
+        proxyBeforeUdp = state.getBoolean("proxyBeforeUdp", proxyBeforeUdp);
+    }
+
+    @Override
+    protected void onSaveInstanceState(@NonNull Bundle state) {
+        state.putString("fileProxy", fileProxy);
+        state.putBoolean("proxyBeforeUdp", proxyBeforeUdp);
+        super.onSaveInstanceState(state);
     }
 
     /**
@@ -275,6 +296,7 @@ public class OpenVpnActivity extends AppCompatActivity {
             switchMux.setChecked(false);
             chipPayload.setChecked(false);
             if (chipProxy != null) {
+                if (chipProxy.isEnabled()) proxyBeforeUdp = chipProxy.isChecked();
                 chipProxy.setChecked(false);
                 chipProxy.setEnabled(false);
             }
@@ -290,6 +312,7 @@ public class OpenVpnActivity extends AppCompatActivity {
             cardMethod.setVisibility(View.VISIBLE);
             chipPayload.setEnabled(true);
             if (chipProxy != null) {
+                if (!chipProxy.isEnabled()) chipProxy.setChecked(proxyBeforeUdp);
                 chipProxy.setEnabled(true);
             }
             chipTls.setEnabled(true);
@@ -315,6 +338,26 @@ public class OpenVpnActivity extends AppCompatActivity {
         TransportOptions.update(this, usePayload, switchFragment, switchFragPayload);
     }
 
+    private boolean syncFileProxy(OvpnParser.ParsedOvpn parsed, boolean disabled) {
+        String address = parsed.getHttpProxy();
+        if (parsed.invalidProxy || (!address.isEmpty() && "udp".equalsIgnoreCase(spinnerOvpnProto.getText().toString()))) {
+            layoutOvpnRawConfig.setVisibility(View.VISIBLE);
+            layoutOvpnRawConfig.setError(getString(R.string.ovpn_proxy_invalid));
+            return false;
+        }
+        layoutOvpnRawConfig.setError(null);
+        if (fileProxy.equalsIgnoreCase(address)) return true;
+        String current = editRemoteProxy.getText().toString().trim();
+        // Follow changes to the raw directive, preserving a manual override or explicit opt-out.
+        if (current.equalsIgnoreCase(fileProxy) || (!chipProxy.isChecked() && fileProxy.isEmpty() && !disabled)) {
+            boolean enabled = fileProxy.isEmpty() || chipProxy.isChecked();
+            editRemoteProxy.setText(address);
+            chipProxy.setChecked(!address.isEmpty() && enabled && !disabled);
+        }
+        fileProxy = address;
+        return true;
+    }
+
     private void applyParsedOvpn(String rawOvpnText) {
         if (rawOvpnText == null || rawOvpnText.trim().isEmpty()) {
             return;
@@ -336,6 +379,7 @@ public class OpenVpnActivity extends AppCompatActivity {
         boolean isUdp = "udp".equalsIgnoreCase(parsed.proto);
         spinnerOvpnProto.setText(isUdp ? "UDP" : "TCP", false);
         applyProtocolConstraint(parsed.proto);
+        if (!syncFileProxy(parsed, false)) return;
 
         Toast.makeText(this, R.string.ovpn_imported_success, Toast.LENGTH_SHORT).show();
     }
@@ -527,8 +571,9 @@ public class OpenVpnActivity extends AppCompatActivity {
         String rawText = editOvpnRawConfig.getText() != null ? editOvpnRawConfig.getText().toString() : "";
         String remoteHostPort = editOvpnRemote.getText() != null ? editOvpnRemote.getText().toString().trim() : "";
 
+        OvpnParser.ParsedOvpn parsed = OvpnParser.parse(rawText);
+        if (!syncFileProxy(parsed, false)) return null;
         if (remoteHostPort.isEmpty() && !rawText.isEmpty()) {
-            OvpnParser.ParsedOvpn parsed = OvpnParser.parse(rawText);
             remoteHostPort = parsed.getRemoteHostPort();
             editOvpnRemote.setText(remoteHostPort);
         }
@@ -557,6 +602,7 @@ public class OpenVpnActivity extends AppCompatActivity {
         if ("tcp".equalsIgnoreCase(proto)) {
             boolean usePayload = chipPayload != null && chipPayload.isChecked();
             boolean useProxy = chipProxy != null && chipProxy.isChecked();
+            outbound.settings.ignoreFileProxy = !fileProxy.isEmpty() && !useProxy;
             boolean useTls = chipTls != null && chipTls.isChecked();
             boolean fragmentEnabled = switchFragment != null && switchFragment.isChecked();
             String customPayload = editPayload.getText() != null ? editPayload.getText().toString() : "";
@@ -590,6 +636,8 @@ public class OpenVpnActivity extends AppCompatActivity {
             vt.sni = editSni.getText() != null ? editSni.getText().toString().trim() : "";
             vt.tlsVersion = spinnerTlsVersion.getText() != null ? spinnerTlsVersion.getText().toString() : "Default";
             vt.allowInsecure = switchAllowInsecure == null || switchAllowInsecure.isChecked();
+            vt.pinnedCertSha256 = pinnedCertSha256;
+            vt.verifyPeerCertByName = verifyPeerCertByName;
             vt.mux = switchMux.isChecked();
             vt.fragmentEnabled = fragmentEnabled;
             String fragPackets = (editFragPackets != null && editFragPackets.getText() != null)
@@ -601,7 +649,8 @@ public class OpenVpnActivity extends AppCompatActivity {
                     ? editFragInterval.getText().toString().trim() : "10-20";
             vt.payloadFragmentation = usePayload && switchFragPayload != null && switchFragPayload.isChecked();
 
-            if (vt.hasAnyConfiguredValues() || vt.mux || !vt.allowInsecure) {
+            if (vt.hasAnyConfiguredValues() || vt.mux || !vt.allowInsecure
+                    || !pinnedCertSha256.isEmpty() || !verifyPeerCertByName.isEmpty()) {
                 outbound.vortexTunnel = vt;
             } else {
                 outbound.vortexTunnel = null;
