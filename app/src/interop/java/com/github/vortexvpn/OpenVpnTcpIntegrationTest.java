@@ -5,6 +5,7 @@ import static org.junit.Assert.*;
 import com.github.vortexvpn.service.VortexVpnService;
 import com.github.vortexvpn.tunnel.LocalTunnelEngine;
 import com.github.vortexvpn.tunnel.OpenVpnProfile;
+import com.github.vortexvpn.tunnel.VortexLogManager.ErrorCode;
 import com.github.vortexvpn.tunnel.VortexTunnelSettings;
 import com.github.vortexvpn.xrayconfig.OpenVpnSettings;
 import com.github.vortexvpn.xrayconfig.Outbound;
@@ -23,6 +24,7 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 33, application = android.app.Application.class)
@@ -41,6 +43,29 @@ public class OpenVpnTcpIntegrationTest {
     // the peer that requires both SNI and an actual HTTP/1.1 negotiation.
     @ConscryptMode(ConscryptMode.Mode.OFF)
     @Test public void rawUpgradeInsideTls() throws Exception { exercise("proxy-upgrade-tls"); }
+    @Test public void twoRawUpgradesInOneWrite() throws Exception { exercise("proxy-upgrade-extra101"); }
+    @ConscryptMode(ConscryptMode.Mode.OFF)
+    @Test public void twoRawUpgradesInsideTls() throws Exception { exercise("proxy-upgrade-extra101-tls"); }
+    @Test public void tunnelReplyAfterClientReset() throws Exception { exercise("proxy-upgrade-extra200"); }
+    @ConscryptMode(ConscryptMode.Mode.OFF)
+    @Test public void tunnelReplyAfterClientResetInsideTls() throws Exception { exercise("proxy-upgrade-extra200-tls"); }
+    @Test public void verifierOverTwoUpgrades() throws Exception { exercise("proxy-upgrade-extra101-verify"); }
+    @ConscryptMode(ConscryptMode.Mode.OFF)
+    @Test public void verifierAfterClientResetInsideTls() throws Exception { exercise("proxy-upgrade-extra200-verify-tls"); }
+    @Test public void badRequestAfterUpgrade() throws Exception {
+        exercise("proxy-upgrade-deny400", 400, ErrorCode.PROXY_CONNECT_REJECTED);
+    }
+    @Test public void forbiddenAfterUpgrade() throws Exception {
+        exercise("proxy-upgrade-deny403", 403, ErrorCode.PAYLOAD_HTTP_FORBIDDEN);
+    }
+    @ConscryptMode(ConscryptMode.Mode.OFF)
+    @Test public void proxyChallengeAfterUpgradeInsideTls() throws Exception {
+        exercise("proxy-upgrade-deny407-tls", 407, ErrorCode.PROXY_AUTH_REQUIRED);
+    }
+    @ConscryptMode(ConscryptMode.Mode.OFF)
+    @Test public void htmlAfterUpgradeInsideTls() throws Exception {
+        exercise("proxy-upgrade-denyhtml-tls", 200, ErrorCode.PROXY_CONNECT_REJECTED);
+    }
     @ConscryptMode(ConscryptMode.Mode.OFF)
     @Test public void secondHeaderOnlyAfterCompleteReplyInsideTls() throws Exception { exercise("proxy-upgrade-staged-tls"); }
     @Test public void upgradeEndsPayloadAtFirstHeader() throws Exception { exercise("proxy-upgrade-multi"); }
@@ -55,6 +80,10 @@ public class OpenVpnTcpIntegrationTest {
     @Test public void wrongServiceAfterUpgradeNeverAuthenticates() throws Exception { exercise("proxy-upgrade-wrong"); }
 
     private static void exercise(String mode) throws Exception {
+        exercise(mode, 0, null);
+    }
+
+    private static void exercise(String mode, int rejectedStatus, ErrorCode expectedError) throws Exception {
         String peer = System.getenv("VORTEX_INTEROP_PEER");
         String server = System.getenv("VORTEX_OPENVPN_SERVER");
         assertNotNull("Build the loopback peer with native/core/test.sh", peer);
@@ -63,8 +92,11 @@ public class OpenVpnTcpIntegrationTest {
         builder.environment().clear();
         builder.environment().put("VORTEX_OPENVPN_SERVER", server);
         builder.environment().put("VORTEX_JAVA_LAYERS", mode);
+        boolean verify = mode.contains("-verify");
+        if (verify) builder.environment().put("VORTEX_TEST_VERIFIER", "1");
         Process process = builder.start();
         LocalTunnelEngine relay = null;
+        AtomicReference<ErrorCode> failureCode = new AtomicReference<>();
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(
                 process.getInputStream(), StandardCharsets.UTF_8))) {
             String setup = reader.readLine();
@@ -86,7 +118,8 @@ public class OpenVpnTcpIntegrationTest {
                 vt.payloadMode = VortexTunnelSettings.PAYLOAD_MODE_ACCEPT_PAYLOADS;
                 vt.customPayload = "GET /prelude HTTP/1.1[crlf]Host: outer.test[crlf][crlf]";
             } else if (vt.usePayload) {
-                String path = vt.useTls ? "/tunnel" : "/openvpn-test-stream";
+                String path = vt.useTls || mode.contains("-extra") || mode.contains("-deny")
+                        ? "/tunnel" : "/openvpn-test-stream";
                 vt.customPayload = "GET " + path + " HTTP/1.1[crlf]Host: outer.test[crlf]"
                         + "Upgrade: websocket[crlf]Connection: Upgrade[crlf]"
                         + (mode.contains("rfc6455")
@@ -120,6 +153,11 @@ public class OpenVpnTcpIntegrationTest {
                 relay = new LocalTunnelEngine(null,
                         VortexVpnService.prepareEffectiveTunnelSettings(original, plan),
                         profile.host, profile.port, "openvpn", "", "/");
+                relay.setEventListener(new LocalTunnelEngine.TunnelEventListener() {
+                    @Override public void onHandshakeFailure(ErrorCode reason, String message) {
+                        failureCode.compareAndSet(null, reason);
+                    }
+                });
                 if (vt.useTls || mode.contains("https")) {
                     LoopbackTls.trust(relay, info.get("ca").getAsString().getBytes(StandardCharsets.US_ASCII));
                 }
@@ -129,6 +167,11 @@ public class OpenVpnTcpIntegrationTest {
             }
             try (OutputStream stdin = process.getOutputStream()) {
                 stdin.write(new Gson().toJson(profile).getBytes(StandardCharsets.UTF_8));
+                if (verify) {
+                    stdin.write('\n');
+                    stdin.flush();
+                    OpenVpnVerifierIntegrationTest.verifySession(reader, stdin);
+                }
             }
             assertTrue(mode, process.waitFor(25, TimeUnit.SECONDS));
             assertEquals(mode, 0, process.exitValue());
@@ -141,13 +184,21 @@ public class OpenVpnTcpIntegrationTest {
                     assertEquals("OpenVPN client data sent, no reply from relay", relay.onOpenVpnStartupFailure());
                 } else if (mode.endsWith("wrong")) {
                     assertEquals("Relay returned an SSH banner instead of OpenVPN", relay.onOpenVpnStartupFailure());
+                } else if (expectedError != null) {
+                    assertEquals("HTTP response entered the OpenVPN stream", 0, relay.getTotalBytesDownlink());
+                    assertEquals(mode, expectedError, failureCode.get());
+                    String failure = relay.onOpenVpnStartupFailure();
+                    assertTrue(mode, failure.contains("HTTP " + rejectedStatus));
+                    assertFalse(failure.contains("private-test"));
+                    assertFalse(failure.contains("Denied"));
                 } else {
+                    assertNull(mode, failureCode.get());
                     assertTrue(mode, relay.getTotalBytesDownlink() > 0);
                 }
             }
         } finally {
             if (relay != null) relay.stop();
-            process.destroyForcibly();
+            if (!process.waitFor(5, TimeUnit.SECONDS)) process.destroyForcibly();
         }
     }
 }

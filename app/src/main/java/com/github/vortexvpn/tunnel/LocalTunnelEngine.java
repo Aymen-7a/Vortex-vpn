@@ -45,6 +45,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -498,6 +499,7 @@ public class LocalTunnelEngine {
     private final AtomicLong totalBytesUplink = new AtomicLong(0L);
     private final AtomicLong totalBytesDownlink = new AtomicLong(0L);
     private volatile String openVpnUnexpectedReply;
+    private final AtomicReference<OpenVpnHandoff.Failure> openVpnHandoffFailure = new AtomicReference<>();
     private volatile String pendingOpenVpnHost;
     private final AtomicLong lastRelayActivityTimeMs = new AtomicLong(0L);
     private final AtomicLong lastDownlinkActivityTimeMs = new AtomicLong(0L);
@@ -644,8 +646,8 @@ public class LocalTunnelEngine {
     }
 
     private boolean payloadStartupBlocked() {
-        return isAdaptivePayload() && !tunnelVerified.get()
-                && (payloadForbidden.get() || payloadRetryAfterMs.get() > 0);
+        return !tunnelVerified.get() && (openVpnHandoffFailure.get() != null
+                || (isAdaptivePayload() && (payloadForbidden.get() || payloadRetryAfterMs.get() > 0)));
     }
 
     public int getPayloadMilestone() {
@@ -657,7 +659,8 @@ public class LocalTunnelEngine {
     }
 
     public long getPayloadRetryAfterMs() {
-        return payloadRetryAfterMs.get();
+        OpenVpnHandoff.Failure rejected = openVpnHandoffFailure.get();
+        return rejected == null ? payloadRetryAfterMs.get() : rejected.retryAfterMs;
     }
 
     public long getTotalBytesUplink() {
@@ -668,6 +671,22 @@ public class LocalTunnelEngine {
         return totalBytesDownlink.get();
     }
 
+    public ErrorCode getOpenVpnHandoffFailure() {
+        OpenVpnHandoff.Failure rejected = openVpnHandoffFailure.get();
+        return rejected == null ? null : rejected.errorCode;
+    }
+
+    // A definitive reply on the dedicated stream is not a secondary socket
+    // failure. Report it before closing the stream or waking the native client.
+    private void rejectOpenVpnHandoff(OpenVpnHandoff.Failure failure) {
+        if (!isRunning || reconnectingPaused.get() || tunnelVerified.get()
+                || !openVpnHandoffFailure.compareAndSet(null, failure)) return;
+        onOpenVpnStartupFailure();
+        VortexLogManager.logError("OpenVPN", failure.errorCode, failure.getMessage());
+        TunnelEventListener listener = eventListener;
+        if (listener != null) listener.onHandshakeFailure(failure.errorCode, failure.getMessage());
+    }
+
     /** Fixed diagnostic categories only. No addresses, banners or packet data. */
     public String onOpenVpnStartupFailure() {
         if (!"openvpn".equalsIgnoreCase(transportNetwork) || tunnelVerified.get()) return null;
@@ -675,6 +694,8 @@ public class LocalTunnelEngine {
         pendingOpenVpnHost = null;
         if (failed != null) rotateOrInvalidateHostCache(failed);
         if (!firstHandshakeCompleted.get()) return "Transport handshake incomplete";
+        OpenVpnHandoff.Failure rejected = openVpnHandoffFailure.get();
+        if (rejected != null) return rejected.getMessage();
         String unexpected = openVpnUnexpectedReply;
         if (unexpected != null) return unexpected;
         if (totalBytesUplink.get() == 0) return "Transport open, no OpenVPN client data";
@@ -1497,6 +1518,7 @@ public class LocalTunnelEngine {
         totalBytesUplink.set(0L);
         totalBytesDownlink.set(0L);
         openVpnUnexpectedReply = null;
+        openVpnHandoffFailure.set(null);
         pendingOpenVpnHost = null;
         lastRelayActivityTimeMs.set(0L);
         lastDownlinkActivityTimeMs.set(0L);
@@ -2062,7 +2084,9 @@ public class LocalTunnelEngine {
             if (relaySocket != null) {
                 int effectiveIdleMs = getEffectiveRelayIdleTimeoutMs(isWsFramed);
                 relaySocket.setSoTimeout(effectiveIdleMs);
-                pipeTraffic(clientSocket, relaySocket, relayIn, relayOut, isWsFramed);
+                int openVpnStatus = "openvpn".equalsIgnoreCase(transportNetwork) && !isWsFramed
+                        && plan.usePayload && finalHsResult != null ? finalHsResult.finalStatusCode : 0;
+                pipeTraffic(clientSocket, relaySocket, relayIn, relayOut, isWsFramed, openVpnStatus);
             }
 
         } catch (TunnelException te) {
@@ -3509,6 +3533,11 @@ public class LocalTunnelEngine {
         if ("openvpn".equalsIgnoreCase(transportNetwork) && reply.isWebSocketFramed) {
             throw new TunnelException(ErrorCode.UNSUPPORTED_COMBINATION, "Cannot start raw TLS inside WebSocket frames");
         }
+        // The TLS wrapper reads the socket directly. Never discard an unsolicited
+        // reply from this temporary pushback stream before sending ClientHello.
+        if ("openvpn".equalsIgnoreCase(transportNetwork) && in.available() > 0) {
+            throw new TunnelException(ErrorCode.PROXY_CONNECT_REJECTED, "Unexpected bytes before TLS");
+        }
         return reply;
     }
 
@@ -3523,9 +3552,8 @@ public class LocalTunnelEngine {
         if (strictWebSocketHandshake && !result.isWebSocketFramed) {
             throw new TunnelException(ErrorCode.WS_UPGRADE_REJECTED, "Missing WebSocket handshake");
         }
-        if (!result.isWebSocketFramed) {
-            inspectBufferedPostHandshakeStreamForContamination(in, result.finalStatusCode);
-        }
+        // The raw OpenVPN pump checks the complete first reply independently
+        // of how many bytes happened to be buffered at this instant.
         return result;
     }
 
@@ -4544,7 +4572,7 @@ public class LocalTunnelEngine {
             Socket remoteSocket,
             PushbackInputStream remoteIn,
             OutputStream remoteOut,
-            boolean isWebSocketFramed) throws InterruptedException {
+            boolean isWebSocketFramed, int openVpnStatus) throws InterruptedException {
         int currentActive = activeRelayStreams.incrementAndGet();
         peakConcurrentStreams.accumulateAndGet(currentActive, Math::max);
         long now = System.currentTimeMillis();
@@ -4558,7 +4586,7 @@ public class LocalTunnelEngine {
             if (isWebSocketFramed) {
                 pipeWebSocketFramed(clientSocket, remoteSocket, remoteIn, remoteOut, effectiveIdleMs);
             } else {
-                pipeBidirectional(clientSocket, remoteSocket, remoteIn, remoteOut, effectiveIdleMs);
+                pipeBidirectional(clientSocket, remoteSocket, remoteIn, remoteOut, effectiveIdleMs, openVpnStatus);
             }
         } finally {
             activeRelayStreams.decrementAndGet();
@@ -4570,7 +4598,7 @@ public class LocalTunnelEngine {
             Socket remoteSocket,
             PushbackInputStream remoteIn,
             OutputStream remoteOut,
-            int effectiveIdleMs) throws InterruptedException {
+            int effectiveIdleMs, int openVpnStatus) throws InterruptedException {
         final long streamStartMs = System.currentTimeMillis();
         final AtomicLong streamLastActivityMs = new AtomicLong(streamStartMs);
         final AtomicLong firstUplinkTimeMs = new AtomicLong(0L);
@@ -4698,7 +4726,19 @@ public class LocalTunnelEngine {
                 }
                 int n;
                 try {
-                    n = HevSocks5Pipeline.readCoalescedBurst(currentRemoteIn, buffer);
+                    if (openVpnStatus > 0) {
+                        n = OpenVpnHandoff.readFirst(currentRemoteIn, curRemoteSock, buffer,
+                                openVpnStatus, httpHandshakeTimeoutMs);
+                        openVpnStatus = 0;
+                    } else {
+                        n = HevSocks5Pipeline.readCoalescedBurst(currentRemoteIn, buffer);
+                    }
+                } catch (OpenVpnHandoff.Failure rejected) {
+                    rejectOpenVpnHandoff(rejected);
+                    remoteEofReached.set(true);
+                    closeQuietly(clientSocket);
+                    closeQuietly(curRemoteSock);
+                    break;
                 } catch (SocketTimeoutException ste) {
                     if (clientEofReached.get() || !isRunning || reconnectingPaused.get()) {
                         break;

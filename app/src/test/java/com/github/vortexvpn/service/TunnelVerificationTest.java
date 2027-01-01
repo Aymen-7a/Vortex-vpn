@@ -556,6 +556,35 @@ public class TunnelVerificationTest {
         assertEquals(ErrorCode.CERTIFICATE_VERIFY_FAILED, failure.get(service));
     }
 
+    @Test public void rejectedOpenVpnHandoffCancelsTheCurrentProbeEvenWhenRetryable() throws Exception {
+        var service = new VortexVpnService();
+        var nativeSession = new OpenVpnTunnelEngine();
+        serviceField("selectedOpenVpn").set(service, nativeSession);
+        var relay = new LocalTunnelEngine(null, new VortexTunnelSettings(), "vpn.test", 1194,
+                "openvpn", "", "/") {
+            @Override public ErrorCode getOpenVpnHandoffFailure() { return ErrorCode.SERVER_ERROR; }
+        };
+        var factory = VortexVpnService.class.getDeclaredMethod("selectedRouteListener");
+        factory.setAccessible(true);
+        var current = (LocalTunnelEngine.TunnelEventListener) factory.invoke(service);
+        try (var probe = new java.net.Socket(); var next = new java.net.Socket()) {
+            serviceField("activeVerifierSocket").set(service, probe);
+            current.onHandshakeFailure(ErrorCode.SERVER_ERROR, "");
+            assertFalse(probe.isClosed());
+            serviceField("selectedRelays").set(service, List.of(relay));
+            current.onHandshakeFailure(ErrorCode.SERVER_ERROR, "");
+            assertTrue(probe.isClosed());
+            assertEquals(ErrorCode.SERVER_ERROR, serviceField("setupFailure").get(service));
+            assertFalse(nativeSession.isSessionReady());
+            assertNull(nativeSession.failure());
+            serviceField("sessionGeneration").setLong(service, 1);
+            serviceField("activeVerifierSocket").set(service, next);
+            current.onHandshakeFailure(ErrorCode.PROXY_AUTH_REQUIRED, "");
+            assertFalse(next.isClosed());
+            assertEquals(ErrorCode.SERVER_ERROR, serviceField("setupFailure").get(service));
+        }
+    }
+
     @Test public void nativeQuicAndWireguardUseTheirOwnCadenceAndRespectOptOut() {
         var config = JsonParser.parseString("""
             {"policy":{"levels":{"0":{}}},"outbounds":[

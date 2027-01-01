@@ -6,6 +6,7 @@ import java.io.ByteArrayInputStream;
 import java.security.KeyStore;
 import java.security.cert.CertificateFactory;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSocketFactory;
 import javax.net.ssl.TrustManagerFactory;
 
 final class LoopbackTls {
@@ -13,6 +14,10 @@ final class LoopbackTls {
 
     // Trust the ephemeral loopback certificate only in this test relay.
     static void trust(LocalTunnelEngine relay, byte[] publicCert) throws Exception {
+        relay.setCustomSslSocketFactory(factory(publicCert), false);
+    }
+
+    static SSLSocketFactory factory(byte[] publicCert) throws Exception {
         KeyStore roots = KeyStore.getInstance(KeyStore.getDefaultType());
         roots.load(null, null);
         roots.setCertificateEntry("test", CertificateFactory.getInstance("X.509")
@@ -21,6 +26,6 @@ final class LoopbackTls {
         managers.init(roots);
         SSLContext context = SSLContext.getInstance("TLS");
         context.init(null, managers.getTrustManagers(), null);
-        relay.setCustomSslSocketFactory(context.getSocketFactory(), false);
+        return context.getSocketFactory();
     }
 }

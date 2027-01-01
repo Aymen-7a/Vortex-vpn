@@ -311,7 +311,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 synchronized (verifierLock) {
                     if (!active()) return;
                     if (setupFailure == null || setupFailure.isRetryable()) setupFailure = reason;
-                    if (!reason.isRetryable()) {
+                    if (!reason.isRetryable() || rejectedOpenVpnRelay() != null) {
                         closeSocketQuietly(activeVerifierSocket);
                         verifierLock.notifyAll();
                     }
@@ -2563,6 +2563,10 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         if (userRequestedDisconnect || destroyed) return;
         OpenVpnTunnelEngine ovpn = selectedOpenVpn;
         ErrorCode reason = activeProtectedProfileExpired() ? ErrorCode.PROTECTED_PROFILE_EXPIRED : setupFailure;
+        LocalTunnelEngine rejected = rejectedOpenVpnRelay();
+        if (rejected != null && (reason == null || reason.isRetryable())) {
+            reason = rejected.getOpenVpnHandoffFailure();
+        }
         SshTunnelEngine ssh = selectedSsh;
         ErrorCode protocolFailure = ovpn != null ? ovpn.failure() : (ssh != null ? ssh.failure() : null);
         if (protocolFailure != null && (reason == null
@@ -2573,6 +2577,7 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         // stopVortexCore releases the selected relays and their Retry-After hints.
         PayloadStartup payload = selectedPayloadStartup();
         long retryAfterMs = payload == null ? 0L : payload.progress().retryAfter();
+        if (rejected != null) retryAfterMs = Math.max(retryAfterMs, rejected.getPayloadRetryAfterMs());
         String checkedKey = ssh == null ? null : ssh.checkedHostKey();
         stopVortexCore();
         if (userRequestedDisconnect || destroyed) return;
@@ -2767,6 +2772,12 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                                 String detail = "Native session ended";
                                 if (ovpn.failure() == ErrorCode.REMOTE_TIMEOUT
                                         || ovpn.failure() == ErrorCode.OPENVPN_TRANSPORT_FAILED) {
+                                    // The relay already reported the HTTP status. A later socket
+                                    // close or native timeout must not replace that diagnosis.
+                                    if (rejectedOpenVpnRelay() != null) {
+                                        queueSessionFailure(generation);
+                                        break;
+                                    }
                                     for (LocalTunnelEngine relay : selectedRelays) {
                                         String hint = relay.onOpenVpnStartupFailure();
                                         if (hint != null) {
@@ -4660,6 +4671,17 @@ public class VortexVpnService extends VpnService implements SocketProtect {
         }
     }
 
+    // A retryable HTTP error can justify a new session, but cannot be fixed
+    // by another proof host over the same rejected OpenVPN connection.
+    private LocalTunnelEngine rejectedOpenVpnRelay() {
+        if (selectedOpenVpn != null) {
+            for (LocalTunnelEngine relay : selectedRelays) {
+                if (relay.getOpenVpnHandoffFailure() != null) return relay;
+            }
+        }
+        return null;
+    }
+
     /**
      * Verifies true end-to-end internet connectivity through Xray's local SOCKS5 verifier inbound
      * before the VPN is marked as CONNECTED. Prevents false-positive "Connected" states when a front
@@ -4674,7 +4696,8 @@ public class VortexVpnService extends VpnService implements SocketProtect {
                 && verifierToken != null && !userRequestedDisconnect && !destroyed && !isXrayConfigStale
                 && !stoppingCoreIntentionally
                 && !isAirplaneModePaused && !isWaitingForCellularNetwork
-                && process != null && process.isAlive() && (ovpn == null || ovpn.failure() == null);
+                && process != null && process.isAlive()
+                && (ovpn == null || (ovpn.failure() == null && rejectedOpenVpnRelay() == null));
     }
 
     private PayloadStartup selectedPayloadStartup() {

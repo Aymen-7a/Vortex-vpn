@@ -89,11 +89,7 @@ final class OpenVpnPayload {
         for (int i = 0; i < 9; i++) {
             String header = LocalTunnelEngine.readSingleHttpHeader(in);
             int code = LocalTunnelEngine.responseStatus(header);
-            if (LocalTunnelEngine.closesConnection(header)
-                    || hasAny(header, "Proxy-Authenticate", "WWW-Authenticate", "Location",
-                            "Retry-After", "Proxy-Status", "CF-Mitigated", "Refresh")) {
-                throw rejectedStage(code, header);
-            }
+            requireOpenStream(header, code);
             if (code == 101 || code >= 200) return new Response(header, code);
             checkEmptyTunnelResponse(header);
         }
@@ -108,7 +104,15 @@ final class OpenVpnPayload {
                 "PROXY", "PENDING_CORE_AUTH", 1, reply.header);
     }
 
-    private static void validateHandoff(String header, int code) throws TunnelException {
+    static void requireOpenStream(String header, int code) throws TunnelException {
+        if (LocalTunnelEngine.closesConnection(header)
+                || hasAny(header, "Proxy-Authenticate", "WWW-Authenticate", "Location",
+                        "Retry-After", "Proxy-Status", "CF-Mitigated", "Refresh")) {
+            throw rejectedStage(code, header);
+        }
+    }
+
+    static void validateHandoff(String header, int code) throws TunnelException {
         checkEmptyTunnelResponse(header);
         String type = unique(header, "Content-Type");
         if (type != null && !type.equalsIgnoreCase("application/octet-stream")) {

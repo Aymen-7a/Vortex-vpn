@@ -34,10 +34,13 @@ public class OpenVpnFileProxyIntegrationTest {
     @Test public void connectSameTls() throws Exception { viaFile("file-connect-same-tls"); }
     @Test public void payload() throws Exception { viaFile("file-proxy-upgrade"); }
     @Test public void payloadSame() throws Exception { viaFile("file-proxy-upgrade-same"); }
+    @Test public void payloadSameTwoUpgrades() throws Exception { viaFile("file-proxy-upgrade-same-extra101"); }
     @ConscryptMode(ConscryptMode.Mode.OFF)
     @Test public void payloadTls() throws Exception { viaFile("file-proxy-upgrade-tls"); }
     @ConscryptMode(ConscryptMode.Mode.OFF)
     @Test public void payloadSameTls() throws Exception { viaFile("file-proxy-upgrade-same-tls"); }
+    @ConscryptMode(ConscryptMode.Mode.OFF)
+    @Test public void payloadSameTlsReplyAfterReset() throws Exception { viaFile("file-proxy-upgrade-same-extra200-tls"); }
 
     private static void viaFile(String mode) throws Exception {
         var builder = new ProcessBuilder(System.getenv("VORTEX_INTEROP_PEER"),

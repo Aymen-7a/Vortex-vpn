@@ -11,9 +11,9 @@ Use the version name alone in the interface and reports. Android needs a separat
 | Channel | Version name | Android versionCode |
 | --- | --- | ---: |
 | Original release | 1 | 1 |
-| Previous test | 1.1 | 10001 |
-| Current test | 1.2 | 10002 |
-| Next test | 1.3 | 10003 |
+| Previous test | 1.2 | 10002 |
+| Current test | 1.3 | 10003 |
+| Next test | 1.4 | 10004 |
 | Next stable | 2 | 20000 |
 
 Both channels use the same application ID and signing certificate. A test APK updates the installed app in place. Android blocks a downgrade to the older stable APK. Uninstalling clears local data, including locked profiles.

@@ -12,6 +12,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -304,26 +305,50 @@ func TestOpenVPNXrayOutbound(t *testing.T) {
 	checkXrayVPN(t, s.cfg)
 }
 
+// A raw upgrade can be followed by another HTTP response from the relay.
+// In the delayed cases the peer must see the actual first OpenVPN packet,
+// not another HTTP request. Replay that packet unchanged to the real server.
+func readClientReset(c net.Conn) ([]byte, error) {
+	var prefix [2]byte
+	if _, err := io.ReadFull(c, prefix[:]); err != nil {
+		return nil, err
+	}
+	size := int(binary.BigEndian.Uint16(prefix[:]))
+	if size == 0 || size > 4096 {
+		return nil, errors.New("expected a bounded OpenVPN control packet")
+	}
+	packet := make([]byte, size+2)
+	copy(packet, prefix[:])
+	if _, err := io.ReadFull(c, packet[2:]); err != nil {
+		return nil, err
+	}
+	if packet[2]>>3 != 7 { // P_CONTROL_HARD_RESET_CLIENT_V2 on this profile
+		return nil, errors.New("expected an OpenVPN client reset")
+	}
+	return packet, nil
+}
+
 // The Java test starts this binary once per combination. The only possible
 // backend is the just-created temporary VPN server on loopback.
 func viaJava(t *testing.T, s testVPN, mode string) {
 	serverPort := s.cfg.Port
 	frontPort := serverPort
-	incomplete := strings.HasSuffix(mode, "-silent") || strings.HasSuffix(mode, "-wrong")
+	denied := strings.Contains(mode, "-deny")
+	incomplete := denied || strings.HasSuffix(mode, "-silent") || strings.HasSuffix(mode, "-wrong")
 	var accepted atomic.Bool
 	if mode != "direct" {
 		front, err := net.Listen("tcp4", "127.0.0.1:0")
 		check(t, err)
 		defer front.Close()
 		frontPort = front.Addr().(*net.TCPAddr).Port
-		forward := func(c net.Conn) {
+		forward := func(c net.Conn, initial []byte) {
 			backend, err := net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(serverPort)), time.Second)
 			if err != nil {
 				return
 			}
 			defer backend.Close()
 			accepted.Store(true)
-			go io.Copy(backend, c)
+			go io.Copy(backend, io.MultiReader(bytes.NewReader(initial), c))
 			_, _ = io.Copy(c, backend)
 		}
 		go func() {
@@ -339,7 +364,7 @@ func viaJava(t *testing.T, s testVPN, mode string) {
 						}
 						ws.PayloadType = websocket.BinaryFrame
 						ws.SetDeadline(time.Now().Add(20 * time.Second))
-						forward(ws)
+						forward(ws, nil)
 					},
 				}}
 				listener := front
@@ -415,11 +440,11 @@ func viaJava(t *testing.T, s testVPN, mode string) {
 					return
 				}
 			}
+			var initial []byte
 			if strings.Contains(mode, "upgrade") {
-				// This gateway strips exactly one header. Anything after its
-				// terminator is already part of the OpenVPN TCP byte stream.
+				// Exactly one request, including in the two-response cases.
 				path := "/openvpn-test-stream"
-				if strings.Contains(mode, "tls") {
+				if strings.Contains(mode, "tls") || (!strings.HasPrefix(mode, "file-") && strings.Contains(mode, "-extra")) || denied {
 					path = "/tunnel"
 				}
 				header := "GET " + path + " HTTP/1.1\r\nHost: outer.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
@@ -427,25 +452,53 @@ func viaJava(t *testing.T, s testVPN, mode string) {
 				if _, err := io.ReadFull(c, got); err != nil || string(got) != header {
 					return
 				}
-				if _, err := io.WriteString(c, "HTTP/1.1 101 <b>Payload</b>\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"); err != nil {
+				const upgrade = "HTTP/1.1 101 <b>Payload</b>\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+				response := upgrade
+				if strings.Contains(mode, "-extra101") {
+					response += "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+				}
+				if _, err := io.WriteString(c, response); err != nil {
 					return
 				}
 			}
-			if incomplete {
-				var initial [3]byte
-				if _, err := io.ReadFull(c, initial[:]); err != nil || initial[2]>>3 != 7 {
-					return // require P_CONTROL_HARD_RESET_CLIENT_V2 on this test profile
+			if incomplete || strings.Contains(mode, "-extra200") {
+				initial, err = readClientReset(c)
+				if err != nil {
+					return
 				}
-				if strings.HasSuffix(mode, "-wrong") {
-					if _, err := io.WriteString(c, "SSH-2.0-test-peer\r\n"); err != nil {
+				var reply string
+				switch {
+				case strings.Contains(mode, "-extra200"):
+					reply = "HTTP/1.1 200 Connection established\r\n\r\n"
+				case strings.Contains(mode, "-deny400"):
+					reply = "HTTP/1.1 400 Bad Request\r\n\r\n"
+				case strings.Contains(mode, "-deny403"):
+					reply = "HTTP/1.1 403 Forbidden\r\nContent-Length: 6\r\n\r\nDenied"
+				case strings.Contains(mode, "-deny407"):
+					reply = "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"private-test\"\r\n\r\n"
+				case strings.Contains(mode, "-denyhtml"):
+					reply = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 6\r\n\r\nDenied"
+				case strings.HasSuffix(mode, "-wrong"):
+					reply = "SSH-2.0-test-peer\r\n"
+				}
+				if strings.Contains(mode, "-extra200") || strings.Contains(mode, "-deny407") {
+					if _, err := io.WriteString(c, reply[:2]); err != nil {
+						return
+					}
+					reply = reply[2:]
+				}
+				if reply != "" {
+					if _, err := io.WriteString(c, reply); err != nil {
 						return
 					}
 				}
+			}
+			if incomplete {
 				accepted.Store(true)
 				_, _ = io.Copy(io.Discard, c)
 				return
 			}
-			forward(c)
+			forward(c, initial)
 		}()
 	}
 	check(t, json.NewEncoder(os.Stdout).Encode(map[string]any{"profile": s.cfg.Profile, "user": s.cfg.Username,
@@ -473,6 +526,9 @@ func viaJava(t *testing.T, s testVPN, mode string) {
 		if err == nil || conn != nil || ready.Load() {
 			t.Fatal("proxy reply was mistaken for a native OpenVPN session")
 		}
+	} else if os.Getenv("VORTEX_TEST_VERIFIER") == "1" {
+		s.cfg = cfg
+		verifySocksRoute(t, s)
 	} else {
 		checkXrayVPN(t, cfg)
 	}
@@ -552,7 +608,11 @@ func TestOpenVPNRejectsIncompleteSessionAndStops(t *testing.T) {
 // The catch-all deliberately drops traffic. Only the selected OpenVPN outbound
 // can reach the virtual echo service, whose name is resolved inside the session.
 func TestOpenVPNVerifiedSocksRoute(t *testing.T) {
-	s := serveVPN(t, "tcp")
+	verifySocksRoute(t, serveVPN(t, "tcp"))
+}
+
+func verifySocksRoute(t *testing.T, s testVPN) {
+	t.Helper()
 	l, err := net.Listen("tcp4", "127.0.0.1:0")
 	check(t, err)
 	port := l.Addr().(*net.TCPAddr).Port
