@@ -34,12 +34,11 @@ import com.github.vortexvpn.service.sharing.BackupManager
 import com.github.vortexvpn.service.sharing.LockedProfileVault
 import com.github.vortexvpn.service.sharing.ProfileImportFile
 import com.github.vortexvpn.service.sharing.SecureTimeKeeper
-import com.github.vortexvpn.service.sharing.ShareEngine
-import com.github.vortexvpn.service.sharing.ShareException
 import com.github.vortexvpn.service.sharing.VortexCryptoEngine
 import com.github.vortexvpn.service.sharing.VortexFileCodec
 import com.github.vortexvpn.ui.QRScanActivity
 import com.github.vortexvpn.ui.SafeRichText
+import com.github.vortexvpn.ui.DocumentExport
 import com.github.vortexvpn.ui.ShareUiHelper
 import com.github.vortexvpn.ui.proxy.HttpActivity
 import com.github.vortexvpn.ui.proxy.HysteriaActivity
@@ -58,7 +57,6 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.snackbar.Snackbar
 import com.google.android.material.textfield.TextInputEditText
 import java.io.IOException
-import java.nio.charset.StandardCharsets
 import java.util.Objects
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -83,35 +81,29 @@ class ProxiesFragment2 : Fragment() {
     private fun writeProfile(uri: Uri?, ovpn: Boolean) {
         val request = viewModel.pendingExport
         viewModel.pendingExport = null
-        if (uri == null) return
+        if (uri == null) {
+            request?.policy?.close()
+            return
+        }
         if (request == null) {
-            notifyUser(R.string.profile_selection_changed)
+            notifyUser(R.string.share_export_restart)
             return
         }
         val app = requireContext().applicationContext
         lifecycleScope.launch {
             try {
                 withContext(Dispatchers.IO) {
-                    val policy = request.policy
-                    if (policy != null && (policy.expiresAtMillis > 0L || policy.presetDurationMillis > 0L)) {
-                        SecureTimeKeeper.syncTrustedTimeBlocking(app, false)
-                    }
                     val profiles = ProfileSelection.forBackup(AppDatabase.getInstance(), longArrayOf(request.id))
-                    val bytes = if (ovpn) {
-                        ShareEngine.exportOvpnFileContent(profiles.single(), request.includeCredentials)
-                            .toByteArray(StandardCharsets.UTF_8)
-                    } else {
-                        ShareEngine.exportVtxBytes(app, profiles, request.includeCredentials, policy)
-                    }
-                    val output = app.contentResolver.openOutputStream(uri) ?: throw IOException()
-                    output.use { it.write(bytes) }
+                    DocumentExport.writeProfile(app, uri, profiles.single(), request.includeCredentials,
+                        request.policy, ovpn)
                 }
                 notifyUser(if (ovpn) R.string.export_ovpn_success else R.string.export_vtx_success)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                notifyUser(if (error is ShareException && error.code == ShareException.Code.SIZE_LIMIT_EXCEEDED)
-                    R.string.profile_backup_split else R.string.profile_backup_failed)
+                notifyUser(ShareUiHelper.failureMessage(error, R.string.profile_backup_failed))
+            } finally {
+                request.policy?.close()
             }
         }
     }
@@ -168,53 +160,21 @@ class ProxiesFragment2 : Fragment() {
     private val backupLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { uri ->
-        val ids = viewModel.pendingBackup
-        val credentials = viewModel.includeCredentials
-        viewModel.pendingBackup = null
-        if (uri == null) return@registerForActivityResult
-        if (ids == null || ids.isEmpty()) {
-            notifyUser(R.string.profile_selection_changed)
-            return@registerForActivityResult
-        }
-        val app = requireContext().applicationContext
-        lifecycleScope.launch {
-            try {
-                withContext(Dispatchers.IO) {
-                    val profiles = ProfileSelection.forBackup(AppDatabase.getInstance(), ids)
-                    val options = BackupManager.BackupOptions().apply {
-                        includeCredentials = credentials
-                        includeSubscriptions = false
-                        includeRules = false
-                        includeDns = false
-                    }
-                    val output = app.contentResolver.openOutputStream(uri) ?: throw IOException()
-                    output.use { BackupManager.writeVtxBackupToStream(app, profiles, options, it) }
-                }
-                viewModel.selection = null
-                notifyUser(R.string.backup_finished)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                notifyUser(if (error is ShareException && error.code == ShareException.Code.SIZE_LIMIT_EXCEEDED)
-                    R.string.profile_backup_split else R.string.profile_backup_failed)
-                refresh()
-            }
+        DocumentExport.forOwner(this).completeBackup(requireContext(), uri) { message ->
+            if (message == R.string.backup_finished) viewModel.selection = null
+            notifyUser(message)
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         savedInstanceState?.let {
-            viewModel.pendingBackup = it.getLongArray("pendingBackup")
-            viewModel.includeCredentials = it.getBoolean("withCredentials", true)
             viewModel.selection = it.getLongArray("profileSelection")?.toSet()
         }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        outState.putLongArray("pendingBackup", viewModel.pendingBackup)
-        outState.putBoolean("withCredentials", viewModel.includeCredentials)
         outState.putLongArray("profileSelection", viewModel.selection?.toLongArray())
     }
 
@@ -412,9 +372,15 @@ class ProxiesFragment2 : Fragment() {
             .setView(R.layout.profile_backup_options)
             .setPositiveButton(R.string.save) { dialog, _ ->
                 val check = (dialog as AlertDialog).findViewById<CheckBox>(R.id.profile_backup_credentials)
-                viewModel.pendingBackup = ids
-                viewModel.includeCredentials = check?.isChecked == true
-                backupLauncher.launch("vortex_profiles_${System.currentTimeMillis()}.vtx")
+                val encrypt = dialog.findViewById<CheckBox>(R.id.backup_encrypt)?.isChecked == true
+                val options = BackupManager.BackupOptions().apply {
+                    includeCredentials = check?.isChecked == true
+                    includeSubscriptions = false
+                    includeRules = false
+                    includeDns = false
+                }
+                DocumentExport.forOwner(this).requestBackup(requireContext(), ids, options, encrypt,
+                    backupLauncher, "vortex_profiles_${System.currentTimeMillis()}.vtx")
             }
             .setNegativeButton(R.string.cancel, null)
             .show()
@@ -448,12 +414,23 @@ class ProxiesFragment2 : Fragment() {
                     policy: VortexCryptoEngine.SecurityPolicy?
                 ) {
                     viewModel.pendingExport = ProfileExport(proxyToExport.id, includeCreds, policy)
-                    exportVtxLauncher.launch(ShareUiHelper.sanitizeFilename(proxyToExport.label, ".vtx"))
+                    try {
+                        exportVtxLauncher.launch(ShareUiHelper.sanitizeFilename(proxyToExport.label, ".vtx"))
+                    } catch (_: RuntimeException) {
+                        viewModel.pendingExport = null
+                        policy?.close()
+                        notifyUser(R.string.profile_backup_failed)
+                    }
                 }
             },
             { ovpnProxy, includeCreds ->
                 viewModel.pendingExport = ProfileExport(ovpnProxy.id, includeCreds)
-                exportOvpnLauncher.launch(ShareUiHelper.sanitizeFilename(ovpnProxy.label, ".ovpn"))
+                try {
+                    exportOvpnLauncher.launch(ShareUiHelper.sanitizeFilename(ovpnProxy.label, ".ovpn"))
+                } catch (_: RuntimeException) {
+                    viewModel.pendingExport = null
+                    notifyUser(R.string.profile_backup_failed)
+                }
             }
         )
     }

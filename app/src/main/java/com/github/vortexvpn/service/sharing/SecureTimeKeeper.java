@@ -1,5 +1,7 @@
 package com.github.vortexvpn.service.sharing;
 
+import com.github.vortexvpn.BuildConfig;
+
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
@@ -453,6 +455,7 @@ public final class SecureTimeKeeper {
     }
 
     public static void simulateFutureHighWaterMarkForTest(Context context, long observedFutureTimeMs) {
+        if (!BuildConfig.DEBUG) throw new UnsupportedOperationException("Debug tests only");
         synchronized (LOCK) {
             memoryHighWaterMarkMs = Math.max(memoryHighWaterMarkMs, observedFutureTimeMs);
             anchorWallClockMs = Math.max(anchorWallClockMs, observedFutureTimeMs);
@@ -464,6 +467,7 @@ public final class SecureTimeKeeper {
     }
 
     public static void setSimulatedWallClockAndRestartForTest(long wallClockMs) {
+        if (!BuildConfig.DEBUG) throw new UnsupportedOperationException("Debug tests only");
         synchronized (LOCK) {
             memoryHighWaterMarkMs = 0L;
             maxAuthenticatedEnvelopeTimeMs = 0L;
@@ -485,6 +489,7 @@ public final class SecureTimeKeeper {
      * phone system clock back to `rolledBackWallClockMs`.
      */
     public static void simulateClearDataAndWallClockRollbackForTest(Context context, long rolledBackWallClockMs) {
+        if (!BuildConfig.DEBUG) throw new UnsupportedOperationException("Debug tests only");
         synchronized (LOCK) {
             memoryHighWaterMarkMs = 0L;
             maxAuthenticatedEnvelopeTimeMs = 0L;
@@ -508,6 +513,7 @@ public final class SecureTimeKeeper {
     }
 
     public static void resetForTest(Context context) {
+        if (!BuildConfig.DEBUG) throw new UnsupportedOperationException("Debug tests only");
         synchronized (LOCK) {
             memoryHighWaterMarkMs = 0L;
             maxAuthenticatedEnvelopeTimeMs = 0L;

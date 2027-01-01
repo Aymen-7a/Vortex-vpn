@@ -1,0 +1,73 @@
+name: Build your own APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # Each publisher uses only their own repository and their own default branch.
+    if: >-
+      github.repository_id != '1439484310' &&
+      github.ref_type == 'branch' &&
+      github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      GOMAXPROCS: '3'
+      VORTEX_BUILD_JOBS: '3'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Prepare the SDK and verify the build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo 'b3a875ddc1f044746e1b1a55f645584505f4a10438c1afea9f15e92a7c42ec13  gradle/wrapper/gradle-wrapper.jar' | sha256sum --check
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            'platforms;android-36.1' 'build-tools;36.0.0' 'ndk;27.0.12077973' platform-tools
+          bash native/core/prepare-go.sh
+
+      - name: Build once with disposable keys
+        run: bash gradle/ci-sign.sh prepare
+
+      - name: Sign offline with your own credentials
+        shell: bash
+        env:
+          VORTEX_KEYSTORE_BASE64: ${{ secrets.VORTEX_KEYSTORE_BASE64 }}
+          VORTEX_STORE_PASSWORD: ${{ secrets.VORTEX_STORE_PASSWORD }}
+          VORTEX_KEY_PASSWORD: ${{ secrets.VORTEX_KEY_PASSWORD }}
+          VORTEX_BUILD_SECRET_HEX: ${{ secrets.VORTEX_BUILD_SECRET_HEX }}
+        run: |
+          set -euo pipefail
+          git diff --exit-code --quiet HEAD --
+          bash gradle/ci-sign.sh sign
+
+      - name: Prepare the verified APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk dist/Vortex-VPN.apk
+          cd dist
+          sha256sum Vortex-VPN.apk > SHA256SUMS
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: signed-apk
+          path: |
+            dist/Vortex-VPN.apk
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0

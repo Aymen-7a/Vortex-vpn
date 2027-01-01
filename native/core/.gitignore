@@ -2,6 +2,7 @@
 libvortexcore*
 build.local.sh
 .go
+.go-build.*/
 go*.tar.gz
 .ovpn/
 

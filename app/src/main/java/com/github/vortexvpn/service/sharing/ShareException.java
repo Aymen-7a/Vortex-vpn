@@ -17,7 +17,10 @@ public class ShareException extends Exception {
         INVALID_PASSWORD,
         PROFILE_EXPIRED,
         HWID_MISMATCH,
-        PROFILE_LOCKED
+        PROFILE_LOCKED,
+        PROTECTED_BUILD_UNAVAILABLE,
+        PROTECTED_FORMAT_UNSUPPORTED,
+        DEVICE_KEY_UNAVAILABLE
     }
 
     private final Code code;

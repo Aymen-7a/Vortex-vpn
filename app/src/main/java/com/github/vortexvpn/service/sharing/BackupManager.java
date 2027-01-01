@@ -99,10 +99,7 @@ public class BackupManager {
             BackupOptions options,
             OutputStream outputStream
     ) throws ShareException {
-        SharePayload payload = buildBackupPayload(context, selectedProxies, options);
-        // Finish validating the archive before writing any bytes to the chosen document.
-        byte[] bytes = VortexFileCodec.encodeToBytes(context, payload,
-                options != null ? options.securityPolicy : null);
+        byte[] bytes = encodeBackup(context, selectedProxies, options);
         try {
             outputStream.write(bytes);
         } catch (IOException e) {
@@ -110,5 +107,15 @@ public class BackupManager {
         } finally {
             VortexCryptoEngine.zeroize(bytes);
         }
+    }
+
+    /** Finish validation and encryption before opening a destination that may truncate an existing file. */
+    public static byte[] encodeBackup(Context context, List<Proxy> selectedProxies, BackupOptions options)
+            throws ShareException {
+        if (options != null && options.securityPolicy != null && options.securityPolicy.isEncryptionRequired()) {
+            ProtectedBuild.requireTrusted(context);
+        }
+        SharePayload payload = buildBackupPayload(context, selectedProxies, options);
+        return VortexFileCodec.encodeToBytes(context, payload, options != null ? options.securityPolicy : null);
     }
 }

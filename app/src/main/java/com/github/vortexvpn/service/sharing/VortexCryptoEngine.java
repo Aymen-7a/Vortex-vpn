@@ -3,783 +3,376 @@ package com.github.vortexvpn.service.sharing;
 import android.content.Context;
 import android.os.Build;
 import android.provider.Settings;
-import android.util.Base64;
 
-import com.google.gson.Gson;
-import com.google.gson.GsonBuilder;
-import com.google.gson.annotations.Expose;
+import com.github.vortexvpn.BuildConfig;
+
+import org.bouncycastle.crypto.digests.SHA256Digest;
+import org.bouncycastle.crypto.generators.HKDFBytesGenerator;
+import org.bouncycastle.crypto.params.HKDFParameters;
 
 import java.nio.ByteBuffer;
-import java.nio.CharBuffer;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.Locale;
 
+import javax.crypto.BadPaddingException;
+import javax.crypto.Cipher;
+import javax.crypto.SecretKeyFactory;
+import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.PBEKeySpec;
+import javax.crypto.spec.SecretKeySpec;
+
+import static com.github.vortexvpn.service.sharing.ShareException.Code;
+
 /**
- * Vortex Shield V4 (Zero-Source-Trust & Anti-Frida Native Hardening) —
- * Multi-Layer Cryptographic Engine.
- *
- * Security Architecture:
- * 1. Build-Time Polymorphic Secret & MBA White-Box ARX Seed (`VORTEX_BUILD_SECRET_HEX`):
- *    Uses untracked build-time generated S-Boxes, ARX tables, and Mixed Boolean-Arithmetic (MBA)
- *    combiners (`vortex_generated_polymorphic.h` / `VortexPolymorphicGenerated`) so reading the
- *    public GitHub source code cannot reproduce the official release binary's key schedule.
- * 2. Zero `javax.crypto.Cipher` / `SecretKeySpec` Exposure:
- *    Executes PBKDF2, HKDF-SHA256, HMAC-SHA256, Polymorphic S-Box Stream, and AES-256-GCM AEAD
- *    entirely via `VortexNativeBridge` (`libvortex_shield.so` C++ / register arithmetic) without
- *    ever instantiating `javax.crypto.Cipher` or `javax.crypto.spec.SecretKeySpec`.
- * 3. Native Syscall & RAM Integrity Entanglement (`ApkSignatureVerifier` + `VortexNativeBridge`):
- *    Mixes `/proc/self/status` (`TracerPid`), `/proc/self/maps` (Frida/Xposed/Zygisk scan),
- *    `.text` prologue integrity, and Dual-Path APK Signing Block (v2/v3) digest directly into HKDF
- *    with ZERO `if (isHooked)` branches.
- * 4. Anti-Rollback & Anti-Clear-Data Monotonic Time Guard (`SecureTimeKeeper`):
- *    Enforces `expiresAtMillis` against a monotonic High-Water Mark AND an immutable build/envelope
- *    `createdAtMillis` floor authenticated inside the AEAD AAD.
+ * Protected exchanges use one versioned binary format for documents and links.
+ * Keys are scoped to a publisher (build material, verified signer, application ID)
+ * and purpose. A user password is optional and is never part of the application.
+ * A local build secret alone cannot guarantee secrecy on a compromised device.
  */
-public class VortexCryptoEngine {
+public final class VortexCryptoEngine {
+    private VortexCryptoEngine() {}
 
     public static final String ENCRYPTION_NONE = "none";
-    public static final String ENCRYPTION_SHIELD_V2 = "vortex-shield-v2";
-    public static final String ENCRYPTION_SHIELD_V3 = "vortex-shield-v3";
-    public static final String ENCRYPTION_SHIELD_V4 = "vortex-shield-v4";
-    public static final String ENCRYPTION_SHIELD_V5 = "vortex-shield-v5";
-
+    public static final String ENCRYPTION_SHIELD_V6 = "vortex-shield-v6";
     public static final String CONTEXT_DEFAULT = "DEFAULT";
     public static final String CONTEXT_FILE = "FILE-CONTEXT";
     public static final String CONTEXT_CONFIG = "CONFIG-CONTEXT";
+    private static final int PASSWORD_ITERATIONS = 600_000;
+    private static final int SALT_BYTES = 32;
+    static final int NONCE_BYTES = 12;
+    static final int TAG_BITS = 128;
+    private static final SecureRandom RANDOM = new SecureRandom();
 
-    public static final int PBKDF2_ITERATIONS_DEFAULT = 10000;
-    public static final int SALT_BYTES = 32;
-    public static final int IV_OUTER_BYTES = 12;
-    public static final int IV_INNER_BYTES = 16;
-    public static final int GCM_TAG_BITS = 128;
-
-    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
     private static volatile Context appContext;
 
     private static volatile VortexNativeBridge.PolymorphicShieldVerificationReport lastStartupReport;
 
-    public static void init(Context context) {
+    /** Make the package context available before asynchronous startup work begins. */
+    public static void bindApplication(Context context) {
         if (context != null) {
-            appContext = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+            Context application = context.getApplicationContext();
+            if (application != null) appContext = application;
+        }
+    }
+
+    public static void init(Context context) {
+        bindApplication(context);
+        if (appContext != null) {
             SecureTimeKeeper.getTrustedCurrentTimeMillis(appContext);
         }
         lastStartupReport = VortexNativeBridge.verifyPolymorphicShieldStartupIntegrity();
     }
-
     public static VortexNativeBridge.PolymorphicShieldVerificationReport getLastStartupReport() {
         return lastStartupReport;
     }
-
     public static Context resolveContext(Context context) {
         return context != null ? context : appContext;
     }
 
-    /**
-     * Security policy options selected by the user when exporting a profile or backup.
-     */
-    public static class SecurityPolicy {
-        public boolean encrypt = false;
-        public String password = "";
-        public boolean lockConfigReadOnly = false;
-        public long expiresAtMillis = 0L; // 0 = never expires
-        public transient long presetDurationMillis = 0L; // relative duration resolved after network time sync
-        public String targetHwid = "";    // empty = any device
-        public int envelopeVersion = 3;   // 3 (default V3/V4 compatible), 4, or 5 (explicit V5 domain-separated)
+    public static final class SecurityPolicy implements AutoCloseable {
+        public boolean encrypt;
+        public transient String password = "";
+        private transient char[] inputPassword;
+        private transient boolean disposed;
+        public boolean lockConfigReadOnly;
+        public long expiresAtMillis;
+        public transient long presetDurationMillis;
+        public String targetHwid = "";
+        public int envelopeVersion = 6;
         public String domainContext = CONTEXT_DEFAULT;
 
+        /** The UI transfers ownership of its temporary character array. Never save it to a Bundle. */
+        public void takePassword(char[] value) {
+            if (disposed) {
+                zeroize(value);
+                throw new IllegalStateException("Export request has closed.");
+            }
+            zeroize(inputPassword);
+            password = "";
+            inputPassword = value;
+            if (hasPassword()) encrypt = true;
+        }
+
+        private boolean hasPassword() {
+            return inputPassword != null ? inputPassword.length > 0 : password != null && !password.isEmpty();
+        }
+
+        private char[] passwordCopy() {
+            if (inputPassword != null) return inputPassword.clone();
+            return password == null ? new char[0] : password.toCharArray();
+        }
+
         public boolean isEncryptionRequired() {
-            return encrypt
-                    || (password != null && !password.isEmpty())
-                    || lockConfigReadOnly
-                    || expiresAtMillis > 0L
-                    || presetDurationMillis > 0L
-                    || (targetHwid != null && !targetHwid.trim().isEmpty());
+            return disposed || encrypt || hasPassword() || lockConfigReadOnly || expiresAtMillis != 0L
+                    || presetDurationMillis != 0L || (targetHwid != null && !targetHwid.trim().isEmpty());
+        }
+
+        @Override public void close() {
+            disposed = true;
+            zeroize(inputPassword);
+            inputPassword = null;
+            password = "";
         }
     }
 
-    static void resolvePolicyPresetExpiry(Context context, SecurityPolicy policy) {
-        if (policy != null && policy.presetDurationMillis > 0L) {
-            long trustedNow = SecureTimeKeeper.getTrustedCurrentTimeMillis(context);
-            policy.expiresAtMillis = trustedNow + policy.presetDurationMillis;
+    static long expiryAt(SecurityPolicy policy, long now) throws ShareException {
+        if (policy.presetDurationMillis < 0 || policy.expiresAtMillis < 0
+                || policy.presetDurationMillis > Long.MAX_VALUE - now) {
+            throw new ShareException(Code.SCHEMA_VALIDATION_FAILED, "Invalid profile expiry.");
         }
+        return policy.presetDurationMillis == 0 ? policy.expiresAtMillis : now + policy.presetDurationMillis;
     }
 
-    /**
-     * Self-contained encrypted envelope used inside vortexvpn://import/v1e/ links and .vtx vaults.
-     */
-    public static class EncryptedEnvelope {
-        @Expose
-        public String cipherSuite = ENCRYPTION_SHIELD_V3;
-
-        @Expose
-        public int version = 3;
-
-        @Expose
-        public int kdfIterations = PBKDF2_ITERATIONS_DEFAULT;
-
-        @Expose
-        public boolean requiresPassword = false;
-
-        @Expose
-        public boolean lockedReadOnly = false;
-
-        @Expose
-        public long expiresAtMillis = 0L;
-
-        @Expose
-        public long createdAtMillis = 0L;
-
-        @Expose
-        public String boundHwidHash = ""; // SHA-256 of normalized target HWID, or empty
-
-        @Expose
-        public String buildMarkerB64 = ""; // Public non-secret HKDF build marker (VORTEX/V4/BUILD-MARKER)
-
-        @Expose
-        public String domainContext = "";  // FILE-CONTEXT or CONFIG-CONTEXT
-
-        @Expose
-        public String saltB64 = "";
-
-        @Expose
-        public String ivInnerB64 = "";
-
-        @Expose
-        public String ivOuterB64 = "";
-
-        @Expose
-        public String ciphertextB64 = "";
+    static ShareException unsupportedProtection() {
+        return new ShareException(Code.PROTECTED_FORMAT_UNSUPPORTED, "Unsupported protected format.");
     }
 
     /**
-     * Encrypts raw plaintext bytes into a V5 domain-separated {@link EncryptedEnvelope}.
+     * VX6E, big endian. The entire fixed-width header, including any optional device
+     * binding, is GCM additional authenticated data. The remainder is ciphertext and
+     * its 16-byte tag. No untrusted input selects a provider, algorithm or work factor.
      */
-    public static EncryptedEnvelope encryptV5(
-            Context context,
-            byte[] plaintext,
-            SecurityPolicy basePolicy,
-            String domainContext
-    ) throws ShareException {
-        SecurityPolicy v5Policy = new SecurityPolicy();
-        if (basePolicy != null) {
-            v5Policy.encrypt = basePolicy.encrypt;
-            v5Policy.password = basePolicy.password;
-            v5Policy.lockConfigReadOnly = basePolicy.lockConfigReadOnly;
-            v5Policy.expiresAtMillis = basePolicy.expiresAtMillis;
-            v5Policy.targetHwid = basePolicy.targetHwid;
-        } else {
-            v5Policy.encrypt = true;
-        }
-        v5Policy.envelopeVersion = 5;
-        v5Policy.domainContext = (domainContext != null && !domainContext.trim().isEmpty())
-                ? domainContext.trim() : CONTEXT_CONFIG;
-        return encrypt(context, plaintext, v5Policy);
-    }
+    public static final class EncryptedEnvelope {
+        private static final int MAGIC = 0x56583645; // VX6E
+        private static final int HEADER_BYTES = 4 + 1 + 1 + 4 + 8 + 8 + SALT_BYTES + NONCE_BYTES;
+        private static final int PASSWORD = 1, LOCK = 2, DEVICE = 4;
+        public final int version = 6;
+        public String domainContext;
+        public int kdfIterations;
+        public boolean requiresPassword;
+        public boolean lockedReadOnly;
+        public long createdAtMillis;
+        public long expiresAtMillis;
+        public byte[] deviceBinding = new byte[0];
+        public byte[] salt = new byte[SALT_BYTES];
+        public byte[] nonce = new byte[NONCE_BYTES];
+        public byte[] ciphertext;
 
-    /**
-     * Optional, non-destructive migration helper: decrypts and authenticates a legacy (V2/V3/V4)
-     * envelope first, and only after full verification re-encrypts the plaintext into a V5 envelope.
-     */
-    public static EncryptedEnvelope upgradeEnvelopeToV5IfNeeded(
-            Context context,
-            EncryptedEnvelope legacyEnv,
-            String password,
-            SecurityPolicy newPolicy,
-            String domainContext
-    ) throws ShareException {
-        byte[] verifiedPlaintext = null;
-        try {
-            verifiedPlaintext = decrypt(context, legacyEnv, password);
-            return encryptV5(context, verifiedPlaintext, newPolicy, domainContext);
-        } finally {
-            zeroize(verifiedPlaintext);
-        }
-    }
-
-    /**
-     * Encrypts raw plaintext bytes into an {@link EncryptedEnvelope} using the Native-Only AEAD engine.
-     */
-    public static EncryptedEnvelope encrypt(
-            Context context,
-            byte[] plaintext,
-            SecurityPolicy policy
-    ) throws ShareException {
-        if (plaintext == null || plaintext.length == 0) {
-            throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Cannot encrypt empty payload");
-        }
-        if (policy == null) {
-            policy = new SecurityPolicy();
+        private static ShareException malformed() {
+            return new ShareException(Code.SCHEMA_VALIDATION_FAILED, "Invalid protected header.");
         }
 
-        byte[] salt = new byte[SALT_BYTES];
-        byte[] ivInner = new byte[IV_INNER_BYTES];
-        byte[] ivOuter = new byte[IV_OUTER_BYTES];
-        SECURE_RANDOM.nextBytes(salt);
-        SECURE_RANDOM.nextBytes(ivInner);
-        SECURE_RANDOM.nextBytes(ivOuter);
-        while (Arrays.equals(Arrays.copyOf(ivInner, IV_OUTER_BYTES), ivOuter)) {
-            SECURE_RANDOM.nextBytes(ivOuter);
-        }
-
-        EncryptedEnvelope env = new EncryptedEnvelope();
-        if (policy.envelopeVersion == 5) {
-            env.cipherSuite = ENCRYPTION_SHIELD_V5;
-            env.version = 5;
-            env.buildMarkerB64 = b64Encode(VortexPolymorphicGenerated.BUILD_MARKER);
-            env.domainContext = (policy.domainContext != null && !policy.domainContext.trim().isEmpty())
-                    ? policy.domainContext.trim() : CONTEXT_CONFIG;
-        } else if (policy.envelopeVersion == 4) {
-            env.cipherSuite = ENCRYPTION_SHIELD_V4;
-            env.version = 4;
-        } else {
-            env.cipherSuite = ENCRYPTION_SHIELD_V3;
-            env.version = 3;
-        }
-        resolvePolicyPresetExpiry(context, policy);
-        env.kdfIterations = PBKDF2_ITERATIONS_DEFAULT;
-        env.requiresPassword = policy.password != null && !policy.password.isEmpty();
-        env.lockedReadOnly = policy.lockConfigReadOnly;
-        env.expiresAtMillis = Math.max(0L, policy.expiresAtMillis);
-        env.createdAtMillis = SecureTimeKeeper.getTrustedCurrentTimeMillis(context);
-        env.boundHwidHash = (policy.targetHwid != null && !policy.targetHwid.trim().isEmpty())
-                ? hashNormalizedHwid(policy.targetHwid) : "";
-        env.saltB64 = b64Encode(salt);
-        env.ivInnerB64 = b64Encode(ivInner);
-        env.ivOuterB64 = b64Encode(ivOuter);
-
-        char[] passwordChars = policy.password != null ? policy.password.toCharArray() : new char[0];
-        byte[] masterKey = null;
-        byte[] apkBindingKey = null;
-        byte[] hkdfInfoInner = null;
-        byte[] hkdfInfoOuter = null;
-        byte[] kInner = null;
-        byte[] kOuter = null;
-        byte[] innerCiphertext = null;
-        try {
-            masterKey = deriveMasterKeyZeroString(
-                    context,
-                    passwordChars,
-                    env.boundHwidHash,
-                    salt,
-                    env.kdfIterations
-            );
-            apkBindingKey = ApkSignatureVerifier.computeDualPathApkBindingKey(context);
-            if (env.version == 5) {
-                byte[] ctxDomainKey = CONTEXT_FILE.equalsIgnoreCase(env.domainContext)
-                        ? VortexNativeBridge.getCompiledFileContextDomainKey()
-                        : VortexNativeBridge.getCompiledConfigContextDomainKey();
-                byte[] innerDomainKey = VortexNativeBridge.getCompiledInnerStreamDomainKey();
-                byte[] outerDomainKey = VortexNativeBridge.getCompiledOuterAeadDomainKey();
-                try {
-                    hkdfInfoInner = buildV5DomainHkdfInfo(
-                            VortexBuildSecretDeriver.DOMAIN_INNER_STREAM,
-                            innerDomainKey,
-                            ctxDomainKey,
-                            apkBindingKey
-                    );
-                    hkdfInfoOuter = buildV5DomainHkdfInfo(
-                            VortexBuildSecretDeriver.DOMAIN_OUTER_AEAD,
-                            outerDomainKey,
-                            ctxDomainKey,
-                            apkBindingKey
-                    );
-                } finally {
-                    zeroize(ctxDomainKey);
-                    zeroize(innerDomainKey);
-                    zeroize(outerDomainKey);
-                }
-            } else {
-                hkdfInfoInner = buildHkdfInfoWithApkBinding("vortex-shield-v4-inner-stream", apkBindingKey);
-                hkdfInfoOuter = buildHkdfInfoWithApkBinding("vortex-shield-v4-outer-aead", apkBindingKey);
+        private byte[] header() throws ShareException {
+            boolean file = CONTEXT_FILE.equals(domainContext);
+            if ((!file && !CONTEXT_CONFIG.equals(domainContext))
+                    || kdfIterations != (requiresPassword ? PASSWORD_ITERATIONS : 0)
+                    || createdAtMillis <= 0 || expiresAtMillis < 0
+                    || salt == null || salt.length != SALT_BYTES || nonce == null || nonce.length != NONCE_BYTES
+                    || deviceBinding == null || (deviceBinding.length != 0 && deviceBinding.length != 32)) {
+                throw malformed();
             }
+            int flags = (requiresPassword ? PASSWORD : 0) | (lockedReadOnly ? LOCK : 0)
+                    | (deviceBinding.length == 0 ? 0 : DEVICE);
+            return ByteBuffer.allocate(HEADER_BYTES + deviceBinding.length)
+                    .putInt(MAGIC).put((byte) (file ? 1 : 2)).put((byte) flags)
+                    .putInt(kdfIterations).putLong(createdAtMillis).putLong(expiresAtMillis)
+                    .put(salt).put(nonce).put(deviceBinding).array();
+        }
 
-            if (env.version == 5) {
-                stretchV5MasterKeyInPlace(masterKey, salt, apkBindingKey);
+        public byte[] toBytes() throws ShareException {
+            byte[] prefix = header();
+            if (ciphertext == null || ciphertext.length <= TAG_BITS / 8) throw malformed();
+            if ((long) prefix.length + ciphertext.length > VortexFileCodec.MAX_SINGLE_ENTRY_UNCOMPRESSED_BYTES) {
+                throw new ShareException(Code.SIZE_LIMIT_EXCEEDED, "Protected data exceeds the file limit.");
             }
+            return ByteBuffer.allocate(prefix.length + ciphertext.length).put(prefix).put(ciphertext).array();
+        }
 
-            kInner = hkdfExpand(masterKey, hkdfInfoInner, 32);
-            kOuter = hkdfExpand(masterKey, hkdfInfoOuter, 32);
-
-            if (env.version == 5) {
-                byte[] feistelInner = VortexNativeBridge.transformThroughWhiteBoxFeistel32(
-                        kInner,
-                        salt,
-                        VortexPolymorphicGenerated.TAG_INNER_STREAM_KEY
-                );
-                byte[] feistelOuter = VortexNativeBridge.transformThroughWhiteBoxFeistel32(
-                        kOuter,
-                        salt,
-                        VortexPolymorphicGenerated.TAG_OUTER_AEAD_KEY
-                );
-                zeroize(kInner);
-                zeroize(kOuter);
-                kInner = feistelInner;
-                kOuter = feistelOuter;
-
-                // Layer 1 (V5 Coupled Inner): Double Polymorphic S-Box + Ciphertext Feedback (CFB/ARX) Stream
-                innerCiphertext = applyV5CoupledInnerCipher(plaintext, kInner, ivInner, true);
-            } else {
-                // Layer 1 (Legacy V3/V4 Inner): Polymorphic Build-Secret S-Box + HMAC-SHA256 Counter Stream
-                innerCiphertext = applyInnerCipher(plaintext, kInner, ivInner, true, true);
+        public static EncryptedEnvelope fromBytes(byte[] wire, String purpose) throws ShareException {
+            if (wire == null || wire.length < 4) throw malformed();
+            ByteBuffer source = ByteBuffer.wrap(wire);
+            if (source.getInt() != MAGIC) throw unsupportedProtection();
+            if (wire.length <= HEADER_BYTES + TAG_BITS / 8
+                    || wire.length > VortexFileCodec.MAX_SINGLE_ENTRY_UNCOMPRESSED_BYTES) throw malformed();
+            EncryptedEnvelope env = new EncryptedEnvelope();
+            int type = source.get();
+            env.domainContext = type == 1 ? CONTEXT_FILE : type == 2 ? CONTEXT_CONFIG : null;
+            if (env.domainContext == null || !env.domainContext.equals(purpose)) throw malformed();
+            int flags = source.get() & 255;
+            if ((flags & ~(PASSWORD | LOCK | DEVICE)) != 0) throw malformed();
+            env.requiresPassword = (flags & PASSWORD) != 0;
+            env.lockedReadOnly = (flags & LOCK) != 0;
+            env.kdfIterations = source.getInt();
+            env.createdAtMillis = source.getLong();
+            env.expiresAtMillis = source.getLong();
+            source.get(env.salt).get(env.nonce);
+            if ((flags & DEVICE) != 0) {
+                if (source.remaining() <= 32 + TAG_BITS / 8) throw malformed();
+                env.deviceBinding = new byte[32];
+                source.get(env.deviceBinding);
             }
-
-            // Layer 2 (Outer): 4-Way Split-Key White-Box Masking + Native Triple-Cascade AEAD
-            byte[] aad = (env.version == 5)
-                    ? buildCanonicalAadWithKeyCommitment(env, kInner, kOuter, salt, ivInner, ivOuter)
-                    : buildCanonicalAad(env);
-            byte[] outerCiphertext;
-            try (VortexNativeBridge.SplitKeySession splitOuter = new VortexNativeBridge.SplitKeySession(kOuter)) {
-                outerCiphertext = splitOuter.seal(ivOuter, aad, innerCiphertext);
-            } finally {
-                zeroize(aad);
-            }
-
-            env.ciphertextB64 = b64Encode(outerCiphertext);
-            zeroize(outerCiphertext);
+            env.header(); // Validate the fixed work factor before allocating or requesting a password.
+            env.ciphertext = new byte[source.remaining()];
+            source.get(env.ciphertext);
             return env;
-        } catch (Exception e) {
-            throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Encryption failed: " + e.getMessage(), e);
-        } finally {
-            zeroize(passwordChars);
-            zeroize(masterKey);
-            zeroize(apkBindingKey);
-            zeroize(hkdfInfoInner);
-            zeroize(hkdfInfoOuter);
-            zeroize(kInner);
-            zeroize(kOuter);
-            zeroize(innerCiphertext);
         }
     }
 
-    /**
-     * Decrypts and authenticates an {@link EncryptedEnvelope} into a wipeable `byte[]` buffer
-     * using the Native-Only AEAD engine.
-     */
-    public static byte[] decrypt(
-            Context context,
-            EncryptedEnvelope env,
-            String userPassword
-    ) throws ShareException {
-        char[] pwdChars = userPassword != null ? userPassword.toCharArray() : new char[0];
+    public static EncryptedEnvelope encrypt(Context context, byte[] plain, SecurityPolicy policy)
+            throws ShareException {
+        if (policy == null) policy = new SecurityPolicy();
+        String purpose = CONTEXT_DEFAULT.equals(policy.domainContext) ? CONTEXT_CONFIG : policy.domainContext;
+        long now = SecureTimeKeeper.getTrustedCurrentTimeMillis(context);
+        return encrypt(context, plain, policy, purpose, now, expiryAt(policy, now));
+    }
+
+    static EncryptedEnvelope encrypt(Context context, byte[] plain, SecurityPolicy policy,
+                                     String purpose, long created, long expiry) throws ShareException {
+        if (plain == null || plain.length == 0) throw new ShareException(Code.CORRUPT_PAYLOAD, "Empty payload.");
+        if (policy.disposed) throw new ShareException(Code.SCHEMA_VALIDATION_FAILED, "Closed export request.");
+        if (policy.envelopeVersion != 6) throw unsupportedProtection();
+        EncryptedEnvelope env = new EncryptedEnvelope();
+        env.domainContext = purpose;
+        env.requiresPassword = policy.hasPassword();
+        env.kdfIterations = env.requiresPassword ? PASSWORD_ITERATIONS : 0;
+        env.lockedReadOnly = policy.lockConfigReadOnly;
+        env.createdAtMillis = created;
+        env.expiresAtMillis = expiry;
+        RANDOM.nextBytes(env.salt);
+        RANDOM.nextBytes(env.nonce);
+        if (policy.targetHwid != null && !policy.targetHwid.trim().isEmpty()) {
+            if (!validDeviceId(policy.targetHwid)) {
+                throw new ShareException(Code.SCHEMA_VALIDATION_FAILED, "Invalid recipient device ID.");
+            }
+            env.deviceBinding = deviceBinding(policy.targetHwid, env.salt);
+        }
+        char[] chars = policy.passwordCopy();
         try {
-            return decryptWithCharPassword(context, env, pwdChars);
+            env.ciphertext = transform(context, env, chars, plain, Cipher.ENCRYPT_MODE);
+            return env;
         } finally {
-            zeroize(pwdChars);
+            zeroize(chars);
         }
     }
 
-    public static byte[] decryptWithCharPassword(
-            Context context,
-            EncryptedEnvelope env,
-            char[] userPasswordChars
-    ) throws ShareException {
-        if (env == null) {
-            throw new ShareException(ShareException.Code.UNSUPPORTED_VERSION, "Encrypted envelope is null");
-        }
-        boolean isV5 = ENCRYPTION_SHIELD_V5.equals(env.cipherSuite) && env.version == 5;
-        boolean isV4 = ENCRYPTION_SHIELD_V4.equals(env.cipherSuite) && (env.version == 4 || env.version == 3);
-        boolean isV3 = ENCRYPTION_SHIELD_V3.equals(env.cipherSuite) && env.version == 3;
-        boolean isV2 = ENCRYPTION_SHIELD_V2.equals(env.cipherSuite) && env.version == 2;
-        if (!isV5 && !isV4 && !isV3 && !isV2) {
-            throw new ShareException(ShareException.Code.UNSUPPORTED_VERSION, "Unsupported encryption suite or version");
-        }
-        if (env.kdfIterations < 1000 || env.kdfIterations > 500_000) {
-            throw new ShareException(ShareException.Code.SCHEMA_VALIDATION_FAILED, "Invalid KDF iteration count");
-        }
-
-        // 1. Check password requirement before expensive KDF
-        boolean hasPasswordProvided = userPasswordChars != null && userPasswordChars.length > 0;
-        if (env.requiresPassword && !hasPasswordProvided) {
-            throw new ShareException(
-                    ShareException.Code.PASSWORD_REQUIRED,
-                    "هذا الإعداد محمي بكلمة مرور. يرجى إدخال كلمة المرور للمتابعة."
-            );
-        }
-
-        // 2. Read-only pre-check before expensive KDF (never mutates HWM prior to AEAD verification)
-        if (env.expiresAtMillis > 0L && SecureTimeKeeper.isExpiredReadOnly(context, env.expiresAtMillis, env.createdAtMillis)) {
-            throw new ShareException(
-                    ShareException.Code.PROFILE_EXPIRED,
-                    "انتهت صلاحية هذا الإعداد المقفول ولا يمكن استيراده (محمي ضد إرجاع الساعة ومسح البيانات)."
-            );
-        }
-
-        // 3. Check Hardware ID (HWID) lock if bound
-        if (env.boundHwidHash != null && !env.boundHwidHash.trim().isEmpty()) {
-            String localHwid = getDeviceHwid(context);
-            String localHash = hashNormalizedHwid(localHwid);
-            if (!env.boundHwidHash.trim().equalsIgnoreCase(localHash)) {
-                throw new ShareException(
-                        ShareException.Code.HWID_MISMATCH,
-                        "هذا الإعداد مقفول ومرتبط بجهاز آخر (HWID لا يطابق جهازك: " + localHwid + ")."
-                );
-            }
-        }
-
-        byte[] salt = b64Decode(env.saltB64);
-        byte[] ivInner = b64Decode(env.ivInnerB64);
-        byte[] ivOuter = b64Decode(env.ivOuterB64);
-        byte[] outerCiphertext = b64Decode(env.ciphertextB64);
-
-        if (salt.length != SALT_BYTES || ivInner.length != IV_INNER_BYTES || ivOuter.length != IV_OUTER_BYTES) {
-            throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Invalid cryptographic salt/IV lengths");
-        }
-
-        byte[] masterKey = null;
-        byte[] apkBindingKey = null;
-        byte[] hkdfInfoInner = null;
-        byte[] hkdfInfoOuter = null;
-        byte[] kInner = null;
-        byte[] kOuter = null;
-        byte[] innerCiphertext = null;
+    public static byte[] decrypt(Context context, EncryptedEnvelope env, String password) throws ShareException {
+        char[] chars = password == null ? new char[0] : password.toCharArray();
         try {
-            masterKey = deriveMasterKeyZeroString(
-                    context,
-                    userPasswordChars,
-                    env.boundHwidHash,
-                    salt,
-                    env.kdfIterations
-            );
+            return decryptWithCharPassword(context, env, chars);
+        } finally {
+            zeroize(chars);
+        }
+    }
 
-            if (isV5) {
-                apkBindingKey = ApkSignatureVerifier.computeDualPathApkBindingKey(context);
-                byte[] ctxDomainKey = CONTEXT_FILE.equalsIgnoreCase(env.domainContext)
-                        ? VortexNativeBridge.getCompiledFileContextDomainKey()
-                        : VortexNativeBridge.getCompiledConfigContextDomainKey();
-                byte[] innerDomainKey = VortexNativeBridge.getCompiledInnerStreamDomainKey();
-                byte[] outerDomainKey = VortexNativeBridge.getCompiledOuterAeadDomainKey();
-                try {
-                    hkdfInfoInner = buildV5DomainHkdfInfo(
-                            VortexBuildSecretDeriver.DOMAIN_INNER_STREAM,
-                            innerDomainKey,
-                            ctxDomainKey,
-                            apkBindingKey
-                    );
-                    hkdfInfoOuter = buildV5DomainHkdfInfo(
-                            VortexBuildSecretDeriver.DOMAIN_OUTER_AEAD,
-                            outerDomainKey,
-                            ctxDomainKey,
-                            apkBindingKey
-                    );
-                } finally {
-                    zeroize(ctxDomainKey);
-                    zeroize(innerDomainKey);
-                    zeroize(outerDomainKey);
-                }
-            } else if (isV3 || isV4) {
-                // Entangles Build Secret + Dual-Path APK Signature + Native TracerPid/Maps/.text into HKDF
-                apkBindingKey = ApkSignatureVerifier.computeDualPathApkBindingKey(context);
-                hkdfInfoInner = buildHkdfInfoWithApkBinding("vortex-shield-v4-inner-stream", apkBindingKey);
-                hkdfInfoOuter = buildHkdfInfoWithApkBinding("vortex-shield-v4-outer-aead", apkBindingKey);
-            } else {
-                hkdfInfoInner = "vortex-shield-v2-inner-stream".getBytes(StandardCharsets.UTF_8);
-                hkdfInfoOuter = "vortex-shield-v2-outer-aead".getBytes(StandardCharsets.UTF_8);
-            }
-
-            if (isV5) {
-                stretchV5MasterKeyInPlace(masterKey, salt, apkBindingKey);
-            }
-
-            kInner = hkdfExpand(masterKey, hkdfInfoInner, 32);
-            kOuter = hkdfExpand(masterKey, hkdfInfoOuter, 32);
-
-            if (isV5) {
-                byte[] feistelInner = VortexNativeBridge.transformThroughWhiteBoxFeistel32(
-                        kInner,
-                        salt,
-                        VortexPolymorphicGenerated.TAG_INNER_STREAM_KEY
-                );
-                byte[] feistelOuter = VortexNativeBridge.transformThroughWhiteBoxFeistel32(
-                        kOuter,
-                        salt,
-                        VortexPolymorphicGenerated.TAG_OUTER_AEAD_KEY
-                );
-                zeroize(kInner);
-                zeroize(kOuter);
-                kInner = feistelInner;
-                kOuter = feistelOuter;
-            }
-
-            // Layer 2 (Outer): 4-Way Split-Key White-Box Masking + Native Triple-Cascade AEAD Open
-            byte[] aad = isV5
-                    ? buildCanonicalAadWithKeyCommitment(env, kInner, kOuter, salt, ivInner, ivOuter)
-                    : buildCanonicalAad(env);
-            try (VortexNativeBridge.SplitKeySession splitOuter = new VortexNativeBridge.SplitKeySession(kOuter)) {
-                innerCiphertext = splitOuter.open(ivOuter, aad, outerCiphertext);
-            } finally {
-                zeroize(aad);
-            }
-            if (innerCiphertext == null) {
-                if (env.requiresPassword) {
-                    throw new ShareException(
-                            ShareException.Code.INVALID_PASSWORD,
-                            "كلمة المرور غير صحيحة أو تم التلاعب بالبيانات المشفرة أو بتوقيع/بذرة التطبيق."
-                    );
-                }
-                throw new ShareException(
-                        ShareException.Code.CHECKSUM_MISMATCH,
-                        "فشل التحقق من التشفير (تم التلاعب بالملف أو بتوقيع/بذرة التطبيق الأصلي)."
-                );
-            }
-
-            // Ratchet SecureTimeKeeper with the AEAD-authenticated createdAtMillis timestamp
-            if (env.createdAtMillis > 0L) {
-                SecureTimeKeeper.observeAuthenticatedTimestamp(context, env.createdAtMillis);
-                if (env.expiresAtMillis > 0L && SecureTimeKeeper.isExpired(context, env.expiresAtMillis, env.createdAtMillis)) {
-                    throw new ShareException(
-                            ShareException.Code.PROFILE_EXPIRED,
-                            "انتهت صلاحية هذا الإعداد المقفول ولا يمكن استيراده (محمي ضد إرجاع الساعة ومسح البيانات)."
-                    );
+    public static byte[] decryptWithCharPassword(Context context, EncryptedEnvelope env, char[] chars)
+            throws ShareException {
+        if (env == null || env.ciphertext == null || env.ciphertext.length <= TAG_BITS / 8) {
+            throw EncryptedEnvelope.malformed();
+        }
+        byte[] plain = transform(context, env, chars, env.ciphertext, Cipher.DECRYPT_MODE);
+        try {
+            // Authenticated policy only. No rejected input may advance the trusted clock.
+            if (env.deviceBinding.length != 0) {
+                String device = getDeviceHwid(context);
+                if (device.isEmpty() || !MessageDigest.isEqual(env.deviceBinding, deviceBinding(device, env.salt))) {
+                    throw new ShareException(Code.HWID_MISMATCH, "This profile belongs to a different device.");
                 }
             }
-
-            // Layer 1 (Inner): Reverse V5 Coupled Non-Linear S-Box CFB/ARX or V2/V3/V4 Stream
-            if (isV5) {
-                return applyV5CoupledInnerCipher(innerCiphertext, kInner, ivInner, false);
+            if (SecureTimeKeeper.isExpiredReadOnly(context, env.expiresAtMillis, env.createdAtMillis)) {
+                throw new ShareException(Code.PROFILE_EXPIRED, "This profile has expired.");
             }
-            return applyInnerCipher(innerCiphertext, kInner, ivInner, false, isV3 || isV4);
-        } catch (ShareException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Decryption failed: " + e.getMessage(), e);
+            SecureTimeKeeper.observeAuthenticatedTimestamp(context, env.createdAtMillis);
+            byte[] result = plain;
+            plain = null;
+            return result;
         } finally {
-            zeroize(masterKey);
-            zeroize(apkBindingKey);
-            zeroize(hkdfInfoInner);
-            zeroize(hkdfInfoOuter);
-            zeroize(kInner);
-            zeroize(kOuter);
-            zeroize(innerCiphertext);
-            zeroize(outerCiphertext);
+            zeroize(plain);
         }
     }
 
-    /**
-     * Stretches both 256-bit halves of the 512-bit PBKDF2 master key in-place through the 12-round
-     * White-Box Feistel-ARX-MBA sponge entangled with the Dual-Path APK Signature Binding Key.
-     * Even if an attacker dumps or hooks the raw PBKDF2 output, it cannot be used directly for HKDF.
-     */
-    private static void stretchV5MasterKeyInPlace(byte[] masterKey64, byte[] salt, byte[] apkBindingKey32) {
-        if (masterKey64 == null || masterKey64.length < 64) return;
-        byte[] leftHalf = Arrays.copyOfRange(masterKey64, 0, 32);
-        byte[] rightHalf = Arrays.copyOfRange(masterKey64, 32, 64);
-        byte[] contextDigest = VortexNativeBridge.rawHmacSha256(
-                apkBindingKey32 != null ? apkBindingKey32 : new byte[32],
-                salt,
-                rightHalf
-        );
-        byte[] feistelLeft = null;
-        byte[] feistelRight = null;
+    static byte[] verifiedPublisher(Context context) throws ShareException {
+        Context ctx = resolveContext(context);
+        byte[] signer = ProtectedBuild.signerDigest(ctx);
         try {
-            feistelLeft = VortexNativeBridge.transformThroughWhiteBoxFeistel32(
-                    leftHalf,
-                    contextDigest,
-                    VortexPolymorphicGenerated.TAG_BUILD_SECRET_DIGEST
-            );
-            feistelRight = VortexNativeBridge.transformThroughWhiteBoxFeistel32(
-                    rightHalf,
-                    feistelLeft,
-                    VortexPolymorphicGenerated.TAG_APK_BINDING_KEY
-            );
-            System.arraycopy(feistelLeft, 0, masterKey64, 0, 32);
-            System.arraycopy(feistelRight, 0, masterKey64, 32, 32);
-        } finally {
-            zeroize(leftHalf);
-            zeroize(rightHalf);
-            zeroize(contextDigest);
-            zeroize(feistelLeft);
-            zeroize(feistelRight);
+            if (VortexNativeBridge.computeLiveTamperSyndrome() == 0
+                    && ApkSignatureVerifier.consistentWithVerifiedSigner(ctx, signer)) return signer;
+        } catch (RuntimeException | LinkageError unavailable) {
+            // Do not leak local package/provider details to the caller.
         }
+        zeroize(signer);
+        throw new ShareException(Code.PROTECTED_BUILD_UNAVAILABLE, "Cannot verify the protected build.");
     }
 
-    private static byte[] buildHkdfInfoWithApkBinding(String label, byte[] apkBindingKey) {
-        byte[] labelBytes = label.getBytes(StandardCharsets.UTF_8);
-        int bindLen = apkBindingKey != null ? apkBindingKey.length : 0;
-        ByteBuffer buf = ByteBuffer.allocate(labelBytes.length + 1 + bindLen);
-        buf.put(labelBytes);
-        buf.put((byte) '|');
-        if (apkBindingKey != null) {
-            buf.put(apkBindingKey);
-        }
-        return buf.array();
-    }
-
-    private static byte[] buildV5DomainHkdfInfo(
-            String domainLabel,
-            byte[] buildDomainKey32,
-            byte[] contextDomainKey32,
-            byte[] apkBindingKey32
-    ) {
-        byte[] labelBytes = ("VORTEX-HKDF-V5|" + domainLabel).getBytes(StandardCharsets.UTF_8);
-        int bLen = buildDomainKey32 != null ? buildDomainKey32.length : 0;
-        int cLen = contextDomainKey32 != null ? contextDomainKey32.length : 0;
-        int aLen = apkBindingKey32 != null ? apkBindingKey32.length : 0;
-        ByteBuffer buf = ByteBuffer.allocate(labelBytes.length + 3 + bLen + cLen + aLen);
-        buf.put(labelBytes);
-        buf.put((byte) '|');
-        if (buildDomainKey32 != null) buf.put(buildDomainKey32);
-        buf.put((byte) '|');
-        if (contextDomainKey32 != null) buf.put(contextDomainKey32);
-        buf.put((byte) '|');
-        if (apkBindingKey32 != null) buf.put(apkBindingKey32);
-        return buf.array();
-    }
-
-    /**
-     * Builds canonical Additional Authenticated Data (AAD) binding all envelope policy metadata
-     * (including `createdAtMillis`) into the 128-bit AES-256-GCM authentication tag.
-     */
-    public static byte[] buildCanonicalAad(EncryptedEnvelope env) {
-        if (env.version == 5) {
-            String canonicalV5 = String.format(
-                    Locale.ROOT,
-                    "VORTEX-SHIELD-V5|ver=%d|suite=%s|iter=%d|pwd=%b|lock=%b|exp=%d|cat=%d|hwid=%s|bm=%s|ctx=%s",
-                    env.version,
-                    env.cipherSuite != null ? env.cipherSuite : ENCRYPTION_SHIELD_V5,
-                    env.kdfIterations,
-                    env.requiresPassword,
-                    env.lockedReadOnly,
-                    env.expiresAtMillis,
-                    env.createdAtMillis,
-                    env.boundHwidHash != null ? env.boundHwidHash.trim().toLowerCase(Locale.ROOT) : "",
-                    env.buildMarkerB64 != null ? env.buildMarkerB64.trim() : "",
-                    env.domainContext != null ? env.domainContext.trim() : ""
-            );
-            return canonicalV5.getBytes(StandardCharsets.UTF_8);
-        }
-        String suitePrefix = (env.version == 2) ? "VORTEX-SHIELD-V2" : "VORTEX-SHIELD-V4";
-        String canonical = String.format(
-                Locale.ROOT,
-                "%s|ver=%d|iter=%d|pwd=%b|lock=%b|exp=%d|cat=%d|hwid=%s",
-                suitePrefix,
-                env.version,
-                env.kdfIterations,
-                env.requiresPassword,
-                env.lockedReadOnly,
-                env.expiresAtMillis,
-                env.createdAtMillis,
-                env.boundHwidHash != null ? env.boundHwidHash.trim().toLowerCase(Locale.ROOT) : ""
-        );
-        return canonical.getBytes(StandardCharsets.UTF_8);
-    }
-
-    /**
-     * Builds a 256-Bit Key-Committed Canonical Transcript AAD for V5 envelopes (`version == 5`).
-     * Defeats AES-GCM multi-key collision ("Invisible Salamanders") and offline IV/salt splicing
-     * by binding `(kInner32, kOuter32, salt, ivInner, ivOuter, baseAad)` through the 12-Round
-     * White-Box Feistel-ARX-MBA Sponge directly into the authenticated AAD buffer before AEAD verification.
-     */
-    public static byte[] buildCanonicalAadWithKeyCommitment(
-            EncryptedEnvelope env,
-            byte[] kInner32,
-            byte[] kOuter32,
-            byte[] salt,
-            byte[] ivInner,
-            byte[] ivOuter
-    ) {
-        byte[] baseAad = buildCanonicalAad(env);
-        if (env == null || env.version != 5 || kInner32 == null || kOuter32 == null
-                || kInner32.length != 32 || kOuter32.length != 32) {
-            return baseAad;
-        }
-        byte[] safeSalt = salt != null ? salt : new byte[0];
-        byte[] safeIvInner = ivInner != null ? ivInner : new byte[0];
-        byte[] safeIvOuter = ivOuter != null ? ivOuter : new byte[0];
-        byte[] commitInput = null;
-        byte[] keyCommitmentTag32 = null;
+    private static byte[] transform(Context context, EncryptedEnvelope env, char[] password, byte[] input, int mode)
+            throws ShareException {
+        byte[] signer = verifiedPublisher(context);
+        byte[] key = null;
         try {
-            commitInput = VortexNativeBridge.rawHmacSha256(
-                    kOuter32,
-                    kInner32,
-                    safeSalt,
-                    safeIvInner,
-                    safeIvOuter,
-                    baseAad
-            );
-            keyCommitmentTag32 = VortexNativeBridge.transformThroughWhiteBoxFeistel32(
-                    commitInput,
-                    baseAad,
-                    VortexPolymorphicGenerated.TAG_OUTER_AEAD_KEY
-            );
-            ByteBuffer buf = ByteBuffer.allocate(
-                    baseAad.length + 4 + safeSalt.length + safeIvInner.length + safeIvOuter.length + 32
-            );
-            buf.put(baseAad);
-            buf.put((byte) '|');
-            buf.put(safeSalt);
-            buf.put((byte) '|');
-            buf.put(safeIvInner);
-            buf.put((byte) '|');
-            buf.put(safeIvOuter);
-            buf.put((byte) '|');
-            buf.put(keyCommitmentTag32);
-            return buf.array();
+            byte[] header = env.header();
+            if (env.requiresPassword && (password == null || password.length == 0)) {
+                throw new ShareException(Code.PASSWORD_REQUIRED, "Password required.");
+            }
+            key = deriveKey(env, signer, password);
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(mode, new SecretKeySpec(key, "AES"), new GCMParameterSpec(TAG_BITS, env.nonce));
+            cipher.updateAAD(header);
+            return cipher.doFinal(input);
+        } catch (BadPaddingException mismatch) {
+            throw new ShareException(env.requiresPassword ? Code.INVALID_PASSWORD : Code.CHECKSUM_MISMATCH,
+                    "Unable to authenticate the protected data.");
+        } catch (GeneralSecurityException | RuntimeException error) {
+            throw new ShareException(Code.CORRUPT_PAYLOAD, "Protected operation failed.");
         } finally {
-            zeroize(baseAad);
-            zeroize(commitInput);
-            zeroize(keyCommitmentTag32);
+            zeroize(key);
+            zeroize(signer);
         }
     }
 
-    /**
-     * Derives the 512-bit master key WITHOUT creating any immutable `String` or `SecretKeySpec`
-     * on the Java Heap. Uses `VortexNativeBridge.rawPbkdf2HmacSha256`.
-     */
-    private static byte[] deriveMasterKeyZeroString(
-            Context context,
-            char[] userPasswordChars,
-            String boundHwidHash,
-            byte[] salt,
-            int iterations
-    ) {
-        byte[] whiteBoxSeed = computeWhiteBoxSeed(context);
-        byte[] seedB64Bytes = Base64.encode(whiteBoxSeed, Base64.NO_WRAP);
-        char[] hwidChars = boundHwidHash != null
-                ? boundHwidHash.trim().toLowerCase(Locale.ROOT).toCharArray()
-                : new char[0];
-        int pwdLen = userPasswordChars != null ? userPasswordChars.length : 0;
-
-        char[] compositeChars = new char[seedB64Bytes.length + 1 + pwdLen + 1 + hwidChars.length];
-        ByteBuffer utf8BytesBuf = null;
-        byte[] compositeUtf8Bytes = null;
+    private static byte[] deriveKey(EncryptedEnvelope env, byte[] signer, char[] password)
+            throws GeneralSecurityException {
+        byte[] purposeKey = null, binding = null, secret = null, input = null;
+        PBEKeySpec spec = null;
         try {
-            int pos = 0;
-            for (byte b : seedB64Bytes) {
-                compositeChars[pos++] = (char) (b & 0xFF);
+            purposeKey = CONTEXT_FILE.equals(env.domainContext)
+                    ? VortexNativeBridge.getCompiledFileContextDomainKey()
+                    : VortexNativeBridge.getCompiledConfigContextDomainKey();
+            // Do not mix the device, clock, version, runtime environment or APK bytes into portable keys.
+            binding = VortexNativeBridge.getCompiledBuildSecretDigest();
+            if (purposeKey.length != 32 || binding.length != 32) throw new GeneralSecurityException();
+            if (env.requiresPassword) {
+                spec = new PBEKeySpec(password, env.salt, PASSWORD_ITERATIONS, 256);
+                secret = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).getEncoded();
+                if (secret.length != 32) throw new GeneralSecurityException();
             }
-            compositeChars[pos++] = '|';
-            if (userPasswordChars != null && pwdLen > 0) {
-                System.arraycopy(userPasswordChars, 0, compositeChars, pos, pwdLen);
-                pos += pwdLen;
-            }
-            compositeChars[pos++] = '|';
-            if (hwidChars.length > 0) {
-                System.arraycopy(hwidChars, 0, compositeChars, pos, hwidChars.length);
-            }
-
-            utf8BytesBuf = StandardCharsets.UTF_8.encode(CharBuffer.wrap(compositeChars));
-            compositeUtf8Bytes = new byte[utf8BytesBuf.remaining()];
-            utf8BytesBuf.get(compositeUtf8Bytes);
-
-            return VortexNativeBridge.rawPbkdf2HmacSha256(compositeUtf8Bytes, salt, iterations, 64);
+            input = new byte[env.requiresPassword ? 96 : 64];
+            ByteBuffer ikm = ByteBuffer.wrap(input).put(purposeKey).put(binding);
+            if (secret != null) ikm.put(secret);
+            byte[] label = ("Vortex/V6/AES-256-GCM/" + env.domainContext + "/" + BuildConfig.APPLICATION_ID)
+                    .getBytes(StandardCharsets.UTF_8);
+            byte[] info = ByteBuffer.allocate(label.length + 32).put(label).put(signer).array();
+            HKDFBytesGenerator hkdf = new HKDFBytesGenerator(new SHA256Digest());
+            hkdf.init(new HKDFParameters(input, env.salt, info));
+            byte[] key = new byte[32];
+            hkdf.generateBytes(key, 0, key.length);
+            return key;
         } finally {
-            zeroize(compositeChars);
-            zeroize(hwidChars);
-            zeroize(seedB64Bytes);
-            zeroize(whiteBoxSeed);
-            zeroize(compositeUtf8Bytes);
-            if (utf8BytesBuf != null && utf8BytesBuf.hasArray()) {
-                zeroize(utf8BytesBuf.array());
-            }
+            if (spec != null) spec.clearPassword();
+            zeroize(input);
+            zeroize(secret);
+            zeroize(binding);
+            zeroize(purposeKey);
         }
     }
 
-    /**
-     * Reconstructs the 32-byte polymorphic MBA + S-Box White-Box seed dynamically inside an off-heap
-     * {@link ByteBuffer#allocateDirect(int)} via {@link VortexNativeBridge}, then wipes the buffer.
-     */
+    private static String normalizeDeviceId(String hwid) {
+        return hwid.trim().toUpperCase(Locale.ROOT).replace(" ", "");
+    }
+
+    public static boolean validDeviceId(String hwid) {
+        return hwid != null && normalizeDeviceId(hwid).matches("VTX(-[0-9A-F]{4}){3}");
+    }
+
+    private static byte[] deviceBinding(String hwid, byte[] salt) {
+        String normalized = normalizeDeviceId(hwid);
+        return VortexNativeBridge.rawSha256("Vortex/V6/device".getBytes(StandardCharsets.UTF_8),
+                salt, normalized.getBytes(StandardCharsets.UTF_8));
+    }
+
+    // Preserve the local device and certificate binding already used by SecureTimeKeeper.
     public static byte[] computeWhiteBoxSeed(Context context) {
         ByteBuffer directArx = ByteBuffer.allocateDirect(32);
         byte[] rawSeed = new byte[32];
@@ -798,7 +391,6 @@ public class VortexCryptoEngine {
             VortexNativeBridge.zeroizeBuffer(directArx);
         }
     }
-
     private static byte[] getApkSignatureBindingBytes(Context context) {
         Context ctx = resolveContext(context);
         String pkg = "com.github.vortexvpn";
@@ -807,12 +399,6 @@ public class VortexCryptoEngine {
         }
         return ("VORTEX-OFFICIAL-PKG-BINDING::" + pkg).getBytes(StandardCharsets.UTF_8);
     }
-
-    /**
-     * Derives the local at-rest sealing key for {@link LockedProfileVault} and {@link SecureTimeKeeper}
-     * by combining the polymorphic MBA White-Box seed, Device HWID, and the Entangled Runtime Integrity
-     * & Dual-Path APK Signature Key via `hkdfExpand`—with zero `javax.crypto.*` usage.
-     */
     public static byte[] getLocalDeviceAndCertSealKey(Context context) {
         Context ctx = resolveContext(context);
         byte[] wbSeed = null;
@@ -831,173 +417,26 @@ public class VortexCryptoEngine {
             zeroize(ikm);
         }
     }
-
-    /**
-     * Inner polymorphic stream cipher:
-     * Combines HMAC-SHA256 Counter Mode keystream with the build-secret Polymorphic S-Box bijection.
-     */
-    private static byte[] applyInnerCipher(
-            byte[] input,
-            byte[] key32,
-            byte[] iv16,
-            boolean encrypt,
-            boolean usePolymorphicSbox
-    ) {
-        byte[] keystream = generateHmacSha256Keystream(key32, iv16, input.length);
-        int rot = ((key32[0] & 0xFF) % 7) + 1;
-        int mask = key32[31] & 0xFF;
-
-        byte[] out = new byte[input.length];
-        if (encrypt) {
-            for (int i = 0; i < input.length; i++) {
-                int sub = usePolymorphicSbox
-                        ? (VortexPolymorphicGenerated.POLYMORPHIC_SBOX[input[i] & 0xFF] & 0xFF)
-                        : (input[i] & 0xFF);
-                int v = sub ^ (mask ^ (i & 0xFF));
-                int rotated = ((v << rot) | (v >>> (8 - rot))) & 0xFF;
-                out[i] = (byte) (rotated ^ (keystream[i] & 0xFF));
-            }
-        } else {
-            for (int i = 0; i < input.length; i++) {
-                int rotated = (input[i] & 0xFF) ^ (keystream[i] & 0xFF);
-                int v = ((rotated >>> rot) | (rotated << (8 - rot))) & 0xFF;
-                int sub = v ^ (mask ^ (i & 0xFF));
-                out[i] = usePolymorphicSbox
-                        ? VortexPolymorphicGenerated.POLYMORPHIC_INV_SBOX[sub & 0xFF]
-                        : (byte) sub;
-            }
-        }
-        zeroize(keystream);
-        return out;
-    }
-
-    /**
-     * V5 Coupled Non-Linear S-Box + Ciphertext Feedback (CFB/ARX) Inner Cipher:
-     * Defeats Known-Plaintext XOR keystream recovery (`HttpCustomAllversion.py` style stream attacks)
-     * by chaining two rounds of build-specific `POLYMORPHIC_SBOX` lookups with modular addition,
-     * data-dependent bit rotations, and 2-stage non-linear ciphertext feedback (`prevC1`, `prevC2`).
-     */
-    public static byte[] applyV5CoupledInnerCipher(
-            byte[] input,
-            byte[] key32,
-            byte[] iv16,
-            boolean encrypt
-    ) {
-        byte[] keystream = generateHmacSha256Keystream(key32, iv16, input.length);
-        int mask = key32[31] & 0xFF;
-        int prevC1 = (iv16[0] ^ key32[15]) & 0xFF;
-        int prevC2 = (iv16[15] ^ key32[16]) & 0xFF;
-
-        byte[] out = new byte[input.length];
-        for (int i = 0; i < input.length; i++) {
-            int fbMix = (VortexPolymorphicGenerated.POLYMORPHIC_SBOX[(prevC1 + (i & 0xFF)) & 0xFF] & 0xFF)
-                    ^ (VortexPolymorphicGenerated.POLYMORPHIC_SBOX[(prevC2 ^ ((i * 37) & 0xFF)) & 0xFF] & 0xFF);
-            int dynRot = (((key32[i & 31] & 0xFF) ^ prevC1 ^ i) % 7) + 1;
-            int ksByte = (keystream[i] & 0xFF) ^ fbMix;
-
-            if (encrypt) {
-                int s1 = VortexPolymorphicGenerated.POLYMORPHIC_SBOX[input[i] & 0xFF] & 0xFF;
-                int mixed = (s1 + prevC1) & 0xFF;
-                int s2 = VortexPolymorphicGenerated.POLYMORPHIC_SBOX[mixed ^ (mask ^ (i & 0xFF))] & 0xFF;
-                int rotated = ((s2 << dynRot) | (s2 >>> (8 - dynRot))) & 0xFF;
-                int ctByte = (rotated ^ ksByte) & 0xFF;
-                out[i] = (byte) ctByte;
-                prevC2 = prevC1;
-                prevC1 = ctByte;
-            } else {
-                int ctByte = input[i] & 0xFF;
-                int rotated = (ctByte ^ ksByte) & 0xFF;
-                int s2 = ((rotated >>> dynRot) | (rotated << (8 - dynRot))) & 0xFF;
-                int mixed = (VortexPolymorphicGenerated.POLYMORPHIC_INV_SBOX[s2] & 0xFF) ^ (mask ^ (i & 0xFF));
-                int s1 = (mixed - prevC1) & 0xFF;
-                out[i] = VortexPolymorphicGenerated.POLYMORPHIC_INV_SBOX[s1];
-                prevC2 = prevC1;
-                prevC1 = ctByte;
-            }
-        }
-        zeroize(keystream);
-        return out;
-    }
-
-    private static byte[] generateHmacSha256Keystream(byte[] key, byte[] iv, int length) {
-        byte[] out = new byte[length];
-        int offset = 0;
-        int counter = 1;
-        ByteBuffer ctrBuf = ByteBuffer.allocate(iv.length + 4);
-        while (offset < length) {
-            ctrBuf.clear();
-            ctrBuf.put(iv);
-            ctrBuf.putInt(counter++);
-            byte[] block = VortexNativeBridge.rawHmacSha256(key, ctrBuf.array());
-            int toCopy = Math.min(block.length, length - offset);
-            System.arraycopy(block, 0, out, offset, toCopy);
-            offset += toCopy;
-            zeroize(block);
-        }
-        zeroize(ctrBuf.array());
-        return out;
-    }
-
     public static byte[] hkdfExpand(byte[] prk, byte[] info, int outLen) {
         return VortexNativeBridge.rawHkdfExpandSha256(prk, info, outLen);
     }
-
+    /** Never issue a shared fallback identifier when Android cannot identify the device. */
     public static String getDeviceHwid(Context context) {
         Context ctx = resolveContext(context);
-        String rawId = "VORTEX-DEFAULT-DEVICE";
-        if (ctx != null) {
-            try {
-                String androidId = Settings.Secure.getString(ctx.getContentResolver(), Settings.Secure.ANDROID_ID);
-                if (androidId != null && !androidId.isEmpty()) {
-                    rawId = androidId + "|" + Build.BOARD + "|" + Build.BRAND;
-                }
-            } catch (Exception ignored) {
-            }
+        if (ctx == null) return "";
+        String androidId;
+        try {
+            androidId = Settings.Secure.getString(ctx.getContentResolver(), Settings.Secure.ANDROID_ID);
+        } catch (RuntimeException unavailable) {
+            return "";
         }
+        if (androidId == null || androidId.trim().isEmpty()) return "";
+        String rawId = androidId + "|" + Build.BOARD + "|" + Build.BRAND;
         String hex = ShareValidator.sha256Hex(("VORTEX-HWID-V2::" + rawId).getBytes(StandardCharsets.UTF_8));
         return "VTX-" + hex.substring(0, 4).toUpperCase(Locale.ROOT)
                 + "-" + hex.substring(4, 8).toUpperCase(Locale.ROOT)
                 + "-" + hex.substring(8, 12).toUpperCase(Locale.ROOT);
     }
-
-    public static String hashNormalizedHwid(String hwid) {
-        if (hwid == null) return "";
-        String norm = hwid.trim().toUpperCase(Locale.ROOT).replace(" ", "");
-        return ShareValidator.sha256Hex(("VORTEX-BOUND-HWID::" + norm).getBytes(StandardCharsets.UTF_8));
-    }
-
-    public static String envelopeToJson(EncryptedEnvelope env) {
-        Gson gson = new GsonBuilder().excludeFieldsWithoutExposeAnnotation().disableHtmlEscaping().create();
-        return gson.toJson(env);
-    }
-
-    public static EncryptedEnvelope envelopeFromJson(String json) throws ShareException {
-        try {
-            Gson gson = new GsonBuilder().excludeFieldsWithoutExposeAnnotation().create();
-            EncryptedEnvelope env = gson.fromJson(json, EncryptedEnvelope.class);
-            if (env == null) {
-                throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Null encrypted envelope");
-            }
-            return env;
-        } catch (ShareException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Malformed encrypted envelope", e);
-        }
-    }
-
-    private static String b64Encode(byte[] data) {
-        return Base64.encodeToString(data, Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
-    }
-
-    private static byte[] b64Decode(String str) throws ShareException {
-        try {
-            return Base64.decode(str, Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
-        } catch (Exception e) {
-            throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Invalid Base64URL in encrypted envelope", e);
-        }
-    }
-
     public static void zeroize(byte[] array) {
         VortexNativeBridge.zeroizeByteArray(array);
     }

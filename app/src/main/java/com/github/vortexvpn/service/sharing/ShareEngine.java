@@ -49,7 +49,7 @@ import com.github.vortexvpn.xrayconfig.Outbound;
  * 2. Vortex universal URLs (vortexvpn://import/v1/<encoded-data> and vortexvpn://import/v1e/<encrypted>)
  * 3. QR Codes (encode & decode with automatic size enforcement)
  * 4. Standalone .ovpn files (when OpenVPN config has no extra Vortex tunnel options)
- * 5. Vortex ".vtx" archives (unencrypted or Vortex Shield V2 encrypted) and legacy ".zip" backups
+ * 5. Vortex ".vtx" archives (unencrypted or Vortex Shield V6 encrypted) and legacy ".zip" backups
  */
 public class ShareEngine {
 
@@ -92,7 +92,7 @@ public class ShareEngine {
      * - Uses standard URI (vless://, vmess://, trojan://, ss://) ONLY when 100% of active and disabled fields are preserved,
      *   includeCredentials is true, and encryption/locking is not enabled.
      * - Automatically switches to "vortexvpn://import/v1/" or "vortexvpn://import/v1e/" whenever any Vortex option,
-     *   SSH, OpenVPN, disabled draft field, Mux, credential stripping, or Vortex Shield V2 security policy is active.
+     *   SSH, OpenVPN, disabled draft field, Mux, credential stripping, or Vortex Shield V6 security policy is active.
      */
     public static SmartShareLinkResult exportSmartLink(Proxy proxy, boolean includeCredentials) throws ShareException {
         return exportSmartLink(null, proxy, includeCredentials, null);
@@ -247,6 +247,15 @@ public class ShareEngine {
     }
 
     public static SharePayload parseAnyText(Context context, String inputText, String password) throws ShareException {
+        char[] chars = password == null ? null : password.toCharArray();
+        try {
+            return parseAnyTextWithPassword(context, inputText, chars);
+        } finally {
+            VortexCryptoEngine.zeroize(chars);
+        }
+    }
+
+    private static SharePayload parseAnyTextWithPassword(Context context, String inputText, char[] password) throws ShareException {
         if (inputText == null || inputText.trim().isEmpty()) {
             throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Input text is empty");
         }
@@ -257,7 +266,7 @@ public class ShareEngine {
             case VORTEX_URL: {
                 List<String> extracted = ShareLinkRegistry.extractShareUrisFromText(trimmed);
                 String targetUri = !extracted.isEmpty() ? extracted.get(0) : ShareLinkRegistry.sanitizeShareUri(trimmed);
-                return VortexLinkCodec.decode(context, targetUri, password);
+                return VortexLinkCodec.decodeWithPassword(context, targetUri, password);
             }
 
             case WIREGUARD_CONFIG: {
@@ -293,11 +302,13 @@ public class ShareEngine {
                 List<String> extractedUris = ShareLinkRegistry.extractShareUrisFromText(trimmed);
                 List<Proxy> proxies = new ArrayList<>();
                 boolean anyLocked = false;
+                boolean anyProtected = false;
                 long minExpiry = 0L;
                 for (String l : extractedUris) {
                     if (l == null || l.isEmpty()) continue;
                     if (l.toLowerCase(Locale.ROOT).startsWith("vortexvpn://")) {
-                        SharePayload subPayload = VortexLinkCodec.decode(context, l, password);
+                        SharePayload subPayload = VortexLinkCodec.decodeWithPassword(context, l, password);
+                        anyProtected |= subPayload.protectedImport;
                         if (subPayload.lockedReadOnly) anyLocked = true;
                         if (subPayload.expiresAtMillis > 0L) {
                             minExpiry = minExpiry == 0L ? subPayload.expiresAtMillis : Math.min(minExpiry, subPayload.expiresAtMillis);
@@ -321,6 +332,7 @@ public class ShareEngine {
                 }
                 SharePayload multiPayload = SharePayload.fromProxies(proxies, true, SharePayload.KIND_COLLECTION);
                 multiPayload.lockedReadOnly = anyLocked;
+                multiPayload.protectedImport = anyProtected;
                 multiPayload.expiresAtMillis = minExpiry;
                 return multiPayload;
             }
@@ -370,6 +382,17 @@ public class ShareEngine {
         ShareFormatDetector.FormatType format = ShareFormatDetector.detectTextFormat(inputText);
         SharePayload payload = parseAnyText(context, inputText, password);
         return ImportManager.buildPreview(context, payload, format, existingProxies);
+    }
+
+    /** The caller owns and clears the password array, including on cancellation. */
+    public static ImportPreview inspectWithPassword(Context context, String inputText,
+            InputStream archive, char[] password) throws ShareException {
+        if (archive != null) {
+            SharePayload payload = VortexFileCodec.decodeFromStreamWithPassword(context, archive, password);
+            return ImportManager.buildPreviewFromDatabase(context, payload, ShareFormatDetector.FormatType.VORTEX_FILE_VTX);
+        }
+        SharePayload payload = parseAnyTextWithPassword(context, inputText, password);
+        return ImportManager.buildPreviewFromDatabase(context, payload, ShareFormatDetector.detectTextFormat(inputText));
     }
 
     public static ImportPreview inspectTextAgainstDatabase(String inputText) throws ShareException {

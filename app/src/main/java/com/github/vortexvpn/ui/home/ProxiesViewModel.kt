@@ -54,10 +54,14 @@ class ProxiesViewModel : ViewModel() {
         private set
     internal var activeId by mutableLongStateOf(0L)
     internal var selection by mutableStateOf<Set<Long>?>(null)
-    internal var pendingBackup: LongArray? = null
-    internal var includeCredentials = true
     internal var adding by mutableStateOf(false)
     internal var details by mutableStateOf<ProfileItem?>(null)
+
+    override fun onCleared() {
+        pendingExport?.policy?.close()
+        pendingExport = null
+        super.onCleared()
+    }
 
     internal fun loaded(items: List<ProfileItem>, label: String, subscription: String) {
         profiles = items

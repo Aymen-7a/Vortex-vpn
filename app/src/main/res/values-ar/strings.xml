@@ -257,7 +257,7 @@
     <string name="current_device_id_tap_to_copy">معرّف جهازك الحالي (اضغط للنسخ): %1$s</string>
     <string name="device_id_copied">تم نسخ معرّف الجهاز: %1$s</string>
     <string name="share_profile">مشاركة الإعداد</string>
-    <string name="share_lock_config">قفل الإعداد</string>
+    <string name="share_lock_config">تشفير الإعداد وقفله</string>
     <string name="share_password_hint">كلمة المرور (اختياري)</string>
     <string name="share_recipient_hwid_hint">معرّف جهاز المستلم (اختياري: VTX-…)</string>
     <string name="share_expiry_label">تاريخ انتهاء الصلاحية</string>
@@ -277,7 +277,7 @@
     <string name="share_credentials_warning">ألغِ التحديد لتصدير الإعداد كقالب بدون كلمات مرور.</string>
     <string name="share_qr_too_large">حجم الإعداد كبير لرمز QR (%1$d حرف). يُرجى تصديره كملف .vtx بدلاً من ذلك.</string>
     <string name="unlock_protected_profile_title">إدخال كلمة المرور</string>
-    <string name="unlock_protected_profile_message">هذا الإعداد محمي بكلمة مرور. أدخل كلمة المرور للاستيراد:</string>
+    <string name="unlock_protected_profile_message">أدخل كلمة المرور المستخدمة لحماية هذا الملف أو الرابط.</string>
     <string name="password_label">كلمة المرور</string>
 
     <!-- Import & Backup -->
@@ -377,4 +377,23 @@
     <string name="choose_tls_alpn">اختيار بروتوكولات TLS ALPN</string>
     <string name="ssh_host_key">بصمة مفتاح خادم SSH بصيغة SHA256 (اختيارية)</string>
     <string name="protected_profile_expired">انتهت صلاحية الإعداد المحمي. اختر إعدادًا ساريًا.</string>
+    <string name="backup_use_password">تشفير النسخة الاحتياطية بكلمة مرور</string>
+    <string name="backup_plain_notice">بدون تشفير، يستطيع أي شخص يملك الملف قراءة محتواه، بما فيه بيانات الدخول المحفوظة.</string>
+    <string name="backup_protection_hint">اختر عبارة مرور طويلة وفريدة. تتطلب الاستعادة نفس ناشر التطبيق وكلمة المرور، وتبقى الإعدادات قابلة للتعديل. لا يمكن استرجاع كلمة المرور المفقودة.</string>
+    <string name="backup_password_again">أعد إدخال كلمة المرور</string>
+    <string name="backup_password_empty">أدخل كلمة مرور.</string>
+    <string name="backup_password_mismatch">كلمتا المرور غير متطابقتين.</string>
+    <string name="share_lock_help">يمكن للمستلم استخدام الإعداد، ويُمنع تعديله أو تصديره. لحماية إضافية، عيّن كلمة مرور وأرسلها بشكل منفصل.</string>
+    <string name="share_protection_unavailable">تعذّر التحقق من هوية هذه النسخة للملفات المشفّرة. يمكنك استيراد الملفات العادية وتصديرها.</string>
+    <string name="share_legacy_protected">صيغة الحماية هذه غير مدعومة. اطلب تصديرًا جديدًا من الإعداد الأصلي.</string>
+    <string name="share_device_key_error">تعذّر الوصول إلى التخزين الآمن على هذا الجهاز. لم يُستورد أي إعداد.</string>
+    <string name="share_wrong_recipient">هذا الإعداد مخصّص لجهاز آخر.</string>
+    <string name="share_open_failed">تعذّر فتح الملف أو الرابط. تحقّق من سلامته ومن نسخة التطبيق التي صدّرته.</string>
+    <string name="share_bad_password">تحقّق من كلمة المرور وسلامة الملف ونسخة التطبيق التي صدّرته، ثم أعد المحاولة.</string>
+    <string name="share_too_large">حجم الملف أو الرابط يتجاوز الحد المسموح للاستيراد.</string>
+    <string name="share_export_restart">أعد بدء التصدير. لم تُحفظ كلمة المرور.</string>
+    <string name="share_long_link">الرابط أطول من حد المشاركة. يمكنك حفظ ملف VTX بالخيارات نفسها.</string>
+    <string name="share_working">جارٍ تجهيز التصدير…</string>
+    <string name="share_invalid_device_id">تحقّق من معرّف الجهاز. مثال على الصيغة الصحيحة ‎VTX-1234-ABCD-5678‎.</string>
+    <string name="share_device_id_unavailable">معرّف الجهاز غير متاح. يمكنك استخدام الإعدادات غير المرتبطة بجهاز محدّد.</string>
 </resources>

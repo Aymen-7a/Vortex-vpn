@@ -69,7 +69,10 @@ import com.github.vortexvpn.xrayconfig.WsSettings;
  * Covers all 20 required engineering scenarios from Section 13.
  */
 @RunWith(RobolectricTestRunner.class)
-@Config(sdk = 33, application = android.app.Application.class)
+@Config(sdk = 33, application = android.app.Application.class,
+        shadows = { com.github.vortexvpn.service.sharing.ShadowDeviceVaultKey.class,
+                com.github.vortexvpn.service.sharing.ShadowInstalledSigner.class },
+        instrumentedPackages = "com.github.vortexvpn.service.sharing.identity")
 public class UniversalShareBackupTest {
 
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create();
@@ -777,10 +780,22 @@ public class UniversalShareBackupTest {
     // 8. Vortex Shield V2 Cryptographic & Policy Protection Suite
     // =========================================================================
 
+    @org.junit.Before
+    public void bindTestApplication() {
+        VortexCryptoEngine.bindApplication(org.robolectric.RuntimeEnvironment.getApplication());
+    }
+
+    private static String testRecipientId() {
+        var app = org.robolectric.RuntimeEnvironment.getApplication();
+        android.provider.Settings.Secure.putString(app.getContentResolver(),
+                android.provider.Settings.Secure.ANDROID_ID, "a12bc34de56ff789");
+        return VortexCryptoEngine.getDeviceHwid(app);
+    }
+
     @Test
     public void testSuite8_VortexShieldV2EncryptedLinksFilesTamperAndAtRestVault() throws Exception {
         Proxy original = createSshFullTunnelProxy("SSH Shield Test");
-        String localHwid = com.github.vortexvpn.service.sharing.VortexCryptoEngine.getDeviceHwid(null);
+        String localHwid = testRecipientId();
         assertTrue(localHwid.startsWith("VTX-"));
 
         // 1. Encrypted v1e Link Round-Trip with Password + Locked Read-Only + HWID + Expiration
@@ -844,9 +859,9 @@ public class UniversalShareBackupTest {
                 com.github.vortexvpn.service.sharing.VortexCryptoEngine.encrypt(null, plainBytes, policy);
 
         // Attempt to bypass Read-Only lock by flipping env.lockedReadOnly = false
-        String validEnvJson = com.github.vortexvpn.service.sharing.VortexCryptoEngine.envelopeToJson(env);
+        byte[] validEnvelope = env.toBytes();
         com.github.vortexvpn.service.sharing.VortexCryptoEngine.EncryptedEnvelope tamperedLockEnv =
-                com.github.vortexvpn.service.sharing.VortexCryptoEngine.envelopeFromJson(validEnvJson);
+                VortexCryptoEngine.EncryptedEnvelope.fromBytes(validEnvelope, VortexCryptoEngine.CONTEXT_CONFIG);
         tamperedLockEnv.lockedReadOnly = false;
         try {
             com.github.vortexvpn.service.sharing.VortexCryptoEngine.decrypt(null, tamperedLockEnv, "Vortex#SuperSecret2026");
@@ -857,7 +872,7 @@ public class UniversalShareBackupTest {
 
         // Attempt to extend expiration timestamp by modifying env.expiresAtMillis
         com.github.vortexvpn.service.sharing.VortexCryptoEngine.EncryptedEnvelope tamperedExpEnv =
-                com.github.vortexvpn.service.sharing.VortexCryptoEngine.envelopeFromJson(validEnvJson);
+                VortexCryptoEngine.EncryptedEnvelope.fromBytes(validEnvelope, VortexCryptoEngine.CONTEXT_CONFIG);
         tamperedExpEnv.expiresAtMillis += 999999999L;
         try {
             com.github.vortexvpn.service.sharing.VortexCryptoEngine.decrypt(null, tamperedExpEnv, "Vortex#SuperSecret2026");
@@ -979,7 +994,7 @@ public class UniversalShareBackupTest {
             byte[] secretPayload = sshProxy.config.getBytes(StandardCharsets.UTF_8);
             com.github.vortexvpn.service.sharing.VortexCryptoEngine.EncryptedEnvelope v3Env =
                     com.github.vortexvpn.service.sharing.VortexCryptoEngine.encrypt(null, secretPayload, v3Policy);
-            assertEquals(3, v3Env.version);
+            assertEquals(6, v3Env.version);
 
             String sealedVaultConfig = com.github.vortexvpn.service.sharing.LockedProfileVault.sealConfigForAtRestStorage(
                     null, sshProxy.protocol, sshProxy.config, 0L
@@ -997,7 +1012,7 @@ public class UniversalShareBackupTest {
                 com.github.vortexvpn.service.sharing.VortexCryptoEngine.decrypt(null, v3Env, "V3#HardenedKey2026");
                 fail("Expected AES-256-GCM tag failure when APK is repackaged even if PackageManager is hooked");
             } catch (ShareException expectedHookDefeat) {
-                assertEquals(ShareException.Code.INVALID_PASSWORD, expectedHookDefeat.getCode());
+                assertEquals(ShareException.Code.PROTECTED_BUILD_UNAVAILABLE, expectedHookDefeat.getCode());
             }
 
             try {
@@ -1021,7 +1036,7 @@ public class UniversalShareBackupTest {
 
         // 3. Anti-Rollback Monotonic Time Guard (Defeating System Clock Rollback)
         try {
-            com.github.vortexvpn.service.sharing.SecureTimeKeeper.resetForTest(null);
+            com.github.vortexvpn.service.sharing.SecureTimeKeeper.resetForTest(VortexCryptoEngine.resolveContext(null));
             long realNow = System.currentTimeMillis();
 
             // Create a profile that expires at realNow + 60 seconds (so wall-clock System.currentTimeMillis() says NOT expired!)
@@ -1043,7 +1058,7 @@ public class UniversalShareBackupTest {
             // Simulate that the device previously reached realNow + 300 seconds (5 minutes after realNow),
             // and the user rolled the phone's system clock back to `realNow` to revive the expired profile!
             com.github.vortexvpn.service.sharing.SecureTimeKeeper.simulateFutureHighWaterMarkForTest(
-                    null, realNow + 300_000L
+                    VortexCryptoEngine.resolveContext(null), realNow + 300_000L
             );
             assertTrue("SecureTimeKeeper must detect system clock rollback",
                     com.github.vortexvpn.service.sharing.SecureTimeKeeper.isClockRolledBack(null));
@@ -1064,7 +1079,7 @@ public class UniversalShareBackupTest {
                 assertTrue(expectedVaultExpired.expired);
             }
         } finally {
-            com.github.vortexvpn.service.sharing.SecureTimeKeeper.resetForTest(null);
+            com.github.vortexvpn.service.sharing.SecureTimeKeeper.resetForTest(VortexCryptoEngine.resolveContext(null));
         }
 
         // 4. Zero-String Exposure & WipeableUtf8Reader + DirectByteBuffer Deterministic Zeroization
@@ -1105,9 +1120,9 @@ public class UniversalShareBackupTest {
     @Test
     public void testSuite10_VortexShieldV4PolymorphicNativeAeadAntiFridaAndClearDataGuard() throws Exception {
         // 1. Verify Polymorphic Build-Time Header (`vortex_generated_polymorphic.h`) & Native C++ Library
-        java.io.File generatedHeader = new java.io.File("src/main/cpp/vortex_generated_polymorphic.h");
+        java.io.File generatedHeader = new java.io.File("build/generated/vortex/cpp/vortex_generated_polymorphic.h");
         if (!generatedHeader.exists()) {
-            generatedHeader = new java.io.File("app/src/main/cpp/vortex_generated_polymorphic.h");
+            generatedHeader = new java.io.File("app/build/generated/vortex/cpp/vortex_generated_polymorphic.h");
         }
         assertTrue("vortex_generated_polymorphic.h must be auto-generated by preBuild task", generatedHeader.exists());
         String headerText = new String(java.nio.file.Files.readAllBytes(generatedHeader.toPath()), StandardCharsets.UTF_8);
@@ -1181,7 +1196,7 @@ public class UniversalShareBackupTest {
                 com.github.vortexvpn.service.sharing.VortexCryptoEngine.decrypt(null, v4Env, "V4#ZeroSourceTrust2026");
                 fail("Expected silent AEAD key poisoning when TracerPid != 0");
             } catch (ShareException expectedTracerPoison) {
-                assertEquals(ShareException.Code.INVALID_PASSWORD, expectedTracerPoison.getCode());
+                assertEquals(ShareException.Code.PROTECTED_BUILD_UNAVAILABLE, expectedTracerPoison.getCode());
             }
 
             // 2c. Simulate Frida agent injected into `/proc/self/maps` (`intrusionMask = 0x01`)
@@ -1237,7 +1252,7 @@ public class UniversalShareBackupTest {
 
         // 4. Anti-Clear-Data + Clock Rollback Guard (`SecureTimeKeeper` Build-Time & Envelope Floor)
         try {
-            com.github.vortexvpn.service.sharing.SecureTimeKeeper.resetForTest(null);
+            com.github.vortexvpn.service.sharing.SecureTimeKeeper.resetForTest(VortexCryptoEngine.resolveContext(null));
             long realNow = System.currentTimeMillis();
             long expiresAt = realNow + 60_000L;
 
@@ -1256,7 +1271,7 @@ public class UniversalShareBackupTest {
             // phone's system clock back 1 hour behind the binary build timestamp / envelope createdAtMillis!
             long rolledBackWallClock = com.github.vortexvpn.service.sharing.VortexNativeBridge.getCompiledBuildTimestampMillis() - 3600_000L;
             com.github.vortexvpn.service.sharing.SecureTimeKeeper.simulateClearDataAndWallClockRollbackForTest(
-                    null, rolledBackWallClock
+                    VortexCryptoEngine.resolveContext(null), rolledBackWallClock
             );
 
             assertTrue("SecureTimeKeeper must detect rollback even after Clear Data via Build-Time Floor",
@@ -1269,7 +1284,7 @@ public class UniversalShareBackupTest {
                 assertEquals(ShareException.Code.PROFILE_EXPIRED, expectedClearDataDefeat.getCode());
             }
         } finally {
-            com.github.vortexvpn.service.sharing.SecureTimeKeeper.resetForTest(null);
+            com.github.vortexvpn.service.sharing.SecureTimeKeeper.resetForTest(VortexCryptoEngine.resolveContext(null));
         }
     }
 
@@ -1396,7 +1411,7 @@ public class UniversalShareBackupTest {
 
     // =========================================================================
     // 12. VortexCore (`libvortexcore.so`) Sanitization, 4-Way Split-Key White-Box
-    //     Masking, Native Stealth Envelope Cloaking ("VX5E") & Zero-Trace Config Wipe
+    //     Masking, V6 binary envelopes ("VX6E") & Zero-Trace Config Wipe
     // =========================================================================
 
     @Test
@@ -1455,7 +1470,7 @@ public class UniversalShareBackupTest {
         }
         org.junit.Assert.assertArrayEquals(secretMsg, opened);
 
-        // 3. Verify Native Stealth Envelope Cloaking ("VX5E") hides JSON metadata in v1e links and .vtx files
+        // 3. Verify V6 binary envelopes ("VX6E") hides JSON metadata in v1e links and .vtx files
         Proxy sshProxy = createSshFullTunnelProxy("Stealth-Cloaked-SSH");
         com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy policy =
                 new com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy();
@@ -1469,16 +1484,16 @@ public class UniversalShareBackupTest {
                 b64Part,
                 android.util.Base64.URL_SAFE | android.util.Base64.NO_WRAP | android.util.Base64.NO_PADDING
         );
-        // Must start with "VX5E" stealth header (0x56, 0x58, 0x35, 0x45) and contain zero plaintext JSON keys
+        // Must start with "VX6E" binary header (0x56, 0x58, 0x36, 0x45) and contain zero plaintext JSON keys
         assertEquals((byte) 'V', rawWireBytes[0]);
         assertEquals((byte) 'X', rawWireBytes[1]);
-        assertEquals((byte) '5', rawWireBytes[2]);
+        assertEquals((byte) '6', rawWireBytes[2]);
         assertEquals((byte) 'E', rawWireBytes[3]);
         String wireAscii = new String(rawWireBytes, StandardCharsets.ISO_8859_1);
         assertFalse("Wire format must hide cipherSuite key", wireAscii.contains("cipherSuite"));
         assertFalse("Wire format must hide ciphertextB64 key", wireAscii.contains("ciphertextB64"));
 
-        // Verify full round-trip decode of stealth-cloaked v1e link
+        // Verify full round-trip decode of V6 v1e link
         SharePayload decodedStealth = ShareEngine.parseAnyText(null, encLink.link, "Vortex#StealthV5");
         assertEquals(1, decodedStealth.profiles.size());
         assertTrue(ShareValidator.areProxiesEquivalent(sshProxy, decodedStealth.toProxies().get(0)));
@@ -1496,12 +1511,12 @@ public class UniversalShareBackupTest {
 
     // =========================================================================
     // 12. Strict VORTEX_BUILD_SECRET_HEX Validation, 10-Domain HKDF-SHA256
-    //     Separation, Avalanche Effect, S-Box Bijection, V2/V3/V4/V5 Compatibility,
+    //     Separation, Avalanche Effect, S-Box Bijection, V6 format validation,
     //     and Zero Secret Leakage Verification
     // =========================================================================
 
     @Test
-    public void testSuite12_StrictBuildSecretHexDerivationAvalancheDomainSeparationAndV5Compatibility() throws Exception {
+    public void testSuite12_StrictBuildSecretHexDerivationAvalancheDomainSeparationAndV6Protection() throws Exception {
         // 1. Strict Hex Validation: reject null, empty, whitespace, odd length, non-hex, 0x prefix, <64, >256, and trivial patterns
         String[] invalidSecrets = new String[]{
                 null,
@@ -1613,10 +1628,10 @@ public class UniversalShareBackupTest {
         String directSha256HexUpper = directSha256HexLower.toUpperCase(java.util.Locale.ROOT);
         Arrays.fill(rawSecretBytes, (byte) 0);
 
-        java.io.File genHeader = new java.io.File("src/main/cpp/vortex_generated_polymorphic.h");
-        if (!genHeader.exists()) genHeader = new java.io.File("app/src/main/cpp/vortex_generated_polymorphic.h");
-        java.io.File genJava = new java.io.File("src/main/java/com/github/vortexvpn/service/sharing/VortexPolymorphicGenerated.java");
-        if (!genJava.exists()) genJava = new java.io.File("app/src/main/java/com/github/vortexvpn/service/sharing/VortexPolymorphicGenerated.java");
+        java.io.File genHeader = new java.io.File("build/generated/vortex/cpp/vortex_generated_polymorphic.h");
+        if (!genHeader.exists()) genHeader = new java.io.File("app/build/generated/vortex/cpp/vortex_generated_polymorphic.h");
+        java.io.File genJava = new java.io.File("build/generated/vortex/java/com/github/vortexvpn/service/sharing/VortexPolymorphicGenerated.java");
+        if (!genJava.exists()) genJava = new java.io.File("app/build/generated/vortex/java/com/github/vortexvpn/service/sharing/VortexPolymorphicGenerated.java");
 
         for (java.io.File f : new java.io.File[]{genHeader, genJava}) {
             assertTrue(f.exists());
@@ -1627,95 +1642,64 @@ public class UniversalShareBackupTest {
                     content.contains(directSha256HexLower) || content.contains(directSha256HexUpper));
         }
 
-        // 8. Verify V5 Domain-Separated Encryption/Decryption + Backward Compatibility with V2, V3, V4 + Tamper Rejection
+        // 8. Check V6 protected documents, links and policy validation
         Proxy complexProxy = createSshFullTunnelProxy("V5-Complex-FullTunnel");
         SharePayload complexPayload = SharePayload.fromSingleProxy(complexProxy, true);
 
-        com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy v5Policy =
+        com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy v6Policy =
                 new com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy();
-        v5Policy.encrypt = true;
-        v5Policy.envelopeVersion = 5;
-        v5Policy.password = "V5#DomainSeparated2026!";
-        v5Policy.lockConfigReadOnly = true;
-        v5Policy.targetHwid = com.github.vortexvpn.service.sharing.VortexCryptoEngine.getDeviceHwid(null);
-        v5Policy.expiresAtMillis = System.currentTimeMillis() + 3_600_000L;
+        v6Policy.encrypt = true;
+        v6Policy.envelopeVersion = 6;
+        v6Policy.password = "V6#DomainSeparated2026!";
+        v6Policy.lockConfigReadOnly = true;
+        v6Policy.targetHwid = testRecipientId();
+        v6Policy.expiresAtMillis = System.currentTimeMillis() + 3_600_000L;
 
-        // 8a. V5 Encrypted .vtx file round-trip (uses FILE-CONTEXT)
-        byte[] v5VtxBytes = VortexFileCodec.encodeToBytes(null, complexPayload, v5Policy);
-        SharePayload decodedV5Vtx = VortexFileCodec.decodeFromBytes(null, v5VtxBytes, "V5#DomainSeparated2026!");
-        assertEquals(1, decodedV5Vtx.profiles.size());
-        assertTrue(decodedV5Vtx.lockedReadOnly);
-        assertTrue(ShareValidator.areProxiesEquivalent(complexProxy, decodedV5Vtx.toProxies().get(0)));
+        // 8a. V6 encrypted .vtx file round-trip (uses FILE-CONTEXT)
+        byte[] v6VtxBytes = VortexFileCodec.encodeToBytes(null, complexPayload, v6Policy);
+        SharePayload decodedV6Vtx = VortexFileCodec.decodeFromBytes(null, v6VtxBytes, "V6#DomainSeparated2026!");
+        assertEquals(1, decodedV6Vtx.profiles.size());
+        assertTrue(decodedV6Vtx.lockedReadOnly);
+        assertTrue(ShareValidator.areProxiesEquivalent(complexProxy, decodedV6Vtx.toProxies().get(0)));
 
-        // 8b. V5 Encrypted v1e Link & QR round-trip (uses CONFIG-CONTEXT)
-        VortexLinkCodec.EncodedLinkResult v5LinkRes = VortexLinkCodec.encodeEncryptedWithStats(null, complexPayload, v5Policy);
-        assertTrue(v5LinkRes.url.startsWith(VortexLinkCodec.V1_ENCRYPTED_PREFIX));
-        SharePayload decodedV5Link = VortexLinkCodec.decode(null, v5LinkRes.url, "V5#DomainSeparated2026!");
-        assertEquals(1, decodedV5Link.profiles.size());
-        assertTrue(ShareValidator.areProxiesEquivalent(complexProxy, decodedV5Link.toProxies().get(0)));
+        // 8b. V6 encrypted v1e Link & QR round-trip (uses CONFIG-CONTEXT)
+        VortexLinkCodec.EncodedLinkResult v6LinkRes = VortexLinkCodec.encodeEncryptedWithStats(null, complexPayload, v6Policy);
+        assertTrue(v6LinkRes.url.startsWith(VortexLinkCodec.V1_ENCRYPTED_PREFIX));
+        SharePayload decodedV6Link = VortexLinkCodec.decode(null, v6LinkRes.url, "V6#DomainSeparated2026!");
+        assertEquals(1, decodedV6Link.profiles.size());
+        assertTrue(ShareValidator.areProxiesEquivalent(complexProxy, decodedV6Link.toProxies().get(0)));
 
-        // 8c. Verify AAD context binding on V5 envelope: swapping FILE-CONTEXT and CONFIG-CONTEXT or buildMarkerB64 must fail AEAD!
-        byte[] rawSample = "V5-Domain-Context-Authenticated-Payload".getBytes(StandardCharsets.UTF_8);
-        com.github.vortexvpn.service.sharing.VortexCryptoEngine.EncryptedEnvelope envV5 =
-                com.github.vortexvpn.service.sharing.VortexCryptoEngine.encryptV5(
-                        null,
-                        rawSample,
-                        v5Policy,
-                        com.github.vortexvpn.service.sharing.VortexCryptoEngine.CONTEXT_FILE
-                );
-        assertEquals(5, envV5.version);
-        assertEquals(com.github.vortexvpn.service.sharing.VortexCryptoEngine.ENCRYPTION_SHIELD_V5, envV5.cipherSuite);
+        // A document must not be reinterpreted as a link. Bind its purpose and random salt.
+        byte[] rawSample = "Domain-Context-Authenticated-Payload".getBytes(StandardCharsets.UTF_8);
+        v6Policy.domainContext = VortexCryptoEngine.CONTEXT_FILE;
+        var env = VortexCryptoEngine.encrypt(null, rawSample, v6Policy);
+        assertEquals(6, env.version);
+        byte[] original = env.toBytes();
+        var changedPurpose = VortexCryptoEngine.EncryptedEnvelope.fromBytes(original, VortexCryptoEngine.CONTEXT_FILE);
+        changedPurpose.domainContext = VortexCryptoEngine.CONTEXT_CONFIG;
+        assertEquals(ShareException.Code.INVALID_PASSWORD, org.junit.Assert.assertThrows(ShareException.class, () ->
+                VortexCryptoEngine.decrypt(null, changedPurpose, v6Policy.password)).getCode());
+        var changedSalt = VortexCryptoEngine.EncryptedEnvelope.fromBytes(original, VortexCryptoEngine.CONTEXT_FILE);
+        changedSalt.salt[0] ^= 1;
+        assertEquals(ShareException.Code.INVALID_PASSWORD, org.junit.Assert.assertThrows(ShareException.class, () ->
+                VortexCryptoEngine.decrypt(null, changedSalt, v6Policy.password)).getCode());
 
-        // Tamper domainContext in AAD
-        String envJsonOriginal = com.github.vortexvpn.service.sharing.VortexCryptoEngine.envelopeToJson(envV5);
-        com.github.vortexvpn.service.sharing.VortexCryptoEngine.EncryptedEnvelope tamperedCtxEnv =
-                com.github.vortexvpn.service.sharing.VortexCryptoEngine.envelopeFromJson(envJsonOriginal);
-        tamperedCtxEnv.domainContext = com.github.vortexvpn.service.sharing.VortexCryptoEngine.CONTEXT_CONFIG;
-        try {
-            com.github.vortexvpn.service.sharing.VortexCryptoEngine.decrypt(null, tamperedCtxEnv, "V5#DomainSeparated2026!");
-            fail("Expected AEAD authentication failure when domainContext is modified");
-        } catch (ShareException expected) {
-            assertEquals(ShareException.Code.INVALID_PASSWORD, expected.getCode());
+        // Older protected formats cannot be silently written, restored, or upgraded.
+        for (int version = 2; version <= 5; version++) {
+            var unsupported = new VortexCryptoEngine.SecurityPolicy();
+            unsupported.envelopeVersion = version;
+            unsupported.encrypt = true;
+            assertEquals(ShareException.Code.PROTECTED_FORMAT_UNSUPPORTED,
+                    org.junit.Assert.assertThrows(ShareException.class,
+                            () -> VortexCryptoEngine.encrypt(null, rawSample, unsupported)).getCode());
+            byte[] oldHeader = original.clone();
+            oldHeader[2] = (byte) ('0' + version);
+            assertEquals(ShareException.Code.PROTECTED_FORMAT_UNSUPPORTED,
+                    org.junit.Assert.assertThrows(ShareException.class,
+                            () -> VortexCryptoEngine.EncryptedEnvelope.fromBytes(
+                                    oldHeader, VortexCryptoEngine.CONTEXT_FILE)).getCode());
         }
-
-        // Tamper buildMarkerB64 in AAD
-        com.github.vortexvpn.service.sharing.VortexCryptoEngine.EncryptedEnvelope tamperedMarkerEnv =
-                com.github.vortexvpn.service.sharing.VortexCryptoEngine.envelopeFromJson(envJsonOriginal);
-        tamperedMarkerEnv.buildMarkerB64 = "AAAAAAAAAAAAAAAAAAAAAA";
-        try {
-            com.github.vortexvpn.service.sharing.VortexCryptoEngine.decrypt(null, tamperedMarkerEnv, "V5#DomainSeparated2026!");
-            fail("Expected AEAD authentication failure when buildMarkerB64 is modified");
-        } catch (ShareException expected) {
-            assertEquals(ShareException.Code.INVALID_PASSWORD, expected.getCode());
-        }
-
-        // 8d. Backward Compatibility: V3 and V4 envelopes decrypt cleanly and can be upgraded to V5 via upgradeEnvelopeToV5IfNeeded
-        com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy legacyV3Policy =
-                new com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy();
-        legacyV3Policy.encrypt = true;
-        legacyV3Policy.envelopeVersion = 3;
-        legacyV3Policy.password = "LegacyV3Pass";
-        com.github.vortexvpn.service.sharing.VortexCryptoEngine.EncryptedEnvelope legacyV3Env =
-                com.github.vortexvpn.service.sharing.VortexCryptoEngine.encrypt(null, rawSample, legacyV3Policy);
-        assertEquals(3, legacyV3Env.version);
-        org.junit.Assert.assertArrayEquals(
-                rawSample,
-                com.github.vortexvpn.service.sharing.VortexCryptoEngine.decrypt(null, legacyV3Env, "LegacyV3Pass")
-        );
-
-        com.github.vortexvpn.service.sharing.VortexCryptoEngine.EncryptedEnvelope upgradedV5Env =
-                com.github.vortexvpn.service.sharing.VortexCryptoEngine.upgradeEnvelopeToV5IfNeeded(
-                        null,
-                        legacyV3Env,
-                        "LegacyV3Pass",
-                        legacyV3Policy,
-                        com.github.vortexvpn.service.sharing.VortexCryptoEngine.CONTEXT_FILE
-                );
-        assertEquals(5, upgradedV5Env.version);
-        org.junit.Assert.assertArrayEquals(
-                rawSample,
-                com.github.vortexvpn.service.sharing.VortexCryptoEngine.decrypt(null, upgradedV5Env, "LegacyV3Pass")
-        );
+        org.junit.Assert.assertArrayEquals(rawSample, VortexCryptoEngine.decrypt(null, env, v6Policy.password));
     }
 
     // =========================================================================
@@ -1818,7 +1802,7 @@ public class UniversalShareBackupTest {
         com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy policy =
                 new com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy();
         policy.encrypt = true;
-        policy.envelopeVersion = 5;
+        policy.envelopeVersion = 6;
         policy.password = "Official#VortexPass2026";
         policy.lockConfigReadOnly = true;
 
@@ -1876,11 +1860,7 @@ public class UniversalShareBackupTest {
                     VortexFileCodec.decodeFromBytes(null, officialVtxBytes, "Official#VortexPass2026");
                     fail("Tampered app (scenario " + scenario + ") must NOT be able to decrypt official .vtx file");
                 } catch (ShareException expected) {
-                    assertTrue(
-                            expected.getCode() == ShareException.Code.INVALID_PASSWORD
-                                    || expected.getCode() == ShareException.Code.CHECKSUM_MISMATCH
-                                    || expected.getCode() == ShareException.Code.CORRUPT_PAYLOAD
-                    );
+                    assertEquals(ShareException.Code.PROTECTED_BUILD_UNAVAILABLE, expected.getCode());
                 }
 
                 // (iii) Protected v1e:// link decryption MUST fail!
@@ -1888,11 +1868,7 @@ public class UniversalShareBackupTest {
                     VortexLinkCodec.decode(null, officialEncryptedLink.url, "Official#VortexPass2026");
                     fail("Tampered app (scenario " + scenario + ") must NOT be able to decrypt official v1e link");
                 } catch (ShareException expected) {
-                    assertTrue(
-                            expected.getCode() == ShareException.Code.INVALID_PASSWORD
-                                    || expected.getCode() == ShareException.Code.CHECKSUM_MISMATCH
-                                    || expected.getCode() == ShareException.Code.CORRUPT_PAYLOAD
-                    );
+                    assertEquals(ShareException.Code.PROTECTED_BUILD_UNAVAILABLE, expected.getCode());
                 }
 
                 // (iv) LockedProfileVault decryption MUST fail!
@@ -2110,18 +2086,13 @@ public class UniversalShareBackupTest {
                         logsText.toLowerCase(java.util.Locale.US).contains(envBuildSecret.trim().toLowerCase(java.util.Locale.US)));
             }
 
-            // 3. Seal a V5 payload in clean untampered state
+            // 3. Seal a V6 payload in clean untampered state
             byte[] samplePlaintext = "{\"vortex\":\"startup-shield-check\"}".getBytes(StandardCharsets.UTF_8);
-            com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy v5Policy =
+            com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy v6Policy =
                     new com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy();
-            v5Policy.encrypt = true;
+            v6Policy.encrypt = true;
             com.github.vortexvpn.service.sharing.VortexCryptoEngine.EncryptedEnvelope cleanEnvelope =
-                    com.github.vortexvpn.service.sharing.VortexCryptoEngine.encryptV5(
-                            null,
-                            samplePlaintext,
-                            v5Policy,
-                            com.github.vortexvpn.service.sharing.VortexCryptoEngine.CONTEXT_CONFIG
-                    );
+                    VortexCryptoEngine.encrypt(null, samplePlaintext, v6Policy);
             assertTrue(Arrays.equals(samplePlaintext,
                     com.github.vortexvpn.service.sharing.VortexCryptoEngine.decrypt(null, cleanEnvelope, "")));
 
@@ -2148,7 +2119,7 @@ public class UniversalShareBackupTest {
                 com.github.vortexvpn.service.sharing.VortexCryptoEngine.decrypt(null, cleanEnvelope, "");
                 fail("Decryption must fail when derived constants tamper latch is active");
             } catch (com.github.vortexvpn.service.sharing.ShareException expected) {
-                assertEquals(com.github.vortexvpn.service.sharing.ShareException.Code.CHECKSUM_MISMATCH, expected.getCode());
+                assertEquals(ShareException.Code.PROTECTED_BUILD_UNAVAILABLE, expected.getCode());
             }
         } finally {
             com.github.vortexvpn.service.sharing.VortexNativeBridge.clearSimulatedRuntimeIntegrityStateForTest();
@@ -2228,36 +2199,23 @@ public class UniversalShareBackupTest {
             assertFalse("Active TracerPid/Frida syndrome must silently poison Feistel sponge output", Arrays.equals(outOrig, outPoisoned));
             com.github.vortexvpn.service.sharing.VortexNativeBridge.clearSimulatedRuntimeIntegrityStateForTest();
 
-            // 4. Verify V5 Coupled Non-Linear S-Box + CFB/ARX Inner Cipher defeats Known-Plaintext XOR keystream recovery
-            byte[] iv16 = new byte[16];
-            for (int i = 0; i < 16; i++) iv16[i] = (byte) (i * 19 + 7);
-            byte[] ptA = new byte[64];
-            byte[] ptB = new byte[64];
-            Arrays.fill(ptA, (byte) 0x41);
-            Arrays.fill(ptB, (byte) 0x41);
-            ptB[0] ^= 0x01; // Only byte 0 differs by 1 bit; bytes 1..63 are identical!
-
-            byte[] ctA = com.github.vortexvpn.service.sharing.VortexCryptoEngine.applyV5CoupledInnerCipher(ptA, outOrig, iv16, true);
-            byte[] ctB = com.github.vortexvpn.service.sharing.VortexCryptoEngine.applyV5CoupledInnerCipher(ptB, outOrig, iv16, true);
-
-            assertTrue(Arrays.equals(ptA, com.github.vortexvpn.service.sharing.VortexCryptoEngine.applyV5CoupledInnerCipher(ctA, outOrig, iv16, false)));
-            assertTrue(Arrays.equals(ptB, com.github.vortexvpn.service.sharing.VortexCryptoEngine.applyV5CoupledInnerCipher(ctB, outOrig, iv16, false)));
-
-            int differingTailBytes = 0;
-            for (int i = 1; i < 64; i++) {
-                // In a linear XOR stream cipher, ctA[i] == ctB[i] for all i >= 1 since ptA[i] == ptB[i].
-                // In V5 Coupled CFB/ARX S-Box mode, byte 0's difference cascades non-linearly across subsequent bytes!
-                if (ctA[i] != ctB[i]) {
-                    differingTailBytes++;
-                }
-            }
-            assertTrue("V5 Coupled Inner Cipher must cascade 1-bit change in byte 0 across subsequent bytes (got " + differingTailBytes + "/63)",
-                    differingTailBytes >= 45);
+            // Repeated encryption of the same input must use fresh salts and nonces.
+            byte[] message = "independent records".getBytes(StandardCharsets.UTF_8);
+            var first = VortexCryptoEngine.encrypt(null, message, null);
+            var second = VortexCryptoEngine.encrypt(null, message, null);
+            assertFalse(Arrays.equals(first.salt, second.salt));
+            assertFalse(Arrays.equals(first.nonce, second.nonce));
+            assertFalse(Arrays.equals(first.ciphertext, second.ciphertext));
+            org.junit.Assert.assertArrayEquals(message, VortexCryptoEngine.decrypt(null, first, null));
+            org.junit.Assert.assertArrayEquals(message, VortexCryptoEngine.decrypt(null, second, null));
+            first.ciphertext = second.ciphertext;
+            assertEquals(ShareException.Code.CHECKSUM_MISMATCH, org.junit.Assert.assertThrows(ShareException.class,
+                    () -> VortexCryptoEngine.decrypt(null, first, null)).getCode());
 
             // 5. Verify compiled libvortex_shield.so contains ZERO plaintext .rodata road-sign strings
-            java.io.File hostSo = new java.io.File("src/test/jniLibs/libvortex_shield.so");
+            java.io.File hostSo = new java.io.File("build/generated/vortex/host/libvortex_shield.so");
             if (!hostSo.exists()) {
-                hostSo = new java.io.File("app/src/test/jniLibs/libvortex_shield.so");
+                hostSo = new java.io.File("app/build/generated/vortex/host/libvortex_shield.so");
             }
             if (hostSo.exists()) {
                 byte[] soBytes = org.apache.commons.io.FileUtils.readFileToByteArray(hostSo);
@@ -2314,7 +2272,7 @@ public class UniversalShareBackupTest {
             assertFalse("ASN.1 DER cert with mismatched outer length must be rejected",
                     com.github.vortexvpn.service.sharing.ApkSignatureVerifier.isPlausibleX509CertBytes(lengthMismatchDerCert));
 
-            // 2. Seal a V5 `.vtx` payload, a `v1e` link, and a `LockedProfileVault` record in clean state
+            // 2. Seal a V6 `.vtx` payload, a `v1e` link, and a `LockedProfileVault` record in clean state
             Proxy sampleProxy = createSshFullTunnelProxy("RedTeam-Fortress-2.0.27");
             com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy policy =
                     new com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy();
@@ -2358,14 +2316,14 @@ public class UniversalShareBackupTest {
                     VortexFileCodec.decodeFromBytes(null, vtxBytes, "");
                     fail(".vtx decryption must fail when signature-spoofing syndrome 0x" + Integer.toHexString(vectorMask) + " is active");
                 } catch (com.github.vortexvpn.service.sharing.ShareException expected) {
-                    assertEquals(com.github.vortexvpn.service.sharing.ShareException.Code.CHECKSUM_MISMATCH, expected.getCode());
+                    assertEquals(ShareException.Code.PROTECTED_BUILD_UNAVAILABLE, expected.getCode());
                 }
 
                 try {
                     ShareEngine.parseAnyText(null, v1eLink, "");
                     fail("v1e link decryption must fail when signature-spoofing syndrome 0x" + Integer.toHexString(vectorMask) + " is active");
                 } catch (com.github.vortexvpn.service.sharing.ShareException expected) {
-                    assertEquals(com.github.vortexvpn.service.sharing.ShareException.Code.CHECKSUM_MISMATCH, expected.getCode());
+                    assertEquals(ShareException.Code.PROTECTED_BUILD_UNAVAILABLE, expected.getCode());
                 }
 
                 try {
@@ -2377,35 +2335,24 @@ public class UniversalShareBackupTest {
             }
             com.github.vortexvpn.service.sharing.ApkSignatureVerifier.clearSimulatedSignatureSpoofSyndromeForTest();
 
-            // 4. Verify V5 256-Bit Key-Committed Canonical Transcript AAD (`buildCanonicalAadWithKeyCommitment`)
-            byte[] pt = "{\"vortex\":\"key-commitment-fortress-v5\"}".getBytes(StandardCharsets.UTF_8);
-            com.github.vortexvpn.service.sharing.VortexCryptoEngine.EncryptedEnvelope envV5 =
-                    com.github.vortexvpn.service.sharing.VortexCryptoEngine.encryptV5(
-                            null,
-                            pt,
-                            policy,
-                            com.github.vortexvpn.service.sharing.VortexCryptoEngine.CONTEXT_FILE
-                    );
-            assertTrue(Arrays.equals(pt, com.github.vortexvpn.service.sharing.VortexCryptoEngine.decrypt(null, envV5, "")));
-
-            // Verify key commitment AAD changes if kInner or kOuter changes by 1 bit
-            byte[] k1 = com.github.vortexvpn.service.sharing.VortexNativeBridge.rawSha256("K1".getBytes(StandardCharsets.UTF_8));
-            byte[] k2 = com.github.vortexvpn.service.sharing.VortexNativeBridge.rawSha256("K2".getBytes(StandardCharsets.UTF_8));
-            byte[] k1Flip = Arrays.copyOf(k1, 32);
-            k1Flip[0] ^= 0x01;
-            byte[] aad1 = com.github.vortexvpn.service.sharing.VortexCryptoEngine.buildCanonicalAadWithKeyCommitment(
-                    envV5, k1, k2, new byte[32], new byte[16], new byte[12]
-            );
-            byte[] aad2 = com.github.vortexvpn.service.sharing.VortexCryptoEngine.buildCanonicalAadWithKeyCommitment(
-                    envV5, k1Flip, k2, new byte[32], new byte[16], new byte[12]
-            );
-            assertFalse("Key-committed AAD must change when kInner changes by 1 bit", Arrays.equals(aad1, aad2));
+            // Nonce and protected metadata must authenticate before returning any bytes.
+            byte[] pt = "authenticated policy".getBytes(StandardCharsets.UTF_8);
+            policy.domainContext = VortexCryptoEngine.CONTEXT_FILE;
+            var env = VortexCryptoEngine.encrypt(null, pt, policy);
+            org.junit.Assert.assertArrayEquals(pt, VortexCryptoEngine.decrypt(null, env, ""));
+            env.nonce[0] ^= 1;
+            assertEquals(ShareException.Code.CHECKSUM_MISMATCH, org.junit.Assert.assertThrows(ShareException.class,
+                    () -> VortexCryptoEngine.decrypt(null, env, "")).getCode());
+            env.nonce[0] ^= 1;
+            env.createdAtMillis += 1;
+            assertEquals(ShareException.Code.CHECKSUM_MISMATCH, org.junit.Assert.assertThrows(ShareException.class,
+                    () -> VortexCryptoEngine.decrypt(null, env, "")).getCode());
 
             // 5. Verify newly obfuscated native strings (`.apk`, `/data/app/`, `com.github.vortexvpn`, `KillerApplication`, `SignatureKiller`)
             //    do NOT appear in compiled libvortex_shield.so
-            java.io.File hostSo = new java.io.File("src/test/jniLibs/libvortex_shield.so");
+            java.io.File hostSo = new java.io.File("build/generated/vortex/host/libvortex_shield.so");
             if (!hostSo.exists()) {
-                hostSo = new java.io.File("app/src/test/jniLibs/libvortex_shield.so");
+                hostSo = new java.io.File("app/build/generated/vortex/host/libvortex_shield.so");
             }
             if (hostSo.exists()) {
                 byte[] soBytes = org.apache.commons.io.FileUtils.readFileToByteArray(hostSo);
@@ -2729,18 +2676,9 @@ public class UniversalShareBackupTest {
             com.github.vortexvpn.service.sharing.TrustedNetworkTimeSync.setDirectConsensusForTest(trustedBase, 4);
             long floorBeforeSpoof = com.github.vortexvpn.service.sharing.SecureTimeKeeper.getMinimumTrustedFloorMillis(ctx);
             byte[] pt = "{\"vortex\":\"aead-floor-check\"}".getBytes(StandardCharsets.UTF_8);
-            com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy v5Pol =
-                    new com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy();
-            v5Pol.encrypt = true;
-            com.github.vortexvpn.service.sharing.VortexCryptoEngine.EncryptedEnvelope spoofEnv =
-                    com.github.vortexvpn.service.sharing.VortexCryptoEngine.encryptV5(
-                            ctx, pt, v5Pol, com.github.vortexvpn.service.sharing.VortexCryptoEngine.CONTEXT_CONFIG);
-            spoofEnv.createdAtMillis = trustedBase + 90L * 24L * 3600L * 1000L; // forged +90 days
-            byte[] corruptCt = android.util.Base64.decode(
-                    spoofEnv.ciphertextB64, android.util.Base64.URL_SAFE | android.util.Base64.NO_WRAP);
-            corruptCt[0] ^= 0x55;
-            spoofEnv.ciphertextB64 = android.util.Base64.encodeToString(
-                    corruptCt, android.util.Base64.URL_SAFE | android.util.Base64.NO_WRAP | android.util.Base64.NO_PADDING);
+            var spoofEnv = VortexCryptoEngine.encrypt(ctx, pt, new VortexCryptoEngine.SecurityPolicy());
+            spoofEnv.createdAtMillis = trustedBase + 90L * 24L * 3600L * 1000L;
+            spoofEnv.ciphertext[0] ^= 0x55;
             try {
                 com.github.vortexvpn.service.sharing.VortexCryptoEngine.decrypt(ctx, spoofEnv, "");
                 fail("Corrupted envelope must fail AEAD check");

@@ -1,5 +1,7 @@
 package com.github.vortexvpn.ui.proxy;
 
+import com.github.vortexvpn.ui.DocumentExport;
+
 import android.content.Intent;
 import android.os.Bundle;
 import android.util.Log;
@@ -39,7 +41,6 @@ import java.util.StringJoiner;
 
 import com.github.vortexvpn.R;
 import com.github.vortexvpn.Utils;
-import com.github.vortexvpn.database.AppDatabase;
 import com.github.vortexvpn.database.Proxy;
 import com.github.vortexvpn.tunnel.VortexTunnelSettings;
 import com.github.vortexvpn.tunnel.LocalTunnelEngine;
@@ -113,9 +114,6 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
     // The security switch may temporarily hide a native TLS draft.
     private final LinkedHashMap<String, String> tlsDrafts = new LinkedHashMap<>();
     private GRPCSettings originalGrpcSettings;
-    private Proxy pendingShareProxy = null;
-    private boolean pendingShareIncludeCreds = true;
-    private com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy pendingSharePolicy = null;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -323,17 +321,10 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
                             public void onRequestExportVtxWithPolicy(
                                     Proxy proxyToExport,
                                     boolean includeCreds,
-                                    com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy policy
+                                    com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy pendingSharePolicy
                             ) {
-                                pendingShareProxy = proxyToExport;
-                                pendingShareIncludeCreds = includeCreds;
-                                pendingSharePolicy = policy;
-                                Intent exportIntent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
-                                exportIntent.addCategory(Intent.CATEGORY_OPENABLE);
-                                exportIntent.setType("application/octet-stream");
-                                exportIntent.putExtra(Intent.EXTRA_TITLE,
-                                        com.github.vortexvpn.ui.ShareUiHelper.sanitizeFilename(proxyToExport.label, ".vtx"));
-                                startActivityForResult(exportIntent, 1001);
+                                DocumentExport.forOwner(ProxyActivity.this).requestProfile(
+                                        ProxyActivity.this, proxyToExport, includeCreds, pendingSharePolicy, false);
                             }
                         },
                         null
@@ -1393,49 +1384,11 @@ public abstract class ProxyActivity<T> extends AppCompatActivity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, @Nullable Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-
-        if (data == null) return;
-
-        if (resultCode == RESULT_OK && requestCode == 2) {
+        if (resultCode == RESULT_OK && requestCode == 2 && data != null) {
             String edited = data.getStringExtra("CONFIG");
             if (edited != null && !edited.isBlank()) xhttpDownload = edited;
-        } else if (resultCode == RESULT_OK && requestCode == 1001 && data.getData() != null && pendingShareProxy != null) {
-            final android.net.Uri targetUri = data.getData();
-            final Proxy proxyToExport = pendingShareProxy;
-            final boolean includeCreds = pendingShareIncludeCreds;
-            final com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy policy = pendingSharePolicy;
-            pendingShareProxy = null;
-            pendingSharePolicy = null;
-            final android.content.Context appCtx = getApplicationContext();
-            AppDatabase.getIoExecutor().execute(() -> {
-                try {
-                    if (policy != null && (policy.expiresAtMillis > 0L || policy.presetDurationMillis > 0L)) {
-                        com.github.vortexvpn.service.sharing.SecureTimeKeeper.syncTrustedTimeBlocking(appCtx, false);
-                    }
-                    try (java.io.OutputStream os = appCtx.getContentResolver().openOutputStream(targetUri)) {
-                        if (os != null) {
-                            byte[] bytes = com.github.vortexvpn.service.sharing.ShareEngine.exportVtxBytes(
-                                    appCtx,
-                                    java.util.Collections.singletonList(proxyToExport),
-                                    includeCreds,
-                                    policy
-                            );
-                            os.write(bytes);
-                            runOnUiThread(() -> {
-                                if (!isFinishing() && !isDestroyed()) {
-                                    android.widget.Toast.makeText(this, R.string.export_vtx_success, android.widget.Toast.LENGTH_SHORT).show();
-                                }
-                            });
-                        }
-                    }
-                } catch (Exception e) {
-                    runOnUiThread(() -> {
-                        if (!isFinishing() && !isDestroyed()) {
-                            android.widget.Toast.makeText(this, e.getMessage(), android.widget.Toast.LENGTH_LONG).show();
-                        }
-                    });
-                }
-            });
+            return;
         }
+        DocumentExport.forOwner(this).completeProfile(this, requestCode, resultCode, data);
     }
 }

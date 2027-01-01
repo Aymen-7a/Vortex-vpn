@@ -5,6 +5,7 @@ import android.util.Base64;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.Strictness;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -22,7 +23,7 @@ import java.util.zip.InflaterInputStream;
 /**
  * Encoder and decoder for Vortex VPN self-contained URL schemes:
  * - Unencrypted: {@code vortexvpn://import/v1/<encoded-data>}
- * - Encrypted (Vortex Shield V2): {@code vortexvpn://import/v1e/<encoded-envelope>}
+ * - Encrypted (Vortex Shield V6): {@code vortexvpn://import/v1e/<encoded-envelope>}
  */
 public class VortexLinkCodec {
 
@@ -86,6 +87,7 @@ public class VortexLinkCodec {
         if (policy != null && policy.isEncryptionRequired()) {
             return encodeEncryptedWithStats(context, payload, policy);
         }
+        SharePayload.requireExportable(payload);
         ShareValidator.validatePayload(payload);
         if (payload.checksumSha256 == null || payload.checksumSha256.isEmpty()) {
             payload.checksumSha256 = ShareValidator.computeProfilesChecksum(payload.profiles);
@@ -114,33 +116,15 @@ public class VortexLinkCodec {
             policy = new VortexCryptoEngine.SecurityPolicy();
             policy.encrypt = true;
         }
-        if (policy.domainContext == null || VortexCryptoEngine.CONTEXT_DEFAULT.equals(policy.domainContext)) {
-            policy.domainContext = VortexCryptoEngine.CONTEXT_CONFIG;
+        EncryptedPayload encrypted = encryptPayload(context, payload, policy, VortexCryptoEngine.CONTEXT_CONFIG);
+        byte[] wire = encrypted.envelope().toBytes();
+        try {
+            String fullUrl = V1_ENCRYPTED_PREFIX + Base64.encodeToString(wire,
+                    Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
+            return new EncodedLinkResult(fullUrl, encrypted.rawJsonBytes(), encrypted.compressedBytes());
+        } finally {
+            VortexCryptoEngine.zeroize(wire);
         }
-        VortexCryptoEngine.resolvePolicyPresetExpiry(context, policy);
-        payload.lockedReadOnly = policy.lockConfigReadOnly;
-        payload.expiresAtMillis = Math.max(0L, policy.expiresAtMillis);
-        payload.createdAt = SecureTimeKeeper.getTrustedCurrentTimeMillis(context);
-
-        ShareValidator.validatePayload(payload);
-        if (payload.checksumSha256 == null || payload.checksumSha256.isEmpty()) {
-            payload.checksumSha256 = ShareValidator.computeProfilesChecksum(payload.profiles);
-        }
-
-        EncryptedPayload encrypted = encryptPayload(context, payload, policy);
-        byte[] rawEnvBytes = VortexCryptoEngine.envelopeToJson(encrypted.envelope()).getBytes(StandardCharsets.UTF_8);
-        byte[] compressedEnv = deflateRaw(rawEnvBytes);
-        VortexCryptoEngine.zeroize(rawEnvBytes);
-        byte[] cloakedEnv = VortexNativeBridge.cloakStealthEnvelopeBytes(compressedEnv);
-        VortexCryptoEngine.zeroize(compressedEnv);
-
-        String b64Url = Base64.encodeToString(
-                cloakedEnv,
-                Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING
-        );
-        VortexCryptoEngine.zeroize(cloakedEnv);
-        String fullUrl = V1_ENCRYPTED_PREFIX + b64Url;
-        return new EncodedLinkResult(fullUrl, encrypted.rawJsonBytes(), encrypted.compressedBytes());
     }
 
     record EncryptedPayload(VortexCryptoEngine.EncryptedEnvelope envelope, int rawJsonBytes, int compressedBytes) {}
@@ -158,7 +142,11 @@ public class VortexLinkCodec {
     }
 
     static EncryptedPayload encryptPayload(Context context, SharePayload payload,
-                                            VortexCryptoEngine.SecurityPolicy policy) throws ShareException {
+            VortexCryptoEngine.SecurityPolicy policy, String purpose) throws ShareException {
+        ProtectedBuild.requireTrusted(context);
+        SharePayload.requireExportable(payload);
+        ShareValidator.validatePayload(payload);
+        SharePayload snapshot = payload.forProtectedExport(context, policy);
         Gson gson = new GsonBuilder().excludeFieldsWithoutExposeAnnotation().disableHtmlEscaping().create();
         Deflater deflater = new Deflater(Deflater.BEST_COMPRESSION, true);
         byte[] compressed = null;
@@ -166,12 +154,17 @@ public class VortexLinkCodec {
             DeflaterOutputStream stream = new DeflaterOutputStream(buffer, deflater);
             // Closing the writer must not close the wipeable buffer before encryption.
             Writer writer = new OutputStreamWriter(stream, StandardCharsets.UTF_8);
-            gson.toJson(payload, writer);
+            gson.toJson(snapshot, writer);
             writer.flush();
             stream.finish();
+            long limit = VortexCryptoEngine.CONTEXT_FILE.equals(purpose)
+                    ? VortexFileCodec.MAX_TOTAL_UNCOMPRESSED_BYTES : MAX_URL_DECOMPRESSED_BYTES;
+            if (deflater.getBytesRead() > limit || buffer.size() > VortexFileCodec.MAX_SINGLE_ENTRY_UNCOMPRESSED_BYTES) {
+                throw new ShareException(ShareException.Code.SIZE_LIMIT_EXCEEDED, "Protected data exceeds the limit.");
+            }
             compressed = buffer.toByteArray();
-            return new EncryptedPayload(VortexCryptoEngine.encrypt(context, compressed, policy),
-                    deflater.getTotalIn(), compressed.length);
+            return new EncryptedPayload(VortexCryptoEngine.encrypt(context, compressed, policy, purpose,
+                    snapshot.createdAt, snapshot.expiresAtMillis), deflater.getTotalIn(), compressed.length);
         } catch (IOException e) {
             throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Could not compress share payload", e);
         } finally {
@@ -189,6 +182,15 @@ public class VortexLinkCodec {
     }
 
     public static SharePayload decode(Context context, String url, String password) throws ShareException {
+        char[] chars = password == null ? null : password.toCharArray();
+        try {
+            return decodeWithPassword(context, url, chars);
+        } finally {
+            VortexCryptoEngine.zeroize(chars);
+        }
+    }
+
+    static SharePayload decodeWithPassword(Context context, String url, char[] password) throws ShareException {
         if (url == null || url.trim().isEmpty()) {
             throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Empty Vortex share link");
         }
@@ -243,43 +245,13 @@ public class VortexLinkCodec {
         }
 
         if (isEncryptedV1e) {
-            byte[] uncloakedCompressed = VortexNativeBridge.uncloakStealthEnvelopeBytes(decodedOuterBytes);
-            if (uncloakedCompressed == null) {
-                throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Stealth envelope integrity verification failed");
+            // Android's Base64 parser ignores some non-alphabet characters.
+            if (!encodedPayload.equals(Base64.encodeToString(decodedOuterBytes,
+                    Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING))) {
+                throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Invalid encrypted link.");
             }
-            byte[] envJsonBytes = inflateBounded(uncloakedCompressed, MAX_URL_DECOMPRESSED_BYTES);
-            byte[] maybeUncloakedInner = VortexNativeBridge.uncloakStealthEnvelopeBytes(envJsonBytes);
-            if (maybeUncloakedInner == null) {
-                throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Stealth envelope inner integrity verification failed");
-            }
-            String envJson = new String(maybeUncloakedInner, StandardCharsets.UTF_8);
-            VortexCryptoEngine.EncryptedEnvelope env = VortexCryptoEngine.envelopeFromJson(envJson);
-            byte[] decryptedCompressed = null;
-            byte[] utf8Bytes = null;
-            try {
-                decryptedCompressed = VortexCryptoEngine.decrypt(context, env, password);
-                utf8Bytes = inflateBounded(decryptedCompressed, MAX_URL_DECOMPRESSED_BYTES);
-
-                SharePayload payload;
-                Gson gson = new GsonBuilder().excludeFieldsWithoutExposeAnnotation().create();
-                try (VortexNativeBridge.WipeableUtf8Reader reader = new VortexNativeBridge.WipeableUtf8Reader(utf8Bytes)) {
-                    payload = gson.fromJson(reader, SharePayload.class);
-                } catch (Exception e) {
-                    throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Malformed JSON inside encrypted Vortex link", e);
-                }
-                if (payload != null) {
-                    payload.lockedReadOnly = env.lockedReadOnly || payload.lockedReadOnly;
-                    if (env.expiresAtMillis > 0L) {
-                        payload.expiresAtMillis = env.expiresAtMillis;
-                    }
-                    SecureTimeKeeper.observeAuthenticatedTimestamp(context, payload.createdAt);
-                }
-                ShareValidator.validatePayload(payload);
-                return payload;
-            } finally {
-                VortexCryptoEngine.zeroize(decryptedCompressed);
-                VortexCryptoEngine.zeroize(utf8Bytes);
-            }
+            return decryptPayload(context, decodedOuterBytes, password,
+                    VortexCryptoEngine.CONTEXT_CONFIG, MAX_URL_DECOMPRESSED_BYTES);
         }
 
         byte[] utf8Bytes = inflateBounded(decodedOuterBytes, MAX_URL_DECOMPRESSED_BYTES);
@@ -294,7 +266,39 @@ public class VortexLinkCodec {
         }
 
         ShareValidator.validatePayload(payload);
+        if (payload.lockedReadOnly || payload.expiresAtMillis != 0L) {
+            throw VortexCryptoEngine.unsupportedProtection();
+        }
         return payload;
+    }
+
+    static SharePayload decryptPayload(Context context, byte[] wire, char[] password,
+            String purpose, int maxBytes) throws ShareException {
+        var env = VortexCryptoEngine.EncryptedEnvelope.fromBytes(wire, purpose);
+        byte[] compressed = null;
+        byte[] utf8 = null;
+        try {
+            compressed = VortexCryptoEngine.decryptWithCharPassword(context, env, password);
+            utf8 = inflateBounded(compressed, maxBytes);
+            SharePayload payload;
+            Gson gson = new GsonBuilder().excludeFieldsWithoutExposeAnnotation()
+                    .setStrictness(Strictness.STRICT).create();
+            try (var reader = new VortexNativeBridge.WipeableUtf8Reader(utf8)) {
+                payload = gson.fromJson(reader, SharePayload.class);
+            } catch (Exception malformed) {
+                throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Invalid protected payload.");
+            }
+            if (payload == null || payload.lockedReadOnly != env.lockedReadOnly
+                    || payload.expiresAtMillis != env.expiresAtMillis || payload.createdAt != env.createdAtMillis) {
+                throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Inconsistent protection policy.");
+            }
+            payload.protectedImport = true;
+            ShareValidator.validatePayload(payload);
+            return payload;
+        } finally {
+            VortexCryptoEngine.zeroize(compressed);
+            VortexCryptoEngine.zeroize(utf8);
+        }
     }
 
     public static byte[] deflateRaw(byte[] input) throws ShareException {

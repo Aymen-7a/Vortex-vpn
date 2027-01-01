@@ -53,6 +53,9 @@ public class ImportManager {
                                       ShareFormatDetector.FormatType formatType,
                                       List<Proxy> existingProxies) throws ShareException {
         ShareValidator.validatePayload(payload);
+        if (payload.protectedImport || payload.lockedReadOnly || payload.expiresAtMillis > 0) {
+            ProtectedBuild.requireTrusted(context);
+        }
 
         Map<String, Proxy> existingByKey = new LinkedHashMap<>();
         if (existingProxies != null) {
@@ -99,7 +102,8 @@ public class ImportManager {
                 items,
                 subs,
                 payload.rulesJson,
-                payload.dnsJson
+                payload.dnsJson,
+                payload.protectedImport
         );
     }
 
@@ -200,6 +204,13 @@ public class ImportManager {
             throw new ShareException(ShareException.Code.SCHEMA_VALIDATION_FAILED, "Import preview is null");
         }
 
+        // A preview can stay open across an expiry boundary. Recheck before any files or rows change.
+        if (preview.protectedImport || preview.lockedReadOnly || preview.expiresAtMillis > 0) {
+            VortexCryptoEngine.zeroize(VortexCryptoEngine.verifiedPublisher(context));
+            if (SecureTimeKeeper.isExpiredReadOnly(context, preview.expiresAtMillis, 0)) {
+                throw new ShareException(ShareException.Code.PROFILE_EXPIRED, "Profile expired.");
+            }
+        }
         File filesDir = context != null ? context.getFilesDir() : null;
         File stagedRules = null;
         File stagedDns = null;

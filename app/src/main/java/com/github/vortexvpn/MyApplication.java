@@ -177,6 +177,7 @@ public class MyApplication extends Application {
     public void onCreate() {
         super.onCreate();
         final Context appContext = getApplicationContext();
+        com.github.vortexvpn.service.sharing.VortexCryptoEngine.bindApplication(appContext);
 
         restoreLanguage();
 

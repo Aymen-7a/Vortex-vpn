@@ -33,7 +33,10 @@ import java.util.Collections;
 import static org.junit.Assert.*;
 
 @RunWith(RobolectricTestRunner.class)
-@Config(sdk = 33, application = Application.class)
+@Config(sdk = 33, application = Application.class,
+        shadows = { com.github.vortexvpn.service.sharing.ShadowDeviceVaultKey.class,
+                com.github.vortexvpn.service.sharing.ShadowInstalledSigner.class },
+        instrumentedPackages = "com.github.vortexvpn.service.sharing.identity")
 public class ProfileNotesTest {
     private static final String HTML = "<b>تعليمات</b><br><font color='#008577'>مرحبا 🌎</font>";
 

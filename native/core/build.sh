@@ -13,26 +13,11 @@ OUTPUT_DIR="${3:-$SCRIPT_DIR/../../app/build/generated/jniLibs}"
 
 # 1. Ensure patched Go 1.26.4 toolchain is available
 GO_VERSION="$(sed -n -E 's/^go (.*)/\1/p' ./go.mod | tr -d '\r')"
-GO_CACHE_DIR="/tmp/vortexcore-go-${GO_VERSION}"
-if [ -x "/opt/go-vortexcore/go/bin/go" ]; then
-  export PATH="/opt/go-vortexcore/go/bin:$PATH"
-elif [ -x "$GO_CACHE_DIR/go/bin/go" ]; then
-  export PATH="$GO_CACHE_DIR/go/bin:$PATH"
-elif [ -x "$SCRIPT_DIR/.go/bin/go" ]; then
+export GOTOOLCHAIN=local
+if [[ "$PATCH_MODE" == patch || -x "$SCRIPT_DIR/.go/bin/go" ]] ||
+   ! command -v go >/dev/null 2>&1 || ! go version | grep -F "go$GO_VERSION " >/dev/null; then
+  bash "$SCRIPT_DIR/prepare-go.sh"
   export PATH="$SCRIPT_DIR/.go/bin:$PATH"
-elif [ "$PATCH_MODE" = "patch" ] || ! command -v go >/dev/null 2>&1 || ! go version | grep -q "go${GO_VERSION}"; then
-  echo "Provisioning patched Go $GO_VERSION toolchain in $GO_CACHE_DIR..."
-  rm -rf "$GO_CACHE_DIR"
-  mkdir -p "$GO_CACHE_DIR"
-  curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" -o "$GO_CACHE_DIR/go.tar.gz"
-  tar -C "$GO_CACHE_DIR" -xzf "$GO_CACHE_DIR/go.tar.gz"
-  rm -f "$GO_CACHE_DIR/go.tar.gz"
-  if command -v patch >/dev/null 2>&1; then
-    patch -d "$GO_CACHE_DIR/go" -p1 -b < "$SCRIPT_DIR/goruntime-boottime-over-monotonic.diff"
-  else
-    git -C "$GO_CACHE_DIR/go" apply "$SCRIPT_DIR/goruntime-boottime-over-monotonic.diff"
-  fi
-  export PATH="$GO_CACHE_DIR/go/bin:$PATH"
 fi
 
 if ! command -v go >/dev/null 2>&1; then

@@ -1,5 +1,7 @@
 package com.github.vortexvpn.service.sharing;
 
+import com.github.vortexvpn.BuildConfig;
+
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileReader;
@@ -296,6 +298,7 @@ public final class VortexNativeBridge {
             int simulatedIntrusionMask,
             byte[] simulatedBuildSeedOverride
     ) {
+        if (!BuildConfig.DEBUG) throw new UnsupportedOperationException("Debug tests only");
         testSimulatedTracerPid = simulatedTracerPid;
         testSimulatedIntrusionMask = simulatedIntrusionMask;
         testSimulatedBuildSeedOverride = simulatedBuildSeedOverride != null
@@ -304,10 +307,12 @@ public final class VortexNativeBridge {
     }
 
     public static void setSimulatedConstantTamperMaskForTest(int simulatedConstantAnomalyMask) {
+        if (!BuildConfig.DEBUG) throw new UnsupportedOperationException("Debug tests only");
         testSimulatedConstantTamperMask = simulatedConstantAnomalyMask & 0xFF;
     }
 
     public static void clearSimulatedRuntimeIntegrityStateForTest() {
+        if (!BuildConfig.DEBUG) throw new UnsupportedOperationException("Debug tests only");
         testSimulatedTracerPid = -1;
         testSimulatedIntrusionMask = -1;
         testSimulatedConstantTamperMask = 0;
@@ -1529,10 +1534,6 @@ public final class VortexNativeBridge {
             this.maskNonce12 = new byte[12];
             new java.security.SecureRandom().nextBytes(this.maskNonce12);
             this.shares128 = splitKey4WayAndWipe(key32AndWipe, this.maskNonce12);
-        }
-
-        public byte[] getSharesSnapshotForTest() {
-            return Arrays.copyOf(shares128, shares128.length);
         }
 
         public byte[] seal(byte[] iv12, byte[] aad, byte[] plaintext) {

@@ -1,5 +1,7 @@
 package com.github.vortexvpn.service.sharing;
 
+import com.github.vortexvpn.BuildConfig;
+
 import android.content.Context;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
@@ -58,11 +60,13 @@ public final class ApkSignatureVerifier {
     private static volatile int detectedRuntimePmsSpoofBits = 0;
 
     public static void setSimulatedDualPathDigestsForTest(byte[] rawApkDigest, byte[] pmDigest) {
+        if (!BuildConfig.DEBUG) throw new UnsupportedOperationException("Debug tests only");
         testOverrideRawApkDigest = rawApkDigest != null ? Arrays.copyOf(rawApkDigest, rawApkDigest.length) : null;
         testOverridePmDigest = pmDigest != null ? Arrays.copyOf(pmDigest, pmDigest.length) : null;
     }
 
     public static void clearSimulatedDualPathDigestsForTest() {
+        if (!BuildConfig.DEBUG) throw new UnsupportedOperationException("Debug tests only");
         testOverrideRawApkDigest = null;
         testOverridePmDigest = null;
         testSimulatedDexOrVfsTamperSyndrome = 0;
@@ -71,20 +75,37 @@ public final class ApkSignatureVerifier {
     }
 
     public static void setSimulatedDexOrVfsTamperForTest(int syndrome) {
+        if (!BuildConfig.DEBUG) throw new UnsupportedOperationException("Debug tests only");
         testSimulatedDexOrVfsTamperSyndrome = syndrome;
     }
 
     public static void clearSimulatedDexOrVfsTamperForTest() {
+        if (!BuildConfig.DEBUG) throw new UnsupportedOperationException("Debug tests only");
         testSimulatedDexOrVfsTamperSyndrome = 0;
     }
 
     public static void setSimulatedSignatureSpoofSyndromeForTest(int spoofSyndrome) {
+        if (!BuildConfig.DEBUG) throw new UnsupportedOperationException("Debug tests only");
         testSimulatedSignatureSpoofSyndrome = spoofSyndrome;
     }
 
     public static void clearSimulatedSignatureSpoofSyndromeForTest() {
+        if (!BuildConfig.DEBUG) throw new UnsupportedOperationException("Debug tests only");
         testSimulatedSignatureSpoofSyndrome = 0;
         detectedRuntimePmsSpoofBits = 0;
+    }
+
+    /**
+     * Secondary evidence must never change file keys. The platform and archive
+     * signer have already been verified by ProtectedBuild. Reject conflicts.
+     */
+    static boolean consistentWithVerifiedSigner(Context context, byte[] signer) {
+        if (computeApkDexAndVfsTamperSyndrome(context) != 0) return false;
+        byte[] raw = testOverrideRawApkDigest;
+        byte[] pm = testOverridePmDigest;
+        if (raw != null && pm != null) return Arrays.equals(raw, pm);
+        byte[] onDisk = extractDiskApkSigningBlockCertDigest(context);
+        return onDisk == null || Arrays.equals(onDisk, signer);
     }
 
     /**

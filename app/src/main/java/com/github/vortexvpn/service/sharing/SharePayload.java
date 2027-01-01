@@ -74,6 +74,35 @@ public class SharePayload {
     @Expose
     public String dnsJson;
 
+    // This provenance flag is set only after successful authentication, never by JSON.
+    transient boolean protectedImport;
+
+    // Never re-encode a recipient's locked or time-limited data as a fresh export.
+    static void requireExportable(SharePayload payload) throws ShareException {
+        if (payload != null && (payload.lockedReadOnly || payload.expiresAtMillis != 0)) {
+            throw new ShareException(ShareException.Code.PROFILE_LOCKED, "Cannot export a locked profile.");
+        }
+    }
+
+    /** A single timestamp and policy per operation, even when a QR export is retried as a file. */
+    SharePayload forProtectedExport(Context context, VortexCryptoEngine.SecurityPolicy policy) throws ShareException {
+        SharePayload snapshot = new SharePayload();
+        snapshot.format = format;
+        snapshot.schemaVersion = schemaVersion;
+        snapshot.kind = kind;
+        snapshot.createdAt = SecureTimeKeeper.getTrustedCurrentTimeMillis(context);
+        snapshot.appVersion = appVersion;
+        snapshot.includesCredentials = includesCredentials;
+        snapshot.lockedReadOnly = policy.lockConfigReadOnly;
+        snapshot.expiresAtMillis = VortexCryptoEngine.expiryAt(policy, snapshot.createdAt);
+        snapshot.checksumSha256 = ShareValidator.computeProfilesChecksum(profiles);
+        snapshot.profiles = profiles;
+        snapshot.subscriptions = subscriptions;
+        snapshot.rulesJson = rulesJson;
+        snapshot.dnsJson = dnsJson;
+        return snapshot;
+    }
+
     public static class ProfileEntry {
         @Expose
         public String label = "";

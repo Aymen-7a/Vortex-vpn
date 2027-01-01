@@ -1,15 +1,14 @@
-import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
 import java.io.File
+import java.security.KeyStore
 import java.security.MessageDigest
 
 val vortexCoreOutputDir = layout.buildDirectory.dir("generated/jniLibs")
+val protectedOutputDir = layout.buildDirectory.dir("generated/vortex").get().asFile
 
 plugins {
   alias(libs.plugins.android.application)
   alias(libs.plugins.kotlin.compose)
   alias(libs.plugins.google.devtools.ksp)
-  alias(libs.plugins.secrets)
-  alias(libs.plugins.google.services)
 }
 
 // Keep Android's integer upgrade order separate from the version people see.
@@ -27,6 +26,46 @@ providers.environmentVariable("VORTEX_VERSION_CODE").orNull?.let { expected ->
   require(expected == vortexCode.toString()) { "Version does not match the reviewed Android versionCode" }
 }
 
+// Android verifies the installed APK. Pin the public certificate of this
+// build's own signing key so a separate publisher gets a separate identity.
+fun signingCertificateSha256(file: File, alias: String, password: String?): String {
+  // Sync and host-only tests do not need a keystore. An installable build
+  // without a pin is rejected by validateSigning and by the protected APIs.
+  if (!file.isFile || password.isNullOrEmpty()) return ""
+  val chars = password.toCharArray()
+  try {
+    val store = KeyStore.getInstance(file, chars)
+    require(store.isKeyEntry(alias)) { "No signing key for the configured alias" }
+    val certificate = requireNotNull(store.getCertificate(alias))
+    return MessageDigest.getInstance("SHA-256").digest(certificate.encoded)
+      .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+  } catch (e: Exception) {
+    throw GradleException("Cannot read the public signing certificate. Check the keystore, alias and store password.")
+  } finally {
+    chars.fill('\u0000')
+  }
+}
+
+// Do not pass signing credentials to compiler scripts, downloaders or tests.
+val privateBuildVariables = setOf(
+  "GITHUB_TOKEN", "GH_TOKEN", "KEYSTORE_PATH", "KEY_PASSWORD", "STORE_PASSWORD",
+  "VORTEX_KEYSTORE_BASE64", "VORTEX_STORE_PASSWORD", "VORTEX_KEY_PASSWORD",
+  "VORTEX_LOCAL_DEBUG_PASSWORD", "SIGNING_KEY_BASE64"
+)
+
+fun ProcessBuilder.withoutBuildCredentials() = apply {
+  environment().keys.removeAll(privateBuildVariables + "VORTEX_BUILD_SECRET_HEX")
+}
+
+val releaseStore = System.getenv("KEYSTORE_PATH")?.takeIf { it.isNotBlank() }?.let { file(it) }
+  ?: rootProject.file("my-upload-key.jks")
+val releaseStorePassword = System.getenv("STORE_PASSWORD") ?: System.getenv("VORTEX_STORE_PASSWORD")
+val releaseKeyPassword = System.getenv("KEY_PASSWORD") ?: System.getenv("VORTEX_KEY_PASSWORD")
+val debugStore = rootProject.file("debug.keystore")
+val debugPassword = System.getenv("VORTEX_LOCAL_DEBUG_PASSWORD") ?: "android"
+val releaseSigner by lazy { signingCertificateSha256(releaseStore, "upload", releaseStorePassword) }
+val debugSigner by lazy { signingCertificateSha256(debugStore, "androiddebugkey", debugPassword) }
+
 android {
   namespace = "com.github.vortexvpn"
   compileSdk { version = release(36) { minorApiLevel = 1 } }
@@ -42,21 +81,18 @@ android {
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 
-  // Do not remove or modify these signingConfigs. They are necessary for building, installing,
-  // and updating Android apps in AI Studio.
   signingConfigs {
     create("release") {
-      val keystorePath = System.getenv("KEYSTORE_PATH") ?: "${rootDir}/my-upload-key.jks"
-      storeFile = file(keystorePath)
-      storePassword = System.getenv("STORE_PASSWORD")
+      storeFile = releaseStore
+      storePassword = releaseStorePassword
       keyAlias = "upload"
-      keyPassword = System.getenv("KEY_PASSWORD")
+      keyPassword = releaseKeyPassword
     }
     create("debugConfig") {
-      storeFile = file("${rootDir}/debug.keystore")
-      storePassword = "android"
+      storeFile = debugStore
+      storePassword = debugPassword
       keyAlias = "androiddebugkey"
-      keyPassword = "android"
+      keyPassword = debugPassword
     }
   }
 
@@ -66,8 +102,7 @@ android {
       isMinifyEnabled = true
       isShrinkResources = true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-      // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
-      // AI Studio.
+      buildConfigField("String", "PROTECTED_SIGNER_SHA256", "\"$releaseSigner\"")
       signingConfig = signingConfigs.getByName("release")
     }
     debug {
@@ -75,8 +110,7 @@ android {
       // NEVER collide with the installable, permanently signed com.github.vortexvpn.
       applicationIdSuffix = ".debug"
       versionNameSuffix = "-debug"
-      // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
-      // AI Studio.
+      buildConfigField("String", "PROTECTED_SIGNER_SHA256", "\"$debugSigner\"")
       signingConfig = signingConfigs.getByName("debugConfig")
     }
   }
@@ -91,9 +125,10 @@ android {
   sourceSets {
     // Requires the host loopback peers built by native/core/test.sh.
     if (providers.gradleProperty("vortexInterop").orNull == "true") {
-      getByName("test").java.srcDir("src/interop/java")
+      getByName("test").java.directories.add("src/interop/java")
     }
     getByName("main") {
+      java.directories.add(File(protectedOutputDir, "java").path)
       jniLibs.directories.add(vortexCoreOutputDir.get().asFile.path)
     }
   }
@@ -109,6 +144,7 @@ android {
       // Robolectric downloads the Android platform jar lazily during test runtime.
       // Pin the resolver to Maven Central so local and CI runs use the same source.
       all {
+        it.environment.keys.removeAll(privateBuildVariables)
         it.systemProperty("robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2")
         val envSecret = System.getenv("VORTEX_BUILD_SECRET_HEX")?.trim()
         if (!envSecret.isNullOrEmpty()) {
@@ -142,26 +178,6 @@ android {
     includeInBundle = true
   }
 }
-
-rootProject.file(".env.example").let {
-  if (!it.exists()) {
-    it.writeText("# Vortex VPN environment configuration\n")
-  }
-}
-
-// Configure the Secrets Gradle Plugin to use .env and .env.example files
-// to match the convention used in Web projects.
-secrets {
-  propertiesFileName = if (rootProject.file(".env").exists()) ".env" else ".env.example"
-  defaultPropertiesFileName = ".env.example"
-  ignoreList.add("FIREBASE_APPCHECK_DEBUG_TOKEN")
-  ignoreList.add("Git")
-  ignoreList.add("GITHUB_TOKEN")
-  ignoreList.add("GEMINI_API_KEY")
-  ignoreList.add("VORTEX_BUILD_SECRET_HEX")
-}
-
-googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
 
 dependencies {
   implementation(platform(libs.androidx.compose.bom))
@@ -223,24 +239,34 @@ dependencies {
 
 val nativeVortexCoreSrcDir = rootProject.file("native/core")
 val generatedJniLibsDirFile = vortexCoreOutputDir.get().asFile
-val defaultReleaseKeystoreFile = file("${rootDir}/my-upload-key.jks")
 
 val generatePolymorphicShield by tasks.registering {
-  val cppHeaderFile = layout.projectDirectory.file("src/main/cpp/vortex_generated_polymorphic.h").asFile
-  val javaGenFile = layout.projectDirectory.file("src/main/java/com/github/vortexvpn/service/sharing/VortexPolymorphicGenerated.java").asFile
+  val cppHeaderFile = File(protectedOutputDir, "cpp/vortex_generated_polymorphic.h")
+  val javaGenFile = File(protectedOutputDir, "java/com/github/vortexvpn/service/sharing/VortexPolymorphicGenerated.java")
   val cppSourceFile = layout.projectDirectory.file("src/main/cpp/vortex_shield_jni.cpp").asFile
-  val testJniDir = layout.projectDirectory.dir("src/test/jniLibs").asFile
+  val testJniDir = File(protectedOutputDir, "host")
   val rootLocalPropsFile = rootProject.file("local.properties")
   val rootEnvFile = rootProject.file(".env")
   val gradlePropSecret = providers.gradleProperty("VORTEX_BUILD_SECRET_HEX")
 
   doLast {
+    // Old builds left generated sources under src/main. Never compile two
+    // versions of the same Java class, or include a header from an old build.
+    val marker = "// AUTO-GENERATED BY GRADLE (generatePolymorphicShield) — DO NOT COMMIT"
+    for (old in listOf(
+        file("src/main/java/com/github/vortexvpn/service/sharing/VortexPolymorphicGenerated.java"),
+        file("src/main/cpp/vortex_generated_polymorphic.h"))) {
+      if (old.exists()) {
+        val generated = old.isFile && old.bufferedReader().use { it.readLine() } == marker
+        if (!generated || !old.delete()) {
+          throw GradleException("Move the obsolete generated file before building: ${old.name}")
+        }
+      }
+    }
     val forceMissingTest = System.getenv("VORTEX_FORCE_MISSING_SECRET_TEST") == "1"
     val isCiEnv = System.getenv("CI")?.equals("true", ignoreCase = true) == true
     val envMap = System.getenv()
 
-    var ghToken: String? = envMap["GITHUB_TOKEN"]?.trim()?.takeIf { it.isNotEmpty() }
-      ?: envMap["Git"]?.trim()?.takeIf { it.isNotEmpty() }
     var fileSecret: String? = null
     if (!isCiEnv) {
       for (candidate in listOf(rootEnvFile, rootLocalPropsFile)) {
@@ -253,12 +279,6 @@ val generatePolymorphicShield by tasks.registering {
                 fileSecret = v
               }
             }
-            if (!trimmedLine.startsWith("#") && (trimmedLine.startsWith("GITHUB_TOKEN=") || trimmedLine.startsWith("Git=")) && ghToken == null) {
-              val t = trimmedLine.substringAfter("=").trim().removeSurrounding("\"").removeSurrounding("'")
-              if (t.isNotEmpty()) {
-                ghToken = t
-              }
-            }
           }
         }
       }
@@ -267,19 +287,9 @@ val generatePolymorphicShield by tasks.registering {
     val rawSecret: String? = when {
       forceMissingTest -> null
       !envMap["VORTEX_BUILD_SECRET_HEX"].isNullOrBlank() -> envMap["VORTEX_BUILD_SECRET_HEX"]
-      gradlePropSecret.isPresent && gradlePropSecret.get().isNotBlank() -> gradlePropSecret.get()
+      !isCiEnv && gradlePropSecret.isPresent && gradlePropSecret.get().isNotBlank() -> gradlePropSecret.get()
       !isCiEnv -> fileSecret
       else -> null
-    }
-
-    if (!isCiEnv && rootLocalPropsFile.isFile && (rawSecret != null || ghToken != null)) {
-      val cleanSecret = rawSecret?.trim()?.removeSurrounding("\"")?.removeSurrounding("'")
-      val existingLines = rootLocalPropsFile.readLines(Charsets.UTF_8)
-        .filterNot { it.trim().startsWith("VORTEX_BUILD_SECRET_HEX=") || it.trim().startsWith("GITHUB_TOKEN=") }
-        .toMutableList()
-      if (!cleanSecret.isNullOrEmpty()) existingLines.add("VORTEX_BUILD_SECRET_HEX=$cleanSecret")
-      if (!ghToken.isNullOrEmpty()) existingLines.add("GITHUB_TOKEN=$ghToken")
-      rootLocalPropsFile.writeText(existingLines.joinToString("\n") + "\n", Charsets.UTF_8)
     }
 
     if (rawSecret == null) {
@@ -759,13 +769,13 @@ val generatePolymorphicShield by tasks.registering {
               "-fPIC",
               "-O2",
               "-std=c++17",
-              "-I${cppSourceFile.parentFile.absolutePath}",
+              "-I${cppHeaderFile.parentFile.absolutePath}",
               "-I${jniInclude.absolutePath}",
               "-I${jniLinuxInclude.absolutePath}",
               cppSourceFile.absolutePath,
               "-o",
               outSo.absolutePath
-            ).redirectErrorStream(true).start()
+            ).withoutBuildCredentials().redirectErrorStream(true).start()
             proc.waitFor()
           }
         }
@@ -780,7 +790,7 @@ val buildVortexCore by tasks.registering {
   val srcDir = nativeVortexCoreSrcDir
   val outputRoot = generatedJniLibsDirFile
   val cppSourceFile = layout.projectDirectory.file("src/main/cpp/vortex_shield_jni.cpp").asFile
-  val cppHeaderFile = layout.projectDirectory.file("src/main/cpp/vortex_generated_polymorphic.h").asFile
+  val cppHeaderFile = File(protectedOutputDir, "cpp/vortex_generated_polymorphic.h")
   inputs.dir(File(srcDir, "overlays"))
   inputs.dir(File(srcDir, "hev"))
   inputs.file(File(srcDir, "hev_stack.go"))
@@ -789,6 +799,7 @@ val buildVortexCore by tasks.registering {
   inputs.file(File(srcDir, "openvpn_outbound.go"))
   inputs.files(
     File(srcDir, "build.sh"),
+    File(srcDir, "prepare-go.sh"),
     File(srcDir, "go.mod"),
     File(srcDir, "go.sum"),
     File(srcDir, "main.go"),
@@ -841,8 +852,9 @@ val buildVortexCore by tasks.registering {
     var ndkToolchain = collectNdkCandidates().firstOrNull { File(it, "bin/aarch64-linux-android21-clang").canExecute() }
     if (ndkToolchain == null) {
       val sdkManager = File(sdkRoot, "cmdline-tools/latest/bin/sdkmanager")
-      if (sdkManager.canExecute()) {
+      if (sdkManager.canExecute() && System.getenv("VORTEX_SIGNING_OFFLINE") != "1") {
         val installProc = ProcessBuilder("bash", "-c", "yes | \"${sdkManager.absolutePath}\" \"ndk;27.0.12077973\" >/dev/null")
+          .withoutBuildCredentials()
           .redirectErrorStream(true)
           .start()
         installProc.waitFor()
@@ -891,8 +903,12 @@ val buildVortexCore by tasks.registering {
       val hevSo = File(outputRoot, "$abiName/libhev-socks5-tunnel.so")
       if (!builtSo.isFile || builtSo.length() <= 64L || builtSo.lastModified() < goSrcStamp ||
           !hevSo.isFile || hevSo.length() <= 64L) {
+        if (System.getenv("VORTEX_SIGNING_OFFLINE") == "1") {
+          throw GradleException("Prepare the native libraries before offline signing.")
+        }
         val proc = ProcessBuilder("bash", buildScript.absolutePath, abiName, "patch", outputRoot.absolutePath)
           .directory(srcDir)
+          .withoutBuildCredentials()
           .redirectErrorStream(true)
         val env = proc.environment()
         env["NDK"] = ndkToolchain.absolutePath
@@ -933,11 +949,11 @@ val buildVortexCore by tasks.registering {
           "-std=c++17",
           "-fvisibility=hidden",
           "-Wl,-z,max-page-size=16384",
-          "-I${cppSourceFile.parentFile.absolutePath}",
+          "-I${cppHeaderFile.parentFile.absolutePath}",
           cppSourceFile.absolutePath,
           "-o",
           outShieldSo.absolutePath
-        ).redirectErrorStream(true).start()
+        ).withoutBuildCredentials().redirectErrorStream(true).start()
         val shieldOut = shieldProc.inputStream.bufferedReader().readText()
         val shieldExit = shieldProc.waitFor()
         if (shieldExit != 0 || !outShieldSo.isFile) {
@@ -958,17 +974,15 @@ tasks.matching { it.name.startsWith("ksp") && (it.name.contains("UnitTest") || i
 }
 
 tasks.matching { it.name == "validateSigningRelease" }.configureEach {
-  val fallbackKeystore = defaultReleaseKeystoreFile
+  val ready = releaseSigner.isNotEmpty() && !releaseKeyPassword.isNullOrBlank()
   doFirst {
-    val keystorePath = System.getenv("KEYSTORE_PATH")
-    val storePass = System.getenv("STORE_PASSWORD")
-    val keyPass = System.getenv("KEY_PASSWORD")
-    val keystoreFile = if (!keystorePath.isNullOrBlank()) File(keystorePath) else fallbackKeystore
-    if (!keystoreFile.exists() || !keystoreFile.isFile || keystoreFile.length() == 0L) {
-      throw GradleException("Release signing failed closed: permanent release keystore file not found or empty at KEYSTORE_PATH.")
-    }
-    if (storePass.isNullOrBlank() || keyPass.isNullOrBlank()) {
-      throw GradleException("Release signing failed closed: STORE_PASSWORD and KEY_PASSWORD environment variables are required for release builds.")
-    }
+    if (!ready) throw GradleException("Release signing requires a keystore, alias upload and both passwords.")
+  }
+}
+
+tasks.matching { it.name == "validateSigningDebug" }.configureEach {
+  val ready = debugSigner.isNotEmpty()
+  doFirst {
+    if (!ready) throw GradleException("Create debug.keystore as described in gradle/BUILD.md.")
   }
 }

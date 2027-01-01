@@ -260,7 +260,7 @@
     <string name="current_device_id_tap_to_copy">Current Device ID (Tap to copy): %1$s</string>
     <string name="device_id_copied">Device ID copied: %1$s</string>
     <string name="share_profile">Share Profile</string>
-    <string name="share_lock_config">Lock configuration</string>
+    <string name="share_lock_config">Encrypt and lock profile</string>
     <string name="share_password_hint">Password (Optional)</string>
     <string name="share_recipient_hwid_hint">Recipient Device ID (Optional: VTX-…)</string>
     <string name="share_expiry_label">Expiration Date</string>
@@ -280,7 +280,7 @@
     <string name="share_credentials_warning">Uncheck to export as a template without passwords.</string>
     <string name="share_qr_too_large">Configuration is too large for a QR code (%1$d chars). Please export as a .vtx file instead.</string>
     <string name="unlock_protected_profile_title">Enter Password</string>
-    <string name="unlock_protected_profile_message">This configuration is password-protected. Enter the password to import:</string>
+    <string name="unlock_protected_profile_message">Enter the password used to protect this file or link.</string>
     <string name="password_label">Password</string>
 
     <!-- Import & Backup -->
@@ -383,4 +383,23 @@
     <string name="choose_tls_alpn">Choose TLS ALPN</string>
     <string name="ssh_host_key">SSH host key SHA256 fingerprint (optional)</string>
     <string name="protected_profile_expired">The protected profile has expired. Select an active profile.</string>
+    <string name="backup_use_password">Encrypt this backup with a password</string>
+    <string name="backup_plain_notice">Without encryption, anyone with this file can read its contents, including any saved sign-in details.</string>
+    <string name="backup_protection_hint">Use a long, unique passphrase. Restore with the same app publisher and password. Restored profiles stay editable. A lost password cannot be recovered.</string>
+    <string name="backup_password_again">Repeat password</string>
+    <string name="backup_password_empty">Enter a password.</string>
+    <string name="backup_password_mismatch">Passwords do not match.</string>
+    <string name="share_lock_help">Recipients can use this profile but cannot edit or export it. Add a password for extra protection and send it separately.</string>
+    <string name="share_protection_unavailable">This build cannot be verified for protected files. Ordinary imports and exports are still available.</string>
+    <string name="share_legacy_protected">This protected format is unsupported. Request a new export from the original profile.</string>
+    <string name="share_device_key_error">Could not access secure storage on this device. No profile was imported.</string>
+    <string name="share_wrong_recipient">This profile is for a different device.</string>
+    <string name="share_open_failed">Could not open this file or link. Check its contents and app publisher.</string>
+    <string name="share_bad_password">Check the password, file and app publisher, then try again.</string>
+    <string name="share_too_large">This file or link exceeds the import limit.</string>
+    <string name="share_export_restart">Start the export again. No password was saved.</string>
+    <string name="share_long_link">This link is too large to share. Save a VTX file with the same options instead.</string>
+    <string name="share_working">Preparing the export…</string>
+    <string name="share_invalid_device_id">Check the device ID. Use the format VTX-1234-ABCD-5678.</string>
+    <string name="share_device_id_unavailable">Device ID unavailable. You can still use profiles without a device restriction.</string>
 </resources>

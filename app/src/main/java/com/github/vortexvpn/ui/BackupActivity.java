@@ -17,22 +17,18 @@ import androidx.core.view.WindowInsetsCompat;
 
 import com.github.vortexvpn.R;
 import com.github.vortexvpn.database.AppDatabase;
-import com.github.vortexvpn.database.ProfileSelection;
 import com.github.vortexvpn.database.Proxy;
 import com.github.vortexvpn.service.sharing.BackupManager;
 import com.github.vortexvpn.service.sharing.LockedProfileVault;
 import com.github.vortexvpn.service.sharing.ProfileImportFile;
 import com.github.vortexvpn.service.sharing.SharePayload;
-import com.github.vortexvpn.service.sharing.ShareException;
 import com.github.vortexvpn.service.sharing.VortexFileCodec;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
@@ -42,8 +38,6 @@ public class BackupActivity extends AppCompatActivity {
             new ActivityResultContracts.CreateDocument("application/octet-stream"), this::writeBackup);
     private final ActivityResultLauncher<String[]> importDocument = registerForActivityResult(
             new ActivityResultContracts.OpenDocument(), this::readBackup);
-    private long[] pendingIds;
-    private BackupManager.BackupOptions pendingOptions;
     private boolean loading;
 
     @Override protected void onCreate(Bundle state) {
@@ -60,27 +54,9 @@ public class BackupActivity extends AppCompatActivity {
             getSupportActionBar().setDisplayHomeAsUpEnabled(true);
             getSupportActionBar().setTitle(R.string.backup);
         }
-        if (state != null && state.containsKey("ids")) {
-            pendingIds = state.getLongArray("ids");
-            pendingOptions = new BackupManager.BackupOptions();
-            pendingOptions.includeCredentials = state.getBoolean("credentials");
-            pendingOptions.includeSubscriptions = state.getBoolean("subscriptions");
-            pendingOptions.includeRules = state.getBoolean("rules");
-            pendingOptions.includeDns = state.getBoolean("dns");
-        }
         findViewById(R.id.backup).setOnClickListener(v -> chooseScope(true));
         findViewById(R.id.backup_selected).setOnClickListener(v -> chooseScope(false));
         findViewById(R.id.restore).setOnClickListener(v -> importDocument.launch(new String[]{"*/*"}));
-    }
-
-    @Override protected void onSaveInstanceState(@NonNull Bundle out) {
-        super.onSaveInstanceState(out);
-        if (pendingOptions == null || pendingIds == null) return;
-        out.putLongArray("ids", pendingIds);
-        out.putBoolean("credentials", pendingOptions.includeCredentials);
-        out.putBoolean("subscriptions", pendingOptions.includeSubscriptions);
-        out.putBoolean("rules", pendingOptions.includeRules);
-        out.putBoolean("dns", pendingOptions.includeDns);
     }
 
     private boolean checked(int id) {
@@ -159,38 +135,15 @@ public class BackupActivity extends AppCompatActivity {
             showResult(R.string.profile_no_backup);
             return false;
         }
-        pendingOptions = options;
-        pendingIds = profiles.stream().mapToLong(p -> p.id).toArray();
         String prefix = all ? "vortex_backup_" : "vortex_profiles_";
-        exportDocument.launch(prefix + new SimpleDateFormat("yyyy-MM-dd_HH-mm", Locale.US).format(new Date()) + ".vtx");
+        DocumentExport.forOwner(this).requestBackup(this, profiles.stream().mapToLong(p -> p.id).toArray(),
+                options, checked(R.id.backup_encrypt), exportDocument,
+                prefix + new SimpleDateFormat("yyyy-MM-dd_HH-mm", Locale.US).format(new Date()) + ".vtx");
         return true;
     }
 
     private void writeBackup(Uri uri) {
-        long[] ids = pendingIds;
-        BackupManager.BackupOptions options = pendingOptions;
-        pendingIds = null;
-        pendingOptions = null;
-        if (uri == null) return;
-        if (ids == null || options == null) {
-            showResult(R.string.profile_selection_changed);
-            return;
-        }
-        AppDatabase.getIoExecutor().execute(() -> {
-            try {
-                List<Proxy> profiles = ids.length == 0 ? Collections.emptyList()
-                        : ProfileSelection.forBackup(AppDatabase.getInstance(), ids);
-                try (OutputStream out = getContentResolver().openOutputStream(uri)) {
-                    if (out == null) throw new IOException();
-                    BackupManager.writeVtxBackupToStream(getApplicationContext(), profiles, options, out);
-                }
-                runOnUiThread(() -> showResult(R.string.backup_finished));
-            } catch (Exception error) {
-                int message = error instanceof ShareException e && e.getCode() == ShareException.Code.SIZE_LIMIT_EXCEEDED
-                        ? R.string.profile_backup_split : R.string.profile_backup_failed;
-                runOnUiThread(() -> showResult(message));
-            }
-        });
+        DocumentExport.forOwner(this).completeBackup(this, uri, this::showResult);
     }
 
     private void readBackup(Uri uri) {

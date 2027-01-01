@@ -209,6 +209,7 @@ class AllSettingsFragment : Fragment() {
                         shape = MaterialTheme.shapes.large,
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
                         modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                        enabled = deviceHwid.isNotEmpty(),
                         onClick = {
                             val cm = requireContext().getSystemService(ClipboardManager::class.java)
                             cm?.setPrimaryClip(ClipData.newPlainText("Vortex Device ID", deviceHwid))
@@ -223,12 +224,18 @@ class AllSettingsFragment : Fragment() {
                         ) {
                             Column(Modifier.weight(1f)) {
                                 Text(getString(R.string.ui_device_id), style = MaterialTheme.typography.titleSmall)
-                                Text(deviceHwid, style = MaterialTheme.typography.bodyMedium.copy(
-                                    textDirection = androidx.compose.ui.text.style.TextDirection.Ltr
-                                ), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                if (deviceHwid.isEmpty()) {
+                                    Text(getString(R.string.share_device_id_unavailable), style = MaterialTheme.typography.bodyMedium)
+                                } else {
+                                    Text(deviceHwid, style = MaterialTheme.typography.bodyMedium.copy(
+                                        textDirection = androidx.compose.ui.text.style.TextDirection.Ltr
+                                    ), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                }
                             }
                             Spacer(Modifier.width(12.dp))
-                            Icon(painterResource(R.drawable.ic_ui_copy), getString(R.string.ui_device_copy))
+                            if (deviceHwid.isNotEmpty()) {
+                                Icon(painterResource(R.drawable.ic_ui_copy), getString(R.string.ui_device_copy))
+                            }
                         }
                     }
 

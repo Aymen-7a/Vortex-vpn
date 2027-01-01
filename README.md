@@ -21,8 +21,16 @@ Install the APK on **Android 9 or later**. In **Profiles**, add your server or i
 - **Reconnect automatically** after a temporary interruption. Vortex checks that traffic flows through the tunnel before reporting a connection.
 - **Read the SSH server greeting** in the connection log, even on a locked profile. For locked profiles, the greeting stays on screen and is excluded from copied logs.
 
-> **Keep backups private.** They can contain unencrypted credentials. Locked profiles are excluded.
+## Protected files in 1.4
 
-[Build guide](gradle/BUILD.md) · [VortexCore](native/core/) · [GPL-3.0-or-later](LICENSE) · [Third-party notices](NOTICE)
+Choose encryption when sharing a profile or creating a backup. Add a strong password for sensitive data and send it separately. Keep the original file until you have tested a restore. Plain exports can contain credentials. Locked profiles are excluded from backups.
+
+Protected files require the same publisher, build secret and any password you set. Version 1.4 uses a new format and cannot open older encrypted files. Ordinary profiles still work. [How protection works](gradle/PROTECTION.md)
+
+## Build your own APK
+
+Use Linux x86-64, JDK 21, Android SDK 36.1 and NDK 27.0.12077973. With your own signing key and random build secret, run `bash gradlew :app:assembleRelease` or choose **Actions → Build your own APK** in your repository. The [build guide](gradle/BUILD.md) covers Android Studio, the four GitHub secrets and the source dependencies.
+
+[VortexCore](native/core/) · [GPL-3.0-or-later](LICENSE) · [Third-party notices](NOTICE)
 
 Vortex VPN is based on [XiVPN](https://github.com/Exclude0122/xivpn).

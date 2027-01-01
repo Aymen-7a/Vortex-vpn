@@ -54,6 +54,7 @@ public class ImportPreview {
     public final String kind;
     public final boolean includesCredentials;
     public final boolean lockedReadOnly;
+    public final boolean protectedImport;
     public final long expiresAtMillis;
     public final List<PreviewItem> items;
     public final List<Subscription> subscriptions;
@@ -89,6 +90,15 @@ public class ImportPreview {
             String rulesJson,
             String dnsJson
     ) {
+        this(detectedFormat, schemaVersion, kind, includesCredentials, lockedReadOnly, expiresAtMillis,
+                items, subscriptions, rulesJson, dnsJson, false);
+    }
+
+    ImportPreview(ShareFormatDetector.FormatType detectedFormat, int schemaVersion, String kind,
+                  boolean includesCredentials, boolean lockedReadOnly, long expiresAtMillis,
+                  List<PreviewItem> items, List<Subscription> subscriptions, String rulesJson, String dnsJson,
+                  boolean protectedImport) {
+        this.protectedImport = protectedImport;
         this.detectedFormat = detectedFormat;
         this.schemaVersion = schemaVersion;
         this.kind = kind != null ? kind : SharePayload.KIND_PROFILE;

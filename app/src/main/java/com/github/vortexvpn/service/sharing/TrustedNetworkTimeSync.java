@@ -1,5 +1,7 @@
 package com.github.vortexvpn.service.sharing;
 
+import com.github.vortexvpn.BuildConfig;
+
 import android.content.Context;
 import android.os.Build;
 import android.os.Looper;
@@ -361,6 +363,7 @@ public final class TrustedNetworkTimeSync {
     }
 
     public static void setTimeSourceFetcherForTest(TimeSourceFetcher fetcher) {
+        if (!BuildConfig.DEBUG) throw new UnsupportedOperationException("Debug tests only");
         synchronized (SYNC_LOCK) {
             testFetcherOverride = fetcher;
             syncedUtcMs = 0L;
@@ -371,6 +374,7 @@ public final class TrustedNetworkTimeSync {
     }
 
     public static void setDirectConsensusForTest(long consensusUtcMs, int agreedSources) {
+        if (!BuildConfig.DEBUG) throw new UnsupportedOperationException("Debug tests only");
         synchronized (SYNC_LOCK) {
             syncedUtcMs = consensusUtcMs;
             syncedElapsedRealtimeMs = getSafeElapsedRealtime();
@@ -380,6 +384,7 @@ public final class TrustedNetworkTimeSync {
     }
 
     public static void resetForTest() {
+        if (!BuildConfig.DEBUG) throw new UnsupportedOperationException("Debug tests only");
         synchronized (SYNC_LOCK) {
             testFetcherOverride = null;
             syncedUtcMs = 0L;

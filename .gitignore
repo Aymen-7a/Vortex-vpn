@@ -21,6 +21,13 @@ key.properties
 *.keystore
 *.p12
 *.pfx
+build.hex
+upload.b64
+*.jks.b64
+*.jks.base64
+*.p12.b64
+*.p12.base64
+*.keystore.b64
 *.keystore.base64
 
 # Generated packages and private profile exports
