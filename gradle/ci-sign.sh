@@ -10,7 +10,7 @@ trap 'rm -rf -- "$scratch"' EXIT
 export KEYSTORE_PATH="$scratch/upload.jks"
 args=(--no-daemon --no-configuration-cache --no-build-cache --console=plain --max-workers=3)
 case "$mode" in
-  prepare)
+  prepare|test-release)
     [[ -z "${VORTEX_KEYSTORE_BASE64:-}${VORTEX_STORE_PASSWORD:-}${VORTEX_KEY_PASSWORD:-}${VORTEX_BUILD_SECRET_HEX:-}" ]]
     STORE_PASSWORD="$(openssl rand -hex 24)"
     KEY_PASSWORD="$STORE_PASSWORD"
@@ -43,7 +43,7 @@ case "$mode" in
     export VORTEX_SIGNING_OFFLINE=1
     args+=(--offline)
     ;;
-  *) echo "Use prepare before sign." >&2; exit 2 ;;
+  *) echo "Use prepare before sign, or test-release for isolated instrumentation." >&2; exit 2 ;;
 esac
 keytool -certreq -keystore "$KEYSTORE_PATH" -alias upload -storepass:env STORE_PASSWORD \
   -keypass:env KEY_PASSWORD -file "$scratch/check.csr" >/dev/null 2>&1 || {
@@ -57,7 +57,10 @@ pin="$(keytool -exportcert -keystore "$KEYSTORE_PATH" -alias upload -storepass:e
   exit 1
 }
 export VORTEX_BUILD_TIMESTAMP_MS="$(($(date +%s) * 1000))"
-bash gradlew "${args[@]}" :app:assembleRelease
+if [[ "$mode" == test-release ]]; then
+  args+=(-PvortexVerifyRelease=true :app:assembleReleaseAndroidTest)
+fi
+bash gradlew "${args[@]}" :app:assembleRelease :app:verifyReleaseContents
 unset STORE_PASSWORD KEY_PASSWORD VORTEX_BUILD_SECRET_HEX KEYSTORE_PATH
 apk=app/build/outputs/apk/release/app-release.apk
 tools="${ANDROID_HOME:?Missing ANDROID_HOME}/build-tools/36.0.0"
@@ -68,23 +71,12 @@ grep -qF "PROTECTED_SIGNER_SHA256 = \"$pin\";" "$cfg"
 "$tools/apksigner" verify --verbose --print-certs "$apk" > "$scratch/verification"
 grep -qFx 'Number of signers: 1' "$scratch/verification"
 grep -qFx "Signer #1 certificate SHA-256 digest: $pin" "$scratch/verification"
-# Check the packaged application as well as the generated Java source. This
-# catches a stale variant or an accidental inclusion of the JVM test providers.
-python3 - "$apk" "$pin" <<'PY'
-import re, sys, zipfile
-with zipfile.ZipFile(sys.argv[1]) as apk:
-    dex = [apk.read(n) for n in apk.namelist() if re.fullmatch(r"classes\d*\.dex", n)]
-    for marker in (sys.argv[2].encode("ascii"), b"vortex-shield-v6", b"vortex.local.profiles.6"):
-        # All three public strings use the single-byte length form in DEX.
-        encoded = bytes([len(marker)]) + marker + b"\x00"
-        if not any(encoded in unit for unit in dex):
-            raise SystemExit("Missing publisher or protection metadata in the APK.")
-    for fixture in (b"ShadowInstalledSigner", b"ShadowDeviceVaultKey", b"ProtectedSharingDeviceTest"):
-        if any(fixture in unit for unit in dex):
-            raise SystemExit("Unexpected test code in the APK.")
-print("Verified publisher pin and V6 metadata in the signed APK.")
-PY
-if [[ "$mode" == prepare ]]; then
+if [[ "$mode" == test-release ]]; then
+  tests=app/build/outputs/apk/androidTest/release/app-release-androidTest.apk
+  "$tools/apksigner" verify --print-certs "$tests" > "$scratch/instrumentation"
+  grep -qFx "Signer #1 certificate SHA-256 digest: $pin" "$scratch/instrumentation"
+  echo "Disposable Release and instrumentation package verified."
+elif [[ "$mode" == prepare ]]; then
   rm -- "$apk"
   echo "Disposable Release verified and discarded."
 else

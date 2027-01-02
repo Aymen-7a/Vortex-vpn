@@ -23,19 +23,7 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 
-/**
- * Vortex Shield V4 — Anti-Hook Dual-Path APK Signature Extractor & Native Runtime Integrity Entangler.
- *
- * Defeats Frida / Xposed / Zygisk VFS Redirection / SandHook by:
- * 1. Extracting the APK Signing Block (Scheme v2 0x7109871a / Scheme v3 0xf05368c0) directly inside
- *    native C++ (`VortexNativeBridge.extractApkSigningBlockDigestNative`) from `/proc/self/maps`.
- * 2. Mixing (`XOR` + native `HMAC-SHA256`) the raw APK Signing Block certificate digest with the
- *    `PackageManager` certificate digest without instantiating `javax.crypto.Mac` or `SecretKeySpec`.
- * 3. Entangling the mixed Dual-Path digest with `VortexNativeBridge.computeEntangledIntegrityKey`
- *    (which folds in `VORTEX_BUILD_SECRET_HEX`, `/proc/self/status` `TracerPid`, `/proc/self/maps`
- *    Frida/Xposed memory scan, and `.text` machine-code prologue integrity)—with ZERO `if (isHooked)`
- *    conditional branches.
- */
+/** Additional integrity checks for a publisher already verified by Android. */
 public final class ApkSignatureVerifier {
 
     public static final int APK_SIG_SCHEME_V2_ID = 0x7109871a;
@@ -114,7 +102,7 @@ public final class ApkSignatureVerifier {
      * - Path B: PackageManager runtime signing certificate digest
      * - Path C: Native C++ vs Java `classes.dex` Central Directory CRC32 & `/proc/self/maps` VFS inode verification
      * - Path D: Native C++ Runtime Integrity & Build-Secret Entanglement (`TracerPid`, `/proc/self/maps` & `/proc/self/task`
-     *           Frida scan, `.text` prologue verification, and White-Box unmasked `VORTEX_BUILD_SECRET_HEX`)
+     *           Frida scan, `.text` prologue verification, and build material)
      *
      * Any discrepancy between Path A and Path B, any VFS redirection / DEX tampering, or any active debugger /
      * Frida injection / wrong build secret non-linearly alters the resulting 32-byte key with zero conditional branches.
@@ -174,8 +162,8 @@ public final class ApkSignatureVerifier {
             for (int i = 0; i < 32; i++) {
                 int w = i >>> 2;
                 int laneShift = (3 - (i & 3)) << 3;
-                int dexPoisonWord = VortexBuildSecretDeriver.branchlessPoisonMix32(
-                        dexVfsSyndrome, w, VortexBuildSecretDeriver.TAG_APK_BINDING_KEY);
+                int dexPoisonWord = VortexPolymorphicGenerated.branchlessPoisonMix32(
+                        dexVfsSyndrome, w, VortexPolymorphicGenerated.TAG_APK_BINDING_KEY);
                 byte dexPoisonByte = (byte) ((dexPoisonWord >>> laneShift) & 0xFF);
                 byte r = i < rawApkDigest.length ? rawApkDigest[i] : 0;
                 byte p = i < pmDigest.length ? pmDigest[i] : 0;

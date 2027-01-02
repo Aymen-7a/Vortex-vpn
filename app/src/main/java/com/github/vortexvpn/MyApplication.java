@@ -147,11 +147,7 @@ public class MyApplication extends Application {
 
     private static volatile com.github.vortexvpn.service.sharing.VortexNativeBridge.PolymorphicShieldVerificationReport lastShieldStartupReport;
 
-    /**
-     * Validates at the main application entry point that all `VORTEX_BUILD_SECRET_HEX` derived
-     * polymorphic shield constants are present, non-degenerate, and untampered, emitting
-     * controlled non-sensitive diagnostic logging so tampering never fails silently.
-     */
+    /** Read a non-sensitive startup report without blocking ordinary profiles. */
     public static com.github.vortexvpn.service.sharing.VortexNativeBridge.PolymorphicShieldVerificationReport verifyPolymorphicShieldStartup(Context context) {
         com.github.vortexvpn.service.sharing.VortexCryptoEngine.init(context);
         com.github.vortexvpn.service.sharing.VortexNativeBridge.PolymorphicShieldVerificationReport report =

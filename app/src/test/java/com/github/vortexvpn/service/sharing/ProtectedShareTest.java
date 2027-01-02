@@ -145,7 +145,7 @@ public class ProtectedShareTest {
         char[] chars = "اختبار موقت 🌍".toCharArray();
         policy.takePassword(chars);
         String url = ShareEngine.exportSmartLink(null, sample(), true, policy).link;
-        assertTrue(url.startsWith(VortexLinkCodec.V1_ENCRYPTED_PREFIX));
+        assertTrue(url.startsWith(VortexLinkCodec.V2_ENCRYPTED_PREFIX));
         assertEquals(sample().note, VortexLinkCodec.decodeWithPassword(null, url, chars).profiles.get(0).note);
         policy.close();
         assertArrayEquals(new char[chars.length], chars);

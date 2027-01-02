@@ -21,11 +21,11 @@ Install the APK on **Android 9 or later**. In **Profiles**, add your server or i
 - **Reconnect automatically** after a temporary interruption. Vortex checks that traffic flows through the tunnel before reporting a connection.
 - **Read the SSH server greeting** in the connection log, even on a locked profile. For locked profiles, the greeting stays on screen and is excluded from copied logs.
 
-## Protected files in 1.4
+## Sharing in 1.5
 
-Choose encryption when sharing a profile or creating a backup. Add a strong password for sensitive data and send it separately. Keep the original file until you have tested a restore. Plain exports can contain credentials. Locked profiles are excluded from backups.
+Choose encryption to share a profile. Vortex compresses the data before encryption when that shortens the link. If the link exceeds **4,000 characters**, share the encrypted `.vtx` file to keep it in one piece. Use the file when sending to someone on 1.4.
 
-Protected files require the same publisher, build secret and any password you set. Version 1.4 uses a new format and cannot open older encrypted files. Ordinary profiles still work. [How protection works](gradle/PROTECTION.md)
+Version 1.5 reads protected links and files from 1.4 with the same publisher and build secret. For sensitive profiles, set a strong password and send it separately. Keep your original until you test a restore. Backups exclude locked profiles. Plain exports can contain credentials. [How protection works](gradle/PROTECTION.md)
 
 ## Build your own APK
 

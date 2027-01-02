@@ -16,6 +16,7 @@ import java.util.regex.Pattern;
 public class VortexLogManager {
 
     private static final String TAG = "VortexLog";
+    private static final Pattern SHARE_LINK = Pattern.compile("vortexvpn://import/", Pattern.CASE_INSENSITIVE);
     private static final int MAX_LINES = 300;
     private static final long DEDUP_WINDOW_MS = 2500L;
     private static final long UI_UPDATE_THROTTLE_MS = 200L;
@@ -184,7 +185,7 @@ public class VortexLogManager {
         if (input.contains("\"vortexSealed\"")
                 || input.contains("\"vortexSealIv\"")
                 || input.contains("\"ciphertextB64\"")
-                || input.contains("vortexvpn://import/v1e/")) {
+                || SHARE_LINK.matcher(input).find()) {
             return "[REDACTED_PROTECTED_PROFILE]";
         }
         if (CORE_START_CONFIG_PATTERN.matcher(input).find()

@@ -46,7 +46,7 @@ import com.github.vortexvpn.xrayconfig.Outbound;
  * Central Universal Share Engine for Vortex VPN.
  * Coordinates lossless encoding/decoding across:
  * 1. Standard protocol links (vless://, vmess://, trojan://, ss://) when 100% lossless
- * 2. Vortex universal URLs (vortexvpn://import/v1/<encoded-data> and vortexvpn://import/v1e/<encrypted>)
+ * 2. Vortex universal URLs (vortexvpn://import/v1/<encoded-data> and vortexvpn://import/v2e/<encrypted>)
  * 3. QR Codes (encode & decode with automatic size enforcement)
  * 4. Standalone .ovpn files (when OpenVPN config has no extra Vortex tunnel options)
  * 5. Vortex ".vtx" archives (unencrypted or Vortex Shield V6 encrypted) and legacy ".zip" backups
@@ -91,7 +91,7 @@ public class ShareEngine {
      * Generates the optimal lossless share link for a single Proxy:
      * - Uses standard URI (vless://, vmess://, trojan://, ss://) ONLY when 100% of active and disabled fields are preserved,
      *   includeCredentials is true, and encryption/locking is not enabled.
-     * - Automatically switches to "vortexvpn://import/v1/" or "vortexvpn://import/v1e/" whenever any Vortex option,
+     * - Automatically switches to "vortexvpn://import/v1/" or a protected v1e/v2e URL whenever any Vortex option,
      *   SSH, OpenVPN, disabled draft field, Mux, credential stripping, or Vortex Shield V6 security policy is active.
      */
     public static SmartShareLinkResult exportSmartLink(Proxy proxy, boolean includeCredentials) throws ShareException {
@@ -144,7 +144,7 @@ public class ShareEngine {
     }
 
     /**
-     * Always exports a Proxy using the Vortex universal URL scheme: vortexvpn://import/v1/ or v1e/.
+     * Always exports a Proxy using the Vortex universal URL scheme: vortexvpn://import/v1/, v1e/ or v2e/.
      */
     public static VortexLinkCodec.EncodedLinkResult exportVortexLink(Proxy proxy, boolean includeCredentials) throws ShareException {
         return exportVortexLink(null, proxy, includeCredentials, null);
@@ -162,7 +162,7 @@ public class ShareEngine {
     }
 
     /**
-     * Exports multiple proxies into a single vortexvpn://import/v1/ or v1e/ link.
+     * Exports multiple proxies into a single vortexvpn://import/v1/, v1e/ or v2e/ link.
      */
     public static VortexLinkCodec.EncodedLinkResult exportVortexCollectionLink(List<Proxy> proxies, boolean includeCredentials) throws ShareException {
         return exportVortexCollectionLink(null, proxies, includeCredentials, null);

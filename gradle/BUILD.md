@@ -44,6 +44,8 @@ bash gradlew --no-daemon :app:assembleRelease
 
 The APK is at `app/build/outputs/apk/release/app-release.apk`. For Android Studio, launch the IDE from that environment, open the repository root, select JDK 21 for Gradle and run `:app:assembleRelease`. The build reads the public certificate from the configured keystore. Re-signing the APK afterwards changes its identity.
 
+`:app:assembleRelease` runs R8 and [checks the APK](../buildSrc/src/main/java/vortex/verification/ReleasePackage.java) for accidental inclusion of build inputs and test code. Keep the mapping file under `app/build/outputs/mapping/release/` private for crash reports. Publish only the APK.
+
 ## GitHub Actions
 
 1. Put the reviewed source on your repository's **default branch**. Enable Actions, then open **Settings → Secrets and variables → Actions**. Use repository secrets and limit write access to trusted maintainers.
@@ -62,5 +64,6 @@ The [workflow](../.github/workflows/independent.yml) uses a disposable identity 
 ## Development and updates
 
 - For a debug build, use a standard `debug.keystore` at the repository root, alias `androiddebugkey` and an independent test secret. Run `bash gradlew :app:assembleDebug`. Debug uses `com.github.vortexvpn.debug`.
-- On `dev/from-1083`, `vortexVersion` in [gradle.properties](../gradle.properties) selects the test build. Version 1.4 has Android code 10004, followed by 1.5 with 10005. Stable releases on `main` use whole numbers. Release 1 had code 1 and release 2 uses 20000. Android blocks downgrades. Uninstalling removes local profiles and their device key.
+- On `dev/from-1083`, `vortexVersion` in [gradle.properties](../gradle.properties) selects the test build. Version 1.5 has Android code 10005, followed by 1.6 with 10006. Stable releases on `main` use whole numbers. Release 1 had code 1 and release 2 uses 20000. Android blocks downgrades. Uninstalling removes local profiles and their device key.
 - Run `bash gradlew :app:testDebugUnitTest` with test material. For the device suite, use an Android 35 emulator and `bash gradlew :app:connectedDebugAndroidTest`. See [native tests](../native/core/README.md#testing-the-tunnels) for local protocol peers.
+- The [Release check](../.github/scripts/verify-release.sh) uses disposable signing inputs on an isolated Android 35 emulator. A separate [instrumentation APK](../app/src/releaseTest/java/com/github/vortexvpn/verify/ReleaseSharingSmoke.java) opens the editor and imports the short link and encrypted attachment through the app UI. It captures the share request locally.

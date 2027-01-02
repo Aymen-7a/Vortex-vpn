@@ -11,6 +11,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
@@ -23,13 +24,15 @@ import java.util.zip.InflaterInputStream;
 /**
  * Encoder and decoder for Vortex VPN self-contained URL schemes:
  * - Unencrypted: {@code vortexvpn://import/v1/<encoded-data>}
- * - Encrypted (Vortex Shield V6): {@code vortexvpn://import/v1e/<encoded-envelope>}
+ * - Protected V6 envelopes use v1e (raw DEFLATE) or v2e (DEFLATE with schema dictionary).
  */
 public class VortexLinkCodec {
 
     public static final String SCHEME_PREFIX = "vortexvpn://import/";
     public static final String CURRENT_VERSION_SEGMENT = "v1";
     public static final String ENCRYPTED_VERSION_SEGMENT = "v1e";
+    private static final String COMPACT_VERSION_SEGMENT = "v2e";
+    public static final String V2_ENCRYPTED_PREFIX = SCHEME_PREFIX + COMPACT_VERSION_SEGMENT + "/";
     public static final String V1_PREFIX = SCHEME_PREFIX + CURRENT_VERSION_SEGMENT + "/";
     public static final String V1_ENCRYPTED_PREFIX = SCHEME_PREFIX + ENCRYPTED_VERSION_SEGMENT + "/";
 
@@ -42,6 +45,8 @@ public class VortexLinkCodec {
      * Practical limit for URL sharing in messaging apps / clipboard before recommending .vtx file.
      */
     public static final int MAX_PRACTICAL_URL_LENGTH = 8192;
+    // Leave room for chat clients that split longer messages around 4096 characters.
+    public static final int MAX_ENCRYPTED_MESSAGE_LENGTH = 4000;
 
     /**
      * Hard maximum URL length accepted on import.
@@ -52,6 +57,11 @@ public class VortexLinkCodec {
      * Hard maximum decompressed JSON byte size from a URL payload (256 KB).
      */
     public static final int MAX_URL_DECOMPRESSED_BYTES = 256 * 1024;
+
+    public static boolean isEncryptedLink(String link) {
+        return link != null && (link.regionMatches(true, 0, V1_ENCRYPTED_PREFIX, 0, V1_ENCRYPTED_PREFIX.length())
+                || link.regionMatches(true, 0, V2_ENCRYPTED_PREFIX, 0, V2_ENCRYPTED_PREFIX.length()));
+    }
 
     public static class EncodedLinkResult {
         public final String url;
@@ -71,7 +81,7 @@ public class VortexLinkCodec {
         }
 
         public boolean fitsInPracticalUrl() {
-            return urlLength <= MAX_PRACTICAL_URL_LENGTH;
+            return urlLength <= (isEncryptedLink(url) ? MAX_ENCRYPTED_MESSAGE_LENGTH : MAX_PRACTICAL_URL_LENGTH);
         }
     }
 
@@ -119,7 +129,8 @@ public class VortexLinkCodec {
         EncryptedPayload encrypted = encryptPayload(context, payload, policy, VortexCryptoEngine.CONTEXT_CONFIG);
         byte[] wire = encrypted.envelope().toBytes();
         try {
-            String fullUrl = V1_ENCRYPTED_PREFIX + Base64.encodeToString(wire,
+            String prefix = encrypted.compact() ? V2_ENCRYPTED_PREFIX : V1_ENCRYPTED_PREFIX;
+            String fullUrl = prefix + Base64.encodeToString(wire,
                     Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
             return new EncodedLinkResult(fullUrl, encrypted.rawJsonBytes(), encrypted.compressedBytes());
         } finally {
@@ -127,7 +138,8 @@ public class VortexLinkCodec {
         }
     }
 
-    record EncryptedPayload(VortexCryptoEngine.EncryptedEnvelope envelope, int rawJsonBytes, int compressedBytes) {}
+    record EncryptedPayload(VortexCryptoEngine.EncryptedEnvelope envelope, int rawJsonBytes,
+                            int compressedBytes, boolean compact) {}
 
     private static final class WipeableOutput extends ByteArrayOutputStream {
         WipeableOutput(int size) {
@@ -148,30 +160,61 @@ public class VortexLinkCodec {
         ShareValidator.validatePayload(payload);
         SharePayload snapshot = payload.forProtectedExport(context, policy);
         Gson gson = new GsonBuilder().excludeFieldsWithoutExposeAnnotation().disableHtmlEscaping().create();
-        Deflater deflater = new Deflater(Deflater.BEST_COMPRESSION, true);
+        boolean link = VortexCryptoEngine.CONTEXT_CONFIG.equals(purpose);
+        long limit = link ? MAX_URL_DECOMPRESSED_BYTES : VortexFileCodec.MAX_TOTAL_UNCOMPRESSED_BYTES;
+        Deflater original = new Deflater(Deflater.BEST_COMPRESSION, true);
+        Deflater preset = link ? new Deflater(Deflater.BEST_COMPRESSION, true) : null;
         byte[] compressed = null;
-        try (WipeableOutput buffer = new WipeableOutput(4096)) {
-            DeflaterOutputStream stream = new DeflaterOutputStream(buffer, deflater);
-            // Closing the writer must not close the wipeable buffer before encryption.
-            Writer writer = new OutputStreamWriter(stream, StandardCharsets.UTF_8);
+        try (WipeableOutput ordinary = new WipeableOutput(4096);
+             WipeableOutput packed = new WipeableOutput(link ? 1024 : 0)) {
+            DeflaterOutputStream classic = new DeflaterOutputStream(ordinary, original);
+            DeflaterOutputStream compact;
+            if (link) {
+                // Inside the authenticated envelope. 'V' starts with a reserved DEFLATE block type.
+                packed.write('V');
+                packed.write('2');
+                LinkDictionary.configure(preset);
+                compact = new DeflaterOutputStream(packed, preset);
+            } else {
+                compact = null;
+            }
+            // Stream the same snapshot into both candidates without retaining a cleartext JSON copy.
+            Writer writer = new OutputStreamWriter(new OutputStream() {
+                @Override public void write(int value) throws IOException {
+                    write(new byte[]{(byte) value}, 0, 1);
+                }
+
+                @Override public void write(byte[] bytes, int off, int len) throws IOException {
+                    if (original.getBytesRead() > limit - len) throw new SizeLimitException();
+                    classic.write(bytes, off, len);
+                    if (compact != null) compact.write(bytes, off, len);
+                }
+            }, StandardCharsets.UTF_8);
             gson.toJson(snapshot, writer);
             writer.flush();
-            stream.finish();
-            long limit = VortexCryptoEngine.CONTEXT_FILE.equals(purpose)
-                    ? VortexFileCodec.MAX_TOTAL_UNCOMPRESSED_BYTES : MAX_URL_DECOMPRESSED_BYTES;
-            if (deflater.getBytesRead() > limit || buffer.size() > VortexFileCodec.MAX_SINGLE_ENTRY_UNCOMPRESSED_BYTES) {
-                throw new ShareException(ShareException.Code.SIZE_LIMIT_EXCEEDED, "Protected data exceeds the limit.");
+            classic.finish();
+            if (compact != null) compact.finish();
+            boolean usePreset = compact != null && packed.size() < ordinary.size();
+            WipeableOutput chosen = usePreset ? packed : ordinary;
+            if (chosen.size() > VortexFileCodec.MAX_SINGLE_ENTRY_UNCOMPRESSED_BYTES) {
+                throw new SizeLimitException();
             }
-            compressed = buffer.toByteArray();
+            compressed = chosen.toByteArray();
             return new EncryptedPayload(VortexCryptoEngine.encrypt(context, compressed, policy, purpose,
-                    snapshot.createdAt, snapshot.expiresAtMillis), deflater.getTotalIn(), compressed.length);
+                    snapshot.createdAt, snapshot.expiresAtMillis), original.getTotalIn(), compressed.length, usePreset);
+        } catch (SizeLimitException e) {
+            throw new ShareException(ShareException.Code.SIZE_LIMIT_EXCEEDED, "Protected data exceeds the limit.");
         } catch (IOException e) {
             throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Could not compress share payload", e);
         } finally {
-            deflater.end();
+            original.end();
+            if (preset != null) preset.end();
             VortexCryptoEngine.zeroize(compressed);
         }
     }
+
+    // Gson wraps checked IOExceptions. Preserve the size error so the UI can offer a protected file.
+    private static final class SizeLimitException extends RuntimeException {}
 
     public static String encode(SharePayload payload) throws ShareException {
         return encodeWithStats(payload).url;
@@ -220,8 +263,9 @@ public class VortexLinkCodec {
         }
 
         String versionSegment = remainder.substring(0, slashIdx).trim();
-        boolean isEncryptedV1e = ENCRYPTED_VERSION_SEGMENT.equalsIgnoreCase(versionSegment);
-        if (!CURRENT_VERSION_SEGMENT.equalsIgnoreCase(versionSegment) && !isEncryptedV1e) {
+        boolean compact = COMPACT_VERSION_SEGMENT.equalsIgnoreCase(versionSegment);
+        boolean encrypted = compact || ENCRYPTED_VERSION_SEGMENT.equalsIgnoreCase(versionSegment);
+        if (!CURRENT_VERSION_SEGMENT.equalsIgnoreCase(versionSegment) && !encrypted) {
             throw new ShareException(
                     ShareException.Code.UNSUPPORTED_VERSION,
                     "Unsupported Vortex share link version '" + versionSegment + "'. Please update Vortex VPN."
@@ -244,14 +288,14 @@ public class VortexLinkCodec {
             throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Invalid Base64URL encoding in Vortex link", e);
         }
 
-        if (isEncryptedV1e) {
+        if (encrypted) {
             // Android's Base64 parser ignores some non-alphabet characters.
             if (!encodedPayload.equals(Base64.encodeToString(decodedOuterBytes,
                     Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING))) {
                 throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Invalid encrypted link.");
             }
             return decryptPayload(context, decodedOuterBytes, password,
-                    VortexCryptoEngine.CONTEXT_CONFIG, MAX_URL_DECOMPRESSED_BYTES);
+                    VortexCryptoEngine.CONTEXT_CONFIG, MAX_URL_DECOMPRESSED_BYTES, compact);
         }
 
         byte[] utf8Bytes = inflateBounded(decodedOuterBytes, MAX_URL_DECOMPRESSED_BYTES);
@@ -274,12 +318,17 @@ public class VortexLinkCodec {
 
     static SharePayload decryptPayload(Context context, byte[] wire, char[] password,
             String purpose, int maxBytes) throws ShareException {
+        return decryptPayload(context, wire, password, purpose, maxBytes, false);
+    }
+
+    private static SharePayload decryptPayload(Context context, byte[] wire, char[] password,
+            String purpose, int maxBytes, boolean compact) throws ShareException {
         var env = VortexCryptoEngine.EncryptedEnvelope.fromBytes(wire, purpose);
         byte[] compressed = null;
         byte[] utf8 = null;
         try {
             compressed = VortexCryptoEngine.decryptWithCharPassword(context, env, password);
-            utf8 = inflateBounded(compressed, maxBytes);
+            utf8 = inflateBounded(compressed, maxBytes, compact);
             SharePayload payload;
             Gson gson = new GsonBuilder().excludeFieldsWithoutExposeAnnotation()
                     .setStrictness(Strictness.STRICT).create();
@@ -316,10 +365,20 @@ public class VortexLinkCodec {
     }
 
     public static byte[] inflateBounded(byte[] compressed, int maxBytes) throws ShareException {
+        return inflateBounded(compressed, maxBytes, false);
+    }
+
+    private static byte[] inflateBounded(byte[] compressed, int maxBytes, boolean compact) throws ShareException {
+        if (compact && (compressed.length <= 2 || compressed[0] != 'V' || compressed[1] != '2')) {
+            throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Invalid compact link.");
+        }
+        int offset = compact ? 2 : 0;
         Inflater inflater = new Inflater(true);
         byte[] buf = new byte[4096];
-        try (InputStream in = new InflaterInputStream(new ByteArrayInputStream(compressed), inflater);
+        try (InputStream in = new InflaterInputStream(new ByteArrayInputStream(compressed,
+                     offset, compressed.length - offset), inflater);
              WipeableOutput out = new WipeableOutput(Math.min(4096, maxBytes))) {
+            if (compact) LinkDictionary.configure(inflater);
             int total = 0;
             int n;
             while ((n = in.read(buf)) != -1) {
@@ -331,6 +390,9 @@ public class VortexLinkCodec {
                     );
                 }
                 out.write(buf, 0, n);
+            }
+            if (compact && (!inflater.finished() || inflater.getBytesRead() != compressed.length - offset)) {
+                throw new ShareException(ShareException.Code.CORRUPT_PAYLOAD, "Incomplete or trailing link data.");
             }
             return out.toByteArray();
         } catch (ShareException e) {

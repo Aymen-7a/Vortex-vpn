@@ -12,6 +12,7 @@ import java.util.regex.Pattern;
 
 import com.github.vortexvpn.database.Proxy;
 import com.github.vortexvpn.service.sharing.ShareEngine;
+import com.github.vortexvpn.service.sharing.VortexLinkCodec;
 import com.github.vortexvpn.service.sharing.SharePayload;
 import com.github.vortexvpn.service.sharing.ShareException;
 
@@ -28,6 +29,8 @@ public class ShareLinkRegistry {
     private static final Pattern SCHEME_FINDER = Pattern.compile(
             "(?i)(vortexvpn|darktunnel|vless|vmess|trojan|ss|hysteria2|hy2|wireguard|wg)://"
     );
+
+    private static final Pattern ENCRYPTED_PART = Pattern.compile("[A-Za-z0-9_-]+");
 
     private static final Pattern TRAILING_COPY_SUFFIX = Pattern.compile(
             "(?i)(?:\\s*(?:\\uD83D\\uDC46|\\u261D)[\\uFE00-\\uFE0F\\uD83C\\uDFFB-\\uD83C\\uDFFF]*\\s*(?:config\\s+to\\s+copy|copy\\s+config|copy)?|\\s+config\\s+to\\s+copy)\\s*$"
@@ -79,19 +82,32 @@ public class ShareLinkRegistry {
         if (rawText == null || rawText.trim().isEmpty()) {
             return result;
         }
-        String[] lines = rawText.split("\\r?\\n");
-        for (String line : lines) {
-            if (line == null) continue;
+        StringBuilder pending = null;
+        for (String line : rawText.split("[\\r\\n]+")) {
             String trimmed = line.trim();
             if (trimmed.isEmpty()) continue;
+            // Pasted message chunks may wrap an encrypted Base64URL body across lines.
+            // Keep one byte past the limit so oversized input fails instead of being truncated.
+            if (pending != null) {
+                if (ENCRYPTED_PART.matcher(trimmed).matches()) {
+                    int remaining = VortexLinkCodec.MAX_IMPORT_URL_LENGTH + 1 - pending.length();
+                    if (remaining > 0) pending.append(trimmed, 0, Math.min(remaining, trimmed.length()));
+                    continue;
+                }
+                result.add(pending.toString());
+                pending = null;
+            }
             Matcher m = SCHEME_FINDER.matcher(trimmed);
             if (m.find()) {
                 String candidate = sanitizeShareUri(trimmed.substring(m.start()));
-                if (isSupportedShareScheme(candidate)) {
+                if (VortexLinkCodec.isEncryptedLink(candidate) && candidate.indexOf('#') == -1) {
+                    pending = new StringBuilder(candidate);
+                } else if (isSupportedShareScheme(candidate)) {
                     result.add(candidate);
                 }
             }
         }
+        if (pending != null) result.add(pending.toString());
         return result;
     }
 

@@ -4,21 +4,27 @@ import static org.junit.Assert.*;
 
 import android.content.Context;
 import android.content.ContextWrapper;
+import android.content.Intent;
+import android.net.Uri;
 import android.content.pm.PackageManager;
 import android.os.Bundle;
 import android.util.Base64;
 
+import androidx.core.content.FileProvider;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 
 import com.github.vortexvpn.database.Proxy;
 import com.github.vortexvpn.service.sharelink.ShareLinkRegistry;
+import com.github.vortexvpn.ui.ProtectedShareProvider;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileNotFoundException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Arrays;
@@ -130,6 +136,45 @@ public class ProtectedSharingDeviceTest {
             assertTrue(new String(data, StandardCharsets.UTF_8).contains("synthetic-only"));
         } finally {
             if (data != null) Arrays.fill(data, (byte) 0);
+        }
+    }
+
+    @Test
+    public void oversizedProtectedShareUsesOneReadOnlyAttachment() throws Exception {
+        byte[] fixture = new byte[4600];
+        new java.util.Random(212L).nextBytes(fixture);
+        Proxy p = new Proxy();
+        p.label = "Synthetic attachment";
+        p.protocol = "openvpn";
+        p.config = "{\"protocol\":\"openvpn\",\"settings\":{\"ovpnConfig\":\"client\\ndev tun\\n"
+                + "<ca>\\n" + Base64.encodeToString(fixture, Base64.NO_WRAP) + "\\n</ca>\\n\"}}";
+        Intent send;
+        try (var policy = encrypted()) {
+            policy.lockConfigReadOnly = true;
+            var link = ShareEngine.exportSmartLink(app, p, true, policy);
+            assertFalse(link.fitsInPracticalUrl);
+            assertTrue(link.link.startsWith(VortexLinkCodec.V2_ENCRYPTED_PREFIX));
+            assertTrue(ShareEngine.parseAnyText(app, link.link, null).lockedReadOnly);
+            send = ProtectedShareProvider.prepare(app, p, true, policy);
+        }
+        Uri uri = send.getParcelableExtra(Intent.EXTRA_STREAM);
+        assertNotNull(uri);
+        assertEquals("content", uri.getScheme());
+        assertEquals(app.getPackageName() + ".protectedshare", uri.getAuthority());
+        assertEquals(1, send.getClipData().getItemCount());
+        assertEquals(uri, send.getClipData().getItemAt(0).getUri());
+        assertFalse(send.hasExtra(Intent.EXTRA_TEXT));
+        assertEquals(Intent.FLAG_GRANT_READ_URI_PERMISSION, send.getFlags());
+        assertFalse(app.getPackageManager().resolveContentProvider(uri.getAuthority(), 0).exported);
+        assertThrows(IllegalArgumentException.class, () -> FileProvider.getUriForFile(app,
+                uri.getAuthority(), new File(app.getCacheDir(), "outside.vtx")));
+        assertThrows(FileNotFoundException.class, () -> app.getContentResolver().openFileDescriptor(uri, "rw"));
+        try (var input = app.getContentResolver().openInputStream(uri)) {
+            assertNotNull(input);
+            var preview = ShareEngine.inspectArchiveStream(app, input, null, Collections.emptyList());
+            assertEquals(1, preview.getTotalProfileCount());
+            assertTrue(preview.lockedReadOnly);
+            assertTrue(LockedProfileVault.isLockedConfig(preview.items.get(0).incomingProxy.config));
         }
     }
 

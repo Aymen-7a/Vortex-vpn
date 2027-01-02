@@ -389,7 +389,7 @@
     <string name="backup_password_again">Repeat password</string>
     <string name="backup_password_empty">Enter a password.</string>
     <string name="backup_password_mismatch">Passwords do not match.</string>
-    <string name="share_lock_help">Recipients can use this profile but cannot edit or export it. Add a password for extra protection and send it separately.</string>
+    <string name="share_lock_help">Recipients can use this profile but cannot edit or export it. Add a password for extra protection and send it separately.\nUse a .vtx file for recipients on 1.4. Compact links require 1.5 or later.</string>
     <string name="share_protection_unavailable">This build cannot be verified for protected files. Ordinary imports and exports are still available.</string>
     <string name="share_legacy_protected">This protected format is unsupported. Request a new export from the original profile.</string>
     <string name="share_device_key_error">Could not access secure storage on this device. No profile was imported.</string>
@@ -398,6 +398,8 @@
     <string name="share_bad_password">Check the password, file and app publisher, then try again.</string>
     <string name="share_too_large">This file or link exceeds the import limit.</string>
     <string name="share_export_restart">Start the export again. No password was saved.</string>
+    <string name="share_vtx_attachment">Share .vtx</string>
+    <string name="share_encrypted_long_link">The encrypted link may split across messages. Share it as one encrypted .vtx file with the same protection.</string>
     <string name="share_long_link">This link is too large to share. Save a VTX file with the same options instead.</string>
     <string name="share_working">Preparing the export…</string>
     <string name="share_invalid_device_id">Check the device ID. Use the format VTX-1234-ABCD-5678.</string>

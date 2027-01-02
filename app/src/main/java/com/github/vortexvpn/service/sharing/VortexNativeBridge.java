@@ -16,23 +16,7 @@ import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 
-/**
- * Vortex Shield V4 (Zero-Source-Trust & Anti-Frida Native Hardening) —
- * Native C++ JNI & Zero-`javax.crypto` AEAD Cryptographic Bridge.
- *
- * Security Guarantees:
- * 1. Polymorphic Build-Time Secret & Mixed Boolean-Arithmetic (MBA) Seed:
- *    Uses build-time generated `VortexPolymorphicGenerated` / `vortex_generated_polymorphic.h`
- *    derived from `VORTEX_BUILD_SECRET_HEX`.
- * 2. Zero `javax.crypto.Cipher` / `SecretKeySpec` Exposure:
- *    Executes AES-256-GCM (NIST SP 800-38D), HMAC-SHA256, HKDF-SHA256, and PBKDF2-HMAC-SHA512
- *    directly via `libvortex_shield.so` C++ JNI (and bit-identical raw register arithmetic when
- *    running in a host JVM without JNI), never instantiating `javax.crypto.Cipher` or `SecretKeySpec`.
- * 3. Native Syscall & RAM Integrity Entanglement:
- *    Mixes `/proc/self/status` (`TracerPid`), `/proc/self/maps` (Frida/Xposed/Zygisk detection),
- *    `.text` prologue integrity, Dual-Path APK Signing Block digest, and the Polymorphic Build Secret
- *    directly into the derived AEAD key—with ZERO `if (isHooked)` branches.
- */
+/** JNI bridge for build material and runtime checks. V6 file operations use VortexCryptoEngine. */
 public final class VortexNativeBridge {
 
     private static final boolean NATIVE_LOADED;
@@ -325,7 +309,7 @@ public final class VortexNativeBridge {
 
     /**
      * Immutable, non-sensitive diagnostic report produced during application startup to verify
-     * that the polymorphic shield and all `VORTEX_BUILD_SECRET_HEX` derived constants initialized
+     * that the polymorphic shield and all generated constants initialized
      * properly without exposing any secret or key material.
      */
     public static final class PolymorphicShieldVerificationReport {
@@ -421,7 +405,7 @@ public final class VortexNativeBridge {
     }
 
     /**
-     * Validates at runtime that all `VORTEX_BUILD_SECRET_HEX` derived constants (public build marker,
+     * Validates at runtime that all generated constants (public build marker,
      * MBA odd multipliers, ARX tables, 256-byte S-Box/Inverse-S-Box mathematical bijection, and all 6
      * White-Box masked domain tables) are present, non-degenerate, and pass a round-trip White-Box
      * unmask + off-heap DirectByteBuffer self-test.

@@ -29,6 +29,15 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.VortexVPN"
         tools:targetApi="31">
+        <provider
+            android:name="com.github.vortexvpn.ui.ProtectedShareProvider"
+            android:authorities="${applicationId}.protectedshare"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/protected_share_paths" />
+        </provider>
         <activity
             android:name=".ui.QRScanActivity"
             android:exported="false" />

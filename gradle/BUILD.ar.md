@@ -58,6 +58,8 @@ bash gradlew --no-daemon :app:assembleRelease
 
 تجد الملف في `app/build/outputs/apk/release/app-release.apk`. لاستخدام Android Studio شغّله من الطرفية نفسها، وافتح مجلد المشروع واختر JDK 21 لتشغيل Gradle، ثم نفّذ `:app:assembleRelease`. يقرأ البناء شهادة توقيعك تلقائيًا، وإعادة التوقيع بعد البناء تغيّر هوية النسخة.
 
+تُشغّل مهمة `:app:assembleRelease` أداة R8 ثم [تفحص حزمة التطبيق](../buildSrc/src/main/java/vortex/verification/ReleasePackage.java) بحثًا عن بيانات البناء وأدوات الاختبار التي قد تُضمَّن بالخطأ. احتفظ بملف مطابقة الأسماء في `app/build/outputs/mapping/release/` لديك لتحليل تقارير الأعطال. انشر ملف APK وحده.
+
 ## البناء على GitHub
 
 1. ضع الشيفرة التي راجعتها في الفرع الافتراضي لمستودعك وفعّل Actions. احصر صلاحية الكتابة في الأشخاص الموثوقين.
@@ -78,6 +80,7 @@ bash gradlew --no-daemon :app:assembleRelease
 
 - للتطوير استخدم سرّ اختبار مستقلًا وملف `debug.keystore` قياسيًا في مجلد المشروع، باسم مفتاح `androiddebugkey`. شغّل `bash gradlew :app:assembleDebug`.
 - شغّل اختبارات الوحدة بالأمر `bash gradlew :app:testDebugUnitTest`، واختبارات الجهاز على محاكي Android 35 بالأمر `bash gradlew :app:connectedDebugAndroidTest`. راجع [اختبارات المحرّكات](../native/core/README.md#testing-the-tunnels) لفحص البروتوكولات.
-- يحدّد `vortexVersion` في [gradle.properties](../gradle.properties) رقم النسخة التجريبية. رقم 1.4 الداخلي هو 10004، يليه 1.5 برقم 10005. تحمل الإصدارات المستقرة أرقامًا صحيحة. يحذف إلغاء التثبيت الملفات المحلية ومفتاح الجهاز.
+- يستخدم [فحص نسخة Release](../.github/scripts/verify-release.sh) مفاتيح مؤقتة على محاكي Android 35 معزول. تفتح [أداة اختبار منفصلة](../app/src/releaseTest/java/com/github/vortexvpn/verify/ReleaseSharingSmoke.java) المحرّر وتختبر استيراد الرابط المختصر والمرفق المشفّر عبر واجهة التطبيق، وتحتفظ بطلب المشاركة داخل الاختبار.
+- يحدّد `vortexVersion` في [gradle.properties](../gradle.properties) رقم النسخة التجريبية. رقم 1.5 الداخلي هو 10005، يليه 1.6 برقم 10006. تحمل الإصدارات المستقرة أرقامًا صحيحة. يحذف إلغاء التثبيت الملفات المحلية ومفتاح الجهاز.
 
 </div>

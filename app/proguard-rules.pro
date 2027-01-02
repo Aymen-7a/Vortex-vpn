@@ -1,30 +1,7 @@
-# Add project specific ProGuard rules here.
-# You can control the set of applied configuration files using the
-# proguardFiles setting in build.gradle.
-#
-# For more details, see
-#   http://developer.android.com/guide/developing/tools/proguard.html
+# R8 optimizes application code. Keep only the names used outside normal calls.
+-renamesourcefileattribute SourceFile
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
 
-# If your project uses WebView with JS, uncomment the following
-# and specify the fully qualified class name to the JavaScript interface
-# class:
-#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
-#   public *;
-#}
-
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
-
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
-
-# ==============================================================================
-# Vortex VPN — R8 Full Mode, Anti-Tamper & Log Stripping Rules (Pillar 1.2)
-# ==============================================================================
-
-# 1. Strip Android Log calls (d, v, i, w) in release builds to prevent port/IP leakage
 -assumenosideeffects class android.util.Log {
     public static *** d(...);
     public static *** v(...);
@@ -32,39 +9,33 @@
     public static *** w(...);
 }
 
-# 2. Protect Shield V4 C++ / Go Native JNI Bridges
--keepclasseswithmembernames class * {
+# JNI looks up native methods by their exported name. Java helpers can shrink.
+-keepclasseswithmembernames,includedescriptorclasses class * {
     native <methods>;
 }
--keep class com.github.vortexvpn.service.sharing.VortexNativeBridge { *; }
--keep class com.github.vortexvpn.service.sharing.VortexNativeBridge$* { *; }
--keep class com.github.vortexvpn.service.sharing.VortexPolymorphicGenerated { *; }
 
-# 3. Protect Core Data Models, Room Entities/DAOs, Gson Models, ViewModels, Fragments, Activities, Services & Workers under R8 Full Mode
--keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
--keepclassmembers class * implements java.io.Serializable { *; }
+# Room, configuration models and preferences must survive app upgrades.
 -keep class com.github.vortexvpn.database.** { *; }
 -keep class com.github.vortexvpn.xrayconfig.** { *; }
--keep class com.github.vortexvpn.service.sharing.** { *; }
--keep class com.github.vortexvpn.** { *; }
--keepclassmembers class com.github.vortexvpn.** {
-    <init>(...);
-    *;
-}
--keep class * extends androidx.lifecycle.ViewModel {
-    <init>(...);
-    *;
-}
--keep class * extends androidx.lifecycle.AndroidViewModel {
-    <init>(...);
-    *;
-}
--keep class * extends androidx.work.ListenableWorker {
-    <init>(...);
-    *;
+-keep class com.github.vortexvpn.tunnel.OpenVpnProfile { *; }
+-keep class com.github.vortexvpn.tunnel.VortexTunnelSettings { *; }
+
+# Gson reads exposed members by field name and relies on their generic signatures.
+# Keep JSON names and default constructors while letting R8 rename the Java types.
+-keep,allowobfuscation class com.github.vortexvpn.service.sharing.SharePayload { <init>(); }
+-keep,allowobfuscation class com.github.vortexvpn.service.sharing.SharePayload$* { <init>(); }
+-keep,allowobfuscation class com.github.vortexvpn.service.sharing.VortexFileCodec$VtxManifest { <init>(); }
+-keep,allowobfuscation class com.github.vortexvpn.service.sharing.VortexFileCodec$FileDigestEntry { <init>(); }
+-keepclassmembers class com.github.vortexvpn.service.sharing.** {
+    @com.google.gson.annotations.Expose <fields>;
 }
 
-# 4. Gson, Guava TypeToken, JSch, BouncyCastle, SQLCipher, and AndroidX Security Crypto Rules
+# Android recreates fragments, retained state and scheduled work by reflection.
+-keep class * extends androidx.fragment.app.Fragment { public <init>(); }
+-keepclassmembers class * extends androidx.lifecycle.ViewModel { public <init>(...); }
+-keep class * extends androidx.work.ListenableWorker { public <init>(...); }
+
+# Reflection and provider registration in third-party libraries.
 -keep class com.google.gson.reflect.TypeToken
 -keep class * extends com.google.gson.reflect.TypeToken
 -keep class com.google.common.reflect.TypeToken
@@ -82,9 +53,3 @@
 -dontwarn org.bouncycastle.**
 -dontwarn org.conscrypt.**
 -dontwarn org.openjsse.**
-
-
-
-# Persistent payload preferences and OpenVPN JSON passed to the native core.
--keep class com.github.vortexvpn.tunnel.OpenVpnProfile { *; }
--keep class com.github.vortexvpn.tunnel.VortexTunnelSettings { *; }

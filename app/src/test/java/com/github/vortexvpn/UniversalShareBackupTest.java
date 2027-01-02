@@ -809,7 +809,7 @@ public class UniversalShareBackupTest {
 
         ShareEngine.SmartShareLinkResult encLinkRes = ShareEngine.exportSmartLink(null, original, true, policy);
         assertFalse(encLinkRes.isStandardProtocolUri);
-        assertTrue(encLinkRes.link.startsWith(VortexLinkCodec.V1_ENCRYPTED_PREFIX));
+        assertTrue(encLinkRes.link.startsWith(VortexLinkCodec.V2_ENCRYPTED_PREFIX));
 
         // Missing password must fail with PASSWORD_REQUIRED
         try {
@@ -1470,7 +1470,7 @@ public class UniversalShareBackupTest {
         }
         org.junit.Assert.assertArrayEquals(secretMsg, opened);
 
-        // 3. Verify V6 binary envelopes ("VX6E") hides JSON metadata in v1e links and .vtx files
+        // 3. Verify V6 binary envelopes ("VX6E") hides JSON metadata in v2e links and .vtx files
         Proxy sshProxy = createSshFullTunnelProxy("Stealth-Cloaked-SSH");
         com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy policy =
                 new com.github.vortexvpn.service.sharing.VortexCryptoEngine.SecurityPolicy();
@@ -1479,7 +1479,7 @@ public class UniversalShareBackupTest {
         policy.lockConfigReadOnly = true;
 
         ShareEngine.SmartShareLinkResult encLink = ShareEngine.exportSmartLink(null, sshProxy, true, policy);
-        String b64Part = encLink.link.substring(VortexLinkCodec.V1_ENCRYPTED_PREFIX.length());
+        String b64Part = encLink.link.substring(VortexLinkCodec.V2_ENCRYPTED_PREFIX.length());
         byte[] rawWireBytes = android.util.Base64.decode(
                 b64Part,
                 android.util.Base64.URL_SAFE | android.util.Base64.NO_WRAP | android.util.Base64.NO_PADDING
@@ -1493,7 +1493,7 @@ public class UniversalShareBackupTest {
         assertFalse("Wire format must hide cipherSuite key", wireAscii.contains("cipherSuite"));
         assertFalse("Wire format must hide ciphertextB64 key", wireAscii.contains("ciphertextB64"));
 
-        // Verify full round-trip decode of V6 v1e link
+        // Verify full round-trip decode of V6 v2e link
         SharePayload decodedStealth = ShareEngine.parseAnyText(null, encLink.link, "Vortex#StealthV5");
         assertEquals(1, decodedStealth.profiles.size());
         assertTrue(ShareValidator.areProxiesEquivalent(sshProxy, decodedStealth.toProxies().get(0)));
@@ -1664,7 +1664,7 @@ public class UniversalShareBackupTest {
 
         // 8b. V6 encrypted v1e Link & QR round-trip (uses CONFIG-CONTEXT)
         VortexLinkCodec.EncodedLinkResult v6LinkRes = VortexLinkCodec.encodeEncryptedWithStats(null, complexPayload, v6Policy);
-        assertTrue(v6LinkRes.url.startsWith(VortexLinkCodec.V1_ENCRYPTED_PREFIX));
+        assertTrue(v6LinkRes.url.startsWith(VortexLinkCodec.V2_ENCRYPTED_PREFIX));
         SharePayload decodedV6Link = VortexLinkCodec.decode(null, v6LinkRes.url, "V6#DomainSeparated2026!");
         assertEquals(1, decodedV6Link.profiles.size());
         assertTrue(ShareValidator.areProxiesEquivalent(complexProxy, decodedV6Link.toProxies().get(0)));
@@ -2396,13 +2396,18 @@ public class UniversalShareBackupTest {
         String proguardText = org.apache.commons.io.FileUtils.readFileToString(proguardFile, StandardCharsets.UTF_8);
         assertTrue("ProGuard rules must strip android.util.Log calls in release",
                 proguardText.contains("-assumenosideeffects class android.util.Log"));
-        assertTrue("ProGuard rules must protect VortexNativeBridge",
-                proguardText.contains("-keep class com.github.vortexvpn.service.sharing.VortexNativeBridge { *; }"));
-        assertTrue("ProGuard rules must protect VortexPolymorphicGenerated",
-                proguardText.contains("-keep class com.github.vortexvpn.service.sharing.VortexPolymorphicGenerated { *; }"));
-        assertTrue("ProGuard rules must protect all app classes & ViewModel/Worker constructors under R8 Full Mode",
-                proguardText.contains("-keep class com.github.vortexvpn.** { *; }")
-                        && proguardText.contains("androidx.lifecycle.AndroidViewModel"));
+        assertTrue("JNI entry points must keep their exported names",
+                proguardText.contains("-keepclasseswithmembernames,includedescriptorclasses class *")
+                        && proguardText.contains("native <methods>;"));
+        assertTrue("Keep Android constructors and the versioned JSON field names",
+                proguardText.contains("extends androidx.lifecycle.ViewModel { public <init>(...); }")
+                        && proguardText.contains("extends androidx.work.ListenableWorker { public <init>(...); }")
+                        && proguardText.contains("@com.google.gson.annotations.Expose <fields>;"));
+        assertFalse("Keep rules must allow shrinking and renaming of internal code",
+                proguardText.contains("-keep class com.github.vortexvpn.**")
+                        || proguardText.contains("-keep class com.github.vortexvpn.service.sharing.**")
+                        || proguardText.contains("-keep class com.github.vortexvpn.service.sharing.VortexPolymorphicGenerated")
+                        || proguardText.contains("-dontobfuscate"));
         assertFalse("ProGuard rules must NOT disable shrinking (-dontshrink) which triggers R8 LocationManagerCompat NPE on compileSdk 36.1",
                 proguardText.contains("-dontshrink"));
 

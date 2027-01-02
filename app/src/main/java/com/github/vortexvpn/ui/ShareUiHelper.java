@@ -58,6 +58,7 @@ import com.github.vortexvpn.service.sharing.ShareException;
 import com.github.vortexvpn.service.sharing.ShareFormatDetector;
 import com.github.vortexvpn.service.sharing.SharePayload;
 import com.github.vortexvpn.service.sharing.VortexCryptoEngine;
+import com.github.vortexvpn.service.sharing.VortexLinkCodec;
 
 /**
  * Concise, Material 3 unified UI helper for sharing profiles (Link, QR Code, .vtx, .ovpn),
@@ -362,7 +363,7 @@ public class ShareUiHelper {
             runSmartExportAsync(context, dialog, enableActions, proxy, inc, policy, vtxExportHandler, false, res -> {
                 Intent sendIntent = new Intent(Intent.ACTION_SEND);
                 sendIntent.setType("text/plain");
-                sendIntent.putExtra(Intent.EXTRA_SUBJECT, proxy.label);
+                if (!VortexLinkCodec.isEncryptedLink(res.link)) sendIntent.putExtra(Intent.EXTRA_SUBJECT, proxy.label);
                 sendIntent.putExtra(Intent.EXTRA_TEXT, res.link);
                 context.startActivity(Intent.createChooser(sendIntent, context.getString(R.string.share_profile)));
                 dialog.dismiss();
@@ -512,7 +513,7 @@ public class ShareUiHelper {
                     if ((qr && !res.fitsInQrCode) || !res.fitsInPracticalUrl) {
                         offerFile(context, dialog, proxy, includeCredentials, policy, handler,
                                 qr ? context.getString(R.string.share_qr_too_large, res.encodedLength)
-                                        : context.getString(R.string.share_long_link));
+                                        : longLinkMessage(context, policy));
                         return;
                     }
                     policy.close();
@@ -527,7 +528,7 @@ public class ShareUiHelper {
                     reEnableButtons.run();
                     if (error instanceof ShareException ex && ex.getCode() == ShareException.Code.SIZE_LIMIT_EXCEEDED) {
                         offerFile(context, dialog, proxy, includeCredentials, policy, handler,
-                                context.getString(R.string.share_long_link));
+                                longLinkMessage(context, policy));
                         return;
                     }
                     policy.close();
@@ -537,26 +538,66 @@ public class ShareUiHelper {
         });
     }
 
+    private static String longLinkMessage(Context context, VortexCryptoEngine.SecurityPolicy policy) {
+        return context.getString(policy.isEncryptionRequired()
+                ? R.string.share_encrypted_long_link : R.string.share_long_link);
+    }
+
     private static void offerFile(Context context, AlertDialog source, Proxy proxy, boolean credentials,
                                   VortexCryptoEngine.SecurityPolicy policy, VtxExportHandler handler, String message) {
-        if (handler == null) {
+        boolean encrypted = policy.isEncryptionRequired();
+        if (handler == null && !encrypted) {
             policy.close();
             Toast.makeText(context, message, Toast.LENGTH_LONG).show();
             return;
         }
         boolean[] transferred = { false };
-        AlertDialog ask = new MaterialAlertDialogBuilder(context)
+        var builder = new MaterialAlertDialogBuilder(context)
                 .setMessage(message)
-                .setPositiveButton(R.string.share_export_vtx_file, (d, w) -> {
-                    if (!source.isShowing() || !isUiContextAlive(context)) return;
-                    source.dismiss();
-                    transferred[0] = true;
-                    handler.onRequestExportVtxWithPolicy(proxy, credentials, policy);
-                })
-                .setNegativeButton(R.string.cancel, null)
-                .create();
+                .setNegativeButton(R.string.cancel, null);
+        if (handler != null) {
+            builder.setPositiveButton(R.string.share_export_vtx_file, (d, w) -> {
+                if (!source.isShowing() || !isUiContextAlive(context)) return;
+                source.dismiss();
+                transferred[0] = true;
+                handler.onRequestExportVtxWithPolicy(proxy, credentials, policy);
+            });
+        }
+        if (encrypted) {
+            builder.setNeutralButton(R.string.share_vtx_attachment, (d, w) -> {
+                if (!source.isShowing() || !isUiContextAlive(context)) return;
+                source.dismiss();
+                transferred[0] = true;
+                shareAttachment(context, proxy, credentials, policy);
+            });
+        }
+        AlertDialog ask = builder.create();
         ask.setOnDismissListener(d -> { if (!transferred[0]) policy.close(); });
-        ask.show();
+        showSecure(ask);
+    }
+
+    private static void shareAttachment(Context context, Proxy proxy, boolean credentials,
+                                        VortexCryptoEngine.SecurityPolicy policy) {
+        Context app = context.getApplicationContext();
+        Handler main = new Handler(Looper.getMainLooper());
+        AppDatabase.getIoExecutor().execute(() -> {
+            try (policy) {
+                Intent send = ProtectedShareProvider.prepare(app, proxy, credentials, policy);
+                main.post(() -> {
+                    if (!isUiContextAlive(context)) return;
+                    try {
+                        context.startActivity(Intent.createChooser(send, context.getString(R.string.share_profile)));
+                    } catch (android.content.ActivityNotFoundException | SecurityException unavailable) {
+                        Toast.makeText(context, R.string.profile_backup_failed, Toast.LENGTH_LONG).show();
+                    }
+                });
+            } catch (Exception error) {
+                int message = failureMessage(error, R.string.profile_backup_failed);
+                main.post(() -> {
+                    if (isUiContextAlive(context)) Toast.makeText(context, message, Toast.LENGTH_LONG).show();
+                });
+            }
+        });
     }
 
     private static boolean isUiContextAlive(Context context) {
@@ -730,7 +771,9 @@ public class ShareUiHelper {
                         Intent sendIntent = new Intent(Intent.ACTION_SEND);
                         sendIntent.setType("text/plain");
                         sendIntent.putExtra(Intent.EXTRA_TEXT, shareLink);
-                        context.startActivity(Intent.createChooser(sendIntent, title));
+                        String chooserTitle = VortexLinkCodec.isEncryptedLink(shareLink)
+                                ? context.getString(R.string.share_profile) : title;
+                        context.startActivity(Intent.createChooser(sendIntent, chooserTitle));
                     })
                     .setNegativeButton(R.string.ok, null)
                     .show();

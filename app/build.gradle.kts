@@ -1,3 +1,5 @@
+import com.android.build.api.artifact.SingleArtifact
+import vortex.verification.ReleasePackage
 import java.io.File
 import java.security.KeyStore
 import java.security.MessageDigest
@@ -66,9 +68,32 @@ val debugPassword = System.getenv("VORTEX_LOCAL_DEBUG_PASSWORD") ?: "android"
 val releaseSigner by lazy { signingCertificateSha256(releaseStore, "upload", releaseStorePassword) }
 val debugSigner by lazy { signingCertificateSha256(debugStore, "androiddebugkey", debugPassword) }
 
+// Read on demand. A release must never consume a local fallback on CI.
+fun configuredBuildSecret(): String? {
+  val name = "VORTEX_BUILD_SECRET_HEX"
+  if (System.getenv("VORTEX_FORCE_MISSING_SECRET_TEST") == "1") return null
+  System.getenv(name)?.trim()?.takeIf(String::isNotEmpty)?.let { return it }
+  if (System.getenv("CI").equals("true", ignoreCase = true)) return null
+  providers.gradleProperty(name).orNull?.trim()?.takeIf(String::isNotEmpty)?.let { return it }
+  for (candidate in listOf(rootProject.file(".env"), rootProject.file("local.properties"))) {
+    if (!candidate.isFile) continue
+    for (line in candidate.readLines(Charsets.UTF_8)) {
+      if (!line.trim().startsWith("$name=")) continue
+      val value = line.substringAfter('=').trim().removeSurrounding("\"").removeSurrounding("'")
+      if (value.isNotEmpty()) return value
+    }
+  }
+  return null
+}
+
+val verifyMinifiedRelease = providers.gradleProperty("vortexVerifyRelease").orNull == "true"
+
 android {
   namespace = "com.github.vortexvpn"
+  ndkVersion = "27.0.12077973"
   compileSdk { version = release(36) { minorApiLevel = 1 } }
+
+  if (verifyMinifiedRelease) testBuildType = "release"
 
   defaultConfig {
     applicationId = "com.github.vortexvpn"
@@ -78,7 +103,9 @@ android {
     versionName = vortexVersion
     buildConfigField("String", "VERSION_LABEL", "\"$vortexVersion\"")
 
-    testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    testInstrumentationRunner = if (verifyMinifiedRelease) {
+      "com.github.vortexvpn.verify.ReleaseSharingSmoke"
+    } else "androidx.test.runner.AndroidJUnitRunner"
   }
 
   signingConfigs {
@@ -123,6 +150,10 @@ android {
     buildConfig = true
   }
   sourceSets {
+    // Test the production UI through Android APIs. Do not retain internal APIs for tests.
+    if (verifyMinifiedRelease) getByName("androidTest").setRoot("src/releaseTest")
+    // The host-side package checker is shared only with JVM tests.
+    getByName("test").java.directories.add(rootProject.file("buildSrc/src/main/java").path)
     // Requires the host loopback peers built by native/core/test.sh.
     if (providers.gradleProperty("vortexInterop").orNull == "true") {
       getByName("test").java.directories.add("src/interop/java")
@@ -134,7 +165,6 @@ android {
   }
   packaging {
     jniLibs {
-      keepDebugSymbols.add("**/*.so")
       useLegacyPackaging = true
     }
   }
@@ -146,26 +176,8 @@ android {
       all {
         it.environment.keys.removeAll(privateBuildVariables)
         it.systemProperty("robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2")
-        val envSecret = System.getenv("VORTEX_BUILD_SECRET_HEX")?.trim()
-        if (!envSecret.isNullOrEmpty()) {
-          it.environment("VORTEX_BUILD_SECRET_HEX", envSecret)
-        } else if (System.getenv("CI")?.equals("true", ignoreCase = true) != true) {
-          val propSecret = providers.gradleProperty("VORTEX_BUILD_SECRET_HEX").orNull?.trim()
-          if (!propSecret.isNullOrEmpty()) {
-            it.environment("VORTEX_BUILD_SECRET_HEX", propSecret)
-          } else {
-            for (candidate in listOf(rootProject.file("local.properties"), rootProject.file(".env"))) {
-              if (candidate.isFile) {
-                candidate.readLines(Charsets.UTF_8).forEach { line ->
-                  val trimmedLine = line.trim()
-                  if (!trimmedLine.startsWith("#") && trimmedLine.startsWith("VORTEX_BUILD_SECRET_HEX=")) {
-                    it.environment("VORTEX_BUILD_SECRET_HEX", trimmedLine.substringAfter("VORTEX_BUILD_SECRET_HEX=").trim())
-                  }
-                }
-              }
-            }
-          }
-        }
+        val material = configuredBuildSecret()
+        if (material != null) it.environment("VORTEX_BUILD_SECRET_HEX", material)
       }
     }
   }
@@ -227,11 +239,13 @@ dependencies {
   testImplementation(libs.junit)
   testImplementation(libs.kotlinx.coroutines.test)
   testImplementation(libs.robolectric)
-  androidTestImplementation(platform(libs.androidx.compose.bom))
-  androidTestImplementation(libs.androidx.compose.ui.test.junit4)
-  androidTestImplementation(libs.androidx.espresso.core)
-  androidTestImplementation(libs.androidx.junit)
-  androidTestImplementation(libs.androidx.runner)
+  if (!verifyMinifiedRelease) {
+    androidTestImplementation(platform(libs.androidx.compose.bom))
+    androidTestImplementation(libs.androidx.compose.ui.test.junit4)
+    androidTestImplementation(libs.androidx.espresso.core)
+    androidTestImplementation(libs.androidx.junit)
+    androidTestImplementation(libs.androidx.runner)
+  }
   debugImplementation(libs.androidx.compose.ui.test.manifest)
   debugImplementation(libs.androidx.compose.ui.tooling)
   "ksp"(libs.androidx.room.compiler)
@@ -245,10 +259,6 @@ val generatePolymorphicShield by tasks.registering {
   val javaGenFile = File(protectedOutputDir, "java/com/github/vortexvpn/service/sharing/VortexPolymorphicGenerated.java")
   val cppSourceFile = layout.projectDirectory.file("src/main/cpp/vortex_shield_jni.cpp").asFile
   val testJniDir = File(protectedOutputDir, "host")
-  val rootLocalPropsFile = rootProject.file("local.properties")
-  val rootEnvFile = rootProject.file(".env")
-  val gradlePropSecret = providers.gradleProperty("VORTEX_BUILD_SECRET_HEX")
-
   doLast {
     // Old builds left generated sources under src/main. Never compile two
     // versions of the same Java class, or include a header from an old build.
@@ -263,35 +273,7 @@ val generatePolymorphicShield by tasks.registering {
         }
       }
     }
-    val forceMissingTest = System.getenv("VORTEX_FORCE_MISSING_SECRET_TEST") == "1"
-    val isCiEnv = System.getenv("CI")?.equals("true", ignoreCase = true) == true
-    val envMap = System.getenv()
-
-    var fileSecret: String? = null
-    if (!isCiEnv) {
-      for (candidate in listOf(rootEnvFile, rootLocalPropsFile)) {
-        if (candidate.isFile) {
-          candidate.readLines(Charsets.UTF_8).forEach { line ->
-            val trimmedLine = line.trim()
-            if (!trimmedLine.startsWith("#") && trimmedLine.startsWith("VORTEX_BUILD_SECRET_HEX=") && fileSecret == null) {
-              val v = trimmedLine.substringAfter("VORTEX_BUILD_SECRET_HEX=").trim().removeSurrounding("\"").removeSurrounding("'")
-              if (v.isNotEmpty()) {
-                fileSecret = v
-              }
-            }
-          }
-        }
-      }
-    }
-
-    val rawSecret: String? = when {
-      forceMissingTest -> null
-      !envMap["VORTEX_BUILD_SECRET_HEX"].isNullOrBlank() -> envMap["VORTEX_BUILD_SECRET_HEX"]
-      !isCiEnv && gradlePropSecret.isPresent && gradlePropSecret.get().isNotBlank() -> gradlePropSecret.get()
-      !isCiEnv -> fileSecret
-      else -> null
-    }
-
+    val rawSecret = configuredBuildSecret()
     if (rawSecret == null) {
       throw GradleException(
         "VORTEX_BUILD_SECRET_HEX is missing. Build aborted: provide a valid hexadecimal secret (64 to 256 hex characters)."
@@ -985,4 +967,22 @@ tasks.matching { it.name == "validateSigningDebug" }.configureEach {
   doFirst {
     if (!ready) throw GradleException("Create debug.keystore as described in gradle/BUILD.md.")
   }
+}
+
+// Inspect the actual packaged APK from both Android Studio and CI. The build
+// input is read only during execution and never recorded as a task property.
+androidComponents.onVariants(androidComponents.selector().withBuildType("release")) { variant ->
+  val apkFolder = variant.artifacts.get(SingleArtifact.APK)
+  val verify = tasks.register("verifyReleaseContents") {
+    inputs.files(apkFolder)
+    doLast {
+      val apks = apkFolder.get().asFile.listFiles { file -> file.extension == "apk" }
+      if (apks.isNullOrEmpty()) throw GradleException("Missing release APK.")
+      for (apk in apks) {
+        val count = ReleasePackage.verify(apk, releaseSigner, configuredBuildSecret())
+        println("Verified release contents including $count DEX files.")
+      }
+    }
+  }
+  tasks.matching { it.name == "assembleRelease" }.configureEach { dependsOn(verify) }
 }

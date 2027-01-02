@@ -8,6 +8,7 @@
 .DS_Store
 local.properties
 /build/
+/buildSrc/build/
 /captures/
 /dist/
 
