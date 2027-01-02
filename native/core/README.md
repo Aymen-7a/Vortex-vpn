@@ -59,6 +59,8 @@ OpenVPN 3 creates an authenticated layer-3 session for the Xray outbound. The se
 
 Existing profiles default to Legacy. In Accept Payloads mode a bare proxy host and port select a standalone listener. Omitting the proxy selects the configured server. Explicit HTTP CONNECT or SOCKS5 negotiation, when configured, precedes the single CRLF-terminated header block. The proxy consumes that block and returns its raw 101 acknowledgment. TLS, the selected transport handshake and protocol authentication follow. A successful outer response alone never verifies a tunnel. TCP/RAW, WebSocket, HTTPUpgrade, gRPC and XHTTP over HTTP/1.1 or HTTP/2 retain their native client transport.
 
+For staged OpenVPN TCP and Xray payloads, the relay sends one configured request at a time. An initial GET may finish with a static 404 page on the same path as a later Upgrade. The relay reads the bounded body by its HTTP framing, including the final chunk, before sending the next request. It stops sending requests at the first valid handoff and preserves the native bytes that follow. A raw listener can also send an empty 101 followed by 200 Connection Established. Neither a status inside an HTML page nor a successful outer handshake proves connectivity.
+
 ## Documentation & Licenses
 
 - [`IPC.md`](IPC.md) — Unix domain socket IPC protocol between `VortexVpnService` and `libvortexcore.so`.

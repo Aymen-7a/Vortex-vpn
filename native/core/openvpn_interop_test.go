@@ -442,10 +442,22 @@ func viaJava(t *testing.T, s testVPN, mode string) {
 			}
 			var initial []byte
 			if strings.Contains(mode, "upgrade") {
-				// Exactly one request, including in the two-response cases.
 				path := "/openvpn-test-stream"
 				if strings.Contains(mode, "tls") || (!strings.HasPrefix(mode, "file-") && strings.Contains(mode, "-extra")) || denied {
 					path = "/tunnel"
+				}
+				if strings.Contains(mode, "-notfound") {
+					// The initial document and the Upgrade use the same path.
+					first := "GET " + path + " HTTP/1.1\r\nHost: outer.test\r\n\r\n"
+					got := make([]byte, len(first))
+					if _, err := io.ReadFull(c, got); err != nil || string(got) != first {
+						return
+					}
+					page := "<html>\r\n<head><title>404 Not Found</title></head>\r\n<body><center><h1>404 Not Found</h1></center><hr><center>test</center></body>\r\n</html>\r\n"
+					if _, err := fmt.Fprintf(c, "HTTP/1.1 404 Not Found\r\nContent-Type: text/html; charset=utf-8\r\n"+
+						"Transfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n%x\r\n%s\r\n0\r\n\r\n", len(page), page); err != nil {
+						return
+					}
 				}
 				header := "GET " + path + " HTTP/1.1\r\nHost: outer.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
 				got := make([]byte, len(header))
@@ -454,6 +466,9 @@ func viaJava(t *testing.T, s testVPN, mode string) {
 				}
 				const upgrade = "HTTP/1.1 101 <b>Payload</b>\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
 				response := upgrade
+				if strings.Contains(mode, "-multiport") {
+					response = "HTTP/1.1 101 Multi Port Proxy\r\nContent-Length: 0\r\n\r\nHTTP/1.1 200 Connection Established\r\n\r\n"
+				}
 				if strings.Contains(mode, "-extra101") {
 					response += "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
 				}

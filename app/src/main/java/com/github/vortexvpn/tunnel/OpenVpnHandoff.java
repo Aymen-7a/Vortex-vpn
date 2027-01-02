@@ -1,7 +1,7 @@
 package com.github.vortexvpn.tunnel;
 
-import static com.github.vortexvpn.tunnel.V2RayHandshake.hasAny;
-import static com.github.vortexvpn.tunnel.V2RayHandshake.unique;
+import static com.github.vortexvpn.tunnel.PayloadHttp.hasAny;
+import static com.github.vortexvpn.tunnel.PayloadHttp.unique;
 
 import com.github.vortexvpn.tunnel.LocalTunnelEngine.TunnelException;
 import com.github.vortexvpn.tunnel.VortexLogManager.ErrorCode;
@@ -139,8 +139,8 @@ final class OpenVpnHandoff {
 
     private static void validate(String header, int status) throws TunnelException {
         if (status >= 300) throw LocalTunnelEngine.rejectedStage(status, header);
-        OpenVpnPayload.requireOpenStream(header, status);
-        OpenVpnPayload.validateHandoff(header, status);
+        PayloadHttp.requireOpenStream(header, status);
+        PayloadHttp.validateHandoff(header, status);
         String connection = unique(header, "Connection");
         unique(header, "Proxy-Connection");
         String upgrade = unique(header, "Upgrade");

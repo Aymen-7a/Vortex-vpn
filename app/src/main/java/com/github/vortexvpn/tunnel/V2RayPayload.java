@@ -133,21 +133,31 @@ public final class V2RayPayload {
     final class Requests {
         final List<String> stages;
         final boolean forwardConnect;
+        private final String transportAuthority;
 
-        Requests(List<String> stages, boolean forwardConnect) {
+        Requests(List<String> stages, boolean forwardConnect, String transportAuthority) {
             this.stages = stages;
             this.forwardConnect = forwardConnect;
+            this.transportAuthority = transportAuthority.trim();
         }
 
         boolean anonymousListener() {
             return proxy != null && proxy.type == V2RayProxy.Type.LISTENER && proxy.authorization.isEmpty();
         }
 
-        boolean configuredHost(String authority) {
-            if (authority == null || !anonymousListener()) return false;
+        boolean direct() { return proxy == null; }
+
+        boolean configuredHost(String authority, boolean resourcePage) {
+            if (authority == null || (!direct() && !anonymousListener())) return false;
+            if (proxy != null && (authority.equalsIgnoreCase(proxy.host)
+                    || authority.equalsIgnoreCase(formatHostPort(proxy.host, proxy.port)))) return true;
+            // A split XHTTP download can have its own IP and outer TLS name.
+            // Match only the authority configured for this transport, never one from the response.
+            if (resourcePage && authority.equalsIgnoreCase(transportAuthority)
+                    && PayloadHttp.validAuthority(authority)) return true;
             return authority.equalsIgnoreCase(host) || authority.equalsIgnoreCase(formatHostPort(host, port))
-                    || authority.equalsIgnoreCase(proxy.host) || authority.equalsIgnoreCase(formatHostPort(proxy.host, proxy.port))
-                    || authority.equalsIgnoreCase(sni) || authority.equalsIgnoreCase(formatHostPort(sni, proxy.port));
+                    || authority.equalsIgnoreCase(sni)
+                    || authority.equalsIgnoreCase(formatHostPort(sni, direct() ? port : proxy.port));
         }
     }
 
@@ -193,7 +203,7 @@ public final class V2RayPayload {
             if (size > V2RayTemplate.LIMIT) throw V2RayTemplate.invalid();
             result.add(stage);
         }
-        return new Requests(result, forwardConnect);
+        return new Requests(result, forwardConnect, effectiveHost);
     }
 
     static boolean isConnect(String text) {

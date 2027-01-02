@@ -1788,7 +1788,7 @@ public class LocalTunnelEngine {
                         notifyPhase("TRANSPORT_HANDSHAKE");
                         transitionState(TunnelState.HTTP_HANDSHAKE);
                         relaySocket.setSoTimeout(httpHandshakeTimeoutMs);
-                        relayIn = new PushbackInputStream(relaySocket.getInputStream(), MAX_HTTP_HEADER_BYTES);
+                        relayIn = new PayloadInput(relaySocket, MAX_HTTP_HEADER_BYTES, System::nanoTime);
                         OutputStream payloadOut = relaySocket.getOutputStream();
                         if (shouldLogVerbose) {
                             VortexLogManager.log("Payload", "Custom payload attempt " + usedAttempt
@@ -1803,6 +1803,7 @@ public class LocalTunnelEngine {
                                     Thread.sleep(1000L);
                                     progress.run();
                                 }, shouldLogVerbose, isAdaptivePayload(), index -> progress.run());
+                        PayloadInput.finish(relayIn);
                         relayOut = wrapFragmentingOutputStreamIfNeeded(payloadOut, true);
                         transitionState(TunnelState.PROXY_TUNNEL_ESTABLISHED);
                     } else if (plan.payloadKind == PayloadFinalKind.OPAQUE_PREFACE) {
@@ -1854,7 +1855,7 @@ public class LocalTunnelEngine {
                             VortexLogManager.log("Payload", "Injecting HTTP payload (" + fp.payload.length() + " bytes, kind=" + plan.payloadKind + ")");
                         }
                         OutputStream payloadOut = wrapFragmentingOutputStreamIfNeeded(remoteSocket.getOutputStream(), false);
-                        PushbackInputStream remoteIn = new PushbackInputStream(remoteSocket.getInputStream(), 65536);
+                        PushbackInputStream remoteIn = payloadInput(remoteSocket);
                         HandshakeResult hs = exchangePayload(remoteSocket, remoteIn,
                                 payloadOut, fp, shouldLogVerbose);
                         finalHsResult = hs;
@@ -1939,7 +1940,7 @@ public class LocalTunnelEngine {
                             if (shouldLogVerbose) {
                                 VortexLogManager.log("Payload", "Injecting Stage-2 TLS payload (" + fp2.payload.length() + " bytes)");
                             }
-                            PushbackInputStream sslIn = new PushbackInputStream(tlsOrPlainSocket.getInputStream(), 65536);
+                            PushbackInputStream sslIn = payloadInput(tlsOrPlainSocket);
                             HandshakeResult hs = exchangePayload(tlsOrPlainSocket, sslIn,
                                     tlsOrPlainSocket.getOutputStream(), fp2, shouldLogVerbose);
                             finalHsResult = hs;
@@ -1998,7 +1999,7 @@ public class LocalTunnelEngine {
                             if (shouldLogVerbose) {
                                 VortexLogManager.log("Payload", "Injecting HTTP payload over TLS (" + fp.payload.length() + " bytes, kind=" + plan.payloadKind + ")");
                             }
-                            PushbackInputStream sslIn = new PushbackInputStream(tlsOrPlainSocket.getInputStream(), 65536);
+                            PushbackInputStream sslIn = payloadInput(tlsOrPlainSocket);
                             HandshakeResult hs = exchangePayload(tlsOrPlainSocket, sslIn,
                                     tlsOrPlainSocket.getOutputStream(), fp, shouldLogVerbose);
                             finalHsResult = hs;
@@ -2093,7 +2094,13 @@ public class LocalTunnelEngine {
             invalidateHostCache(connectHost);
             // Only the staged parser emits a closed set of reasons. Other
             // exception messages can contain endpoint or profile details.
-            handleTunnelFailure(te.errorCode, te instanceof V2RayHandshake.StageFailure ? te.getMessage() : "");
+            String detail = "";
+            if (te instanceof PayloadHttp.StageFailure) {
+                detail = te.getMessage();
+            } else if ("openvpn".equalsIgnoreCase(transportNetwork) && te.httpStatusCode >= 100) {
+                detail = "HTTP " + te.httpStatusCode;
+            }
+            handleTunnelFailure(te.errorCode, detail);
         } catch (SocketTimeoutException ste) {
             invalidateHostCache(connectHost);
             handleTunnelFailure(ErrorCode.REMOTE_TIMEOUT);
@@ -3526,9 +3533,15 @@ public class LocalTunnelEngine {
         return payload.substring(0, end);
     }
 
+    private PushbackInputStream payloadInput(Socket socket) throws IOException {
+        return "openvpn".equalsIgnoreCase(transportNetwork)
+                ? new PayloadInput(socket, MAX_HTTP_HEADER_BYTES, System::nanoTime)
+                : new PushbackInputStream(socket.getInputStream(), MAX_HTTP_HEADER_BYTES);
+    }
+
     private HandshakeResult exchangeBeforeTls(Socket socket, FormattedPayloadResult fp, boolean verbose)
             throws IOException, InterruptedException {
-        PushbackInputStream in = new PushbackInputStream(socket.getInputStream(), MAX_HTTP_HEADER_BYTES);
+        PushbackInputStream in = payloadInput(socket);
         HandshakeResult reply = exchangePayload(socket, in, socket.getOutputStream(), fp, verbose);
         if ("openvpn".equalsIgnoreCase(transportNetwork) && reply.isWebSocketFramed) {
             throw new TunnelException(ErrorCode.UNSUPPORTED_COMBINATION, "Cannot start raw TLS inside WebSocket frames");
@@ -3549,6 +3562,7 @@ public class LocalTunnelEngine {
         }
         HandshakeResult result = OpenVpnPayload.exchange(fp.payload, in,
                 segment -> writeSegment(out, segment), () -> Thread.sleep(1000L), verbose);
+        PayloadInput.finish(in);
         if (strictWebSocketHandshake && !result.isWebSocketFramed) {
             throw new TunnelException(ErrorCode.WS_UPGRADE_REJECTED, "Missing WebSocket handshake");
         }

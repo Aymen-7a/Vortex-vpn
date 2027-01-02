@@ -12,6 +12,7 @@ import android.os.ParcelFileDescriptor;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.CheckBox;
+import android.widget.EditText;
 import android.widget.TextView;
 
 import androidx.appcompat.app.AlertDialog;
@@ -92,6 +93,27 @@ public class ProtectedShareFileTest {
             LockSupport.parkNanos(8_000_000L);
         }
         fail("No UI result");
+    }
+
+    @Test public void lockPanelOpensDirectlyOnTheOptionalFields() {
+        try (var controller = Robolectric.buildActivity(Activity.class).setup()) {
+            var ctx = new ContextThemeWrapper(controller.get(), R.style.Theme_VortexVPN);
+            ShareUiHelper.showShareProfileDialog(ctx, sample(), null, null);
+            var dialog = (AlertDialog) ShadowDialog.getLatestDialog();
+            View root = dialog.getWindow().getDecorView();
+            var lock = (CheckBox) find(root, ctx.getString(R.string.share_lock_config));
+            var panel = (ViewGroup) find(root, ctx.getString(R.string.share_expiry_label)).getParent();
+            assertEquals(View.GONE, panel.getVisibility());
+            lock.performClick();
+            assertEquals(View.VISIBLE, panel.getVisibility());
+            assertEquals(ctx.getString(R.string.share_recipient_hwid_hint),
+                    ((EditText) panel.getChildAt(0)).getHint().toString());
+            assertEquals(ctx.getString(R.string.share_password_hint),
+                    ((EditText) panel.getChildAt(1)).getHint().toString());
+            lock.performClick();
+            assertEquals(View.GONE, panel.getVisibility());
+            dialog.dismiss();
+        }
     }
 
     @Test @Config(qualifiers = "ar")

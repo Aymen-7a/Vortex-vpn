@@ -508,7 +508,7 @@ public class V2RayPayloadTest {
         for (int status : new int[]{200, 209, 301, 400, 401, 403, 404, 407, 409, 429, 503}) {
             var in = input("HTTP/1.1 200 OK\r\n" + EMPTY);
             var sent = new ArrayList<String>();
-            var failure = assertThrows(V2RayHandshake.StageFailure.class, () -> V2RayHandshake.exchange(
+            var failure = assertThrows(PayloadHttp.StageFailure.class, () -> V2RayHandshake.exchange(
                     q, in, part -> {
                         sent.add(part);
                         if (sent.size() == 2) in.unread(("HTTP/1.1 " + status + " private.test\r\n"

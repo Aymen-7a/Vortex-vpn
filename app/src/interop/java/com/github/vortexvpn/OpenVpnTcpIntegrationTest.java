@@ -68,6 +68,16 @@ public class OpenVpnTcpIntegrationTest {
     }
     @ConscryptMode(ConscryptMode.Mode.OFF)
     @Test public void secondHeaderOnlyAfterCompleteReplyInsideTls() throws Exception { exercise("proxy-upgrade-staged-tls"); }
+    @Test public void verifiedAfterChunkedNotFound() throws Exception {
+        exercise("proxy-upgrade-notfound-verify");
+    }
+    @ConscryptMode(ConscryptMode.Mode.OFF)
+    @Test public void verifiedAfterChunkedNotFoundAndMiddleUpgradeInsideTls() throws Exception {
+        exercise("proxy-upgrade-notfound-multi-verify-tls");
+    }
+    @Test public void verifiedAfterMultiPortResponse() throws Exception {
+        exercise("proxy-upgrade-multiport-verify");
+    }
     @Test public void upgradeEndsPayloadAtFirstHeader() throws Exception { exercise("proxy-upgrade-multi"); }
     @Test public void websocketGateway() throws Exception { exercise("proxy-rfc6455"); }
     @ConscryptMode(ConscryptMode.Mode.OFF)
@@ -131,6 +141,9 @@ public class OpenVpnTcpIntegrationTest {
                 if (mode.contains("staged")) {
                     vt.customPayload = "GET /status HTTP/1.1[crlf]Host: outer.test[crlf][crlf][split]"
                             + vt.customPayload;
+                }
+                if (mode.contains("-notfound")) {
+                    vt.customPayload = "GET " + path + " HTTP/1.1[crlf]Host: outer.test[crlf*2]" + vt.customPayload;
                 }
             }
             if (vt.useProxy) {

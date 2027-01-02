@@ -1,9 +1,10 @@
 package com.github.vortexvpn.tunnel;
 
 import static com.github.vortexvpn.tunnel.LocalTunnelEngine.rejectedStage;
-import static com.github.vortexvpn.tunnel.V2RayHandshake.checkEmptyTunnelResponse;
-import static com.github.vortexvpn.tunnel.V2RayHandshake.hasAny;
-import static com.github.vortexvpn.tunnel.V2RayHandshake.unique;
+import static com.github.vortexvpn.tunnel.PayloadHttp.hasAny;
+import static com.github.vortexvpn.tunnel.PayloadHttp.requireOpenStream;
+import static com.github.vortexvpn.tunnel.PayloadHttp.unique;
+import static com.github.vortexvpn.tunnel.PayloadHttp.validateHandoff;
 
 import com.github.vortexvpn.tunnel.LocalTunnelEngine.HandshakeResult;
 import com.github.vortexvpn.tunnel.LocalTunnelEngine.TunnelException;
@@ -52,9 +53,11 @@ final class OpenVpnPayload {
             String stage = requests.get(i);
             String request = V2RayTemplate.unmarked(stage).trim() + "\r\n\r\n";
             V2RayTemplate.send(stage, i > 0, out, delay);
-            Response response = readResponse(in);
-            String header = response.header;
-            int code = response.code;
+            PayloadInput.beginResponse(in);
+            var response = PayloadHttp.readResponse(in);
+            String header = response.header();
+            int code = response.code();
+            requireOpenStream(header, code);
             int number = i + 1;
             if (verbose) VortexLogManager.log("HTTP", "Server response [" + number + "/" + requests.size() + "] " + code);
             boolean explicitWebSocket = request.toLowerCase(Locale.ROOT).contains("sec-websocket")
@@ -75,49 +78,27 @@ final class OpenVpnPayload {
                 return new HandshakeResult(framed, code, header.substring(0, 8),
                         "PAYLOAD_" + number, state, number, header);
             }
+            if (PayloadHttp.isResourcePage(code, header)) {
+                String stop = PayloadHttp.resourceFailure(requests, i, request, header, code, in,
+                        PayloadHttp::validAuthority);
+                if (stop != null) throw new PayloadHttp.StageFailure(i, requests.size(), code, header, stop);
+                continue;
+            }
             if (last || connect || (code / 100 != 2 && code != 404 && code != 409)) {
                 throw rejectedStage(code, header);
             }
-            V2RayHandshake.drainIntermediate(in, header, code, request.regionMatches(true, 0, "HEAD ", 0, 5), false);
+            PayloadHttp.drainIntermediate(in, header, code, request.regionMatches(true, 0, "HEAD ", 0, 5), false);
         }
         throw V2RayTemplate.invalid();
     }
 
-    private record Response(String header, int code) {}
-
-    private static Response readResponse(InputStream in) throws IOException {
-        for (int i = 0; i < 9; i++) {
-            String header = LocalTunnelEngine.readSingleHttpHeader(in);
-            int code = LocalTunnelEngine.responseStatus(header);
-            requireOpenStream(header, code);
-            if (code == 101 || code >= 200) return new Response(header, code);
-            checkEmptyTunnelResponse(header);
-        }
-        throw new TunnelException(ErrorCode.PROXY_CONNECT_REJECTED, "Too many informational replies");
-    }
-
     static HandshakeResult readConnectResponse(InputStream in) throws IOException {
-        Response reply = readResponse(in);
-        if (reply.code < 200 || reply.code > 203) throw rejectedStage(reply.code, reply.header);
-        validateHandoff(reply.header, reply.code);
-        return new HandshakeResult(false, reply.code, reply.header.substring(0, 8),
-                "PROXY", "PENDING_CORE_AUTH", 1, reply.header);
-    }
-
-    static void requireOpenStream(String header, int code) throws TunnelException {
-        if (LocalTunnelEngine.closesConnection(header)
-                || hasAny(header, "Proxy-Authenticate", "WWW-Authenticate", "Location",
-                        "Retry-After", "Proxy-Status", "CF-Mitigated", "Refresh")) {
-            throw rejectedStage(code, header);
-        }
-    }
-
-    static void validateHandoff(String header, int code) throws TunnelException {
-        checkEmptyTunnelResponse(header);
-        String type = unique(header, "Content-Type");
-        if (type != null && !type.equalsIgnoreCase("application/octet-stream")) {
-            throw rejectedStage(code, header);
-        }
+        var reply = PayloadHttp.readResponse(in);
+        requireOpenStream(reply.header(), reply.code());
+        if (reply.code() < 200 || reply.code() > 203) throw rejectedStage(reply.code(), reply.header());
+        validateHandoff(reply.header(), reply.code());
+        return new HandshakeResult(false, reply.code(), reply.header().substring(0, 8),
+                "PROXY", "PENDING_CORE_AUTH", 1, reply.header());
     }
 
     private static boolean websocket(String request, String header, boolean explicit) throws TunnelException {

@@ -78,6 +78,31 @@ public class V2RayServicePayloadTest {
     }
 
     @ConscryptMode(ConscryptMode.Mode.OFF)
+    @Test public void samePathChunkedNotFoundThenUpgradeStillRequiresVerifiedTraffic() throws Exception {
+        String text = "GET /prelude HTTP/1.1[crlf]Host: inner.test[crlf*2]"
+                + CUSTOM.replace("outer.test", "inner.test");
+        for (String transport : new String[]{"ws", "httpupgrade", "grpc", "xhttp", "splithttp"}) {
+            for (boolean listenerTls : new boolean[]{false, true}) {
+                exercise("vless", transport, true, true, text, transport.equals("splithttp"),
+                        false, listenerTls, "chunked-not-found", "success");
+            }
+        }
+        // TCP uses the native encrypted echo exchange, not the HTTP startup verifier.
+        exercise("vless", "tcp", true, true, text, false, false, false, "chunked-not-found");
+        exercise("vmess", "ws", false, true, text, false, false, false, "chunked-not-found", "no-stats");
+    }
+
+    @ConscryptMode(ConscryptMode.Mode.OFF)
+    @Test public void multiPortReplyMustNotEnterXrayTransport() throws Exception {
+        for (String transport : new String[]{"ws", "httpupgrade", "grpc", "xhttp"}) {
+            exercise("trojan", transport, true, true, CUSTOM, false, false, true, "multi-port", "success");
+        }
+        // Xray's own HTTP upgrade must survive the outer acknowledgement.
+        exercise("vless", "ws", false, true, CUSTOM, false, false, false, "multi-port", "success");
+        exercise("vless", "tcp", true, true, CUSTOM, false, false, false, "multi-port");
+    }
+
+    @ConscryptMode(ConscryptMode.Mode.OFF)
     @Test public void independentResourcesStillRequireNativeTrafficAndAuthenticatedHttps() throws Exception {
         String text = "GET /first HTTP/1.1[crlf]Host: [proxy_host][crlf*2]"
                 + CUSTOM.replace("outer.test", "[proxy_host]");
@@ -286,15 +311,15 @@ public class V2RayServicePayloadTest {
             command.addProperty("protocol", protocol);
             command.addProperty("separate", separate);
             command.add("stream", gson.toJsonTree(stream));
+            String label = protocol + "/" + network + " TLS=" + tls + " proxy=" + proxy
+                    + " listenerTls=" + listenerTls + " mode=" + outer;
             try (var stdin = peer.getOutputStream()) {
                 stdin.write(command.toString().getBytes(StandardCharsets.UTF_8));
                 stdin.flush();
                 if (!proof.isEmpty()) {
-                    verify(service, peer, response, stdin, relays, proof, protocol);
+                    verify(service, peer, response, stdin, relays, proof, protocol, label);
                 }
             }
-            String label = protocol + "/" + network + " TLS=" + tls + " proxy=" + proxy
-                    + " listenerTls=" + listenerTls + " mode=" + outer;
             assertTrue(label, peer.waitFor(20, TimeUnit.SECONDS));
             assertEquals(label, 0, peer.exitValue());
             assertTrue(label, response.lines().anyMatch(line -> line.matches("OK [1-9][0-9]*")));
@@ -340,7 +365,7 @@ public class V2RayServicePayloadTest {
     }
 
     private static void verify(VortexVpnService service, Process process, BufferedReader reader, OutputStream writer,
-                               List<?> relays, String mode, String protocol) throws Exception {
+                               List<?> relays, String mode, String protocol, String label) throws Exception {
         var details = readPeerEvent(reader, "local");
         assertEquals(4, details.length);
         assertEquals("local", details[0]);
@@ -386,7 +411,7 @@ public class V2RayServicePayloadTest {
             var select = VortexVpnService.class.getDeclaredMethod("selectedPayloadStartup");
             select.setAccessible(true);
             Object selected = select.invoke(service);
-            assertNotNull(selected);
+            assertNotNull(label, selected);
             var check = VortexVpnService.class.getDeclaredMethod("verifyPayloadConnectivity",
                     int.class, long.class, selected.getClass(), String[].class);
             check.setAccessible(true);
@@ -396,7 +421,7 @@ public class V2RayServicePayloadTest {
                 default -> new String[]{"proof.test"};
             };
             boolean ok = (boolean) check.invoke(service, port, 0L, selected, targets);
-            assertEquals(mode, mode.equals("success") || mode.equals("fallback"), ok);
+            assertEquals(label + " proof=" + mode, mode.equals("success") || mode.equals("fallback"), ok);
             for (Object relay : relays) assertFalse(((LocalTunnelEngine) relay).isTunnelVerified());
             if (ok) {
                 assertTrue(up.getLong(service) > 0 && down.getLong(service) > 0);

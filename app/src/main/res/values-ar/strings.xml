@@ -383,7 +383,6 @@
     <string name="backup_password_again">أعد إدخال كلمة المرور</string>
     <string name="backup_password_empty">أدخل كلمة مرور.</string>
     <string name="backup_password_mismatch">كلمتا المرور غير متطابقتين.</string>
-    <string name="share_lock_help">يمكن للمستلم استخدام الإعداد، ويُمنع تعديله أو تصديره. لحماية إضافية، عيّن كلمة مرور وأرسلها بشكل منفصل.\nلمستخدمي 1.4 اختر ملف ‎.vtx. الروابط المضغوطة تتطلب 1.5 أو أحدث.</string>
     <string name="share_protection_unavailable">تعذّر التحقق من هوية هذه النسخة للملفات المشفّرة. يمكنك استيراد الملفات العادية وتصديرها.</string>
     <string name="share_legacy_protected">صيغة الحماية هذه غير مدعومة. اطلب تصديرًا جديدًا من الإعداد الأصلي.</string>
     <string name="share_device_key_error">تعذّر الوصول إلى التخزين الآمن على هذا الجهاز. لم يُستورد أي إعداد.</string>

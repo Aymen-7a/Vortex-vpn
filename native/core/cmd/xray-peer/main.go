@@ -87,6 +87,22 @@ func relay(front net.Conn, backend net.Addr, accepted *atomic.Int32, outer strin
 	switch outer {
 	case "standard":
 		request, response = "", ""
+	case "multi-port":
+		response = "HTTP/1.1 101 Multi Port Proxy\r\nContent-Length: 0\r\n\r\nHTTP/1.1 200 Connection Established\r\n\r\n"
+	case "chunked-not-found":
+		request = strings.Replace(preface, "outer.test", "inner.test", 1)
+		const first = "GET /prelude HTTP/1.1\r\nHost: inner.test\r\n\r\n"
+		got := make([]byte, len(first))
+		if _, err := io.ReadFull(front, got); err != nil || string(got) != first {
+			return errors.New("wrong initial resource request")
+		}
+		const start = "<html><head><title>404 Not Found</title></head><body>"
+		const end = "<center><h1>404 Not Found</h1></center><hr><center>test</center></body></html>"
+		if _, err := fmt.Fprintf(front, "HTTP/1.1 404 Not Found\r\nConnection: keep-alive\r\n"+
+			"Content-Type: text/html; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n%x\r\n%s\r\n0\r\n\r\n",
+			len(start), start, len(end), end); err != nil {
+			return err
+		}
 	case "staged-409", "staged-200", "separate-resources", "resource-page", "directory-page", "directory-redirect":
 		first := "GET /first HTTP/1.1\r\nHost: outer.test\r\n\r\n"
 		if outer == "directory-page" || outer == "directory-redirect" {

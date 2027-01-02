@@ -389,7 +389,6 @@
     <string name="backup_password_again">Repeat password</string>
     <string name="backup_password_empty">Enter a password.</string>
     <string name="backup_password_mismatch">Passwords do not match.</string>
-    <string name="share_lock_help">Recipients can use this profile but cannot edit or export it. Add a password for extra protection and send it separately.\nUse a .vtx file for recipients on 1.4. Compact links require 1.5 or later.</string>
     <string name="share_protection_unavailable">This build cannot be verified for protected files. Ordinary imports and exports are still available.</string>
     <string name="share_legacy_protected">This protected format is unsupported. Request a new export from the original profile.</string>
     <string name="share_device_key_error">Could not access secure storage on this device. No profile was imported.</string>

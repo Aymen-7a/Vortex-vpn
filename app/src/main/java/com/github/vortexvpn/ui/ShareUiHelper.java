@@ -163,9 +163,6 @@ public class ShareUiHelper {
         lockPanel.setVisibility(View.GONE);
         container.addView(lockPanel);
 
-        TextView explanation = new TextView(context);
-        explanation.setText(R.string.share_lock_help);
-        lockPanel.addView(explanation);
         final EditText hwidInput = new EditText(context);
         hwidInput.setSaveEnabled(false);
         hwidInput.setHint(R.string.share_recipient_hwid_hint);
